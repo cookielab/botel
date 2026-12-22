@@ -1,0 +1,27 @@
+# Toolchain
+
+[mise](https://mise.jdx.dev) installs the Blood compiler from its GitHub releases. `mise.toml` pins the version and `mise.lock` pins the checksums.
+
+```sh
+mise install
+mise exec -- blood --version
+```
+
+mise doesn't install Blood's system dependencies: Xcode Command Line Tools on macOS, or Clang 16+ and glibc 2.27+ on Linux.
+
+## Rules
+
+- **Pin an exact version.** Blood has no backward compatibility before 1.0.
+- **Don't set `toolchain:` in `package.blood` or `workspace.blood`.** If it differs from the mise version, Blood downloads that version into `~/.blood` and runs it instead.
+- **Don't use `blood update`.** It manages `~/.blood`, not the mise install.
+
+## Upgrade
+
+Change the version in `mise.toml`, then run:
+
+```sh
+mise lock
+mise install
+```
+
+`mise lock` keeps the platforms already in the lockfile: macOS arm64, Linux x64 and Linux arm64. Don't add others. Blood has no builds for Intel Macs or musl, and for Intel Macs and Windows mise locks `api-sigs.tar.gz`, which isn't the compiler.
