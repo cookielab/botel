@@ -48,6 +48,8 @@ test "a read-only open neither creates a file nor changes one" {
             assert (try insert_as_writer(2)) is .Err(sql.Error.Usage)
             provide { Connection(.Reader) } {
                 assert (try insert(2)) is .Err(sql.Error.Usage)
+                assert (try sql.exec_script("CREATE TEMP TABLE scratch(x)")) is .Err(sql.Error.Usage)
+                assert (try sql.Db.begin(.Immediate)) is .Err(sql.Error.Usage)
             }
         }
         assert std.sys.Fs.read(path)? == before

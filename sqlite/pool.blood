@@ -59,6 +59,8 @@ priv fn open_reader(path: str, options: Options) -> Conn needs { Sys, std.sys.Cl
     errdefer close_conn(move conn)
     // SQLite reads the file on first use. Do it now, so a file that is no database fails here.
     let _ = setting(mut conn, "PRAGMA schema_version") catch { _ => fail last_failure(conn) }
+    // A read-only file still allows temporary tables and `VACUUM INTO`.
+    run_script(conn, "PRAGMA query_only = ON") catch { _ => fail last_failure(conn) }
     move conn
 }
 
