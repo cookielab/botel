@@ -7,7 +7,7 @@ mise install
 mise exec -- blood --version
 ```
 
-mise doesn't install Blood's system dependencies: Xcode Command Line Tools on macOS, or Clang 16+ and glibc 2.27+ on Linux.
+mise doesn't install Blood's system dependencies: Xcode Command Line Tools on macOS, or Clang 16+, LLD and glibc 2.27+ on Linux. Without LLD, Blood falls back to GNU `ld`, which fails to link SQLite.
 
 ## Rules
 

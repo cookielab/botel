@@ -4,7 +4,7 @@ A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangto
 
 ## Build and run
 
-You need [Mise](https://mise.jdx.dev), Clang 16 or newer, and Linux (arm64 or x86-64-v3) or macOS 15 on arm64. Mise installs the rest.
+You need [Mise](https://mise.jdx.dev), Clang 16 or newer, and Linux (arm64 or x86-64-v3) or macOS 15 on arm64. Linux also needs LLD. Mise installs the rest.
 
 ```sh
 mise trust

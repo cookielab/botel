@@ -28,10 +28,10 @@ jobs:
             ~/.local/share/mise
             sqlite/lib
           key: ci-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'mise.lock', 'mise-tasks/sqlite') }}
-      - name: Install Clang
+      - name: Install Clang and LLD
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends clang
+          apt-get install -y --no-install-recommends clang lld
       - name: Install Mise
         env:
           MISE_VERSION: 2026.12.7
