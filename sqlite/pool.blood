@@ -47,6 +47,8 @@ priv fn set_up_writer(mut conn: Conn) -> bool needs { Sys, std.sys.Clock } fails
 priv fn open_writer(path: str, options: Options) -> Conn needs { Sys, std.sys.Clock } fails { OpenFailed } {
     let conn = open_conn(path, OPEN_READWRITE | OPEN_CREATE, options.writer_wait, options.deadline)?
     errdefer close_conn(move conn)
+    // SQLite opens a file it may not write as read-only, without an error.
+    if Sys.db_readonly(conn.db, c"main") != 0 { fail OpenFailed { message: "the database file is not writable" } }
     let is_wal = set_up_writer(mut conn) catch { _ => fail last_failure(conn) }
     if !is_wal { fail OpenFailed { message: "the database cannot use write-ahead logging" } }
     move conn

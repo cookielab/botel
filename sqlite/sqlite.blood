@@ -20,6 +20,7 @@ pub shareable extern service Sys {
     priv fn close(db: DbPtr) -> i32 = "sqlite3_close"
     priv fn errmsg(db: DbPtr) -> std.ffi.CStr = "sqlite3_errmsg"
     priv fn error_offset(db: DbPtr) -> i32 = "sqlite3_error_offset"
+    priv fn db_readonly(db: DbPtr, schema: std.ffi.CStr) -> i32 = "sqlite3_db_readonly"
     priv fn busy_timeout(db: DbPtr, ms: i32) -> i32 = "sqlite3_busy_timeout"
     priv fn progress_handler(db: DbPtr, ops: i32, callback: std.ffi.CFn<fn(u64) -> i32>, deadline: u64) = "sqlite3_progress_handler"
     @c_symbol("botel_sqlite_past_deadline") priv fn past_deadline() -> std.ffi.CFn<fn(u64) -> i32>
