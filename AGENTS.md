@@ -8,9 +8,10 @@ We should dogfood this project. So this project it self should use Botel for obs
 
 ## Phases
 
-1. Motel port
-2. Metrics support
-3. Sentry support (Sentry SDK as frontend this is backend)
+1. Motel port (1:1 code + tests to Blood)
+2. Adopation to blood ecosystem
+3. Metrics support
+4. Sentry support (Sentry SDK as frontend this is backend)
 
 ## Documentation and context
 
