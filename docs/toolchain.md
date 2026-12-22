@@ -22,6 +22,10 @@ Change the version in `mise.toml`, then run:
 ```sh
 mise lock
 mise install
+blood="$(mise where github:anomalyco/blood)"
+rsync -a --delete --exclude='*.sig' "$blood/share/skill/" "$blood/LICENSE" .agents/skills/blood/
 ```
+
+The last command refreshes the `blood` agent skill, which ships with the compiler. Commit it with the version change and don't edit it by hand. The `.sig` files are left out because they add 2 MB and `blood map --sig` prints the same signatures.
 
 `mise lock` keeps the platforms already in the lockfile: macOS arm64, Linux x64 and Linux arm64. Don't add others. Blood has no builds for Intel Macs or musl, and for Intel Macs and Windows mise locks `api-sigs.tar.gz`, which isn't the compiler.

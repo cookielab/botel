@@ -29,6 +29,8 @@ Before you start work, think through the problem, do some research, and write a 
 
 Follow existing patterns and make the smallest readable change that solves the problem. Before wrapping up, trim the diff to what the task requires.
 
+Mise manages the Blood compiler. Ignore the install and update steps in the `blood` skill and follow `./docs/toolchain.md`.
+
 ## Helpers
 
 The skills include helpers for development.
