@@ -40,7 +40,8 @@ priv fn set_up_writer(mut conn: Conn) -> bool needs { Sys, std.sys.Clock } fails
     // Only an empty file accepts this. On any other it would wait for the write lock and change nothing.
     if setting(mut conn, "PRAGMA page_count")? == .Int(0) { run_script(conn, "PRAGMA auto_vacuum = INCREMENTAL")? }
     let is_wal = setting(mut conn, "PRAGMA journal_mode = WAL")? == .Text("wal")
-    run_script(conn, "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON")?
+    // The checkpoint does no work and takes no write lock. It fails if a `-wal` or `-shm` file is read-only.
+    run_script(conn, "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(NOOP)")?
     is_wal
 }
 
