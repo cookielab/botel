@@ -49,8 +49,6 @@ priv linear struct Stmt {
 }
 
 priv linear struct Kept {
-    /// The `sql` package's hash of the text. It can collide, so the text decides.
-    id: u64,
     text: str,
     stmt: Stmt,
 }
@@ -155,7 +153,7 @@ priv fn drop_kept(move kept: Kept) needs { Sys } {
 
 /// The statement kept for `text`, or a new one. An `id` of 0 asks for a new one.
 priv fn statement(mut conn: Conn, id: u64, text: str) -> Stmt needs { Sys } fails { sql.Error } {
-    if id != 0 && conn.kept.find_index({ old => old.id == id && old.text == text }) is .Some(at) {
+    if id != 0 && conn.kept.find_index({ old => old.text == text }) is .Some(at) {
         if move conn.kept.try_remove(at) is .Some(found) {
             let Kept { stmt, .. } = move found
             return move stmt
@@ -176,7 +174,7 @@ priv fn keep(mut conn: Conn, id: u64, text: str, move stmt: Stmt) needs { Sys } 
     if conn.kept.len() == MAX_KEPT {
         if move conn.kept.try_remove(0) is .Some(oldest) { drop_kept(move oldest) }
     }
-    conn.kept.push_linear(Kept { id, text: text.clone(), stmt: move stmt })
+    conn.kept.push_linear(Kept { text: text.clone(), stmt: move stmt })
 }
 
 /// Compiles `text`, which must hold exactly one statement.
