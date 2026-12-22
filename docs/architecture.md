@@ -1,0 +1,159 @@
+# Architecture
+
+Merged from two independent designs, by Opus 5.6 and Astra 6.3. Both built and ran prototypes on arm64 with Blood 0.0.19. Neither saw the other's work, and both chose the same SQLite engine and the same way to reach it from HTTP.
+
+Botel is one native executable, one SQLite file and a directory of web assets. The server is the only writer.
+
+```text
+OTLP exporters ──┐                        ┌── one writer connection ──┐
+Sentry SDKs ─────┼── reactor ── worker ───┤                           ├── telemetry.sqlite
+Web UI, MCP ─────┘      │        pool     └── reader connections ─────┘        │
+                 health, static files                                          │
+CLI and TUI ─────────────────────────────── read-only connections ─────────────┘
+```
+
+## 1. SQLite engine
+
+**The SQLite C library, linked statically, behind Blood's `sql.Db` service.** The local package `sqlite` holds the FFI binding, a small connection pool and the `sql.Db` layer. The prototype took about 310 lines.
+
+The same program and schema on both engines, with 12,800 spans:
+
+| Step | C library | `bsqlite`, trusted mode |
+|---|---|---|
+| Ingest | 1.7 s | 11.8 s |
+| Pages used | 7,384 | 13,319 |
+| Operation search, 100 rows | 1.4 ms | 6.3 ms |
+| Full-text `merge`, `incremental_vacuum` | work | unsupported |
+
+- Motel's size cap counts pages in use. `bsqlite` cannot merge its full-text index, so dead entries would push out live data. With the C library, both prototypes stayed bounded over 100 replacement rounds and passed `integrity_check`.
+- Queries, row decoding and transactions still use Blood's `sql` package. Moving to `bsqlite` later replaces one layer and the reclaim code.
+- SQLite 3.55.0. A Mise task downloads the amalgamation, checks its checksum, compiles it once and writes a git-ignored static library. Listing `sqlite3.c` in `c_sources` recompiled it on every test run, about 50 s each time.
+- Flags: `-O2 -DSQLITE_THREADSAFE=2 -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION`.
+
+Rejected: `bsqlite`, for the reasons above. The system library, because versions differ and every machine would need its headers. Vendoring the source in git, because a checksum gives the same guarantee without 9 MB of C.
+
+## 2. Database access from HTTP
+
+- The reactor thread answers health, OpenAPI, docs and static files. It never touches the database.
+- `http.WorkerPool` runs every database route. `sqlite.File` is a `shareable` service that owns the connections. A `sql.Db` layer borrows one for the length of a request and rolls back anything left open, so query functions only declare `needs { sql.Db }`.
+- Workers: `min(5, WorkerPool.max_workers())`. Readers: one fewer, so slow reads cannot take every worker. The writer is one connection.
+- A request waits up to 5 s for the writer and 250 ms for a reader, then gets `503`. Queries have an 8 s deadline, enforced by SQLite's progress handler.
+- Ingest decodes and validates before it takes the writer, and serialises the response after it lets go.
+- The socket opens before the database is ready. Database routes answer `503` until the schema is in place. If setup fails for good, the server exits with a clear message.
+
+Measured: health stayed at 0.6 ms median during four 6.7 s queries, and ingest at 1 ms. Ingest behind 12 slow queries waited 1.8 s, which we accept for a local tool.
+
+Rejected: a database task fed by channels, as in Motel. It needs a message type for every query.
+
+## 3. Packages
+
+```text
+package.blood  workspace.blood  mise.toml
+src/        package botel
+  main  config  domain
+  otlp/       JSON and protobuf decoding, ID normalisation
+  store/      schema, ingest, maintenance, queries
+  server/     routes, reactor routes, worker
+  daemon/  cli/  mcp/  tui/
+  sentry/     envelope parsing and mapping (4.1)
+  telemetry/  self-observation (2.1)
+sqlite/     package sqlite: FFI, pool, sql.Db layer
+web/        pnpm package: API contract, app, end-to-end tests
+```
+
+- `server`, `cli` and `tui` use `store`, which uses `domain` and `sql`. `otlp` and `sentry` both produce the same ingest records. `store` never sees HTTP, and decoders never build SQL.
+- `sqlite` is its own package because the `ffi` grant covers a whole package. `web` is its own because it uses another toolchain. Nothing else earns a boundary.
+- Directories appear when their first chunk needs them.
+
+Blood limits the prototypes hit: only `main` and tests can provide an FFI service, layer steps must call plain functions, layer arguments must be variables, and `if` cannot choose between two linear values.
+
+## 4. Data model
+
+Phase 1 keeps Motel's tables: `spans`, `span_attributes`, `logs`, `log_attributes`, `trace_summaries` and `maintenance`. These differences are deliberate:
+
+| Change | Reason |
+|---|---|
+| All three full-text indexes use external content and triggers | Motel's layout scans the index for each batch. A 250-span request over 20,000 spans took 916 ms, against 10 ms |
+| Add `logs(timestamp_ms DESC, id DESC)`, `spans(start_time_ms DESC)` and `trace_summaries(ended_at_ms)` for finished traces | Unfiltered lists and age retention scan the table today |
+| Drop `idx_span_attributes_trace_span` and `idx_log_attributes_log_id` | The primary keys cover them |
+| `merge` passes its budget through `rank` | Motel sends `merge=100`, SQLite rejects it and Motel ignores the error, so its indexes are never merged |
+
+The plans after adding the three new indexes still need checking, in 1.4 and 1.5.
+
+Metrics, in 3.1:
+
+- `metric_series(id, identity UNIQUE, service_name, scope_name, name, type, unit, description, temporality, monotonic, attributes_json, resource_json)`, indexed by service and name, and by name and service.
+- `metric_points(id, series_id, start_time_ms, time_ms, value, count, sum, min, max, distribution_json)`, indexed by series and time, and by time.
+- `distribution_json` holds histogram buckets or summary quantiles. Rates, resets and percentiles are computed in Blood, per series first and then per group.
+- Points are not unique per timestamp, because Sentry can send several increments in one millisecond. A retried delta export can count twice.
+
+Errors, in 4.1:
+
+- `error_events(event_id PRIMARY KEY, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, payload_json)`, indexed by fingerprint and time, by time, by service and time, and by trace and span.
+- Groups are a `GROUP BY fingerprint`. The fingerprint is the SDK's own if set, otherwise exception type and top in-app frame, otherwise the message.
+- Sentry transactions, spans, logs and metrics become rows in the shared tables.
+
+Rules for all tables:
+
+- Bind every value. Only names chosen by the program may enter SQL text. Bind the time from `std.sys.Clock`.
+- `std.SecureMap` for maps keyed by telemetry.
+- `PRAGMA user_version` tracks the schema. `application_id` marks a Botel file, and Botel refuses any other non-empty database.
+- `auto_vacuum = INCREMENTAL` is set before the first table is created.
+
+Maintenance runs every 10 s in short transactions: expired rows, the size cap, orphans, then `merge`, `incremental_vacuum` and a checkpoint. Active traces are never evicted. Pages in use are `page_count - freelist_count`.
+
+Rejected: one generic table for all signals. It would rewrite phase 1 and lose the useful indexes.
+
+## 5. HTTP surface
+
+- Database routes are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
+- OTLP bodies are raw, up to 32 MB. JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
+- Parameters are lenient where Motel is lenient: `limit=abc` uses the default. Errors keep Motel's `{"error": "..."}` shape.
+- CORS is enabled on the Sentry envelope route only.
+- `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
+
+Rejected: an OpenAPI renderer in Blood, because the contract already exists in the form the web app needs.
+
+## 6. Processes
+
+| Process | Database | Finds the server by |
+|---|---|---|
+| `botel server` | Only writer | |
+| Daemon | The same server, detached | Lock file and `instances/<pid>.json` in the state directory |
+| CLI queries | Read-only, direct | Not needed, except `span`, which uses HTTP as in Motel |
+| TUI | Read-only, direct | Starts the daemon first |
+| `botel mcp` | None | Registry, then the identity in `/api/health` |
+
+Read-only opens never create a file or change the schema. A process is identified by its PID and start time, checked again before every signal.
+
+Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is down.
+
+## 7. Clients
+
+- CLI and TUI call `store` and share `domain` types. TUI queries run in forked tasks and drop results that arrive after the selection has changed.
+- MCP passes the server's JSON through as tool text.
+- The web app uses Effect UI queries over the contract in `api.ts`, and polls to refresh.
+
+## 8. Tests and CI
+
+| Level | Covers | Runs with |
+|---|---|---|
+| Blood | Decoders, list policy, waterfall, AI transcript, and the store on a real temporary file | `blood test` |
+| TUI | Ported repro suites on `tui.TestApp`, plus one pseudo-terminal run | `blood test` |
+| End to end | The built binary with OpenTelemetry JS, Sentry SDKs and an MCP client | Vitest in `web/` |
+| Browser | Real pages served by the binary | Playwright |
+
+One Mise task, `ci`, runs everything. Forgejo runs it in one job on the `docker` runner, which is amd64. The author runs the same task on arm64 before pushing. Caches are keyed by architecture, tool versions and lockfiles. Split the job when it becomes too slow.
+
+## 9. Self-observation
+
+Off by default, from 2.1. The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `log.otlp`. Metrics use our own OTLP encoder, from 3.2. A background task sends everything to the configured URL, by default Botel itself, through bounded queues that drop when full.
+
+What stops loops:
+
+1. Ingest routes, health and maintenance never create spans or logs.
+2. Export requests carry an `X-Botel-Self` header, and the ingest counters skip them.
+3. Metrics are sent only when a value has changed.
+4. Exporter failures go to stderr, never to `std.Log`.
+
+Rejected: writing Botel's own telemetry straight into the store, because it would skip the path every other app uses.
