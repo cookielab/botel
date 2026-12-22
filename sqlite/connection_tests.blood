@@ -208,3 +208,18 @@ test "kept statements bind anew, survive schema changes and are bounded" {
         }
     }
 }
+
+test "a deadline does not depend on the caller's clock" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { std.sys.Clock.Fixed } {
+            provide { File.Open(path, .{}), Connection(.Writer) } {
+                // Long enough for SQLite to look at the clock.
+                let count = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 10000) SELECT count(*) FROM n"
+                assert sql.scalar<i64>(count, [])? == 10000
+            }
+        }
+    }
+}

@@ -90,7 +90,9 @@ priv fn in_transaction(conn: Conn) -> bool needs { Sys } { Sys.get_autocommit(co
 
 /// Gives the next calls on `conn` a fresh deadline.
 priv fn start_deadline(conn: Conn) needs { Sys, std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + conn.deadline.ns.to_u64()
+    // The callback reads the live clock too, whichever clock the caller has.
+    let now = provide { std.sys.Clock.Live } { std.sys.Clock.now() }
+    let deadline = now + conn.deadline.ns.to_u64()
     Sys.progress_handler(conn.db, STEPS_PER_CHECK, Sys.past_deadline(), deadline)
 }
 
