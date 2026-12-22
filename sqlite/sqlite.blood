@@ -1,0 +1,7 @@
+namespace sqlite
+
+/// The C functions Botel calls.
+pub extern service Sys {
+    fn libversion() -> std.ffi.CStr = "sqlite3_libversion"
+    fn compileoption_used(name: std.ffi.CStr) -> i32 = "sqlite3_compileoption_used"
+}

@@ -27,7 +27,7 @@ The same program and schema on both engines, with 12,800 spans:
 
 - Motel's size cap counts pages in use. `bsqlite` cannot merge its full-text index, so dead entries would push out live data. With the C library, both prototypes stayed bounded over 100 replacement rounds and passed `integrity_check`.
 - Queries, row decoding and transactions still use Blood's `sql` package. Moving to `bsqlite` later replaces one layer and the reclaim code.
-- SQLite 3.55.0. A Mise task downloads the amalgamation, checks its checksum, compiles it once and writes a git-ignored static library. Listing `sqlite3.c` in `c_sources` recompiled it on every test run, about 50 s each time.
+- SQLite 3.55.0. Mise downloads the amalgamation and checks its checksum, like the other pinned tools. A Mise task compiles it once into a git-ignored static library. Listing `sqlite3.c` in `c_sources` recompiled it on every test run, about 50 s each time.
 - Flags: `-O2 -DSQLITE_THREADSAFE=2 -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION`.
 
 Rejected: `bsqlite`, for the reasons above. The system library, because versions differ and every machine would need its headers. Vendoring the source in git, because a checksum gives the same guarantee without 9 MB of C.

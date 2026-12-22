@@ -1,0 +1,10 @@
+/// SQLite's C library, linked statically. `mise run sqlite` builds it into `lib`.
+///
+/// It isn't named `sqlite3`, so a missing build fails to link instead of picking up the system library.
+Package {
+    name: "sqlite"
+    ffi: Ffi {
+        symbols: ["sqlite3_compileoption_used", "sqlite3_libversion"]
+        common: Link { libs: ["botel_sqlite3"], lib_dirs: ["lib"] }
+    }
+}

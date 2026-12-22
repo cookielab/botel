@@ -24,3 +24,20 @@ checksum = "sha256:7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922
 url = "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-macos-arm64.tar.gz"
 url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/923816011"
 provenance = "github-attestations"
+
+[[tools."http:sqlite"]]
+version = "3.55.0"
+backend = "http:sqlite"
+specifiers = ["3.55.0"]
+
+[tools."http:sqlite"."platforms.linux-arm64"]
+checksum = "sha256:c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
+url = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"
+
+[tools."http:sqlite"."platforms.linux-x64"]
+checksum = "sha256:c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
+url = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"
+
+[tools."http:sqlite"."platforms.macos-arm64"]
+checksum = "sha256:c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
+url = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"

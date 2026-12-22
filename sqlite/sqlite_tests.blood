@@ -1,0 +1,8 @@
+namespace sqlite
+
+test "links the pinned SQLite with FTS5" {
+    provide { Sys } {
+        assert Sys.libversion().to_str()? == "3.55.0"
+        assert Sys.compileoption_used(c"ENABLE_FTS5") == 1
+    }
+}
