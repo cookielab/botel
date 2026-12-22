@@ -15,6 +15,20 @@ mise doesn't install Blood's system dependencies: Xcode Command Line Tools on ma
 - **Don't set `toolchain:` in `package.blood` or `workspace.blood`.** If it differs from the mise version, Blood downloads that version into `~/.blood` and runs it instead.
 - **Don't use `blood update`.** It manages `~/.blood`, not the mise install.
 
+## AddressSanitizer
+
+Run it after a change to the FFI in `sqlite/`. On Ubuntu the runtime is in `libclang-rt-21-dev`, matching the Clang version. Work in a copy of the repository, because `sqlite/lib` needs an instrumented library:
+
+```sh
+clang -g -O1 -fsanitize=address -DSQLITE_DEBUG -DSQLITE_ENABLE_API_ARMOR -DSQLITE_OMIT_LOOKASIDE \
+  -DSQLITE_THREADSAFE=2 -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION \
+  -c "$(mise where http:sqlite)/sqlite3.c" -o sqlite3.o
+ar rcs sqlite/lib/libbotel_sqlite3.a sqlite3.o
+blood test sqlite --asan
+```
+
+`std.tasks.PoolTasks` in Blood 0.0.19 is reported as a leak, also in a test without SQLite. For the tests that use it, set `ASAN_OPTIONS=detect_leaks=0`.
+
 ## Upgrade
 
 Change the version in `mise.toml`, then run:
