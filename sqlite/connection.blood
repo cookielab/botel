@@ -1,0 +1,321 @@
+namespace sqlite
+
+// Result codes from sqlite3.h. Every connection reports extended codes, whose low byte is the general one.
+priv const OK: i32 = 0
+priv const BUSY: i32 = 5
+priv const LOCKED: i32 = 6
+priv const READONLY: i32 = 8
+priv const INTERRUPT: i32 = 9
+priv const IOERR: i32 = 10
+priv const CANTOPEN: i32 = 14
+priv const CONSTRAINT: i32 = 19
+priv const MISMATCH: i32 = 20
+priv const CONSTRAINT_FOREIGNKEY: i32 = 787
+priv const CONSTRAINT_PRIMARYKEY: i32 = 1555
+priv const CONSTRAINT_UNIQUE: i32 = 2067
+priv const CONSTRAINT_ROWID: i32 = 2579
+priv const ERROR: i32 = 1
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+
+priv const OPEN_READONLY: i32 = 0x1
+priv const OPEN_READWRITE: i32 = 0x2
+priv const OPEN_CREATE: i32 = 0x4
+priv const OPEN_EXRESCODE: i32 = 0x0200_0000
+
+priv const UTF8: u8 = 1
+/// Tells SQLite to copy a bound value before the call returns.
+priv const TRANSIENT: i64 = -1
+/// Virtual machine steps between two looks at the clock.
+priv const STEPS_PER_CHECK: i32 = 1000
+priv const MAX_KEPT: u64 = 32
+
+/// A database file that could not be opened, in SQLite's words.
+@derive(Eq, Show)
+pub struct OpenFailed {
+    pub message: str,
+}
+
+/// An open connection. It serves one caller at a time.
+priv linear struct Conn {
+    db: DbPtr,
+    deadline: std.time.Duration,
+    /// Compiled statements for reuse, least recently used first. None of them is running.
+    kept: Vec<Kept>,
+}
+
+priv linear struct Stmt {
+    st: StmtPtr,
+}
+
+priv linear struct Kept {
+    /// The `sql` package's hash of the text. It can collide, so the text decides.
+    id: u64,
+    text: str,
+    stmt: Stmt,
+}
+
+priv fn open_conn(path: str, flags: i32, lock_wait: std.time.Duration, deadline: std.time.Duration) -> Conn
+    needs { Sys }
+    fails { OpenFailed }
+{
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail OpenFailed { message: "the path contains a NUL byte" },
+        }
+        let opened: Option<DbPtr> = .None
+        let rc = Sys.open(name, mut opened, flags | OPEN_EXRESCODE, .None)
+        // SQLite hands back a connection even when it fails, to carry the message, unless it has no memory for one.
+        let .Some(db) = opened else { fail OpenFailed { message: "out of memory" } }
+        let conn = Conn { db, deadline, kept: Vec.new_linear() }
+        errdefer close_conn(move conn)
+        if rc != OK { fail last_failure(conn) }
+        let _ = Sys.busy_timeout(db, (lock_wait.ns / 1_000_000).to_i32())
+        move conn
+    }
+}
+
+priv fn close_conn(move conn: Conn) needs { Sys } {
+    let Conn { db, kept, .. } = move conn
+    std.Vec.drain_with(move kept) { move old => drop_kept(move old) }
+    // SQLite refuses only while a statement is alive. Going on would leak the connection and its locks.
+    assert Sys.close(db) == OK
+}
+
+priv fn last_failure(conn: Conn) -> OpenFailed needs { Sys } {
+    OpenFailed { message: Sys.errmsg(conn.db).to_str() ?? "unknown error" }
+}
+
+priv fn in_transaction(conn: Conn) -> bool needs { Sys } { Sys.get_autocommit(conn.db) == 0 }
+
+/// Gives the next calls on `conn` a fresh deadline.
+priv fn start_deadline(conn: Conn) needs { Sys, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + conn.deadline.ns.to_u64()
+    Sys.progress_handler(conn.db, STEPS_PER_CHECK, Sys.past_deadline(), deadline)
+}
+
+/// `rc` as `sql.Error`. Call it before anything else uses the connection.
+priv fn error_of(conn: Conn, rc: i32) -> sql.Error needs { Sys } {
+    let general = rc & 0xff
+    if general == BUSY || general == LOCKED {
+        .Busy
+    } else if general == INTERRUPT {
+        .Timeout
+    } else if rc == CONSTRAINT_UNIQUE || rc == CONSTRAINT_PRIMARYKEY || rc == CONSTRAINT_ROWID {
+        .UniqueViolation
+    } else if rc == CONSTRAINT_FOREIGNKEY {
+        .ForeignKeyViolation
+    } else if general == CONSTRAINT {
+        .Constraint
+    } else if general == ERROR {
+        let at = Sys.error_offset(conn.db)
+        .Syntax { at: if at < 0 { 0 } else { at.to_u64() } }
+    } else if general == READONLY {
+        .Usage
+    } else if general == IOERR || general == CANTOPEN {
+        .Connection
+    } else if general == MISMATCH {
+        .Decode
+    } else {
+        .Internal
+    }
+}
+
+/// Compiles the first statement in `text`, and returns it with the offset where it ends.
+/// `.None` when `text` holds only spaces and comments.
+priv fn prepare(conn: Conn, text: str) -> (Option<Stmt>, u64) needs { Sys } fails { sql.Error } {
+    provide { std.mem.Arena } {
+        let source = std.ffi.CStr.from_str(text) catch {
+            std.Malformed { at } => fail .Syntax { at },
+        }
+        let st: Option<StmtPtr> = .None
+        let tail: u64 = 0
+        let rc = Sys.prepare(conn.db, source, -1, mut st, mut tail)
+        if rc != OK { fail error_of(conn, rc) }
+        let end = tail - source.as_ptr()
+        match st {
+            .Some(st) => (.Some(Stmt { st }), end),
+            .None => (.None, end),
+        }
+    }
+}
+
+priv fn finalize(move stmt: Stmt) needs { Sys } {
+    let Stmt { st } = move stmt
+    // It repeats the error of the last step, which the caller already has.
+    let _ = Sys.finalize(st)
+}
+
+priv fn drop_kept(move kept: Kept) needs { Sys } {
+    let Kept { stmt, .. } = move kept
+    finalize(move stmt)
+}
+
+/// The statement kept for `text`, or a new one. An `id` of 0 asks for a new one.
+priv fn statement(mut conn: Conn, id: u64, text: str) -> Stmt needs { Sys } fails { sql.Error } {
+    if id != 0 && conn.kept.find_index({ old => old.id == id && old.text == text }) is .Some(at) {
+        if move conn.kept.try_remove(at) is .Some(found) {
+            let Kept { stmt, .. } = move found
+            return move stmt
+        }
+    }
+    prepare_one(conn, text)?
+}
+
+/// Keeps a statement that has finished, for the next `statement` with the same text.
+priv fn keep(mut conn: Conn, id: u64, text: str, move stmt: Stmt) needs { Sys } {
+    if id == 0 {
+        finalize(move stmt)
+        return
+    }
+    let _ = Sys.reset(stmt.st)
+    // Frees the copies of the bound values.
+    let _ = Sys.clear_bindings(stmt.st)
+    if conn.kept.len() == MAX_KEPT {
+        if move conn.kept.try_remove(0) is .Some(oldest) { drop_kept(move oldest) }
+    }
+    conn.kept.push_linear(Kept { id, text: text.clone(), stmt: move stmt })
+}
+
+/// Compiles `text`, which must hold exactly one statement.
+priv fn prepare_one(conn: Conn, text: str) -> Stmt needs { Sys } fails { sql.Error } {
+    let (first, end) = prepare(conn, text)?
+    let .Some(stmt) = move first else { fail .Usage }
+    errdefer finalize(move stmt)
+    let rest: view str = text[end..]
+    let (second, _) = prepare(conn, rest) catch { _ => fail .Usage }
+    if move second is .Some(extra) {
+        finalize(move extra)
+        fail .Usage
+    }
+    move stmt
+}
+
+priv fn bind(conn: Conn, stmt: Stmt, params: [sql.Val]) needs { Sys } fails { sql.Error } {
+    if params.len() != Sys.bind_parameter_count(stmt.st).to_u64() { fail .Usage }
+    // SQLite reads a null pointer as `NULL`, so an empty value needs an address.
+    let empty: [u8; 1] = [0]
+    for i in 0..params.len() {
+        let at = (i + 1).to_i32()
+        let rc = match params[i] {
+            .Null => Sys.bind_null(stmt.st, at),
+            .Bool(value) => Sys.bind_int(stmt.st, at, if value { 1 } else { 0 }),
+            .Int(value) => Sys.bind_int(stmt.st, at, value),
+            .Real(value) => Sys.bind_double(stmt.st, at, value),
+            .Text(value) => if value.is_empty() {
+                Sys.bind_text(stmt.st, at, empty, 0, TRANSIENT, UTF8)
+            } else {
+                Sys.bind_text(stmt.st, at, value, value.len(), TRANSIENT, UTF8)
+            },
+            .Bytes(value) => if value.is_empty() {
+                Sys.bind_blob(stmt.st, at, empty, 0, TRANSIENT)
+            } else {
+                Sys.bind_blob(stmt.st, at, value.view_of(), value.len(), TRANSIENT)
+            },
+            .Ext { .. } => fail .Usage,
+        }
+        if rc != OK { fail error_of(conn, rc) }
+    }
+}
+
+/// Copies `len` bytes out of SQLite's memory. `.None` is what SQLite returns for an empty value.
+priv fn copy_out(from: Option<std.ffi.Ptr<u8>>, len: i32) -> std.bytes.Bytes needs { Sys } fails { sql.Error } {
+    let size = len.to_u64()
+    let out = std.bytes.Bytes.zeroed(size)
+    if size > 0 {
+        let .Some(source) = from else { fail .Internal }
+        let _ = Sys.memcpy(mut out.slice_mut(0, size), source, std.ffi.CSize.from_u64(size))
+    }
+    out
+}
+
+priv fn read_cell(stmt: Stmt, at: i32) -> sql.Val needs { Sys } fails { sql.Error } {
+    // The pointer must come before the length: asking for text may convert the value.
+    match Sys.column_type(stmt.st, at) {
+        1 => .Int(Sys.column_int(stmt.st, at)),
+        2 => .Real(Sys.column_double(stmt.st, at)),
+        3 => {
+            let source = Sys.column_text(stmt.st, at)
+            let bytes = copy_out(source, Sys.column_bytes(stmt.st, at))?
+            .Text(std.bytes.Bytes.into_str(move bytes) catch { std.Malformed { .. } => fail .Decode })
+        },
+        4 => {
+            let source = Sys.column_blob(stmt.st, at)
+            .Bytes(std.bytes.Bytes.into_vec(copy_out(source, Sys.column_bytes(stmt.st, at))?))
+        },
+        _ => .Null,
+    }
+}
+
+priv fn read_row(stmt: Stmt) -> sql.Record needs { Sys } fails { sql.Error } {
+    let vals: Vec<sql.Val> = []
+    for at in 0..Sys.column_count(stmt.st) { vals.push(read_cell(stmt, at)?) }
+    sql.Record { vals }
+}
+
+priv fn read_columns(stmt: Stmt) -> Vec<str> needs { Sys } fails { sql.Error } {
+    let names: Vec<str> = []
+    for at in 0..Sys.column_count(stmt.st) {
+        names.push(Sys.column_name(stmt.st, at).to_str() catch { std.Malformed { .. } => fail .Decode })
+    }
+    names
+}
+
+/// Stops a statement that has returned a row, and undoes its write. Finalizing it alone would commit.
+priv fn abandon(conn: Conn, stmt: Stmt) needs { Sys } {
+    // Inside a transaction this would roll back all of it. There the caller decides.
+    if in_transaction(conn) { return }
+    Sys.interrupt(conn.db)
+    let _ = Sys.step(stmt.st)
+}
+
+/// Binds `params` and runs `stmt` to its end.
+priv fn execute(conn: Conn, stmt: Stmt, kind: sql.BatchKind, params: [sql.Val]) -> sql.BatchOut needs { Sys } fails { sql.Error } {
+    bind(conn, stmt, params)?
+    let changes_before = Sys.total_changes(conn.db)
+    let items: Vec<sql.Record> = []
+    loop {
+        let rc = Sys.step(stmt.st)
+        if rc == DONE { break }
+        if rc != ROW { fail error_of(conn, rc) }
+        if kind is .Exec { continue }
+        items.push(read_row(stmt) catch {
+            e => {
+                abandon(conn, stmt)
+                fail e
+            },
+        })
+    }
+    if kind is .Exec {
+        // `changes` keeps the count of an earlier statement when this one is not a write.
+        let wrote = Sys.total_changes(conn.db) != changes_before
+        return .Exec { changes: if wrote { Sys.changes(conn.db) } else { 0 } }
+    }
+    // Read last, because the first step recompiles the statement if the schema has changed.
+    .Rows { rows: sql.Rows { columns: read_columns(stmt)?, items } }
+}
+
+/// Runs one statement. An `id` other than 0 keeps it compiled for the next call.
+priv fn run(mut conn: Conn, kind: sql.BatchKind, text: str, params: [sql.Val], id: u64) -> sql.BatchOut
+    needs { Sys, std.sys.Clock }
+    fails { sql.Error }
+{
+    start_deadline(conn)
+    let stmt = statement(mut conn, id, text)?
+    errdefer finalize(move stmt)
+    let out = execute(conn, stmt, kind, params)?
+    keep(mut conn, id, text, move stmt)
+    out
+}
+
+/// Runs every statement in `text`.
+priv fn run_script(conn: Conn, text: str) needs { Sys, std.sys.Clock } fails { sql.Error } {
+    start_deadline(conn)
+    provide { std.mem.Arena } {
+        let source = std.ffi.CStr.from_str(text) catch {
+            std.Malformed { at } => fail .Syntax { at },
+        }
+        let rc = Sys.exec(conn.db, source, 0, 0, 0)
+        if rc != OK { fail error_of(conn, rc) }
+    }
+}

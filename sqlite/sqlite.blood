@@ -1,7 +1,64 @@
 namespace sqlite
 
-/// The C functions Botel calls.
-pub extern service Sys {
-    fn libversion() -> std.ffi.CStr = "sqlite3_libversion"
-    fn compileoption_used(name: std.ffi.CStr) -> i32 = "sqlite3_compileoption_used"
+/// `sqlite3 *`, never null. Blood stops the program if C returns null where the type isn't an `Option`.
+@derive(Copy)
+@repr(transparent)
+priv struct DbPtr { priv addr: u64 }
+
+/// `sqlite3_stmt *`, never null.
+@derive(Copy)
+@repr(transparent)
+priv struct StmtPtr { priv addr: u64 }
+
+/// The C functions Botel calls. A connection may move between threads but serves one at a time, which
+/// `SQLITE_THREADSAFE=2` allows, so the service is `shareable`.
+pub shareable extern service Sys {
+    priv fn libversion() -> std.ffi.CStr = "sqlite3_libversion"
+    priv fn compileoption_used(name: std.ffi.CStr) -> i32 = "sqlite3_compileoption_used"
+
+    priv fn open(path: std.ffi.CStr, mut db: Option<DbPtr>, flags: i32, vfs: Option<std.ffi.CStr>) -> i32 = "sqlite3_open_v2"
+    priv fn close(db: DbPtr) -> i32 = "sqlite3_close"
+    priv fn errmsg(db: DbPtr) -> std.ffi.CStr = "sqlite3_errmsg"
+    priv fn error_offset(db: DbPtr) -> i32 = "sqlite3_error_offset"
+    priv fn busy_timeout(db: DbPtr, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    priv fn progress_handler(db: DbPtr, ops: i32, callback: std.ffi.CFn<fn(u64) -> i32>, deadline: u64) = "sqlite3_progress_handler"
+    @c_symbol("botel_sqlite_past_deadline") priv fn past_deadline() -> std.ffi.CFn<fn(u64) -> i32>
+    priv fn interrupt(db: DbPtr) = "sqlite3_interrupt"
+    priv fn get_autocommit(db: DbPtr) -> i32 = "sqlite3_get_autocommit"
+    priv fn changes(db: DbPtr) -> i64 = "sqlite3_changes64"
+    priv fn total_changes(db: DbPtr) -> i64 = "sqlite3_total_changes64"
+
+    /// The three zeros are the row callback, its context and the error message.
+    priv fn exec(db: DbPtr, text: std.ffi.CStr, callback: u64, context: u64, message: u64) -> i32 = "sqlite3_exec"
+    priv fn prepare(db: DbPtr, text: std.ffi.CStr, len: i32, mut st: Option<StmtPtr>, mut tail: u64) -> i32 = "sqlite3_prepare_v2"
+    priv fn step(st: StmtPtr) -> i32 = "sqlite3_step"
+    priv fn reset(st: StmtPtr) -> i32 = "sqlite3_reset"
+    priv fn clear_bindings(st: StmtPtr) -> i32 = "sqlite3_clear_bindings"
+    priv fn finalize(st: StmtPtr) -> i32 = "sqlite3_finalize"
+
+    priv fn bind_parameter_count(st: StmtPtr) -> i32 = "sqlite3_bind_parameter_count"
+    priv fn bind_null(st: StmtPtr, at: i32) -> i32 = "sqlite3_bind_null"
+    priv fn bind_int(st: StmtPtr, at: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    priv fn bind_double(st: StmtPtr, at: i32, value: f64) -> i32 = "sqlite3_bind_double"
+    priv fn bind_text(st: StmtPtr, at: i32, @ptr value: [u8], len: u64, destructor: i64, encoding: u8) -> i32 = "sqlite3_bind_text64"
+    priv fn bind_blob(st: StmtPtr, at: i32, @ptr value: [u8], len: u64, destructor: i64) -> i32 = "sqlite3_bind_blob64"
+
+    priv fn column_count(st: StmtPtr) -> i32 = "sqlite3_column_count"
+    priv fn column_name(st: StmtPtr, at: i32) -> std.ffi.CStr = "sqlite3_column_name"
+    priv fn column_type(st: StmtPtr, at: i32) -> i32 = "sqlite3_column_type"
+    priv fn column_int(st: StmtPtr, at: i32) -> i64 = "sqlite3_column_int64"
+    priv fn column_double(st: StmtPtr, at: i32) -> f64 = "sqlite3_column_double"
+    priv fn column_text(st: StmtPtr, at: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_text"
+    priv fn column_blob(st: StmtPtr, at: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_blob"
+    priv fn column_bytes(st: StmtPtr, at: i32) -> i32 = "sqlite3_column_bytes"
+    priv fn memcpy(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, len: std.ffi.CSize) -> std.ffi.Ptr<u8> = "memcpy"
+}
+
+/// Tells SQLite to stop once the monotonic clock passes `deadline`. The context pointer carries the deadline
+/// itself, so nothing has to outlive the call.
+@c_fn("botel_sqlite_past_deadline")
+pub fn past_deadline(deadline: u64) -> i32 {
+    provide { std.sys.Clock.Live } {
+        if std.sys.Clock.now() >= deadline { 1 } else { 0 }
+    }
 }

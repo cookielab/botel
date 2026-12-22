@@ -1,0 +1,242 @@
+namespace sqlite
+
+// Opening files, borrowing connections and transactions.
+
+priv fn count() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM t".scalar<i64>()? }
+
+priv fn insert(x: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO t VALUES($x)".exec()? }
+
+priv fn count_as_reader() -> i64 needs { File, Sys, std.sys.Clock } fails { sql.Error } {
+    provide { Connection(.Reader) } { count()? }
+}
+
+priv fn insert_as_writer(x: i64) needs { File, Sys, std.sys.Clock } fails { sql.Error } {
+    provide { Connection(.Writer) } { insert(x)? }
+}
+
+test "a new database gets its settings before the first table" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}) } {
+            provide { Connection(.Writer) } {
+                sql.exec_script("CREATE TABLE t(x)")?
+                assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
+                assert sql"PRAGMA journal_mode".scalar<str>()? == "wal"
+                assert sql"PRAGMA synchronous".scalar<i64>()? == 1
+                assert sql"PRAGMA foreign_keys".scalar<i64>()? == 1
+                assert sql"PRAGMA busy_timeout".scalar<i64>()? == 5000
+            }
+        }
+    }
+}
+
+test "a read-only open neither creates a file nor changes one" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        let missing = try { provide { File.Open(path, read_only: true) } { "opened" } } catch { OpenFailed { message } => message }
+        assert missing == "unable to open database file"
+        assert !std.sys.Fs.exists(path)?
+
+        provide { File.Open(path, .{}), Connection(.Writer) } { sql.exec_script("CREATE TABLE t(x); INSERT INTO t VALUES(1)")? }
+        let before = std.sys.Fs.read(path)?
+        provide { File.Open(path, read_only: true) } {
+            assert count_as_reader()? == 1
+            assert (try insert_as_writer(2)) is .Err(sql.Error.Usage)
+            provide { Connection(.Reader) } {
+                assert (try insert(2)) is .Err(sql.Error.Usage)
+            }
+        }
+        assert std.sys.Fs.read(path)? == before
+    }
+}
+
+test "a file that cannot be used fails with SQLite's message" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("notes.txt")?
+        std.sys.write_text(path, "these are notes, not a database. ".repeat(40))?
+        for read_only in [false, true] {
+            let message = try { provide { File.Open(path, read_only: read_only) } { "opened" } } catch { OpenFailed { message } => message }
+            assert message == "file is not a database"
+        }
+        let memory = ":memory:"
+        let message = try { provide { File.Open(memory, .{}) } { "opened" } } catch { OpenFailed { message } => message }
+        assert message == "the database cannot use write-ahead logging"
+    }
+}
+
+test "a transaction left open is rolled back when the scope ends" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}) } {
+            provide { Connection(.Writer) } {
+                sql.exec_script("CREATE TABLE t(x)")?
+                let tx = sql.Db.begin(.Immediate)?
+                let _ = sql.Db.run(.In(tx), .Exec, "INSERT INTO t VALUES(1)", [], 0)?
+            }
+            provide { Connection(.Writer) } {
+                assert count()? == 0
+                insert(2)?
+            }
+            assert count_as_reader()? == 1
+        }
+    }
+}
+
+priv fn insert_then_fail() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO t VALUES(10)")?
+        fail sql.Error.NotFound
+    }?
+}
+
+/// Returns how many rows the outer transaction sees after the inner one failed.
+priv fn insert_around_failure() -> i64 needs { sql.Db } fails { sql.Error } {
+    insert(1)?
+    let _ = try insert_then_fail()
+    count()?
+}
+
+priv fn nested() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { insert_around_failure()? } }?
+}
+
+test "transactions commit, roll back and nest" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            sql.exec_script("CREATE TABLE t(x)")?
+            assert nested()? == 1
+            assert count()? == 1
+            assert (try insert_then_fail()) is .Err(sql.Error.NotFound)
+            assert count()? == 1
+        }
+    }
+}
+
+test "a transaction ID works only while its transaction is open" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            sql.exec_script("CREATE TABLE t(x UNIQUE); INSERT INTO t VALUES(1)")?
+            assert (try sql.Db.commit(0)) is .Err(sql.Error.Transaction)
+
+            let first = sql.Db.begin(.Deferred)?
+            assert (try sql.Db.begin(.Deferred)) is .Err(sql.Error.Busy)
+            assert (try insert(2)) is .Err(sql.Error.Busy)
+            assert (try sql.exec_script("SELECT 1")) is .Err(sql.Error.Busy)
+            assert (try sql.Db.rollback(first + 1)) is .Err(sql.Error.Transaction)
+            sql.Db.commit(first)?
+            assert (try sql.Db.commit(first)) is .Err(sql.Error.Transaction)
+
+            // SQLite can end a transaction by itself. Later statements must not commit on their own.
+            let second = sql.Db.begin(.Immediate)?
+            let conflict = try sql.Db.run(.In(second), .Exec, "INSERT OR ROLLBACK INTO t VALUES(1)", [], 0)
+            assert conflict is .Err(sql.Error.UniqueViolation)
+            assert (try sql.Db.run(.In(second), .Exec, "INSERT INTO t VALUES(3)", [], 0)) is .Err(sql.Error.Transaction)
+
+            // A transaction opened behind the layer's back is rolled back.
+            assert (try sql.exec_script("BEGIN; INSERT INTO t VALUES(4)")) is .Err(sql.Error.Transaction)
+            assert (try sql.exec("BEGIN", [])) is .Err(sql.Error.Transaction)
+            assert count()? == 1
+        }
+    }
+}
+
+test "a commit that fails can still be rolled back" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            sql.exec_script("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(x REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)")?
+            let orphan = try sql.tx_write { mut tx => let _ = tx.exec(sql"INSERT INTO t VALUES(9)")? }
+            assert orphan is .Err(sql.Error.ForeignKeyViolation)
+            assert count()? == 0
+        }
+    }
+}
+
+test "borrowing waits its time and then fails with Busy" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, readers: 1, writer_wait: std.time.millis(50), reader_wait: std.time.millis(50)) } {
+            provide { Connection(.Writer) } {
+                sql.exec_script("CREATE TABLE t(x)")?
+                assert (try insert_as_writer(1)) is .Err(sql.Error.Busy)
+                // Readers are separate.
+                assert count_as_reader()? == 0
+            }
+            provide { Connection(.Reader) } {
+                assert (try count_as_reader()) is .Err(sql.Error.Busy)
+                insert_as_writer(1)?
+            }
+            assert count_as_reader()? == 1
+        }
+    }
+}
+
+test "parallel tasks share the pool" {
+    provide { std.sys.Host, Sys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        // With 8 tasks on 2 readers, a reader is worth a longer wait.
+        provide { File.Open(path, readers: 2, reader_wait: std.time.seconds(5)) } {
+            provide { Connection(.Writer) } { sql.exec_script("CREATE TABLE t(x)")? }
+            let failures: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+            std.tasks.par_for([0i64, 1, 2, 3, 4, 5, 6, 7]) { task =>
+                for i in 0i64..25 {
+                    let ok = (try insert_as_writer(task * 100 + i)).is_ok() && (try count_as_reader()).is_ok()
+                    if !ok { let _ = failures.fetch_add(1, .Relaxed) }
+                }
+            }
+            assert failures.load(.Relaxed) == 0
+            assert count_as_reader()? == 200
+        }
+    }
+}
+
+// The pool's half of Motel's "health responds while ingest readiness waits for a write lock". A second pool stands
+// in for the other process, because SQLite locks connections against each other the same way.
+test "a reader answers while another process holds the write lock, and the writer waits for it" {
+    provide { std.sys.Host, Sys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            sql.exec_script("CREATE TABLE t(x)")?
+            let lock = sql.Db.begin(.Immediate)?
+            // Opening needs no lock either, because the file already has its settings.
+            provide { File.Open(path, .{}) } {
+                let wrote: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+                let _ = all {
+                    {
+                        insert_as_writer(1)?
+                        wrote.store(true, .Release)
+                    },
+                    {
+                        std.sys.Clock.sleep(std.time.millis(100))
+                        assert count_as_reader()? == 0
+                        assert !wrote.load(.Acquire)
+                        sql.Db.rollback(lock)?
+                    },
+                }
+                assert count_as_reader()? == 1
+            }
+        }
+    }
+}

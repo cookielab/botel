@@ -1,0 +1,226 @@
+namespace sqlite
+
+@derive(Copy)
+pub struct Options {
+    /// Opens no writer. The file must exist.
+    pub read_only: bool = false,
+    pub readers: u64 = 4,
+    /// How long to wait for the writer, and then for another process to release its lock.
+    pub writer_wait: std.time.Duration = std.time.seconds(5),
+    pub reader_wait: std.time.Duration = std.time.millis(250),
+    /// How long one statement or script may run.
+    pub deadline: std.time.Duration = std.time.seconds(8),
+}
+
+@derive(Copy)
+pub enum Access { Reader, Writer }
+
+/// The connections to one database file. Reach them through `Connection`.
+pub shareable service File {
+    priv fn take(access: Access) -> Conn fails { sql.Error }
+    priv fn give_back(access: Access, move conn: Conn)
+}
+
+priv struct Pool {
+    /// Closed when the file is open read-only.
+    writer: std.sync.Channel<Conn>,
+    readers: std.sync.Channel<Conn>,
+    writer_wait: std.time.Duration,
+    reader_wait: std.time.Duration,
+}
+
+priv fn setting(mut conn: Conn, pragma: str) -> sql.Val needs { Sys, std.sys.Clock } fails { sql.Error } {
+    match run(mut conn, .Query, pragma, [], 0)? {
+        .Rows { rows } => rows.items[0].vals[0].clone(),
+        .Exec { .. } => .Null,
+    }
+}
+
+priv fn set_up_writer(mut conn: Conn) -> bool needs { Sys, std.sys.Clock } fails { sql.Error } {
+    // Only an empty file accepts this. On any other it would wait for the write lock and change nothing.
+    if setting(mut conn, "PRAGMA page_count")? == .Int(0) { run_script(conn, "PRAGMA auto_vacuum = INCREMENTAL")? }
+    let is_wal = setting(mut conn, "PRAGMA journal_mode = WAL")? == .Text("wal")
+    run_script(conn, "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON")?
+    is_wal
+}
+
+priv fn open_writer(path: str, options: Options) -> Conn needs { Sys, std.sys.Clock } fails { OpenFailed } {
+    let conn = open_conn(path, OPEN_READWRITE | OPEN_CREATE, options.writer_wait, options.deadline)?
+    errdefer close_conn(move conn)
+    let is_wal = set_up_writer(mut conn) catch { _ => fail last_failure(conn) }
+    if !is_wal { fail OpenFailed { message: "the database cannot use write-ahead logging" } }
+    move conn
+}
+
+priv fn open_reader(path: str, options: Options) -> Conn needs { Sys, std.sys.Clock } fails { OpenFailed } {
+    let conn = open_conn(path, OPEN_READONLY, options.writer_wait, options.deadline)?
+    errdefer close_conn(move conn)
+    // SQLite reads the file on first use. Do it now, so a file that is no database fails here.
+    let _ = setting(mut conn, "PRAGMA schema_version") catch { _ => fail last_failure(conn) }
+    move conn
+}
+
+priv fn put(connections: std.sync.Channel<Conn>, move conn: Conn) needs { Sys } {
+    match move connections.try_send(move conn) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => close_conn(move item),
+    }
+}
+
+priv fn close_all(move connections: std.sync.Channel<Conn>) needs { Sys } {
+    std.sync.Channel.close_drain(move connections) { move conn => close_conn(move conn) }
+}
+
+priv fn open_pool(path: str, options: Options) -> Pool needs { Sys, std.sys.Clock } fails { OpenFailed } {
+    let writer: std.sync.Channel<Conn> = std.sync.Channel.new(1)
+    errdefer close_all(move writer)
+    let readers: std.sync.Channel<Conn> = std.sync.Channel.new(options.readers)
+    errdefer close_all(move readers)
+    // The writer comes first, because it creates the file.
+    if options.read_only { writer.close() } else { put(writer, open_writer(path, options)?) }
+    for _ in 0..options.readers { put(readers, open_reader(path, options)?) }
+    Pool {
+        writer: move writer,
+        readers: move readers,
+        writer_wait: options.writer_wait,
+        reader_wait: options.reader_wait,
+    }
+}
+
+priv fn close_pool(move pool: Pool) needs { Sys } {
+    let Pool { writer, readers, .. } = move pool
+    close_all(move readers)
+    // Last, so SQLite can empty and remove the write-ahead log.
+    close_all(move writer)
+}
+
+priv fn take_from(pool: Pool, access: Access) -> Conn fails { sql.Error } {
+    let received = match access {
+        .Reader => pool.readers.recv_timeout(pool.reader_wait.ns.to_u64()),
+        .Writer => pool.writer.recv_timeout(pool.writer_wait.ns.to_u64()),
+    }
+    match move received {
+        .Ok(conn) => move conn,
+        .Err(.Timeout) => fail .Busy,
+        .Err(.Closed) => fail .Usage,
+    }
+}
+
+priv fn put_back(pool: Pool, access: Access, move conn: Conn) needs { Sys } {
+    match access {
+        .Reader => put(pool.readers, move conn),
+        .Writer => put(pool.writer, move conn),
+    }
+}
+
+pub layer File.Open(path: str, options: Options): File needs { Sys, std.sys.Clock } fails { OpenFailed } {
+    let pool: Pool = open_pool(path, options)?
+    defer close_pool(move pool)
+
+    fn take(access: Access) -> Conn fails { sql.Error } { take_from(pool, access)? }
+    fn give_back(access: Access, move conn: Conn) { put_back(pool, access, move conn) }
+}
+
+/// A borrowed connection and its open transaction, where 0 means none.
+priv linear struct Session {
+    conn: Conn,
+    tx: u64,
+    last_tx: u64,
+}
+
+priv fn borrow(access: Access) -> std.sync.Mutex<Session> needs { File } fails { sql.Error } {
+    std.sync.Mutex.new(Session { conn: File.take(access)?, tx: 0, last_tx: 0 })
+}
+
+priv fn end_borrow(access: Access, move state: std.sync.Mutex<Session>) needs { File, Sys, std.sys.Clock } {
+    let Session { conn, .. } = std.sync.Mutex.into_inner(move state)
+    roll_back_open(conn)
+    File.give_back(access, move conn)
+}
+
+/// Rolls back a transaction left open, and says whether there was one.
+priv fn roll_back_open(conn: Conn) -> bool needs { Sys, std.sys.Clock } {
+    if !in_transaction(conn) { return false }
+    // SQLite rolls back even when it reports an error, unless it is out of memory. Then stop, because the next
+    // borrower would write into this transaction.
+    if (try run_script(conn, "ROLLBACK")) is .Err(_) { assert !in_transaction(conn) }
+    true
+}
+
+/// Fails unless `id` is the open transaction.
+priv fn check_tx(session: Session, id: u64) fails { sql.Error } {
+    if id == 0 || id != session.tx { fail .Transaction }
+}
+
+/// Forgets a transaction that SQLite has ended, on request or because of an error.
+priv fn sync_tx(mut session: Session) needs { Sys } {
+    if !in_transaction(session.conn) { session.tx = 0 }
+}
+
+priv fn session_run(state: std.sync.Mutex<Session>, scope: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut
+    needs { Sys, std.sys.Clock }
+    fails { sql.Error }
+{
+    state.with_try { mut session =>
+        match scope {
+            .Auto => {
+                if session.tx != 0 { fail .Busy }
+                let out = try run(mut session.conn, kind, text, params, stmt_id)
+                if roll_back_open(session.conn) && out.is_ok() { fail .Transaction }
+                out?
+            },
+            .In(id) => {
+                check_tx(session, id)?
+                defer sync_tx(mut session)
+                run(mut session.conn, kind, text, params, stmt_id)?
+            },
+        }
+    }
+}
+
+priv fn session_script(state: std.sync.Mutex<Session>, text: str) needs { Sys, std.sys.Clock } fails { sql.Error } {
+    state.with_try { mut session =>
+        if session.tx != 0 { fail .Busy }
+        let out = try run_script(session.conn, text)
+        if roll_back_open(session.conn) && out.is_ok() { fail .Transaction }
+        out?
+    }
+}
+
+priv fn session_begin(state: std.sync.Mutex<Session>, mode: sql.TxMode) -> u64 needs { Sys, std.sys.Clock } fails { sql.Error } {
+    state.with_try { mut session =>
+        if session.tx != 0 { fail .Busy }
+        run_script(session.conn, match mode {
+            .Deferred | .ReadOnly => "BEGIN DEFERRED",
+            .Immediate => "BEGIN IMMEDIATE",
+            .Exclusive => "BEGIN EXCLUSIVE",
+        })?
+        session.last_tx += 1
+        session.tx = session.last_tx
+        session.tx
+    }
+}
+
+/// Runs `COMMIT` or `ROLLBACK`. A commit that fails leaves the transaction open.
+priv fn session_end(state: std.sync.Mutex<Session>, id: u64, text: str) needs { Sys, std.sys.Clock } fails { sql.Error } {
+    state.with_try { mut session =>
+        check_tx(session, id)?
+        defer sync_tx(mut session)
+        run_script(session.conn, text)?
+    }
+}
+
+/// `sql.Db` on one connection, borrowed until the scope ends.
+pub layer Connection(access: Access): sql.Db needs { File, Sys, std.sys.Clock } fails { sql.Error } {
+    let state: std.sync.Mutex<Session> = borrow(access)?
+    defer end_borrow(access, move state)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        session_run(state, tx, kind, s, params, stmt_id)?
+    }
+    fn exec_script(s: str) fails { sql.Error } { session_script(state, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { session_begin(state, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { session_end(state, tx_id, "COMMIT")? }
+    fn rollback(tx_id: u64) fails { sql.Error } { session_end(state, tx_id, "ROLLBACK")? }
+}

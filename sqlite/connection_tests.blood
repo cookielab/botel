@@ -1,0 +1,210 @@
+namespace sqlite
+
+// Values, errors and deadlines of single statements, through `sql.Db` on a real file.
+
+@derive(sql.Row)
+priv struct Everything {
+    pub flag: bool,
+    pub low: i64,
+    pub high: i64,
+    pub small: f64,
+    pub large: f64,
+    pub label: str,
+    pub data: Vec<u8>,
+    pub missing: Option<str>,
+}
+
+test "every kind of value comes back as it was bound" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            sql.exec_script("CREATE TABLE t(flag, low, high, small, large, label, data, missing)")?
+            let label = "café 日本語 🌍, longer than an inline string"
+            let data: [u8; 4] = [0, 1, 0x80, 0xff]
+            let (small, large): (f64, f64) = (5e-324, 1.7976931348623157e308)
+            let missing: Option<str> = .None
+            let row = sql"INSERT INTO t VALUES(${true}, ${std.i64.MIN}, ${std.i64.MAX}, $small, $large, $label, ${sql.bytes(data)}, $missing) RETURNING *".returning_one<Everything>()?
+            assert row.flag
+            assert row.low == std.i64.MIN && row.high == std.i64.MAX
+            assert row.small == small && row.large == large
+            assert row.label == label
+            assert std.bytes.eq(row.data.view_of(), data)
+            assert row.missing is .None
+        }
+    }
+}
+
+test "lengths are explicit, so NUL bytes stay and empty is not NULL" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            let text = "a\0b"
+            let rows = sql.Db.run(.Auto, .Query, "SELECT ?1, length(CAST(?1 AS BLOB)), typeof(?2), ?2, typeof(?3), ?3, typeof(?4)", [
+                sql.text(text), sql.text(""), sql.bytes([]), sql.null(),
+            ], 0)?
+            let .Rows { rows: got } = rows else { fail sql.Error.Internal }
+            assert got.items[0].vals == [
+                sql.text(text), sql.int(3), sql.text("text"), sql.text(""), sql.text("blob"), sql.bytes([]), sql.text("null"),
+            ]
+        }
+    }
+}
+
+test "text that is not UTF-8 fails to decode, and its bytes stay readable as a blob" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            assert (try sql"SELECT CAST(x'61fffe' AS TEXT)".scalar<str>()) is .Err(sql.Error.Decode)
+            assert sql"SELECT x'61fffe'".scalar<Vec<u8>>()? == [0x61, 0xff, 0xfe]
+        }
+    }
+}
+
+test "infinity survives and NaN becomes NULL" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            let zero: f64 = 0.0
+            let (infinity, nan) = (1.0 / zero, zero / zero)
+            assert sql"SELECT $infinity".scalar<f64>()? == infinity
+            assert sql"SELECT $nan".scalar_opt<f64>()? is .None
+        }
+    }
+}
+
+test "errors keep their kind and leave the connection usable" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            sql.exec_script("""
+                CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+                CREATE TABLE c(pid INTEGER REFERENCES p(id));
+                INSERT INTO p VALUES(1, 'one');
+            """)?
+            let cases: Vec<(str, Vec<sql.Val>, sql.Error)> = [
+                ("INSERT INTO p VALUES(2, 'one')", [], .UniqueViolation),
+                ("INSERT INTO p VALUES(1, 'two')", [], .UniqueViolation),
+                ("INSERT INTO p VALUES(2, NULL)", [], .Constraint),
+                ("INSERT INTO p VALUES('x', 'two')", [], .Decode),
+                ("INSERT INTO c VALUES(9)", [], .ForeignKeyViolation),
+                ("SELECT nope FROM p", [], .Syntax { at: 7 }),
+                ("SELECT 1\0", [], .Syntax { at: 8 }),
+                ("SELECT ?", [], .Usage),
+                ("SELECT 1", [sql.int(1)], .Usage),
+                ("SELECT 1; SELECT 2", [], .Usage),
+                ("SELECT 1; nonsense", [], .Usage),
+                (" -- nothing", [], .Usage),
+            ]
+            for (text, params, want) in cases {
+                assert (try sql.exec(text, params.view_of())).err() == .Some(want)
+            }
+            // A trailing semicolon and comment are not a second statement.
+            assert sql.scalar<i64>("SELECT count(*) FROM p; -- done", [])? == 1
+            assert (try sql.exec_script("SELECT 1; SELEC 2")) is .Err(sql.Error.Syntax { .. })
+        }
+    }
+}
+
+test "exec counts the rows it changed, and nothing else" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            sql.exec_script("CREATE TABLE t(x)")?
+            assert sql.exec("INSERT INTO t VALUES(1), (2), (3)", [])? == 3
+            assert sql.exec("CREATE INDEX i ON t(x)", [])? == 0
+            assert sql.exec("SELECT x FROM t", [])? == 0
+        }
+    }
+}
+
+test "a row that fails to decode undoes a RETURNING write outside a transaction" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            sql.exec_script("CREATE TABLE t(x)")?
+            let bad = "INSERT INTO t VALUES(1), (2) RETURNING CAST(x'ff' AS TEXT) AS x"
+            assert (try sql.Db.run(.Auto, .Returning, bad, [], 0)) is .Err(sql.Error.Decode)
+            assert sql"SELECT count(*) FROM t".scalar<i64>()? == 0
+
+            // Inside a transaction, the caller chooses.
+            let tx = sql.Db.begin(.Immediate)?
+            assert (try sql.Db.run(.In(tx), .Returning, bad, [], 0)) is .Err(sql.Error.Decode)
+            sql.Db.rollback(tx)?
+            assert sql"SELECT count(*) FROM t".scalar<i64>()? == 0
+        }
+    }
+}
+
+priv const ENDLESS: str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n"
+
+test "a statement that passes its deadline fails with Timeout" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, deadline: std.time.millis(50)), Connection(.Writer) } {
+            sql.exec_script("CREATE TABLE t(x)")?
+            let started = std.sys.Clock.now()
+            assert (try sql.scalar<i64>(ENDLESS, [])) is .Err(sql.Error.Timeout)
+            assert (try sql.exec_script(ENDLESS)) is .Err(sql.Error.Timeout)
+            assert std.sys.Clock.now() - started < 2_000_000_000
+
+            // The next statement gets its own deadline.
+            assert sql"SELECT 1".scalar<i64>()? == 1
+
+            // SQLite rolls back all of a transaction whose write it stops.
+            let tx = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(tx), .Exec, "INSERT INTO t VALUES(1)", [], 0)?
+            assert (try sql.Db.run(.In(tx), .Exec, "INSERT INTO t ${ENDLESS}", [], 0)) is .Err(sql.Error.Timeout)
+            assert (try sql.Db.commit(tx)) is .Err(sql.Error.Transaction)
+            assert sql"SELECT count(*) FROM t".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "kept statements bind anew, survive schema changes and are bounded" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } {
+            sql.exec_script("CREATE TABLE t(x UNIQUE)")?
+            let insert = "INSERT INTO t VALUES(?)"
+            for x in 0i64..3 { let _ = sql.Db.run(.Auto, .Exec, insert, [sql.int(x)], 1)? }
+            // A failure drops the statement, and the next call compiles it again.
+            assert (try sql.Db.run(.Auto, .Exec, insert, [sql.int(0)], 1)) is .Err(sql.Error.UniqueViolation)
+            assert (try sql.Db.run(.Auto, .Exec, insert, [], 1)) is .Err(sql.Error.Usage)
+            let _ = sql.Db.run(.Auto, .Exec, insert, [sql.int(3)], 1)?
+
+            // The same ID with another text is another statement.
+            let all = "SELECT * FROM t WHERE x = 3"
+            let .Rows { rows: before } = sql.Db.run(.Auto, .Query, all, [], 1)? else { fail sql.Error.Internal }
+            sql.exec_script("ALTER TABLE t ADD COLUMN y DEFAULT 'new'")?
+            let .Rows { rows: after } = sql.Db.run(.Auto, .Query, all, [], 1)? else { fail sql.Error.Internal }
+            assert before.columns == ["x"] && before.items[0].vals == [sql.int(3)]
+            assert after.columns == ["x", "y"] && after.items[0].vals == [sql.int(3), sql.text("new")]
+
+            // More statements than the connection keeps.
+            for round in 0i64..2 {
+                for n in 0i64..40 {
+                    let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT $n + ?", [sql.int(round)], 100 + n.to_u64())? else { fail sql.Error.Internal }
+                    assert rows.items[0].vals == [sql.int(n + round)]
+                }
+            }
+        }
+    }
+}
