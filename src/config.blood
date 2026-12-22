@@ -20,12 +20,17 @@ priv fn setting(name: str) -> Option<str> needs { std.sys.Env } {
     if value.is_empty() { .None } else { .Some(value) }
 }
 
-/// Reads leading digits like JavaScript's `parseInt`. Anything that isn't a positive number is `fallback`.
+/// Reads leading digits like JavaScript's `parseInt`. Anything that isn't a positive number is `fallback`,
+/// and a number too large for `u64` is its maximum.
 pub fn parse_positive_int(value: str, fallback: u64) -> u64 {
     let text = value.trim()
-    let end: u64 = 0
+    let start: u64 = if text.starts_with("+") { 1 } else { 0 }
+    let end = start
     while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
-    let parsed = std.num.parse_u64(text[0..end]) ?? 0
+    let parsed = std.num.parse_u64(text[start..end]) catch {
+        std.Overflow { .. } => std.u64.MAX,
+        std.Malformed { .. } => 0,
+    }
     if parsed > 0 { parsed } else { fallback }
 }
 
@@ -54,9 +59,10 @@ pub fn Config.load() -> Config needs { std.sys.Env } fails { InvalidConfig } {
     let url = std.url.parse(base_url) catch {
         std.Malformed { .. } => fail InvalidConfig { message: "'$base_url' is not a URL" },
     }
-    let port = parse_positive_int(setting("BOTEL_OTEL_PORT") ?? "", (url.port ?? 80).to_u64())
+    let port_setting = setting("BOTEL_OTEL_PORT") ?? ""
+    let port = parse_positive_int(port_setting, (url.port ?? 80).to_u64())
     if port > std.u16.MAX.to_u64() {
-        fail InvalidConfig { message: "BOTEL_OTEL_PORT must be at most 65535, got $port" }
+        fail InvalidConfig { message: "BOTEL_OTEL_PORT must be at most 65535, got $port_setting" }
     }
     let database_path = match setting("BOTEL_OTEL_DB_PATH") {
         .Some(path) => path,

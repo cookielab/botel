@@ -50,6 +50,8 @@ test "settings that cannot work are refused by name" {
         std.sys.Env.Test.set("HOME", "/home/me")
         std.sys.Env.Test.set("BOTEL_OTEL_PORT", "70000")
         assert refusal() == "BOTEL_OTEL_PORT must be at most 65535, got 70000"
+        std.sys.Env.Test.set("BOTEL_OTEL_PORT", "99999999999999999999999")
+        assert refusal() == "BOTEL_OTEL_PORT must be at most 65535, got 99999999999999999999999"
         std.sys.Env.Test.unset("BOTEL_OTEL_PORT")
         std.sys.Env.Test.set("BOTEL_OTEL_HOST", "example.com")
         assert refusal() == "cannot listen on 'example.com': set BOTEL_OTEL_HOST to an IPv4 address or localhost"
@@ -70,6 +72,7 @@ priv fn refusal() -> str needs { std.sys.Env } {
 test "positive integers parse like Motel's parsePositiveInt" {
     assert parse_positive_int(" 42 ", 7) == 42
     assert parse_positive_int("42abc", 7) == 42
+    assert parse_positive_int("+42", 7) == 42
     assert parse_positive_int("abc", 7) == 7
     assert parse_positive_int("", 7) == 7
     assert parse_positive_int("0", 7) == 7
