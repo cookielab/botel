@@ -88,6 +88,7 @@ Phase 1 uses Blood's own packages from the start, so phase 2 replaces nothing.
 | The SQLite C library building on both architectures | 1.1 |
 | Memory safety of the FFI layer, and database access from HTTP | 1.2 |
 | Growth of the full-text index under retention | 1.4 |
+| Database path not normalised like Motel's `path.join`, though the daemon compares it to recognise its server | 1.8 |
 | Reading the database from a second process during writes | 1.9 |
 | Effect UI is experimental | 1.10 |
 | `tui` matching Motel's behaviour | 1.12 |
