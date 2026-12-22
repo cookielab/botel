@@ -5,6 +5,6 @@ Package {
     name: "sqlite"
     ffi: Ffi {
         symbols: ["sqlite3_compileoption_used", "sqlite3_libversion"]
-        common: Link { libs: ["botel_sqlite3"], lib_dirs: ["lib"] }
+        common: Link { libs: ["botel_sqlite3", "m"], lib_dirs: ["lib"] }
     }
 }
