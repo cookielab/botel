@@ -1,6 +1,6 @@
 # Delivery plan
 
-Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 21 chunks in merge order. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
+Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 22 chunks in merge order. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
 
 ## Rules for every chunk
 
@@ -18,7 +18,8 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 21 chunks i
 | ID | Delivers | Needs | Done when |
 |---|---|---|---|
 | 1.1 | Package, pinned tools, the static SQLite library, `botel server` with `/api/health`, environment config, Forgejo CI | | CI prints its architecture. The binary answers health on arm64 and amd64 |
-| 1.2 | First slice: JSON traces in, summaries and trace detail out. The `sqlite` package, single writer, database access that does not block HTTP. `web/` with the API contract and the end-to-end tests | 1.1 | An OpenTelemetry JS app exports a trace and `curl` reads it back, also after a restart. Health answers during a slow query and while the writer waits for a lock |
+| 1.2a | The `sqlite` package: FFI binding, one writer and several readers, the `sql.Db` layer, deadlines | 1.1 | Its tests pass, also with AddressSanitizer. Readers answer while another process holds the write lock, and the writer waits for it |
+| 1.2b | First slice: JSON traces in, summaries and trace detail out. Database access that does not block HTTP. `web/` with the API contract and the end-to-end tests | 1.2a | An OpenTelemetry JS app exports a trace and `curl` reads it back, also after a restart. Health answers during a slow query and while the writer waits for a lock |
 | 1.3 | Logs, protobuf for both signals, ID normalisation, basic `/api/logs`, larger body limit | 1.2 | `otlp.test.ts` passes. JSON and protobuf give equal results, including nested key-value lists. OpenTelemetry JS exporters work in both encodings |
 | 1.4 | Retention by age and size, orphan cleanup, summary reconciliation, full-text indexes and their reclaim, ingest benchmarks | 1.3 | Index size stays bounded over 100 replace rounds and live rows survive the cap. Reclaim never fails an ingest request |
 | 1.5 | Trace and span search, trace stats, attribute filters, cursors, `openapi.json` generated from the contract, search benchmark | 1.4 | `httpListPolicy.test.ts` and the matching store tests pass. Paging returns every trace once |
@@ -86,7 +87,8 @@ Phase 1 uses Blood's own packages from the start, so phase 2 replaces nothing.
 | Risk | Settled in |
 |---|---|
 | The SQLite C library building on both architectures | 1.1 |
-| Memory safety of the FFI layer, and database access from HTTP | 1.2 |
+| Memory safety of the FFI layer | 1.2a |
+| Database access from HTTP | 1.2b |
 | Growth of the full-text index under retention | 1.4 |
 | Database path not normalised like Motel's `path.join`, though the daemon compares it to recognise its server | 1.8 |
 | Reading the database from a second process during writes | 1.9 |

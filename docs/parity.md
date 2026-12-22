@@ -19,3 +19,5 @@ Motel 0.2.8 (`31186212`) has 192 test declarations in 14 files. Each one ends up
 | `src/ui/serviceSelection.test.ts` | 1 | 0 | 0 | 0 | 1 |
 | `src/ui/traceDetailsWidth.repro.test.ts` | 1 | 0 | 0 | 0 | 1 |
 | **Total** | **192** | **0** | **0** | **0** | **192** |
+
+The database half of "health responds while ingest readiness waits for a write lock" is in `sqlite/pool_tests.blood`. It stays open until 1.2b adds the HTTP half.
