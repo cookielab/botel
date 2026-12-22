@@ -1,0 +1,8 @@
+Package {
+    name: "botel"
+    src: "src"
+    entry: "botel.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

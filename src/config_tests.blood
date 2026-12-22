@@ -1,0 +1,77 @@
+namespace botel
+
+test "config defaults match Motel's" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let config = Config.load()?
+        assert config.base_url == "http://127.0.0.1:27686"
+        assert config.host.text() == "127.0.0.1"
+        assert config.port == 27686
+        assert config.database_path == "/home/me/.local/state/botel/telemetry.sqlite"
+        assert config.instance_id is .None
+    }
+}
+
+test "host and port follow the base URL until they are set" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Env.Test.set("BOTEL_OTEL_QUERY_URL", "http://localhost:4000")
+        let inherited = Config.load()?
+        assert inherited.base_url == "http://localhost:4000"
+        assert inherited.host.text() == "127.0.0.1"
+        assert inherited.port == 4000
+
+        std.sys.Env.Test.set("BOTEL_OTEL_BASE_URL", " http://telemetry.example ")
+        std.sys.Env.Test.set("BOTEL_OTEL_HOST", "0.0.0.0")
+        let base_url_wins = Config.load()?
+        assert base_url_wins.base_url == "http://telemetry.example"
+        assert base_url_wins.host.text() == "0.0.0.0"
+        assert base_url_wins.port == 80
+
+        std.sys.Env.Test.set("BOTEL_OTEL_PORT", "5000")
+        assert Config.load()?.port == 5000
+    }
+}
+
+test "the database path prefers the explicit path, then the runtime and state directories" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        assert Config.load()?.database_path == "/state/botel/telemetry.sqlite"
+        std.sys.Env.Test.set("BOTEL_RUNTIME_DIR", "/run/botel")
+        assert Config.load()?.database_path == "/run/botel/telemetry.sqlite"
+        std.sys.Env.Test.set("BOTEL_OTEL_DB_PATH", "/data/t.sqlite")
+        assert Config.load()?.database_path == "/data/t.sqlite"
+    }
+}
+
+test "settings that cannot work are refused by name" {
+    provide { std.sys.Env.Test } {
+        assert refusal() == "set HOME, XDG_STATE_HOME or BOTEL_RUNTIME_DIR"
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Env.Test.set("BOTEL_OTEL_PORT", "70000")
+        assert refusal() == "BOTEL_OTEL_PORT must be at most 65535, got 70000"
+        std.sys.Env.Test.unset("BOTEL_OTEL_PORT")
+        std.sys.Env.Test.set("BOTEL_OTEL_HOST", "example.com")
+        assert refusal() == "cannot listen on 'example.com': set BOTEL_OTEL_HOST to an IPv4 address or localhost"
+        std.sys.Env.Test.set("BOTEL_OTEL_BASE_URL", "nonsense")
+        assert refusal() == "'nonsense' is not a URL"
+    }
+}
+
+priv fn refusal() -> str needs { std.sys.Env } {
+    try {
+        let _ = Config.load()?
+        "accepted"
+    } catch {
+        InvalidConfig { message } => message,
+    }
+}
+
+test "positive integers parse like Motel's parsePositiveInt" {
+    assert parse_positive_int(" 42 ", 7) == 42
+    assert parse_positive_int("42abc", 7) == 42
+    assert parse_positive_int("abc", 7) == 7
+    assert parse_positive_int("", 7) == 7
+    assert parse_positive_int("0", 7) == 7
+    assert parse_positive_int("-3", 7) == 7
+}

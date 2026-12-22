@@ -1,0 +1,72 @@
+namespace botel
+
+pub const VERSION: str = "0.1.0"
+pub const SERVICE_ID: str = "botel-local-server"
+
+/// What `/api/health` answers. Clients use it to recognise the server they expect.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Health {
+    pub ok: bool,
+    pub service: str,
+    pub database_path: str,
+    pub pid: u32,
+    pub url: str,
+    pub workdir: str,
+    pub started_at: str,
+    pub version: str,
+    @std.Json(omit_empty: true) pub instance_id: Option<str>,
+}
+
+/// `t` as JavaScript's `Date.toISOString` writes it, always with three decimals.
+pub fn iso_timestamp(t: std.time.Timestamp) -> str {
+    let text = ""
+    std.time.push_civil(mut text, std.time.utc(t), "%FT%T.%N")
+    "${text[0..23]}Z"
+}
+
+priv const ROUTE_HEALTH: u32 = 1
+
+/// Routes answered on the reactor thread. They never touch the database.
+pub layer Routes(health: Health): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/api/health", ROUTE_HEALTH, http.BodyPlan.Discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ROUTE_HEALTH {
+            http.Outcome.Reply(http.Response.json(200, health))
+        } else {
+            http.Outcome.Reply(http.Response.status(meta.match_status))
+        }
+    }
+}
+
+/// Serves until SIGINT or SIGTERM, then finishes the open requests.
+pub fn serve(move config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    let workdir = std.sys.Fs.resolve(".")?
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port: config.port }) catch {
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, "${config.host.text()}:${config.port}"),
+    }
+    defer handle.release()
+    let health = Health {
+        ok: true,
+        service: SERVICE_ID,
+        database_path: config.database_path,
+        pid: std.sys.Process.pid(),
+        url: config.base_url,
+        workdir,
+        started_at: iso_timestamp(std.sys.Clock.wall()),
+        version: VERSION,
+        instance_id: config.instance_id,
+    }
+    std.sys.Stdio.eprintln("botel: listening on ${config.host.text()}:${handle.port()}")
+    provide { Routes(health), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        server.run_on_signals(signals)?
+    }
+}

@@ -1,0 +1,72 @@
+namespace botel
+
+/// Settings read from the environment, with Motel's names, defaults and fallbacks.
+pub struct Config {
+    pub base_url: str,
+    pub host: std.sys.Ipv4Addr,
+    pub port: u16,
+    pub database_path: str,
+    /// Set by the process that starts the server as a managed daemon.
+    pub instance_id: Option<str>,
+}
+
+pub struct InvalidConfig {
+    pub message: str,
+}
+
+/// The trimmed value of `name`. Blank counts as unset.
+priv fn setting(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = (std.sys.Env.var(name) ?? "").trim()
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// Reads leading digits like JavaScript's `parseInt`. Anything that isn't a positive number is `fallback`.
+pub fn parse_positive_int(value: str, fallback: u64) -> u64 {
+    let text = value.trim()
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    let parsed = std.num.parse_u64(text[0..end]) ?? 0
+    if parsed > 0 { parsed } else { fallback }
+}
+
+/// The directory for the database and, later, the daemon's files.
+priv fn state_dir() -> str needs { std.sys.Env } fails { InvalidConfig } {
+    if setting("BOTEL_RUNTIME_DIR") is .Some(dir) { return dir }
+    if setting("XDG_STATE_HOME") is .Some(state) { return std.path.join(state, "botel") }
+    let .Some(home) = setting("HOME") else {
+        fail InvalidConfig { message: "set HOME, XDG_STATE_HOME or BOTEL_RUNTIME_DIR" }
+    }
+    std.path.join(home, ".local/state/botel")
+}
+
+priv fn parse_host(host: str) -> std.sys.Ipv4Addr fails { InvalidConfig } {
+    let address = if host == "localhost" { "127.0.0.1" } else { host }
+    std.sys.Ipv4Addr.parse(address) catch {
+        std.Malformed { .. } => fail InvalidConfig { message: "cannot listen on '$host': set BOTEL_OTEL_HOST to an IPv4 address or localhost" },
+    }
+}
+
+pub fn Config.load() -> Config needs { std.sys.Env } fails { InvalidConfig } {
+    let base_url = setting("BOTEL_OTEL_BASE_URL")
+        ?? setting("BOTEL_OTEL_QUERY_URL")
+        ?? setting("BOTEL_OTEL_COLLECTOR_URL")
+        ?? "http://127.0.0.1:27686"
+    let url = std.url.parse(base_url) catch {
+        std.Malformed { .. } => fail InvalidConfig { message: "'$base_url' is not a URL" },
+    }
+    let port = parse_positive_int(setting("BOTEL_OTEL_PORT") ?? "", (url.port ?? 80).to_u64())
+    if port > std.u16.MAX.to_u64() {
+        fail InvalidConfig { message: "BOTEL_OTEL_PORT must be at most 65535, got $port" }
+    }
+    let database_path = match setting("BOTEL_OTEL_DB_PATH") {
+        .Some(path) => path,
+        .None => std.path.join(state_dir()?, "telemetry.sqlite"),
+    }
+    Config {
+        base_url,
+        host: parse_host(setting("BOTEL_OTEL_HOST") ?? url.host)?,
+        port: port.to_u16(),
+        database_path,
+        instance_id: setting("BOTEL_DAEMON_INSTANCE_ID"),
+    }
+}
