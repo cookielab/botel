@@ -1,0 +1,95 @@
+# Delivery plan
+
+Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 21 chunks in merge order. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
+
+## Rules for every chunk
+
+- Write or update the chunk's spec in `docs/specs/` before the code. Check the result against it at the end.
+- `blood check`, `blood lint`, `blood test` and `blood build` pass. Once `web/` exists, so do its typecheck, tests and production build.
+- Run the built binary end to end and put the commands and output in the pull request. UI changes include screenshots.
+- Ported tests keep Motel's names. `docs/parity.md` accounts for all 192 upstream declarations: ported, adapted or dropped with a reason.
+- Tests are never skipped because a tool is missing. A missing tool fails CI.
+- The Forgejo `docker` runner is amd64, so CI covers amd64. The build machine covers arm64: the author runs all gates there before pushing.
+- Two reviewers, Opus 5.6 and Astra 6.3, at most five rounds. Merge by fast-forward when CI is green and no valid finding is open.
+- Routes, commands and navigation appear only when they work.
+
+## Phase 1: Motel port
+
+| ID | Delivers | Needs | Done when |
+|---|---|---|---|
+| 1.1 | Package, pinned tools, the static SQLite library, `botel server` with `/api/health`, environment config, Forgejo CI | | CI prints its architecture. The binary answers health on arm64 and amd64 |
+| 1.2 | First slice: JSON traces in, summaries and trace detail out. The `sqlite` package, single writer, database access that does not block HTTP. `web/` with the API contract and the end-to-end tests | 1.1 | An OpenTelemetry JS app exports a trace and `curl` reads it back, also after a restart. Health answers during a slow query and while the writer waits for a lock |
+| 1.3 | Logs, protobuf for both signals, ID normalisation, basic `/api/logs`, larger body limit | 1.2 | `otlp.test.ts` passes. JSON and protobuf give equal results, including nested key-value lists. OpenTelemetry JS exporters work in both encodings |
+| 1.4 | Retention by age and size, orphan cleanup, summary reconciliation, full-text indexes and their reclaim, ingest benchmarks | 1.3 | Index size stays bounded over 100 replace rounds and live rows survive the cap. Reclaim never fails an ingest request |
+| 1.5 | Trace and span search, trace stats, attribute filters, cursors, `openapi.json` generated from the contract, search benchmark | 1.4 | `httpListPolicy.test.ts` and the matching store tests pass. Paging returns every trace once |
+| 1.6 | Log search and stats, logs per trace and span, facets | 1.5 | The log, severity, stats and facet tests pass |
+| 1.7 | AI calls, AI text search, docs endpoints, `botel-debug` skill | 1.6 | `domain.test.ts` and the AI tests pass. A real AI SDK call with a mock model appears in `/api/ai/calls` |
+| 1.8 | Managed daemon: `start`, `status`, `stop`, `restart`, lock, registry, identity check | 1.3 | `daemon.test.ts` passes. Two simultaneous starts leave one daemon. Unrelated processes are never signalled |
+| 1.9 | Query CLI, `instructions`, `endpoints`, MCP server with all 19 tools | 1.7, 1.8 | Every command runs while the server writes. A real MCP client calls every tool |
+| 1.10 | Web UI: shell, trace list, trace detail with waterfall, API reference at `/docs` | 1.5 | Playwright opens a real trace served by the Botel binary |
+| 1.11 | Web UI: logs and AI calls | 1.7, 1.10 | Playwright follows a log and an AI call to their trace |
+| 1.12 | TUI: startup, trace list, services, sort, filter, themes, help, remembered state | 1.7, 1.8 | `filterParser`, `serviceSelection`, `cachedLoader` and `traceSortNav.repro` pass headless. One pseudo-terminal run starts, navigates and quits cleanly |
+| 1.13 | TUI: waterfall, span detail, service logs, attribute picker, copy and open | 1.12 | `waterfallNav`, `waterfallFilter` and the other repro suites pass |
+| 1.14 | TUI: AI transcript | 1.13 | All 28 `aiChatModel` tests pass. Fixtures render without overflow at 80 and 160 columns |
+
+## Phase 2: Blood ecosystem
+
+| ID | Delivers | Needs | Done when |
+|---|---|---|---|
+| 2.1 | Botel observes itself: spans through `otel`, logs through `log.otlp`, gzip request bodies. Off by default, as in Motel | 1.9 | A query to Botel shows up in Botel with its database span. Telemetry settles when activity stops. A dead exporter slows nothing |
+| 2.2 | Guide for Blood apps, installable archive with binary and web assets per architecture | 1.11, 1.14, 2.1 | A new Blood app that follows only the guide sends a trace and a log. The archive runs in a clean container on both architectures |
+
+## Phase 3: metrics
+
+| ID | Delivers | Needs | Done when |
+|---|---|---|---|
+| 3.1 | `/v1/metrics` in JSON and protobuf, storage, retention, queries, CLI and MCP | 1.9, 2.1 | OpenTelemetry JS and Effect export real metrics and queries return hand-computed values, including a counter reset and both temporalities |
+| 3.2 | Metrics page, and Botel's own metrics | 1.11, 3.1 | Playwright shows Botel's own ingest rate changing under load |
+
+Types are gauge, sum, explicit histogram and summary. Effect's exporter emits summaries, so they are included. Exponential histograms are rejected through OTLP `partialSuccess`, so the sender can see it.
+
+Queries are metric discovery, and series over time with exact attribute filters and one group-by key. Gauges give last, average, minimum and maximum. Sums give increase and rate. Histograms give count, average and p50, p95 and p99. Summaries give their own quantiles.
+
+Not included: PromQL, scraping, alerts, saved dashboards, exemplars, metrics in the TUI.
+
+## Phase 4: Sentry
+
+| ID | Delivers | Needs | Done when |
+|---|---|---|---|
+| 4.1 | Envelope endpoint, DSN parsing, compressed bodies, CORS on this route only, errors with grouping, errors API | 1.9, 2.1 | Real SDKs report handled and unhandled errors, one of them from a real browser page. Bad envelopes fail safely. Query endpoints stay closed to other origins |
+| 4.2 | Sentry transactions, spans, logs and metrics mapped into the existing stores | 3.1, 4.1 | A browser page using Sentry calls a Node service using OTLP, and both appear in one trace with the error on its span |
+| 4.3 | Errors in the web UI, CLI and MCP. Botel's web UI reports to Botel | 1.11, 4.2 | Playwright throws an error in the web UI and finds it on the errors page |
+
+- Stored items: `event`, `transaction`, `span`, `log`, `trace_metric`. Every other type is accepted, counted and discarded.
+- Tested with `@sentry/browser` and `@sentry/node` 11.29.0 in both `stream` and `static` trace modes, because version 11 streams spans by default, and with `@sentry/browser` 10.78.2 for the previous major version.
+- Not included: `/store/`, source maps, issue states, alerts, releases, users, replay and profiling.
+
+## What "1:1" means
+
+Same endpoints, JSON shapes, commands, keys and tests. Names change to `botel`, `BOTEL_*` and `botel_*`. The port stays 27686, so apps set up for Motel keep working. Botel never adopts a running Motel or opens its database.
+
+| Part | Decision |
+|---|---|
+| Store | Same tables and results. Search indexes, page reclaim and database access differ where the engine requires it |
+| HTTP API, daemon, CLI, MCP, AI calls, docs endpoints | As they are |
+| `/trace/<id>` | The web UI serves it, replacing Motel's plain HTML page |
+| TUI | As it is, on Blood's `tui`. Repro tests always run |
+| Web UI | Same pages, rewritten in Effect UI and UI Kit |
+| Agent skill | Renamed. Gains a Blood reference in 2.2 |
+| Benchmarks | Ingest and search kept. Cold start dropped, because it measures Bun |
+| Release scripts | npm publishing dropped. 2.2 builds and checks an archive |
+
+Phase 1 uses Blood's own packages from the start, so phase 2 replaces nothing.
+
+## Risks and where they are settled
+
+| Risk | Settled in |
+|---|---|
+| The SQLite C library building on both architectures | 1.1 |
+| Memory safety of the FFI layer, and database access from HTTP | 1.2 |
+| Growth of the full-text index under retention | 1.4 |
+| Reading the database from a second process during writes | 1.9 |
+| Effect UI is experimental | 1.10 |
+| `tui` matching Motel's behaviour | 1.12 |
+| Telemetry feedback loops | 2.1 |
+| Sentry wire formats differing by SDK and version | 4.1, 4.2 |
