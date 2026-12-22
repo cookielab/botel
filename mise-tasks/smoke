@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+#MISE description="Start the built binary and check /api/health"
+set -euo pipefail
+
+export BOTEL_OTEL_BASE_URL=http://127.0.0.1:27699
+export BOTEL_OTEL_DB_PATH=/tmp/botel-smoke.sqlite
+export BOTEL_DAEMON_INSTANCE_ID=smoke
+build/botel server &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+
+health="$(curl -fsS --retry 20 --retry-delay 1 --retry-connrefused --max-time 5 "$BOTEL_OTEL_BASE_URL/api/health")"
+echo "$health"
+for field in '"ok":true' '"service":"botel-local-server"' '"databasePath":"/tmp/botel-smoke.sqlite"' "\"pid\":$pid," \
+  "\"url\":\"$BOTEL_OTEL_BASE_URL\"" "\"workdir\":\"$(pwd -P)\"" '"startedAt":"20' '"version":"' '"instanceId":"smoke"'; do
+  [[ "$health" == *"$field"* ]] || { echo "missing $field" >&2; exit 1; }
+done
+
+# SIGTERM must end it with status 0.
+kill "$pid"
+wait "$pid"

@@ -10,3 +10,15 @@ run = "blood pkg fetch"
 description = "Build build/botel"
 depends = ["packages", "sqlite"]
 run = ["mkdir -p build", "blood build botel.main -o build/botel"]
+
+[tasks.ci]
+description = "Run every gate"
+depends = ["packages", "sqlite"]
+run = [
+  "uname -m",
+  "blood check",
+  "blood lint src sqlite",
+  "blood test",
+  { task = "build" },
+  { task = "smoke" },
+]
