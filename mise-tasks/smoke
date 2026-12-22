@@ -2,6 +2,8 @@
 #MISE description="Start the built binary and check /api/health"
 set -euo pipefail
 
+# These would override the host and port in the base URL.
+unset BOTEL_OTEL_HOST BOTEL_OTEL_PORT
 export BOTEL_OTEL_BASE_URL=http://127.0.0.1:27699
 export BOTEL_OTEL_DB_PATH=/tmp/botel-smoke.sqlite
 export BOTEL_DAEMON_INSTANCE_ID=smoke
