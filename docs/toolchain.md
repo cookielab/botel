@@ -7,7 +7,7 @@ mise install
 mise exec -- blood --version
 ```
 
-mise doesn't install Blood's system dependencies: Xcode Command Line Tools on macOS, or Clang 16+, LLD and glibc 2.27+ on Linux. Without LLD, Blood falls back to GNU `ld`, which fails to link the SQLite test on amd64.
+mise doesn't install Blood's system dependencies: Xcode Command Line Tools on macOS, or Clang 16+, LLD and glibc 2.27+ on Linux. Without LLD, Blood falls back to GNU `ld`. With 0.0.19 that failed to link the SQLite test on amd64. 0.0.20 has a fix for it, which we haven't tried there.
 
 ## Rules
 
@@ -27,7 +27,7 @@ ar rcs sqlite/lib/libbotel_sqlite3.a sqlite3.o
 blood test sqlite --asan
 ```
 
-`std.tasks.PoolTasks` in Blood 0.0.19 is reported as a leak, also in a test without SQLite. For the tests that use it, set `ASAN_OPTIONS=detect_leaks=0`.
+`std.tasks.PoolTasks` in Blood 0.0.20 is reported as a leak, also in a test without SQLite. For the tests that use it, set `ASAN_OPTIONS=detect_leaks=0`.
 
 ## Upgrade
 
