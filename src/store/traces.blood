@@ -244,6 +244,11 @@ pub fn list_trace_spans(trace_id: str, now_ms: i64) -> Vec<botel.SpanItem> needs
 
 /// One span, without loading the rest of its trace.
 pub fn find_span(span_id: str, now_ms: i64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // Otherwise its trace could go between the statements.
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { find_span_in_tx(span_id, now_ms)? } }?
+}
+
+priv fn find_span_in_tx(span_id: str, now_ms: i64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let .Some(row) = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE span_id = $span_id LIMIT 1".query_opt<SpanRow>()? else { return .None }
     let trace_id = row.trace_id.clone()
     let parent_operation_name = sql"SELECT operation_name FROM spans WHERE trace_id = $trace_id AND span_id = ${row.parent_span_id}".scalar_opt<str>()?

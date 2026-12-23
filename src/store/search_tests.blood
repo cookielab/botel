@@ -402,3 +402,26 @@ test "a stored span is found whatever is committed between two statements" {
         }
     }
 }
+
+test "a span comes with its place in the trace, or not at all if it goes meanwhile" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            for at in 1u64..=4 {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    let _ = ingest("api", [span_json("t", "root", "", "GET /", 0, 9, ""), span_json("t", "child", "root", "SELECT", 1, 2, "")])?
+                }
+                provide { sqlite.Connection(.Reader), Meanwhile(at, "DELETE FROM spans") } {
+                    if find_span("child", NOW)? is .Some(found) {
+                        assert found.root_operation_name == "GET /" && found.parent_operation_name == .Some("GET /") && found.span.depth == 1
+                    } else {
+                        assert at == 1
+                    }
+                }
+            }
+        }
+    }
+}
