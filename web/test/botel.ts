@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
 import { once } from "node:events"
 import { Agent, get } from "node:http"
@@ -19,11 +19,22 @@ export const temporaryDatabase = () => {
 	return join(root, "state", "telemetry.sqlite")
 }
 
+/** The environment for a command that uses this database and the state directory beside it. */
+export const environment = (databasePath: string, settings: Record<string, string> = {}) => {
+	const { BOTEL_OTEL_HOST: _host, BOTEL_OTEL_PORT: _port, BOTEL_URL: _url, ...env } = process.env as Record<string, string>
+	return { ...env, BOTEL_OTEL_BASE_URL: "http://127.0.0.1:0", BOTEL_RUNTIME_DIR: dirname(databasePath), BOTEL_OTEL_DB_PATH: databasePath, ...settings }
+}
+
+/** Runs a command to its end. */
+export const runBotel = (args: ReadonlyArray<string>, databasePath: string, settings: Record<string, string> = {}) =>
+	new Promise<{ code: number | null; stdout: string; stderr: string }>((ended) => {
+		const child = execFile(binary, args, { env: environment(databasePath, settings) }, (_error, stdout, stderr) => ended({ code: child.exitCode, stdout, stderr }))
+	})
+
 /** Starts the built server without waiting for it. It is killed after the test. */
 export const spawnServer = (databasePath: string, settings: Record<string, string> = {}) => {
-	const { BOTEL_OTEL_HOST: _host, BOTEL_OTEL_PORT: _port, ...env } = process.env
 	const child = spawn(binary, ["server"], {
-		env: { ...env, BOTEL_OTEL_BASE_URL: "http://127.0.0.1:0", BOTEL_RUNTIME_DIR: dirname(databasePath), BOTEL_OTEL_DB_PATH: databasePath, ...settings },
+		env: environment(databasePath, settings),
 		stdio: ["ignore", "ignore", "pipe"],
 	})
 	onTestFinished(() => {

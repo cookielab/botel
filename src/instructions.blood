@@ -1,0 +1,79 @@
+namespace botel
+
+/// A text for agents: the addresses of the server and how to debug with it. Motel's, for Botel.
+priv fn instructions(config: Config) -> str {
+    let url = address(config.host, config.port)
+    """
+    Botel is a local OpenTelemetry server for traces and logs. Use it for OTLP/HTTP ingestion and as a runtime evidence loop for debugging.
+
+    Base URL: $url
+
+    OTLP ingest:
+    - Traces: POST $url/v1/traces
+    - Logs: POST $url/v1/logs
+    - Content-Type: application/json or application/x-protobuf, without compression
+    - No auth required
+
+    Query endpoints:
+    - Health: GET $url/api/health
+    - Services: GET $url/api/services
+    - Traces: GET $url/api/traces
+    - Trace search: GET $url/api/traces/search
+    - Trace stats: GET $url/api/traces/stats
+    - Trace spans: GET $url/api/traces/<trace-id>/spans
+    - Trace logs: GET $url/api/traces/<trace-id>/logs
+    - Span search: GET $url/api/spans/search
+    - Span detail: GET $url/api/spans/<span-id>
+    - Span logs: GET $url/api/spans/<span-id>/logs
+    - Logs: GET $url/api/logs
+    - Log search: GET $url/api/logs/search
+    - Log stats: GET $url/api/logs/stats
+    - AI calls: GET $url/api/ai/calls
+    - AI call detail: GET $url/api/ai/calls/<span-id>
+    - AI stats: GET $url/api/ai/stats
+    - Facets: GET $url/api/facets?type=logs&field=severity
+    - OpenAPI: GET $url/openapi.json
+    - Docs: GET $url/api/docs
+
+    Documentation:
+    - Debug workflow: GET $url/api/docs/debug
+    - Effect guide: GET $url/api/docs/effect
+
+    For full API details, query the OpenAPI spec at $url/openapi.json.
+    For setup guidance with Effect, query $url/api/docs/effect.
+
+    Debug workflow (hypothesis-driven):
+
+    1. Start Botel, or find the one that runs: botel start
+    2. Generate 3-5 hypotheses about why the bug occurs before touching code.
+    3. Add temporary instrumentation to confirm or reject all hypotheses.
+       - Use whatever tracing/logging the codebase already has (spans, structured logs, annotations).
+       - Tag every debug point with structured attributes: debug.session, debug.hypothesis, debug.step, debug.label.
+       - Wrap every temporary block in markers for cleanup:
+         // #region botel debug
+         // ... instrumentation ...
+         // #endregion botel debug
+    4. Reproduce the issue.
+    5. Query Botel for evidence:
+       - curl "$url/api/spans/search?service=<svc>&attr.debug.hypothesis=<id>"
+       - curl "$url/api/spans/search?service=<svc>&traceId=<trace-id>&attrContains.ai.prompt=<phrase>"
+       - curl "$url/api/logs/search?service=<svc>&severity=ERROR&attr.debug.session=<session>"
+       - curl "$url/api/logs/search?service=<svc>&attrContains.debug.label=<substring>"
+    6. Evaluate each hypothesis (CONFIRMED / REJECTED / INCONCLUSIVE) with cited evidence.
+    7. Fix only with runtime evidence. Keep instrumentation during verification.
+    8. Reproduce again to verify the fix with before/after evidence.
+    9. If the fix failed, revert speculative changes, generate new hypotheses, and iterate.
+    10. After verified success, remove all #region botel debug blocks and confirm with git diff.
+
+    Rules:
+    - Never fix without runtime evidence.
+    - Do not remove instrumentation before verification succeeds.
+    - Do not log secrets, tokens, passwords, or PII.
+    - Revert code from rejected hypotheses. Do not let unproven changes accumulate.
+    - Use attr.<key>=<value> for an exact attribute match, attrContains.<key>=<substring> for a case-insensitive substring of at most 200 characters.
+    - /api/logs supports severity=ERROR|WARN|INFO|DEBUG|TRACE and a case-insensitive search for words in the body.
+    - /api/spans/search supports traceId to scope to one trace.
+    - Lists look back one hour by default. lookback=1d is the most.
+    - Lists of traces and logs include meta.nextCursor. Pass it as cursor for the next page while meta.truncated is true.
+    """
+}

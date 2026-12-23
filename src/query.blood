@@ -1,0 +1,161 @@
+namespace botel
+
+/// Why a query command has no answer.
+pub struct QueryFailed {
+    pub message: str,
+}
+
+/// How many groups or values the statistics and facets have.
+priv const GROUP_LIMIT: u64 = 20
+
+/// The addresses, for `botel endpoints`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Endpoints {
+    base_url: str,
+    exporter_url: str,
+    logs_exporter_url: str,
+    query_url: str,
+    database_path: str,
+}
+
+priv fn endpoints(config: Config) -> str {
+    let url = address(config.host, config.port)
+    std.json.encode(Endpoints {
+        base_url: url.clone(),
+        exporter_url: "$url/v1/traces",
+        logs_exporter_url: "$url/v1/logs",
+        query_url: url,
+        database_path: config.database_path.clone(),
+    })
+}
+
+/// `name`, or the service in the settings if there is none. An empty name means all services.
+priv fn service_or_default(name: Option<str>, config: Config) -> Option<str> {
+    let service = name ?? config.service_name.clone()
+    if service.is_empty() { .None } else { .Some(service.clone()) }
+}
+
+/// The first of `args` if it isn't a filter.
+priv fn leading(args: [str]) -> Option<str> {
+    if args.len() > 0 && !args[0].is_empty() && !is_filter(args[0]) { .Some(args[0].clone()) } else { .None }
+}
+
+/// The answer of the server for one span, which can be an error. As in Motel, the only one that isn't in the file.
+priv fn span(span_id: str, config: Config) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { QueryFailed }
+{
+    let server = address(config.host, config.port)
+    let url = "$server/api/spans/"
+    std.url.encode_component(mut url, span_id)
+    let response = get(url, 10_000) catch { error => fail QueryFailed { message: "cannot ask the server at $server: ${why(error)}. Run botel start" } }
+    let text = response.text() ?? ""
+    if !(response.header("content-type") ?? "").starts_with("application/json") {
+        fail QueryFailed { message: "the server at $server answers ${response.status}: ${text.trim()}" }
+    }
+    text
+}
+
+/// Answers `command` as JSON from the open database.
+priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, BadFilter, QueryFailed } {
+    let now = std.sys.Clock.wall().ns / NS_PER_MS
+    let since_ms = now - config.trace_lookback_minutes.to_i64() * 60_000
+    // Logs have no limit in time here, as in Motel.
+    let all_logs = store.LogFilter { since_ms: std.i64.MIN }
+    match command {
+        .Services => std.json.encode(store.list_services(since_ms)?),
+        .Traces { service, limit } => {
+            let filter = store.TraceFilter { since_ms, service: service_or_default(service, config) }
+            std.json.encode(store.search_whole_traces(filter, std.num.min(limit ?? config.trace_limit, MAX_AMOUNT), now)?)
+        },
+        .Trace { trace_id } => std.json.encode(store.find_trace(trace_id, now)?),
+        .TraceSpans { trace_id } => std.json.encode(store.list_trace_spans(trace_id, now)?),
+        .SearchSpans { service, filters } => {
+            let parent: Option<str> = .None
+            for arg in filters { if parent is .None && arg.starts_with("parent=") { parent = .Some(arg["parent=".len()..].clone()) } }
+            let operation = leading(filters)
+            if operation is .Some(name) && name.starts_with("parent=") { operation = .None }
+            let filter = store.SpanFilter {
+                since_ms,
+                service: service_or_default(service, config),
+                operation: words("operation", operation)?,
+                parent_operation: substring("parent", parent)?,
+                attributes: filters_from_args(filters)?,
+            }
+            std.json.encode(store.search_spans(filter, config.log_limit, now)?)
+        },
+        .SearchTraces { service, filters } => {
+            let filter = store.TraceFilter {
+                since_ms,
+                service: service_or_default(service, config),
+                operation: words("operation", leading(filters))?,
+                attributes: filters_from_args(filters)?,
+            }
+            std.json.encode(store.search_whole_traces(filter, config.trace_limit, now)?)
+        },
+        .TraceStats { group_by, agg, filters } => {
+            let .Some(aggregate) = store.TraceAggregate.parse(agg) else {
+                fail QueryFailed { message: "the aggregate must be count, avg_duration, p95_duration or error_rate" }
+            }
+            let filter = store.TraceFilter { since_ms, service: leading(filters), attributes: filters_from_args(filters)? }
+            std.json.encode(store.trace_stats(filter, group_by, aggregate, GROUP_LIMIT, now)?)
+        },
+        .Logs { service } => std.json.encode(store.search_logs(store.LogFilter { service: service_or_default(service, config), ..all_logs }, config.log_limit)?),
+        .SearchLogs { service, filters } => {
+            let filter = store.LogFilter {
+                service: service_or_default(service, config),
+                body: words("body", leading(filters))?,
+                attributes: filters_from_args(filters)?,
+                ..all_logs
+            }
+            std.json.encode(store.search_logs(filter, config.log_limit)?)
+        },
+        .LogStats { group_by, filters } => {
+            let filter = store.LogFilter { service: leading(filters), attributes: filters_from_args(filters)?, ..all_logs }
+            std.json.encode(store.log_stats(filter, group_by, GROUP_LIMIT)?)
+        },
+        .TraceLogs { trace_id } => std.json.encode(store.search_logs(store.LogFilter { trace_id: .Some(trace_id.clone()), ..all_logs }, config.log_limit)?),
+        .SpanLogs { span_id } => std.json.encode(store.search_logs(store.LogFilter { span_id: .Some(span_id.clone()), ..all_logs }, config.log_limit)?),
+        .Facets { facet_type, field } => {
+            let .Some(counted) = store.FacetType.parse(facet_type) else { fail QueryFailed { message: "the type must be traces or logs" } }
+            std.json.encode(store.list_facets(counted, field, .None, .None, since_ms, GROUP_LIMIT, now)?)
+        },
+        _ => fail QueryFailed { message: "this command doesn't read the database" },
+    }
+}
+
+/// Fails unless this Botel can read the open database, which only a server creates and upgrades.
+priv fn check_version(path: str) needs { sql.Db } fails { sql.Error, store.WrongDatabase, QueryFailed } {
+    let version = store.schema_version()?
+    if version == 0 { fail QueryFailed { message: "$path is empty. Run botel start and send telemetry to it" } }
+    if version < store.SCHEMA_VERSION {
+        fail QueryFailed { message: "$path has the older schema version $version. Run botel restart, which upgrades it" }
+    }
+}
+
+/// Answers `command` from the database file, with or without a server.
+priv fn read_database(command: Command, config: Config) -> str needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QueryFailed, BadFilter } {
+    let path = config.database_path
+    try {
+        if !std.sys.Fs.exists(path)? { fail QueryFailed { message: "there is no database at $path. Run botel start and send telemetry to it" } }
+        // SQLite cannot open what a server left that was killed while it created the file.
+        if store.is_unfinished(path) { fail QueryFailed { message: "$path is empty. Run botel start and send telemetry to it" } }
+        // A long query keeps the server from shrinking its write-ahead log.
+        provide { sqlite.File.Open(path, read_only: true, readers: 1, deadline: std.time.seconds(60)) } {
+            provide { sqlite.Connection(.Reader) } {
+                check_version(path)?
+                answer(command, config)?
+            }
+        }
+    } catch {
+        QueryFailed { message } => fail QueryFailed { message },
+        BadFilter { message } => fail BadFilter { message },
+        std.sys.IoError { kind, .. } => fail QueryFailed { message: "cannot read $path: ${kind.message()}" },
+        sqlite.OpenFailed { message } => fail QueryFailed { message: "cannot open $path: $message" },
+        store.WrongDatabase { message } => fail QueryFailed { message: "cannot use $path: $message" },
+        sql.Error.Busy => fail QueryFailed { message: "$path is locked by another program" },
+        sql.Error.Timeout => fail QueryFailed { message: "the query took longer than 60 s" },
+        error => fail QueryFailed { message: "cannot read $path: $error" },
+    }
+}

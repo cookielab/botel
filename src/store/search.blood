@@ -145,6 +145,20 @@ pub fn search_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.
     summaries
 }
 
+/// The same with all their spans.
+pub fn search_whole_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // Otherwise a trace could go between the statements.
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { whole_traces_in_tx(filter, limit, now_ms)? } }?
+}
+
+priv fn whole_traces_in_tx(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let traces: Vec<botel.Trace> = []
+    for summary in search_traces(filter, limit, now_ms)? {
+        if find_trace(summary.trace_id, now_ms)? is .Some(trace) { traces.push(trace) }
+    }
+    traces
+}
+
 @derive(sql.Row)
 priv struct Ancestor {
     pub trace_id: str,

@@ -9,8 +9,14 @@ pub struct Config {
     /// Where the lock, the log and the registry of the daemon are.
     pub state_dir: str,
     pub database_path: str,
-    /// How far back `/api/services` looks.
+    /// The service that the query commands ask about if they get none.
+    pub service_name: str,
+    /// How far back `/api/services` and the query commands look.
     pub trace_lookback_minutes: u64,
+    /// The most traces that a query command prints.
+    pub trace_limit: u64,
+    /// The same for spans and logs.
+    pub log_limit: u64,
     pub retention: store.Retention,
     pub retention_interval_seconds: u64,
     /// Set by `botel start` for the daemon that it launches.
@@ -92,7 +98,10 @@ pub fn Config.load(workdir: str) -> Config needs { std.sys.Env } fails { Invalid
         workdir: workdir.clone(),
         database_path: std.path.normalize(std.path.join(workdir, database)),
         state_dir: state,
+        service_name: setting("BOTEL_OTEL_SERVICE_NAME") ?? "botel-otel-tui",
         trace_lookback_minutes: amount("BOTEL_OTEL_TRACE_LOOKBACK_MINUTES", 1440),
+        trace_limit: amount("BOTEL_OTEL_TRACE_LIMIT", 100),
+        log_limit: amount("BOTEL_OTEL_LOG_LIMIT", 80),
         retention: store.Retention {
             max_age_hours: amount("BOTEL_OTEL_RETENTION_HOURS", 168),
             max_size_mb: amount("BOTEL_OTEL_MAX_DB_SIZE_MB", 1024),

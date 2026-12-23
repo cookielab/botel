@@ -1,6 +1,7 @@
 namespace botel
 
-@derive(cli.Command, Copy)
+// The arguments keep Motel's order. Those that begin with a hyphen are texts too, except `-h` and `--help`.
+@derive(cli.Command)
 @cli.Command(name: "botel", about: "A local OpenTelemetry store")
 pub enum Command {
     @cli.Command(help: "Run the server in the foreground")
@@ -13,33 +14,113 @@ pub enum Command {
     Stop,
     @cli.Command(help: "Stop the server in the background and start it again")
     Restart,
+    @cli.Command(help: "List the services")
+    Services,
+    @cli.Command(help: "Print the newest traces of a service")
+    Traces {
+        @cli.Command(positional: true, allow_hyphen_values: true) service: Option<str>,
+        @cli.Command(positional: true) limit: Option<u64>,
+    },
+    @cli.Command(help: "Print one trace")
+    Trace {
+        @cli.Command(positional: true, allow_hyphen_values: true) trace_id: str,
+    },
+    @cli.Command(help: "Ask the server for one span")
+    Span {
+        @cli.Command(positional: true, allow_hyphen_values: true) span_id: str,
+    },
+    @cli.Command(help: "Print the spans of one trace")
+    TraceSpans {
+        @cli.Command(positional: true, allow_hyphen_values: true) trace_id: str,
+    },
+    @cli.Command(help: "Search spans")
+    SearchSpans {
+        @cli.Command(positional: true, allow_hyphen_values: true) service: Option<str>,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[operation] [parent=<operation>] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
+    },
+    @cli.Command(help: "Search traces")
+    SearchTraces {
+        @cli.Command(positional: true, allow_hyphen_values: true) service: Option<str>,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[operation] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
+    },
+    @cli.Command(help: "Print statistics about traces")
+    TraceStats {
+        @cli.Command(positional: true, help: "service, operation, status or attr.<key>") group_by: str,
+        @cli.Command(positional: true, help: "count, avg_duration, p95_duration or error_rate") agg: str,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
+    },
+    @cli.Command(help: "Print the newest logs of a service")
+    Logs {
+        @cli.Command(positional: true, allow_hyphen_values: true) service: Option<str>,
+    },
+    @cli.Command(help: "Search logs")
+    SearchLogs {
+        @cli.Command(positional: true, allow_hyphen_values: true) service: Option<str>,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[body] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
+    },
+    @cli.Command(help: "Count logs")
+    LogStats {
+        @cli.Command(positional: true, help: "service, severity, scope or attr.<key>") group_by: str,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
+    },
+    @cli.Command(help: "Print the logs of one trace")
+    TraceLogs {
+        @cli.Command(positional: true, allow_hyphen_values: true) trace_id: str,
+    },
+    @cli.Command(help: "Print the logs of one span")
+    SpanLogs {
+        @cli.Command(positional: true, allow_hyphen_values: true) span_id: str,
+    },
+    @cli.Command(help: "Print the values of a field and how often each occurs")
+    Facets {
+        @cli.Command(positional: true, help: "traces or logs") facet_type: str,
+        @cli.Command(positional: true, help: "Such as service, operation, status, severity, scope or attribute_keys") field: str,
+    },
+    @cli.Command(help: "Print how to debug with Botel, for agents")
+    Instructions,
+    @cli.Command(help: "Print the addresses and the path of the database")
+    Endpoints,
+    @cli.Command(help: "Print this help")
+    Help,
 }
 
-priv fn print_status(status: daemon.Status) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let text = std.bytes.Bytes.new()
-    std.json.encode_pretty_into(status, std.json.PrettyOptions {}, mut text)
-    text.push_str("\n")
-    std.sys.Stdio.write_out(text)?
+/// Prints JSON as `JSON.stringify(value, null, 2)` does.
+priv fn print_json(text: str) needs { std.sys.Stdio } fails { std.sys.IoError, QueryFailed } {
+    let out = std.bytes.Bytes.new()
+    // The default gives up at 64 MB.
+    std.json.format_pretty_into(text, std.json.PrettyOptions { max_output: std.u32.MAX.to_u64() }, mut out) catch {
+        std.json.Bad { .. } => fail QueryFailed { message: "the answer is not JSON or larger than 4 GB" },
+    }
+    out.push_str("\n")
+    std.sys.Stdio.write_out(out)?
 }
 
 priv fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, InvalidConfig } { Config.load(std.sys.Fs.resolve(".")?)? }
 
 priv fn run(args: Vec<str>) -> u8
-    needs { sqlite.Sys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
+    needs { sqlite.Sys, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
 {
     try {
-        match cli.parse_versioned<Command>("botel", server.VERSION, args)? {
-            .Server => server.serve(load_config()?)?,
-            .Start => print_status(daemon.start(load_config()?)?)?,
-            .Status => print_status(daemon.status(load_config()?)?)?,
-            .Stop => print_status(daemon.stop(load_config()?)?)?,
-            .Restart => print_status(daemon.restart(load_config()?)?)?,
+        let command = cli.parse_versioned<Command>("botel", server.VERSION, args)?
+        // Before the settings, which could be what somebody needs help with.
+        if command is .Help { return run(["--help"]) }
+        let config = load_config()?
+        match command {
+            .Server => server.serve(config)?,
+            .Start => print_json(std.json.encode(daemon.start(config)?))?,
+            .Status => print_json(std.json.encode(daemon.status(config)?))?,
+            .Stop => print_json(std.json.encode(daemon.stop(config)?))?,
+            .Restart => print_json(std.json.encode(daemon.restart(config)?))?,
+            .Span { span_id } => print_json(span(span_id, config)?)?,
+            .Instructions => std.sys.Stdio.write_out("${instructions(config)}\n")?,
+            .Endpoints => print_json(endpoints(config))?,
+            query => print_json(read_database(query, config)?)?,
         }
         0
     } catch {
         cli.Usage { kind: .Error, message, .. } => {
             std.sys.Stdio.eprintln(message.trim())
-            2
+            1
         },
         cli.Usage { message, .. } => {
             std.sys.Stdio.write_out("${message.trim()}\n") ?? ()
@@ -58,6 +139,14 @@ priv fn run(args: Vec<str>) -> u8
             1
         },
         server.ServerFailed { message } => {
+            std.sys.Stdio.eprintln("botel: $message")
+            1
+        },
+        QueryFailed { message } => {
+            std.sys.Stdio.eprintln("botel: $message")
+            1
+        },
+        BadFilter { message } => {
             std.sys.Stdio.eprintln("botel: $message")
             1
         },
