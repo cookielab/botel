@@ -1,0 +1,189 @@
+namespace botel.server
+
+/// The routes that use the database. They run on worker threads.
+@derive(http.Api)
+@http.api(prefix: "/")
+pub service Api {
+    @http.post(path: "/v1/traces", body_plan: .Worker)
+    @http.raw_body(body)
+    fn ingest_traces(body: [u8]) -> http.Response
+
+    @http.get(path: "/api/services", body_plan: .Worker)
+    fn services() -> http.Response
+
+    @http.get(path: "/api/traces", body_plan: .Worker)
+    @http.query_params(service, limit, lookback)
+    fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
+
+    @http.get(path: "/api/traces/{trace_id}", body_plan: .Worker)
+    fn trace(trace_id: str) -> http.Response
+
+    @http.get(path: "/api/traces/{trace_id}/spans", body_plan: .Worker)
+    fn trace_spans(trace_id: str) -> http.Response
+
+    @http.get(path: "/api/spans/{span_id}", body_plan: .Worker)
+    fn span(span_id: str) -> http.Response
+}
+
+@derive(std.Json)
+priv struct Data<T> {
+    data: T,
+}
+
+@derive(std.Json)
+priv struct Page<T> {
+    data: Vec<T>,
+    meta: ListMeta,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ListMeta {
+    limit: u64,
+    lookback: str,
+    returned: u64,
+    truncated: bool,
+    next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+priv struct Failure {
+    error: str,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Ingested {
+    inserted_spans: u64,
+}
+
+priv const MINUTE_MS: i64 = 60_000
+priv const DAY_MINUTES: u64 = 1440
+priv const DEFAULT_TRACES: u64 = 20
+priv const MAX_TRACES: u64 = 100
+
+priv fn failure(status: u16, move error: str) -> http.Response { http.Response.json(status, Failure { error }) }
+
+/// 503 for what may work on a second try, which OpenTelemetry exporters make on their own.
+priv fn database_failure(error: sql.Error) -> http.Response {
+    match error {
+        .Busy => failure(503, "the database is busy"),
+        .Timeout => failure(503, "the database took too long"),
+        _ => failure(500, "database error: $error"),
+    }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / botel.NS_PER_MS }
+
+/// Minutes in a text like `30m`, `6h` or `1d`, at most a day. Anything else is an hour.
+priv fn parse_lookback(value: Option<str>) -> u64 {
+    let text = (value ?? "").trim()
+    if text.len() < 2 { return 60 }
+    let unit: u64 = match text.byte(text.len() - 1) {
+        'm' | 'M' => 1,
+        'h' | 'H' => 60,
+        'd' | 'D' => DAY_MINUTES,
+        _ => return 60,
+    }
+    for i in 0..text.len() - 1 {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return 60 }
+    }
+    let amount = botel.parse_positive_int(text, 0)
+    if amount == 0 { 60 } else { std.num.min(std.num.min(amount, DAY_MINUTES) * unit, DAY_MINUTES) }
+}
+
+priv fn format_lookback(minutes: u64) -> str {
+    if minutes % DAY_MINUTES == 0 {
+        "${minutes / DAY_MINUTES}d"
+    } else if minutes % 60 == 0 {
+        "${minutes / 60}h"
+    } else {
+        "${minutes}m"
+    }
+}
+
+priv fn post_traces(body: [u8]) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+    try {
+        let spans = botel.otlp.span_records(std.json.decode_bytes<botel.otlp.TraceExport>(body)?)?
+        if !spans.is_empty() {
+            provide { sqlite.Connection(.Writer) } { botel.store.ingest_spans(spans)? }
+        }
+        http.Response.json(200, Ingested { inserted_spans: spans.len() })
+    } catch {
+        std.json.Bad { at, expected, .. } => failure(500, "invalid OTLP JSON at byte $at: expected $expected"),
+        std.sys.IoError { kind, .. } => failure(500, kind.message()),
+        error => database_failure(error),
+    }
+}
+
+priv fn get_services(lookback_minutes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock } {
+    try {
+        let since = now_ms() - lookback_minutes.to_i64() * MINUTE_MS
+        let data = provide { sqlite.Connection(.Reader) } { botel.store.list_services(since)? }
+        http.Response.json(200, Data { data })
+    } catch {
+        error => database_failure(error),
+    }
+}
+
+priv fn get_traces(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock }
+{
+    if limit is .Some(text) && (try std.num.parse_f64(text)).is_err() { return failure(400, "limit must be a number") }
+    let count = std.num.min(botel.parse_positive_int(limit ?? "", DEFAULT_TRACES), MAX_TRACES)
+    let minutes = parse_lookback(lookback)
+    let wanted: Option<str> = if service is .Some(name) && !name.is_empty() { .Some(name.clone()) } else { .None }
+    try {
+        let now = now_ms()
+        // One more than asked for shows whether there are others.
+        let data = provide { sqlite.Connection(.Reader) } {
+            botel.store.list_trace_summaries(wanted, now - minutes.to_i64() * MINUTE_MS, count + 1, now)?
+        }
+        let truncated = data.len() > count
+        data.truncate(count)
+        let meta = ListMeta { limit: count, lookback: format_lookback(minutes), returned: data.len(), truncated, next_cursor: .None }
+        http.Response.json(200, Page { data, meta })
+    } catch {
+        error => database_failure(error),
+    }
+}
+
+priv fn get_trace(trace_id: str) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+    try {
+        match provide { sqlite.Connection(.Reader) } { botel.store.find_trace(trace_id, now_ms())? } {
+            .Some(data) => http.Response.json(200, Data { data }),
+            .None => failure(404, "Trace not found"),
+        }
+    } catch {
+        error => database_failure(error),
+    }
+}
+
+priv fn get_trace_spans(trace_id: str) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+    try {
+        let data = provide { sqlite.Connection(.Reader) } { botel.store.list_trace_spans(trace_id, now_ms())? }
+        http.Response.json(200, Data { data })
+    } catch {
+        error => database_failure(error),
+    }
+}
+
+priv fn get_span(span_id: str) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+    try {
+        match provide { sqlite.Connection(.Reader) } { botel.store.find_span(span_id, now_ms())? } {
+            .Some(data) => http.Response.json(200, Data { data }),
+            .None => failure(404, "Span not found"),
+        }
+    } catch {
+        error => database_failure(error),
+    }
+}
+
+pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+    fn ingest_traces(body: [u8]) -> http.Response { post_traces(body) }
+    fn services() -> http.Response { get_services(trace_lookback_minutes) }
+    fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response { get_traces(service, limit, lookback) }
+    fn trace(trace_id: str) -> http.Response { get_trace(trace_id) }
+    fn trace_spans(trace_id: str) -> http.Response { get_trace_spans(trace_id) }
+    fn span(span_id: str) -> http.Response { get_span(span_id) }
+}

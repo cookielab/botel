@@ -8,11 +8,11 @@ pub enum Command {
 }
 
 priv fn run(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    needs { sqlite.Sys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 {
     try {
-        match cli.parse_versioned<Command>("botel", VERSION, args)? {
-            .Server => serve(Config.load()?)?,
+        match cli.parse_versioned<Command>("botel", server.VERSION, args)? {
+            .Server => server.serve(Config.load()?)?,
         }
         0
     } catch {
@@ -32,13 +32,17 @@ priv fn run(args: Vec<str>) -> u8
             std.sys.Stdio.eprintln("botel: $path: ${kind.message()}")
             1
         },
-        conflict => {
-            std.sys.Stdio.eprintln("botel: $conflict")
+        server.ServerFailed { message } => {
+            std.sys.Stdio.eprintln("botel: $message")
+            1
+        },
+        limit => {
+            std.sys.Stdio.eprintln("botel: $limit")
             1
         },
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } { run(std.os.args()) }
+    provide { std.sys.Host, sqlite.Sys, std.tasks.PoolTasks } { run(std.os.args()) }
 }

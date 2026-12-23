@@ -6,6 +6,8 @@ pub struct Config {
     pub host: std.sys.Ipv4Addr,
     pub port: u16,
     pub database_path: str,
+    /// How far back `/api/services` looks.
+    pub trace_lookback_minutes: u64,
     /// Set by the process that starts the server as a managed daemon.
     pub instance_id: Option<str>,
 }
@@ -73,6 +75,7 @@ pub fn Config.load() -> Config needs { std.sys.Env } fails { InvalidConfig } {
         host: parse_host(setting("BOTEL_OTEL_HOST") ?? url.host)?,
         port: port.to_u16(),
         database_path,
+        trace_lookback_minutes: parse_positive_int(setting("BOTEL_OTEL_TRACE_LOOKBACK_MINUTES") ?? "", 1440),
         instance_id: setting("BOTEL_DAEMON_INSTANCE_ID"),
     }
 }

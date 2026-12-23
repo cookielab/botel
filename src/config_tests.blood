@@ -8,6 +8,7 @@ test "config defaults match Motel's" {
         assert config.host.text() == "127.0.0.1"
         assert config.port == 27686
         assert config.database_path == "/home/me/.local/state/botel/telemetry.sqlite"
+        assert config.trace_lookback_minutes == 1440
         assert config.instance_id is .None
     }
 }

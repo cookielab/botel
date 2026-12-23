@@ -36,10 +36,10 @@ Rejected: `bsqlite`, for the reasons above. The system library, because versions
 
 - The reactor thread answers health, OpenAPI, docs and static files. It never touches the database.
 - `http.WorkerPool` runs every database route. `sqlite.File` is a `shareable` service that owns the connections. A `sql.Db` layer borrows one for the length of a request and rolls back anything left open, so query functions only declare `needs { sql.Db }`.
-- Workers: `min(5, WorkerPool.max_workers())`. Readers: one fewer, so slow reads cannot take every worker. The writer is one connection.
+- Workers: `min(5, WorkerPool.max_workers())`. Readers: one fewer but at least one, so slow reads cannot take every worker. The writer is one connection.
 - A request waits up to 5 s for the writer and 250 ms for a reader, then gets `503`. Queries have an 8 s deadline, enforced by SQLite's progress handler.
 - Ingest decodes and validates before it takes the writer, and serialises the response after it lets go.
-- The socket opens before the database is ready. Database routes answer `503` until the schema is in place. If setup fails for good, the server exits with a clear message.
+- The socket opens before the database is ready. Requests for database routes wait in the worker queue until the schema is in place, as in Motel. If setup fails, the server exits with a clear message.
 
 Measured: health stayed at 0.6 ms median during four 6.7 s queries, and ingest at 1 ms. Ingest behind 12 slow queries waited 1.8 s, which we accept for a local tool.
 
@@ -65,7 +65,7 @@ web/        pnpm package: API contract, app, end-to-end tests
 - `sqlite` is its own package because the `ffi` grant covers a whole package. `web` is its own because it uses another toolchain. Nothing else earns a boundary.
 - Directories appear when their first chunk needs them.
 
-Blood limits the prototypes hit: only `main` and tests can provide an FFI service, layer steps must call plain functions, layer arguments must be variables, and `if` cannot choose between two linear values.
+Blood limits: outside `main` and tests, only a package with an `ffi` field can provide layers that reach C, so `botel` has an empty one. Layer steps must call plain functions, layer arguments must be variables, and `if` cannot choose between two linear values.
 
 ## 4. Data model
 
@@ -107,8 +107,8 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 ## 5. HTTP surface
 
 - Database routes are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
-- OTLP bodies are raw, up to 32 MB. JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
-- Parameters are lenient where Motel is lenient: `limit=abc` uses the default. Errors keep Motel's `{"error": "..."}` shape.
+- OTLP bodies are raw, up to 1 MiB, and 32 MB from 1.3. JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
+- Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
 - CORS is enabled on the Sentry envelope route only.
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
 
