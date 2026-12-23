@@ -20,11 +20,16 @@ curl http://127.0.0.1:27686/api/traces
 curl http://127.0.0.1:27686/api/traces/<trace-id>
 curl http://127.0.0.1:27686/api/logs
 curl http://127.0.0.1:27686/api/spans/<span-id>/logs
+curl 'http://127.0.0.1:27686/api/traces/search?operation=checkout&status=error&attr.tenant=acme'
+curl 'http://127.0.0.1:27686/api/spans/search?parentOperation=checkout&attrContains.db.statement=users'
+curl 'http://127.0.0.1:27686/api/traces/stats?groupBy=operation&agg=p95_duration'
 ```
+
+`/openapi.json` describes every route. The server reads it from the directory `web` beside its executable, so keep the two together.
 
 The first build compiles SQLite, which takes about a minute. Stop the server with Ctrl-C.
 
-`mise run ci` runs every check, the same way CI does. `mise run bench` measures ingest and tests retention over a hundred rounds.
+`mise run ci` runs every check, the same way CI does. `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
 
 ## Settings
 

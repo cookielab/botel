@@ -77,9 +77,10 @@ Phase 1 keeps Motel's tables: `spans`, `span_attributes`, `logs`, `log_attribute
 | All three full-text indexes use external content. Ingest adds a batch with one statement, and triggers remove deleted rows | Motel's layout scans the index for each batch. A 250-span request over 20,000 spans took 916 ms, against 10 ms. Triggers that add rows made ingest up to four times slower, because FTS5 writes to disk after every statement |
 | Add `logs(timestamp_ms DESC, id DESC)`, `spans(start_time_ms DESC)` and `trace_summaries(ended_at_ms)` for finished traces | Unfiltered lists and age retention scan the table today |
 | Drop `idx_span_attributes_trace_span` and `idx_log_attributes_log_id` | The primary keys cover them |
+| The index on attributes holds the first 64 characters of a value, and the one on span status only errors | Motel's hold whole values, so prompts are stored twice, and all spans |
 | `merge` passes its budget through `rank` | Motel sends `merge=100`, SQLite rejects it and Motel ignores the error, so its indexes are never merged |
 
-No query uses `spans(start_time_ms DESC)` yet, so it comes with the span list in 1.5. The plans are in the [spec of 1.4](specs/1.4-retention-search-indexes.md#query-plans).
+The plans are in the specs of [1.4](specs/1.4-retention-search-indexes.md#query-plans) and [1.5](specs/1.5-search.md#query-plans).
 
 Metrics, in 3.1:
 
@@ -114,6 +115,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
 - CORS is enabled on the Sentry envelope route only.
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
+- The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive of 2.2.
 
 Rejected: an OpenAPI renderer in Blood, because the contract already exists in the form the web app needs.
 
