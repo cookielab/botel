@@ -106,6 +106,7 @@ priv fn run(args: Vec<str>) -> u8
         let command = cli.parse_versioned<Command>("botel", server.VERSION, args)?
         // Before the settings, which could be what somebody needs help with.
         if command is .Help { return run(["--help"]) }
+        check_required(command)?
         let config = load_config()?
         match command {
             .Server => server.serve(config)?,

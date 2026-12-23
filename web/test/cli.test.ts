@@ -103,7 +103,7 @@ test("a command refuses a database that it cannot read, says why and leaves it a
 test("wrong arguments end with status 1 and nothing on stdout", async () => {
 	const database = temporaryDatabase()
 	await (await startBotel(database)).stop()
-	for (const args of [["trace"], ["trace-stats", "service"], ["trace-stats", "service", "median"], ["facets", "spans", "service"], ["traces", "shop", "many"], ["unknown"], ["search-logs", "shop", "é".repeat(201)]]) {
+	for (const args of [["trace"], ["trace", ""], ["trace-spans", ""], ["trace-logs", ""], ["span", ""], ["span-logs", ""], ["log-stats", ""], ["trace-stats", "", "count"], ["facets", "traces", ""], ["trace-stats", "service"], ["trace-stats", "service", "median"], ["facets", "spans", "service"], ["traces", "shop", "many"], ["unknown"], ["search-logs", "shop", "é".repeat(201)]]) {
 		const { code, stdout, stderr } = await runBotel(args, database)
 		expect({ args, code, stdout }).toEqual({ args, code: 1, stdout: "" })
 		expect(stderr).not.toBe("")

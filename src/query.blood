@@ -57,6 +57,18 @@ priv fn span(span_id: str, config: Config) -> str
     text
 }
 
+/// Fails if a required argument is empty, as an unset variable of a shell leaves it. The empty answer would mislead.
+priv fn check_required(command: Command) fails { QueryFailed } {
+    let is_empty = match command {
+        .Trace { trace_id } | .TraceSpans { trace_id } | .TraceLogs { trace_id } => trace_id.is_empty(),
+        .Span { span_id } | .SpanLogs { span_id } => span_id.is_empty(),
+        .TraceStats { group_by, .. } | .LogStats { group_by, .. } => group_by.is_empty(),
+        .Facets { field, .. } => field.is_empty(),
+        _ => false,
+    }
+    if is_empty { fail QueryFailed { message: "a required argument is empty" } }
+}
+
 /// Answers `command` as JSON from the open database.
 priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, BadFilter, QueryFailed } {
     let now = std.sys.Clock.wall().ns / NS_PER_MS
