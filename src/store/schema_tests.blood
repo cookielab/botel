@@ -16,6 +16,12 @@ priv fn number(query: sql.Query) -> i64 needs { sqlite.File, sqlite.Sys, std.sys
     provide { sqlite.Connection(.Reader) } { query.scalar<i64>()? }
 }
 
+/// Leaves a new file as an older Botel did, which ran `steps`.
+priv fn create_old(steps: [[str]], version: i64) needs { sql.Db } fails { sql.Error } {
+    for step in steps { run_all(step)? }
+    sql.exec_script("PRAGMA user_version = $version")?
+}
+
 /// How many operation names, log bodies and AI attributes contain `word`.
 priv fn found(word: str) -> [i64; 3] needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
     [
@@ -65,8 +71,7 @@ test "incrementally backfills historical AI FTS content" {
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
-            sql.exec_script(TRACES_SCHEMA)?
-            sql.exec_script(LOGS_SCHEMA)?
+            create_old([TRACES_SCHEMA, LOGS_SCHEMA], 2)?
             sql.exec_script("
                 INSERT INTO spans VALUES ('t', 's', NULL, 'api', NULL, 'historical op', NULL, 1, 2, 1, 'ok', '{}', '{}', '[]');
                 INSERT INTO span_attributes VALUES ('t', 's', 'ai.response.text', 'historical-backfill-token'), ('t', 's', 'other', 'historical');
@@ -89,11 +94,8 @@ test "gen_ai spans from before version 7 are listed" {
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
-            for script in [TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA] { sql.exec_script(script)? }
-            sql.exec_script("
-                CREATE INDEX idx_spans_ai_calls ON spans(start_time_ms DESC) WHERE operation_name LIKE 'ai.%' AND operation_name NOT LIKE 'ai.%.do%';
-                PRAGMA user_version = 6
-            ")?
+            create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA], 6)?
+            sql.exec_script("CREATE INDEX idx_spans_ai_calls ON spans(start_time_ms DESC) WHERE operation_name LIKE 'ai.%' AND operation_name NOT LIKE 'ai.%.do%'")?
             let _ = ingest("api", [span_json("t", "chat", "", "chat m", 0, 1, doing("chat", [("gen_ai.output.messages", messages(text_part("Hello")))]))])?
             set_up()?
             let calls = search_ai_calls(AiFilter { since_ms: 0 }, 20)?

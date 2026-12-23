@@ -100,7 +100,7 @@ Rules for all tables:
 
 - Bind every value. Only names chosen by the program may enter SQL text. Bind the time from `std.sys.Clock`.
 - `std.SecureMap` for maps keyed by telemetry.
-- `PRAGMA user_version` tracks the schema. Each version adds to the one before, and the server upgrades an older file when it opens it. `application_id` marks a Botel file, and Botel refuses any other non-empty database.
+- `PRAGMA user_version` tracks the schema. Each version adds to the one before, and the server upgrades an older file when it opens it. It decides under the write lock what is missing, and commits all of it with the new version number. `application_id` marks a Botel file, and Botel refuses any other non-empty database.
 - `auto_vacuum = INCREMENTAL` is set before the first table is created.
 
 Maintenance runs every 10 s in short transactions until nothing is left to do: expired rows, compacting the full-text indexes, the size cap, orphans, then `incremental_vacuum` and a checkpoint. It borrows the writer without the 8 s deadline, and so do schema upgrades. Active traces are never evicted. The indexes are compacted once enough was deleted, because entries of deleted rows count as size. Pages in use are `page_count - freelist_count`.
