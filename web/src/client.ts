@@ -1,6 +1,7 @@
-import { Context, Effect, Layer, Schedule, Schema, Semaphore } from "effect"
+import { Context, Effect, Layer, Option, Schedule, Schema, Semaphore } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
+import { AsyncResult } from "effect/reactivity"
 import { Query, UiHttpApi } from "effect/ui"
 import { BotelHttpApi } from "./api.ts"
 import { OpenApiDocument } from "./openapiDocument.ts"
@@ -44,7 +45,8 @@ export class GetTrace extends UiHttpApi.QueryService<GetTrace>()("GetTrace", {
 	endpoint: "trace",
 	args: { traceId: Schema.String },
 	request: ({ traceId }) => ({ params: { traceId } }),
-	refetchInterval: (result) => (result._tag === "Success" && result.value.data.isRunning ? "5 seconds" : undefined),
+	// A failed read keeps the last answer, and the trace may run on.
+	refetchInterval: (result) => (Option.exists(AsyncResult.value(result), ({ data }) => data.isRunning) ? "5 seconds" : undefined),
 }) {}
 
 /** `running` says whether more logs may come. It is an argument so that they are asked for once more when the trace ends. */

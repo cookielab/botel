@@ -158,6 +158,22 @@ test("a running trace grows without losing the selection or what is collapsed, u
 		}))
 })
 
+test("a running trace is asked for again after a failed read", () => {
+	let state: "running" | "down" | "done" = "running"
+	const server = fakeServer({
+		"/api/traces/t1": () => (state === "down" ? new Response("", { status: 400 }) : Response.json(trace(state === "done" ? cart : [span("GET /cart", 0, 0)], state === "running"))),
+	})
+	return open("/trace/t1", server, (play) =>
+		Effect.gen(function* () {
+			state = "down"
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(HtmlLocator.role("status")).toHaveText(/last answer/)
+			state = "done"
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(HtmlLocator.role("row", text(/SELECT/))).toExist()
+		}))
+})
+
 test("a read that gets 503 is tried again", () => {
 	let round = 0
 	return open("/trace/t1", fakeServer({ "/api/traces/t1": () => (round++ < 3 ? busy() : Response.json(trace(cart))) }), (play) =>
