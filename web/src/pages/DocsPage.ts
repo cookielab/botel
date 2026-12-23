@@ -23,7 +23,7 @@ export const DocsPageNoDeps = Html.component({
 		const type = (schema: JsonSchema, schemas: OpenApiDocument["components"]["schemas"]) =>
 			h.code.class("font-mono text-xs/5 wrap-anywhere").children(
 				typeOf(schema).split(/\b/).map((word, index) =>
-					Object.hasOwn(schemas, word) ? h.a.key(`${index}`).attr("href", `#${schemaId(word)}`).class("text-teal underline").children(word) : word
+					Object.hasOwn(schemas, word) ? h.a.key(`${index}`).attrs({ href: `#${schemaId(word)}`, rel: "external" }).class("text-teal underline").children(word) : word
 				),
 			)
 
@@ -56,7 +56,7 @@ export const DocsPageNoDeps = Html.component({
 
 		const reference = ({ info, paths, components: { schemas } }: OpenApiDocument) => {
 			const endpoints = Object.entries(paths).flatMap(([path, methods]) => Object.entries(methods).map(([method, operation]) => ({ path, method, operation })))
-			const link = (id: string, label: string) => h.li.key(id).children(h.a.attr("href", `#${id}`).class("block rounded px-2 py-1 text-ink-2 hover:bg-raised/50 hover:text-ink").children(label))
+			const link = (id: string, label: string) => h.li.key(id).children(h.a.attrs({ href: `#${id}`, rel: "external" }).class("block rounded px-2 py-1 text-ink-2 hover:bg-raised/50 hover:text-ink").children(label))
 			return h.div.class("flex flex-1 flex-col md:flex-row").children(
 				h.nav.attr("aria-label", "Contents").class("hidden shrink-0 border-r border-line md:block md:w-60").children(
 					h.div.class("sticky top-0 max-h-dvh overflow-y-auto p-2").children(

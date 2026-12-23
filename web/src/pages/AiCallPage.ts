@@ -123,7 +123,7 @@ export const AiCallPageNoDeps = Html.component({
 						h.nav.attr("aria-label", "Parts of the call").class("sticky top-0 z-10 h-10 overflow-x-auto border-b border-line bg-page px-2 md:px-4").children(
 							h.ul.class("flex h-full gap-1").children(
 								sections.map(({ id, label }) =>
-									h.li.key(id).class("shrink-0").children(h.a.attr("href", `#${id}`).class("flex h-full items-center px-2 text-ink-2 hover:text-ink focus-visible:-outline-offset-2").children(label))
+									h.li.key(id).class("shrink-0").children(h.a.attrs({ href: `#${id}`, rel: "external" }).class("flex h-full items-center px-2 text-ink-2 hover:text-ink focus-visible:-outline-offset-2").children(label))
 								),
 							),
 						),

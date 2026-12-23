@@ -149,6 +149,27 @@ test("a conversation of 200 long messages opens without a pause, and Back leads 
 	}
 })
 
+test("a link to a part of a page takes the focus along", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	await sendLargeCall(url, 60)
+	const { page } = await openPage()
+	const focused = () => page.evaluate(() => document.activeElement?.textContent)
+	await page.goto(`${url}/ai/${"1".padStart(16, "0")}`)
+	await page.getByRole("link", { name: "Tool calls (200)" }).press("Enter")
+	await page.keyboard.press("Tab")
+	expect(await focused()).toBe("tool 0")
+	await page.goBack()
+	await page.getByRole("region", { name: "Prompt" }).waitFor()
+
+	await page.goto(`${url}/docs`)
+	await page.getByRole("link", { name: "Get a single trace" }).press("Enter")
+	await page.keyboard.press("Tab")
+	expect(await focused()).toBe("Trace")
+	await page.keyboard.press("Enter")
+	await page.keyboard.press("Tab")
+	expect(await focused()).toBe("TraceSpan")
+})
+
 test("one call does not pass on what was unfolded or how far it was read", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const prompt = attribute("ai.prompt", "a line of text\n".repeat(2000))
