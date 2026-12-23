@@ -344,6 +344,20 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		expect((await serving).code).toBe(0)
 	})
 
+	test("a registered process is not signalled if another server answers at its address", async (context) => {
+		const { expect } = context
+		const { port, root, database, register, run } = await setUp(context)
+		const sentinel = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { env: { MARKER: root }, stdio: "ignore" })
+		register(sentinel.pid!)
+		await fakeDaemon(context, port, 100, health(database, "motel-local-server"))
+		for (const command of ["stop", "start", "restart"]) {
+			const { code, stderr } = await run(command)
+			expect(code).toBe(1)
+			expect(stderr).toContain('in use by "motel-local-server"')
+			expect(sentinel.exitCode ?? sentinel.signalCode).toBe(null)
+		}
+	})
+
 	test("start shows why the daemon stopped", async (context) => {
 		const { expect } = context
 		const { state, database, run, servers } = await setUp(context)

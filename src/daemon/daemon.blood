@@ -135,7 +135,8 @@ priv fn look(config: botel.Config, wait: std.time.Duration) -> View
         let left = if end > now { end - now } else { 0 }
         let view = View { listener: listener(url, std.time.Duration { ns: left.to_i64() }), entry, url }
         // A server registers itself before it answers, so one that has just started is found the next time.
-        let is_settled = view.is_managed() || view.entry is .None && find_entry(config)? is .None
+        // An answer settles it too. Asked again, a slow server might not answer in time and then look like a hung daemon.
+        let is_settled = view.is_managed() || (view.listener is .Server(_) || view.entry is .None) && find_entry(config)? == view.entry
         if is_settled || std.sys.Clock.now() >= end { return view }
         std.sys.Clock.sleep(POLL)
     }
