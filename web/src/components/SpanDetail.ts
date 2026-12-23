@@ -1,6 +1,7 @@
 import type { Html } from "effect/ui/html"
 import type { LogItem, TraceSpanItem } from "../domain.ts"
 import { formatDuration, formatTimestamp } from "../format.ts"
+import { AppRoute } from "../routes.ts"
 import { serviceColor } from "./Waterfall.ts"
 import { Attributes, clip, ErrorSign, LongText, RunningSign, SpanLogs } from "./shared.ts"
 
@@ -14,6 +15,8 @@ export const SpanDetail = <M>(
 	const { span, services, logs } = options
 	const fact = (name: string, value: string | null) =>
 		value !== null && h.div.key(name).class("grid grid-cols-[5rem_1fr] gap-3").children(h.dt.class("text-ink-3").children(name), h.dd.class("whitespace-pre-wrap wrap-anywhere tabular-nums").children(LongText(h, value)))
+
+	const isAiCall = span.operationName.startsWith("ai.") || Object.hasOwn(span.tags, "gen_ai.operation.name")
 
 	return h.aside
 		// Another span starts folded and at the top.
@@ -48,6 +51,10 @@ export const SpanDetail = <M>(
 				fact("Span ID", span.spanId),
 				fact("Parent ID", span.parentSpanId),
 			),
+			isAiCall &&
+				h.p.class("px-4 pb-3").children(
+					h.a.attr("href", AppRoute.AiCall.href({ params: { spanId: span.spanId } })).class("text-teal underline").children("Read the AI call"),
+				),
 			span.warnings.length > 0 &&
 				Section(h, "Warnings", "span-warnings").children(h.ul(span.warnings.map((warning, index) => h.li.key(`${index}`).class("text-warning wrap-anywhere").children(LongText(h, warning))))),
 			Object.keys(span.tags).length > 0 && Section(h, `Attributes (${Object.keys(span.tags).length})`, "span-attributes").children(Attributes(h, span.tags)),

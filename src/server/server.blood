@@ -33,7 +33,7 @@ priv const ASSET_ROUTE: u32 = 1007
 priv const PAGE_ROUTES: u32 = 1100
 
 /// The paths of the web app's pages. The app reads the rest of the address itself.
-priv const PAGES: [str; 5] = ["/", "/traces", "/trace/{id}", "/logs", "/docs"]
+priv const PAGES: [str; 7] = ["/", "/traces", "/trace/{id}", "/logs", "/ai", "/ai/{id}", "/docs"]
 
 /// The files in the directory `web` beside the executable. One that cannot be read is absent.
 pub struct Assets {

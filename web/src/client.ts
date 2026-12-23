@@ -4,6 +4,7 @@ import { HttpApiClient, HttpApiClientError } from "effect/http-api"
 import { AsyncResult } from "effect/reactivity"
 import { Query, UiHttpApi } from "effect/ui"
 import { BotelHttpApi } from "./api.ts"
+import type { AiCallDetail } from "./domain.ts"
 import { OpenApiDocument } from "./openapiDocument.ts"
 
 /** The server has four readers for everyone, so a third request waits here and not there. */
@@ -39,6 +40,10 @@ export class BotelClient extends Context.Service<BotelClient, HttpApiClient.ForA
 /** Without the filters that are not set, which the client would refuse. */
 const defined = <K extends string>(filters: Readonly<Partial<Record<K, string | undefined>>>) =>
 	Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== undefined)) as { readonly [_ in K]?: string }
+
+/** The server doesn't say whether a call runs. One that does has neither a duration nor an end. */
+const mayRun = ({ status, durationMs, finishReason, responseText }: AiCallDetail) =>
+	status === "ok" && durationMs === 0 && finishReason === null && responseText === null
 
 const telemetry = { api: BotelHttpApi, client: BotelClient, group: "telemetry", staleTime: "2 seconds" } as const
 
@@ -100,6 +105,33 @@ export class ListLogs extends Query.InfiniteService<ListLogs>()("ListLogs", {
 			)),
 	)
 }
+
+export class ListAiCalls extends UiHttpApi.QueryService<ListAiCalls>()("ListAiCalls", {
+	...telemetry,
+	endpoint: "aiCalls",
+	args: { service: Schema.optional(Schema.String), provider: Schema.optional(Schema.String), model: Schema.optional(Schema.String) },
+	// The most that the server gives, because it has no cursor for calls, and an agent can have hundreds of tool calls.
+	request: (filters) => ({ query: { ...defined(filters), limit: 500, lookback: "1d" } }),
+	refetchInterval: "5 seconds",
+}) {}
+
+/** The providers or models that were called, for a filter. */
+export class ListAiGroups extends UiHttpApi.QueryService<ListAiGroups>()("ListAiGroups", {
+	...telemetry,
+	endpoint: "aiStats",
+	args: { groupBy: Schema.Literals(["provider", "model"]), service: Schema.optional(Schema.String) },
+	request: ({ groupBy, service }) => ({ query: { groupBy, agg: "count" as const, ...defined({ service }), limit: 100, lookback: "1d" } }),
+	staleTime: "1 minute",
+	refetchInterval: "1 minute",
+}) {}
+
+export class GetAiCall extends UiHttpApi.QueryService<GetAiCall>()("GetAiCall", {
+	...telemetry,
+	endpoint: "aiCall",
+	args: { spanId: Schema.String },
+	request: ({ spanId }) => ({ params: { spanId } }),
+	refetchInterval: (result) => (Option.exists(AsyncResult.value(result), ({ data }) => mayRun(data)) ? "5 seconds" : undefined),
+}) {}
 
 export class GetOpenApi extends Query.Service<GetOpenApi>()("GetOpenApi", {
 	success: OpenApiDocument,
