@@ -135,13 +135,14 @@ priv fn expire_logs(retention: Retention, cutoff_ms: i64) -> i64 needs { sql.Db 
 }
 
 // While the database is too large, the oldest traces and logs go. Neither gets more than a batch ahead of the other,
-// so that many logs don't cost a few recent traces.
+// so that many logs don't cost a few recent traces. If the other has no more than a batch, its newest row counts.
 
 priv fn evict_traces(retention: Retention) -> i64 needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return 0 }
     let next_log = sql"SELECT timestamp_ms FROM logs ORDER BY timestamp_ms, id LIMIT 1 OFFSET ${retention.log_batch}"
-    let oldest = sql"started_at_ms <= coalesce(($next_log), ${std.i64.MAX}) ORDER BY started_at_ms"
+    let newest_log = sql"SELECT max(timestamp_ms) FROM logs"
+    let oldest = sql"started_at_ms <= coalesce(($next_log), ($newest_log), ${std.i64.MAX}) ORDER BY started_at_ms"
     delete_traces(oldest, retention.trace_batch, std.num.min(excess, STEP_BYTES))?
 }
 
@@ -151,7 +152,8 @@ priv fn evict_logs(retention: Retention) -> i64 needs { sql.Db } fails { sql.Err
     // The `+` keeps SQLite from the index on finished traces, which it would have to sort.
     let finished = sql"SELECT started_at_ms FROM trace_summaries WHERE +active_span_count = 0"
     let next_trace = sql"$finished ORDER BY started_at_ms LIMIT 1 OFFSET ${retention.trace_batch}"
-    let oldest = sql"timestamp_ms <= coalesce(($next_trace), ${std.i64.MAX})"
+    let newest_trace = sql"$finished ORDER BY started_at_ms DESC LIMIT 1"
+    let oldest = sql"timestamp_ms <= coalesce(($next_trace), ($newest_trace), ${std.i64.MAX})"
     delete_logs(oldest, retention.log_batch, std.num.min(excess, STEP_BYTES))?
 }
 

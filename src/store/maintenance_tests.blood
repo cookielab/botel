@@ -204,3 +204,25 @@ test "a database with a few very large traces loses only as many as needed" {
         }
     }
 }
+
+test "older logs go before newer traces, and older traces before newer logs" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for logs_first in [true, false] {
+            let path = dir.join("$logs_first.sqlite")?
+            let (logs_at, traces_at): (i64, i64) = if logs_first { (-1000, 0) } else { (0, -1000) }
+            provide { sqlite.File.Open(path, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    let _ = store_logs("api", [ log(NOW + logs_at + i.to_i64(), "x".repeat(50_000), .None, .None)? for i in 0..40 ])?
+                    let more = ",\"attributes\":[{\"key\":\"a\",\"value\":{\"stringValue\":\"${"x".repeat(25_000)}\"}}]"
+                    let _ = ingest("api", [ span_json("t$i", "s", "", "op", traces_at + i.to_i64(), traces_at + i.to_i64() + 1, more) for i in 0..40 ])?
+                }
+                maintain_now(Retention { max_size_mb: 3, ..default_retention() })?
+                let (logs, traces) = (number(sql"SELECT count(*) FROM logs")?, number(sql"SELECT count(*) FROM trace_summaries")?)
+                assert if logs_first { traces == 40 && logs > 0 && logs < 40 } else { logs == 40 && traces > 0 && traces < 40 }
+            }
+        }
+    }
+}
