@@ -88,7 +88,7 @@ const aiFilters = {
 	functionId: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Filter by ai.telemetry.functionId" })),
 	provider: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Filter by ai.model.provider (e.g. openai.responses)" })),
 	model: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Filter by ai.model.id (e.g. gpt-5.4)" })),
-	operation: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Start of the AI operation: streamText, generateText, streamObject, toolCall, etc." })),
+	operation: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Start of the AI operation: streamText, generateText, streamObject, toolCall, etc., or invoke_agent, chat, embeddings, execute_tool, etc. for gen_ai spans" })),
 	status: Schema.optionalKey(TraceSpanStatus),
 	minDurationMs: Schema.optionalKey(Schema.Number).pipe(Schema.annotateKey({ description: "Only calls that took at least this long (milliseconds)" })),
 }
@@ -359,7 +359,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Search AI calls")
-					.annotate(OpenApi.Description, "Search AI SDK calls (streamText, generateText, etc.) and their tool calls, newest first. Returns compact summaries with previews. Use /api/ai/calls/{spanId} for full prompt/response payloads. Needs spans named ai.*, which AI SDK 7 sends through its LegacyOpenTelemetry integration."),
+					.annotate(OpenApi.Description, "Search AI SDK calls (streamText, generateText, embed, etc.) and their tool calls, newest first. Returns compact summaries with previews. Use /api/ai/calls/{spanId} for full prompt/response payloads. Recognizes spans named ai.* and spans with the attribute gen_ai.operation.name, which AI SDK 7 sends."),
 
 				HttpApiEndpoint.get("aiCall", "/api/ai/calls/:spanId", {
 					params: {

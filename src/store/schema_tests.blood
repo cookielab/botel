@@ -54,7 +54,7 @@ test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
             assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
             // Setting up again finds the tables and changes nothing.
             set_up()?
-            assert schema_version()? == 6
+            assert schema_version()? == 7
         }
     }
 }
@@ -74,11 +74,30 @@ test "incrementally backfills historical AI FTS content" {
             ")?
             assert schema_version()? == 2
             set_up()?
-            assert schema_version()? == 6
+            assert schema_version()? == 7
         }
         provide { sqlite.File.Open(path, .{}) } {
             assert found("historical")? == [1, 1, 1] && found("backfill")? == [0, 0, 1]
             check_integrity()?
+        }
+    }
+}
+
+test "gen_ai spans from before version 7 are listed" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            for script in [TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA] { sql.exec_script(script)? }
+            sql.exec_script("
+                CREATE INDEX idx_spans_ai_calls ON spans(start_time_ms DESC) WHERE operation_name LIKE 'ai.%' AND operation_name NOT LIKE 'ai.%.do%';
+                PRAGMA user_version = 6
+            ")?
+            let _ = ingest("api", [span_json("t", "chat", "", "chat m", 0, 1, doing("chat", [("gen_ai.output.messages", messages(text_part("Hello")))]))])?
+            set_up()?
+            let calls = search_ai_calls(AiFilter { since_ms: 0 }, 20)?
+            assert calls.len() == 1 && calls[0].response_preview == .Some("Hello")
         }
     }
 }
@@ -91,7 +110,7 @@ test "a database with other content is refused" {
             ("CREATE TABLE notes(x)", "it is not a Botel database"),
             ("PRAGMA user_version = 5", "it is not a Botel database"),
             ("PRAGMA application_id = 5", "it is not a Botel database"),
-            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 7", "it has schema version 7, but this Botel needs 6"),
+            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 8", "it has schema version 8, but this Botel needs 7"),
         ]
         for i in 0..cases.len() {
             let path = dir.join("$i.sqlite")?

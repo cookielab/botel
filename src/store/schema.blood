@@ -2,7 +2,7 @@ namespace botel.store
 
 /// "Botl", in the header of every Botel database.
 priv const APPLICATION_ID: i64 = 0x426f_746c
-priv const SCHEMA_VERSION: i64 = 6
+priv const SCHEMA_VERSION: i64 = 7
 
 /// Version 1: Motel's tables for traces. `duration_ms` is there for the queries that sort and aggregate by it.
 priv const TRACES_SCHEMA: str = """
@@ -160,17 +160,22 @@ priv const LOG_FILTER_SCHEMA: str = """
     COMMIT;
     """
 
-/// Version 6: indexes for calls to language models. Without them, the spans of a whole trace or day are read for a few calls,
-/// and whole prompts for their previews.
+/// Version 7: indexes for calls to language models. Without them, the spans of a whole trace or day are read for a few calls,
+/// and whole prompts for their previews. Those of version 6 lack the `gen_ai` conventions.
 priv const AI_SCHEMA: str = """
     BEGIN IMMEDIATE;
 
-    CREATE INDEX idx_spans_ai_calls ON spans(start_time_ms DESC) WHERE $IS_AI_CALL;
-    CREATE INDEX idx_spans_ai_parents ON spans(trace_id, parent_span_id) WHERE operation_name LIKE 'ai.%';
-    CREATE INDEX idx_span_attributes_ai_start ON span_attributes(trace_id, span_id, key, substr(value, 1, 201))
-        WHERE key = 'ai.prompt.messages' OR key = 'ai.prompt' OR key = 'ai.response.text';
+    DROP INDEX IF EXISTS idx_spans_ai_calls;
+    DROP INDEX IF EXISTS idx_spans_ai_parents;
+    DROP INDEX IF EXISTS idx_span_attributes_ai_start;
 
-    PRAGMA user_version = 6;
+    CREATE INDEX idx_spans_ai_calls ON spans(start_time_ms DESC) WHERE $IS_AI_CALL;
+    CREATE INDEX idx_spans_ai_parents ON spans(trace_id, parent_span_id) WHERE $IS_AI_SPAN;
+    CREATE INDEX idx_span_attributes_ai_start ON span_attributes(trace_id, span_id, key, substr(value, 1, 201))
+        WHERE key = 'ai.prompt.messages' OR key = 'ai.prompt' OR key = 'ai.response.text' OR key = 'gen_ai.input.messages';
+    CREATE INDEX idx_span_attributes_ai_answer ON span_attributes(trace_id, span_id, key, $ANSWER_START) WHERE key = 'gen_ai.output.messages';
+
+    PRAGMA user_version = 7;
     COMMIT;
     """
 
@@ -202,5 +207,5 @@ pub fn set_up() needs { sql.Db } fails { sql.Error, WrongDatabase } {
     if version < 3 { sql.exec_script(SEARCH_SCHEMA)? }
     if version < 4 { sql.exec_script(FILTER_SCHEMA)? }
     if version < 5 { sql.exec_script(LOG_FILTER_SCHEMA)? }
-    if version < 6 { sql.exec_script(AI_SCHEMA)? }
+    if version < 7 { sql.exec_script(AI_SCHEMA)? }
 }
