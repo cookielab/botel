@@ -4,10 +4,10 @@ import { formatBytes, type Message, Part } from "../messages.ts"
 import { clip } from "./shared.ts"
 
 /**
- * The bundled fonts take the browser a time that grows with the square of a line's length: 45 ms for 20 kB, a minute for
- * 500 kB. Prompts have line breaks, so only what has not gets a font of the system.
+ * The bundled fonts take the browser a time that grows with the square of a line's length: a minute for 500 kB on one
+ * line. Paragraphs are shorter than this, so only what is no prose gets a font of the system.
  */
-const isSlow = (text: string) => text.length > 10_000 && /[^\n]{10000}/.test(text)
+const isSlow = (text: string) => text.split("\n").some((line) => line.length > 2000)
 
 /** A text with its first `limit` characters open and the rest folded, cut at the end of a line or a word. */
 const Passage = <M>(h: Html.H<M>, text: string, limit: number, font: "font-reading text-base/relaxed" | "font-mono text-xs/5") => {

@@ -44,3 +44,10 @@ export const attribute = (key: string, stringValue: string) => ({ key, value: { 
 /** What axe finds on the page. */
 export const violations = (page: Page) =>
 	page.evaluate(`${axe.source}; axe.run().then(({ violations }) => violations.map(({ id, nodes }) => id + ": " + nodes.map((node) => node.html).join(" ")))`)
+
+/** Makes the page note how long it is busy at a time. Call it before the page opens. */
+export const watchPauses = (page: Page) =>
+	page.addInitScript("window.tasks = [0]; new PerformanceObserver((list) => tasks.push(...list.getEntries().map((entry) => entry.duration))).observe({ type: 'longtask', buffered: true })")
+
+/** The longest time in milliseconds that the page was busy so far. The browser reports one a moment after it ended. */
+export const longestPause = (page: Page) => page.evaluate<number>("new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(() => done(Math.max(...tasks)), 100)), 100))")

@@ -9,7 +9,7 @@ import { generateText } from "ai"
 import { MockLanguageModelV4 } from "ai/test"
 import { expect, test } from "vitest"
 import { startBotel, temporaryDatabase } from "./botel.ts"
-import { attribute, openPage, send, violations } from "./browser.ts"
+import { attribute, longestPause, openPage, send, violations, watchPauses } from "./browser.ts"
 
 const HOSTILE = `<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>`
 
@@ -64,9 +64,10 @@ test("a log and an AI call from real SDKs lead to their span in the trace and ba
 	expect(asked.filter((one) => !one.startsWith(url))).toEqual([])
 })
 
-/** An agent with a prompt of 500 kB, an image and 200 tool calls. `space` ends its lines. */
-const sendLargeCall = async (url: string, space: string) => {
-	const text = `The river rose again last night and we moved the gangway.${space}`.repeat(8_800)
+/** An agent with a prompt of 500 kB, an image and 200 tool calls. */
+const sendLargeCall = async (url: string, lineLength: number) => {
+	const sentence = "The river rose again last night and we moved the gangway. "
+	const text = `${sentence.repeat(lineLength / sentence.length)}\n`.repeat(500_000 / lineLength)
 	const messages = [
 		{ role: "user", parts: [{ type: "text", content: text }, { type: "blob", modality: "image", mime_type: "image/png", content: "A".repeat(1_400_000) }, { type: "uri", modality: "image", mime_type: "image/png", uri: "https://images.example/boat.png" }] },
 		...Array.from({ length: 200 }, (_, id) => [
@@ -81,24 +82,24 @@ const sendLargeCall = async (url: string, space: string) => {
 	])
 }
 
-test.for([["with lines", "\n"], ["on a single line", " "]] as const)("a prompt of 500 kB %s, images and 200 tool calls stay usable", async ([, space]) => {
+test.for([60, 1900, 5000, 500_000])("a prompt of 500 kB in lines of %d characters, images and 200 tool calls stay usable", async (lineLength) => {
 	const { url } = await startBotel(temporaryDatabase())
-	await sendLargeCall(url, space)
+	await sendLargeCall(url, lineLength)
 	const { page, asked } = await openPage()
-	await page.addInitScript("window.tasks = [0]; new PerformanceObserver((list) => tasks.push(...list.getEntries().map((entry) => entry.duration))).observe({ type: 'longtask', buffered: true })")
+	await watchPauses(page)
 	await page.goto(`${url}/ai`)
 	await page.getByRole("link", { name: "reader" }).click()
 
 	const prompt = page.getByRole("region", { name: "Prompt" })
 	await prompt.getByText("Image image/png, 1.1 MB").waitFor()
 	await prompt.getByText("https://images.example/boat.png").waitFor()
+	expect(await longestPause(page)).toBeLessThan(1000)
 	await prompt.getByText(/^Show \d+,\d+ more characters$/).first().click()
 	await page.getByRole("navigation", { name: "Parts of the call" }).getByRole("link", { name: "Tool calls (200)" }).click()
 	await page.getByText("180 more tool calls").click()
 	await page.getByRole("link", { name: "tool 199" }).click({ trial: true })
-	await page.waitForTimeout(100)
 	// In the bundled fonts, half a megabyte on one line takes a minute.
-	expect(await page.evaluate<number>("Math.max(...tasks)")).toBeLessThan(2000)
+	expect(await longestPause(page)).toBeLessThan(2000)
 	expect(await page.locator("#app img").count()).toBe(0)
 	expect(asked.filter((one) => !one.startsWith(url))).toEqual([])
 })
@@ -126,6 +127,26 @@ test("logs are found and followed with the keyboard alone", async () => {
 	await page.goBack()
 	await page.getByText("boat 0", { exact: true }).waitFor()
 	expect(await page.getByRole("searchbox").inputValue()).toBe("")
+})
+
+test("a conversation of 200 long messages opens without a pause, and Back leads to where it was read", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const messages = Array.from({ length: 200 }, (_, id) => ({ role: id % 2 ? "assistant" : "user", content: `${id}: ${"The river rose again last night. ".repeat(178)}` }))
+	await send(url, [{ id: 1, name: "ai.generateText", attributes: [attribute("ai.prompt.messages", JSON.stringify(messages))] }])
+	for (const width of [1440, 390]) {
+		const { page } = await openPage({ viewport: { width, height: 800 } })
+		await watchPauses(page)
+		await page.goto(`${url}/ai/${"1".padStart(16, "0")}`)
+		const turns = page.getByRole("region", { name: "Prompt" }).getByRole("listitem")
+		await turns.nth(199).waitFor({ state: "attached" })
+		expect(await longestPause(page)).toBeLessThan(1000)
+		await turns.nth(120).evaluate((turn) => turn.scrollIntoView())
+		await page.waitForTimeout(100)
+		await page.getByRole("link", { name: "AI calls" }).evaluate((link: HTMLElement) => link.click())
+		await page.getByRole("heading", { name: "All services" }).waitFor()
+		await page.goBack()
+		await expect.poll(() => turns.evaluateAll((all) => all.findIndex((turn) => turn.getBoundingClientRect().bottom > 100))).toBe(120)
+	}
 })
 
 test("one call does not pass on what was unfolded or how far it was read", async () => {

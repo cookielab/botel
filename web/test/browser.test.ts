@@ -6,7 +6,7 @@ import { LoggerProvider, SimpleLogRecordProcessor } from "@opentelemetry/sdk-log
 import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace"
 import { expect, test } from "vitest"
 import { startBotel, temporaryDatabase } from "./botel.ts"
-import { attribute, openPage, send, violations } from "./browser.ts"
+import { attribute, longestPause, openPage, send, violations, watchPauses } from "./browser.ts"
 
 /** What an attacker would send, also with characters that the server refuses in an address unless they are escaped. */
 const HOSTILE = `<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>{a|b}^`
@@ -80,13 +80,7 @@ test("text of any length does not freeze the page", async () => {
 	const long = "SELECT column_name, ".repeat(5_000)
 	await send(url, [{ id: 1, name: long, attributes: [attribute("prompt", long), attribute(long, "x")], events: [{ name: long, timeUnixNano: "1" }] }], [{ span: 1, body: long }])
 	const { page } = await openPage()
-	await page.addInitScript("window.tasks = [0]; new PerformanceObserver((list) => tasks.push(...list.getEntries().map((entry) => entry.duration))).observe({ type: 'longtask', buffered: true })")
-	// In the bundled fonts, one of these texts takes more than two seconds on a fast computer.
-	const longest = async () => {
-		await page.waitForTimeout(100)
-		return page.evaluate<number>("Math.max(...tasks)")
-	}
-
+	await watchPauses(page)
 	await page.goto(`${url}/traces`)
 	await page.getByRole("link", { name: "SELECT column_name" }).click()
 	await page.getByRole("treegrid").press("End")
@@ -97,7 +91,8 @@ test("text of any length does not freeze the page", async () => {
 	for (const summary of await folded.all()) await summary.click()
 	await page.getByRole("tab", { name: "Logs (1)" }).click()
 	await page.getByRole("table").locator("summary").click()
-	expect(await longest()).toBeLessThan(1000)
+	// In the bundled fonts, one of these texts takes more than two seconds on a fast computer.
+	expect(await longestPause(page)).toBeLessThan(1000)
 })
 
 test("a long name leaves the details within reach, and the next span starts folded and at the top", async () => {
