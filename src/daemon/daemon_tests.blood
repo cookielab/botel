@@ -11,12 +11,12 @@ priv layer Signalling: std.sys.Process {
 }
 
 /// Describes a process in a `/proc` of its own.
-priv fn process(pid: u32, uid: u32, state: str, ticks: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn process(pid: u32, uid: u32, state: str, ticks: u64, threads: u64 = 1) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/proc/sys/kernel/random")?
     std.sys.write_text("/proc/sys/kernel/random/boot_id", "boot\n")?
     std.sys.Fs.make_dir_all("/proc/$pid")?
     std.sys.write_text("/proc/$pid/status", "Name:\tx\nUid:\t7\t$uid\t7\t7\nGid:\t1\t1\t1\t1\n")?
-    std.sys.write_text("/proc/$pid/stat", "$pid (a) Z 1 (b) $state 1 1 1 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 9 0 $ticks 1 1\n")?
+    std.sys.write_text("/proc/$pid/stat", "$pid (a) Z 1 (b) $state 1 1 1 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 $threads 0 $ticks 1 1\n")?
 }
 
 priv fn entry(started: str) -> Entry {
@@ -35,6 +35,9 @@ priv fn entry(started: str) -> Entry {
 test "a process is known by its user and start time, whatever its name, and a zombie is gone" {
     provide { std.sys.MemFs, std.sys.Process.Test } {
         process(42, 1000, "S", 900)?
+        assert linux_identity(42) == .Some(Identity { uid: 1000, started: "boot:900" })
+        // Its first thread has ended, and the others still hold its port.
+        process(42, 1000, "Z", 900, 5)?
         assert linux_identity(42) == .Some(Identity { uid: 1000, started: "boot:900" })
         process(42, 1000, "Z", 900)?
         assert linux_identity(42) is .None

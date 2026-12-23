@@ -20,8 +20,9 @@ priv fn start_ticks(stat: str) -> Option<str> {
     let end = stat.len()
     while end > 0 && stat.byte(end - 1) != ')' { end -= 1 }
     let fields = words(stat[end..stat.len()].clone())
-    // A zombie has ended, but its parent hasn't asked for its exit status yet.
-    if fields.get_view(0)? == "Z" { return .None }
+    // A zombie has ended, but its parent hasn't asked for its exit status yet. As long as it has several threads, only the
+    // first of them has ended, and the others still hold its port and files.
+    if fields.get_view(0)? == "Z" && (try std.num.parse_u32(fields.get_view(17)?)).ok()? <= 1 { return .None }
     fields.get_cloned(19)
 }
 
