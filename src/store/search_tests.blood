@@ -237,6 +237,24 @@ test "attribute values match as a whole and wildcards match themselves" {
     }
 }
 
+test "a page of spans is the same whether the newest fill it or not" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // The search looks at 20 spans for each one wanted. `edge` has exactly that many, and `more` one older.
+            let _ = ingest("api", [span_json("edge", "e$i", "", "op", i.to_i64(), 100, with_attributes([("i", "$i")])) for i in 1..=20])?
+            let _ = ingest("api", [span_json("more", "m$i", "", "op", i.to_i64(), 100, with_attributes([("i", "$i")])) for i in 0..=20])?
+            let oldest = SpanFilter { since_ms: 0, trace_id: .Some("more"), attributes: having([("i", "0")], []) }
+            assert search_spans(oldest, 1, NOW)?.len() == 1 && search_spans(oldest, 2, NOW)?.len() == 1
+            let last = SpanFilter { since_ms: 0, trace_id: .Some("edge"), attributes: having([("i", "1")], []) }
+            assert search_spans(last, 1, NOW)?.len() == 1 && search_spans(last, 2, NOW)?.len() == 1
+        }
+    }
+}
+
 test "a page starts after the cursor, also among equal times and while traces arrive" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

@@ -259,13 +259,16 @@ pub fn search_spans(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.Sp
     ])
     let attributes = ids_with(filter.attributes, "trace_id, span_id", "span_attributes")
     let rows: Vec<SpanRow> = []
+    let is_complete = false
     // A filter that many spans match fills the page from the newest ones. Collecting all matches can take seconds then.
     if !attributes.is_empty() && filter.operation is .None {
-        let newest = sql"rowid IN (SELECT rowid FROM spans WHERE $in_columns ORDER BY start_time_ms DESC, rowid LIMIT ${limit * NEWEST_PER_ROW})"
+        let most = limit * NEWEST_PER_ROW
+        let newest = sql"SELECT rowid FROM spans WHERE $in_columns ORDER BY start_time_ms DESC, rowid LIMIT $most"
         let of_span = sql"SELECT 1 FROM span_attributes a WHERE a.trace_id = spans.trace_id AND a.span_id = spans.span_id"
-        rows = query_spans([newest, in_names.clone(), has_attributes(filter.attributes, of_span)], limit)?
+        rows = query_spans([sql"rowid IN ($newest)", in_names.clone(), has_attributes(filter.attributes, of_span)], limit)?
+        is_complete = rows.len() == limit || sql"SELECT count(*) FROM ($newest)".scalar<u64>()? < most
     }
-    if rows.len() < limit {
+    if !is_complete {
         rows = query_spans([in_columns, in_names, if attributes.is_empty() { attributes } else { sql"(trace_id, span_id) IN ($attributes)" }], limit)?
     }
     place_spans(rows, now_ms)?
