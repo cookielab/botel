@@ -196,10 +196,26 @@ AI SDK 7 sends `ai.*` spans only through `LegacyOpenTelemetry` from `@ai-sdk/ote
 import { LegacyOpenTelemetry } from "@ai-sdk/otel"
 import { registerTelemetry } from "ai"
 
+// After the OpenTelemetry tracer provider is set up, or no span may arrive
 registerTelemetry(new LegacyOpenTelemetry())
 ```
 
-Version 7 has no telemetry metadata, so `sessionId` and `userId` stay empty and `sessionId=` finds nothing. Pass the ID in `runtimeContext` and search spans with `attr.ai.settings.context.<key>=<value>`.
+Version 7 has no telemetry metadata, so `sessionId` and `userId` stay empty and `/api/ai/calls?sessionId=<session>` finds nothing. Pass the ID in `runtimeContext`, and name it in `includeRuntimeContext`, because the SDK leaves out the rest:
+
+```ts
+const result = streamText({
+	model,
+	prompt,
+	runtimeContext: { sessionId },
+	telemetry: { includeRuntimeContext: { sessionId: true } },
+})
+```
+
+Then search the spans:
+
+```bash
+curl "http://127.0.0.1:27686/api/spans/search?attr.ai.settings.context.sessionId=<session>"
+```
 
 With the package's `OpenTelemetry` integration the spans have `gen_ai.*` attributes. `/api/ai/calls` doesn't list those. Find them with `aiText` and the span search.
 

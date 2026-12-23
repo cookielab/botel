@@ -55,7 +55,8 @@ test("a streaming AI SDK call with a tool call appears with its model, tokens, p
 				execute: async ({ city }) => ({ city, sky: "sunny" }),
 			}),
 		},
-		telemetry: { functionId: "forecast", integrations: [new LegacyOpenTelemetry({ tracer: provider.getTracer("ai") })] },
+		runtimeContext: { sessionId: "session-1" },
+		telemetry: { functionId: "forecast", includeRuntimeContext: { sessionId: true }, integrations: [new LegacyOpenTelemetry({ tracer: provider.getTracer("ai") })] },
 	})
 	expect(await result.text).toBe("It is sunny in Brno.")
 	await provider.shutdown()
@@ -85,6 +86,10 @@ test("a streaming AI SDK call with a tool call appears with its model, tokens, p
 	expect((await run(api.aiCalls({ query: { text: "sunny" } }))).data.map((found) => found.operation)).toEqual(["toolCall", "streamText"])
 	expect((await run(api.searchTraces({ query: { aiText: "weather brno" } }))).data.map((trace) => trace.traceId)).toEqual([call.traceId])
 	expect((await run(api.searchTraces({ query: { aiText: "snow" } }))).data).toEqual([])
+	// The skill's way to find a session.
+	const ofSession = await fetch(`${url}/api/spans/search?attr.ai.settings.context.sessionId=session-1`)
+	const spans = ((await ofSession.json()) as { data: ReadonlyArray<{ span: { operationName: string } }> }).data
+	expect(spans.map((item) => item.span.operationName)).toContain("ai.streamText")
 	const stats = await run(api.aiStats({ query: { groupBy: "model", agg: "total_output_tokens", operation: "streamText" } }))
 	expect(stats.data).toEqual([{ group: "mock-weather", value: 12, count: 1 }])
 	expect(output.stderr).not.toContain("Brno")
