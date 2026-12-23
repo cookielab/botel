@@ -101,10 +101,6 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 		HttpApiGroup.make("telemetry")
 			.annotate(OpenApi.Description, "Query traces, spans, logs, and service metadata from the local telemetry store")
 			.add(
-				HttpApiEndpoint.get("root", "/", { success: PlainText })
-					.annotate(OpenApi.Summary, "Root endpoint")
-					.annotate(OpenApi.Description, "Human-readable overview of the local telemetry server routes."),
-
 				HttpApiEndpoint.get("health", "/api/health", { success: Health })
 					.annotate(OpenApi.Summary, "Health check and identity handshake")
 					.annotate(OpenApi.Description, "Returns liveness plus identity fields (pid, url, workdir, startedAt, version). Doubles as the MCP discovery handshake: clients compare the returned pid against a registry entry to detect stale registrations that now point at an impostor process on the same port."),

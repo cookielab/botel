@@ -119,6 +119,8 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
 - The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive of 2.2.
 
+- The pages of the web app are fixed paths that all answer with `index.html`, and every other unknown path is a 404. Assets come from a list that the server reads at the start, so a request never becomes a path in the file system. A content security policy keeps the page from loading anything from elsewhere.
+
 Rejected: an OpenAPI renderer in Blood, because the contract already exists in the form the web app needs.
 
 ## 6. Processes
@@ -145,7 +147,7 @@ Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is d
 
 - CLI and TUI call `store` and share `domain` types. TUI queries run in forked tasks and drop results that arrive after the selection has changed.
 - MCP passes the server's JSON through, as tool text and as structured content.
-- The web app uses Effect UI queries over the contract in `api.ts`, and polls to refresh.
+- The web app uses Effect UI queries over the contract in `api.ts`, and polls to refresh. At most two of its requests wait for the server at a time, and a 503 is tried again.
 
 ## 8. Tests and CI
 

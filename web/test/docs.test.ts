@@ -15,5 +15,4 @@ test("the skill and its Effect reference are served as documents", async () => {
 	expect(texts).toEqual(["SKILL.md", "references/effect.md"].map((file) => readFileSync(join(skill, file), "utf8")))
 	expect(await run(api.doc({ params: { name: "effect" } }))).toBe(texts[1])
 	expect((await fetch(`${url}/api/docs/other`)).status).toBe(404)
-	expect(await run(api.root())).toContain("GET /api/ai/calls/<span-id>\n")
 })

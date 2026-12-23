@@ -14,10 +14,11 @@ dir = "web"
 run = "pnpm install --frozen-lockfile"
 
 [tasks.assets]
-description = "Write the files that the server reads from build/web"
+description = "Build the web app and the other files that the server reads from build/web"
 depends = ["web-packages"]
 run = [
-  "mkdir -p build/web",
+  "rm -rf build/web",
+  "cd web && pnpm run build",
   "node web/src/openapi.ts >build/web/openapi.json",
   "cp skills/botel-debug/SKILL.md build/web/debug.md",
   "cp skills/botel-debug/references/effect.md build/web/effect.md",

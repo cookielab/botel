@@ -25,7 +25,6 @@ test "openapi.json has the server's routes and their parameters" {
         }
         // These aren't in `Api`.
         let served: Vec<str> = [
-            describe("GET", "/", []),
             describe("GET", "/api/health", []),
             describe("GET", "/api/docs", []),
             describe("GET", "/api/docs/{name}", ["name"]),
@@ -43,8 +42,8 @@ test "openapi.json has the server's routes and their parameters" {
 
         let b = http.RouterBuilder.new()
         provide { Routes(Health { ok: true, service: "", database_path: "", pid: 0, url: "", workdir: "", started_at: "", version: "", instance_id: .None }, Assets {}) } { http.Exchange.routes(mut b)? }
-        // And `/openapi.json` itself, which its contract leaves out.
-        assert b.len() == served.len() + 1
+        // The contract leaves out `/openapi.json`, the files of the web app and its pages.
+        assert b.len() == served.len() + 2 + PAGES.len
     }
 }
 

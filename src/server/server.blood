@@ -26,12 +26,20 @@ priv const TRACES_ROUTE: u32 = 1000
 priv const LOGS_ROUTE: u32 = 1001
 priv const HEALTH_ROUTE: u32 = 1002
 priv const OPENAPI_ROUTE: u32 = 1003
-priv const ROOT_ROUTE: u32 = 1004
 priv const DOCS_ROUTE: u32 = 1005
 priv const DOC_ROUTE: u32 = 1006
+priv const ASSET_ROUTE: u32 = 1007
+/// The first of `PAGES`. The others follow it.
+priv const PAGE_ROUTES: u32 = 1100
+
+/// The paths of the web app's pages. The app reads the rest of the address itself.
+priv const PAGES: [str; 4] = ["/", "/traces", "/trace/{id}", "/docs"]
 
 /// The files in the directory `web` beside the executable. One that cannot be read is absent.
 pub struct Assets {
+    pub index: Option<str> = .None,
+    /// The files in `web/assets` by name. Requests only find what is in here, so no path leads out of the directory.
+    pub files: std.Map<str, Vec<u8>> = std.Map.new(),
     pub openapi: Option<str> = .None,
     pub debug: Option<str> = .None,
     pub effect: Option<str> = .None,
@@ -49,14 +57,6 @@ priv struct Doc {
     path: str,
 }
 
-/// Every route, for a person who opens the address of the server.
-priv fn overview() -> str {
-    let lines: Vec<str> = ["botel local telemetry server", "", "POST /v1/traces", "POST /v1/logs"]
-    for endpoint in Api.contract().endpoints { lines.push("GET ${endpoint.path.replace("{", "<").replace("}", ">").replace("_", "-")}") }
-    for path in ["/api/docs", "/api/docs/<name>", "/api/health", "/openapi.json"] { lines.push("GET $path") }
-    "${std.text.join(lines, "\n")}\n"
-}
-
 /// The asset `name` as `content_type`, or a 404 that says why there is none.
 priv fn asset(text: Option<str>, name: str, content_type: str) -> http.Response {
     match text {
@@ -65,13 +65,38 @@ priv fn asset(text: Option<str>, name: str, content_type: str) -> http.Response 
     }
 }
 
+/// Lets the page load nothing from elsewhere, whatever telemetry holds.
+priv const PAGE_POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+priv fn web_page(assets: Assets) -> http.Response {
+    asset(assets.index, "index.html", "text/html; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("Content-Security-Policy", PAGE_POLICY)
+}
+
+/// A file from `web/assets`. Its name has a hash of its content, so browsers may keep it.
+priv fn hashed_asset(assets: Assets, name: str) -> http.Response {
+    let .Some(bytes) = (try assets.files.get(name)).ok() else { return http.Response.status(404) }
+    let content_type = match std.path.extension(name) ?? "" {
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+    http.Response.bytes(200, bytes.clone())
+        .with_content_type(content_type)
+        .with_header("Cache-Control", "public, max-age=31536000, immutable")
+}
+
 /// Registers every route, and answers those that need no database, and unknown paths, on the reactor thread.
 pub layer Routes(health: Health, assets: Assets): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = Api.Routes.register(mut b, 0)?
         b.add_with_plan(.Get, "/api/health", HEALTH_ROUTE, .Discard)?
         b.add_with_plan(.Get, "/openapi.json", OPENAPI_ROUTE, .Discard)?
-        b.add_with_plan(.Get, "/", ROOT_ROUTE, .Discard)?
+        for i in 0..PAGES.len { b.add_with_plan(.Get, PAGES[i], PAGE_ROUTES + i.to_u32(), .Discard)? }
+        b.add_with_plan(.Get, "/assets/{name}", ASSET_ROUTE, .Discard)?
         b.add_with_plan(.Get, "/api/docs", DOCS_ROUTE, .Discard)?
         b.add_with_plan(.Get, "/api/docs/{name}", DOC_ROUTE, .Discard)?
         // Not in `Api`, because its worker routes cannot raise the limit of the whole server.
@@ -84,7 +109,8 @@ pub layer Routes(health: Health, assets: Assets): http.Exchange {
         http.Outcome.Reply(match meta.route_id {
             _ if meta.match_status != 200 => http.Response.status(meta.match_status),
             OPENAPI_ROUTE => asset(assets.openapi, "openapi.json", "application/json"),
-            ROOT_ROUTE => http.Response.text(200, overview()),
+            id if id >= PAGE_ROUTES => web_page(assets),
+            ASSET_ROUTE => hashed_asset(assets, req.param(0) ?? ""),
             DOCS_ROUTE => http.Response.json(200, DocIndex {
                 docs: [
                     Doc { name: "debug", title: "Botel Debug Workflow", path: "/api/docs/debug" },
@@ -137,6 +163,16 @@ priv const PLAIN: str = "text/plain; charset=utf-8"
 /// The text of `name` in the directory `web` beside the executable, or `.None` if it cannot be read.
 priv fn read_asset(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
     try { std.sys.Fs.read_text(std.path.join(std.path.parent(std.sys.Process.self_path()?)?, "web/$name"))? }.ok()
+}
+
+/// The files in `web/assets` beside the executable by name.
+priv fn read_files() -> std.Map<str, Vec<u8>> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let dir = std.path.join(std.path.parent(std.sys.Process.self_path()?)?, "web/assets")
+    let files: std.Map<str, Vec<u8>> = std.Map.new()
+    for entry in std.sys.Fs.list(dir)? {
+        files.insert(entry.name.clone(), std.sys.Fs.read(std.path.join(dir, entry.name))?)
+    }
+    files
 }
 
 /// The schema version of the file at `path`, or 0 if it is missing, empty or unfinished. Fails if it isn't a Botel database.
@@ -255,7 +291,13 @@ pub fn serve(move config: botel.Config)
         version: VERSION,
         instance_id: config.instance_id.clone(),
     }
-    let assets = Assets { openapi: read_asset("openapi.json"), debug: read_asset("debug.md"), effect: read_asset("effect.md") }
+    let assets = Assets {
+        index: read_asset("index.html"),
+        files: read_files() ?? std.Map.new(),
+        openapi: read_asset("openapi.json"),
+        debug: read_asset("debug.md"),
+        effect: read_asset("effect.md"),
+    }
     let entry = botel.daemon.Entry {
         pid: health.pid,
         url: health.url.clone(),
