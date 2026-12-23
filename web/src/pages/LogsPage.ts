@@ -48,6 +48,8 @@ export const LogsPageNoDeps = Html.component({
 		open: Schema.ReadonlySet(Schema.String),
 	}),
 	message: LogsPageMessage,
+	// What is typed belongs to no step back. The address has the text that was searched for.
+	restore: (model, { route }) => ({ ...model, text: route.search.body ?? "" }),
 	queries: {
 		// First, because the requests take turns.
 		logs: {

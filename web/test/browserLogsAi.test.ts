@@ -170,6 +170,32 @@ test("a link to a part of a page takes the focus along", async () => {
 	expect(await focused()).toBe("TraceSpan")
 })
 
+test("the field shows the text that was searched for, also after Back and a reload", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	await send(url, [{ id: 1, name: "GET /cart" }], [{ span: 1, body: "first second" }])
+	const { page } = await openPage()
+	await page.goto(`${url}/logs`)
+	const field = page.getByRole("searchbox")
+	for (const word of ["first", "second"]) {
+		await field.fill(word)
+		await field.press("Enter")
+		await page.waitForURL(`**/logs?body=${word}`)
+	}
+	await page.getByRole("button", { name: /details/ }).click()
+	await page.goBack()
+	await page.waitForURL("**/logs?body=first")
+	await expect.poll(() => field.inputValue()).toBe("first")
+	await page.reload()
+	await page.getByRole("button", { name: /details/ }).waitFor()
+	expect(await field.inputValue()).toBe("first")
+	// What was open when the page was left is open again.
+	await page.getByRole("button", { name: /details/ }).click()
+	await page.getByRole("link", { name: "Trace", exact: true }).click()
+	await page.getByRole("complementary", { name: "Selected span" }).waitFor()
+	await page.goBack()
+	await page.getByText("Trace ID").waitFor()
+})
+
 test("odd names fit at every width, each log names its service, and attributes do not pass for its IDs", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const long = "operation".repeat(27)
