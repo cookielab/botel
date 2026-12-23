@@ -25,7 +25,7 @@ priv fn ask_health(url: str) -> botel.server.Health
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { NotFound }
 {
-    let response = botel.get("$url/api/health", 1500) catch { error => fail NotFound { message: "cannot reach Botel at $url: ${botel.why(error)}" } }
+    let response = botel.get("$url/api/health", 1500, 65_536) catch { error => fail NotFound { message: "cannot reach Botel at $url: ${botel.why(error)}" } }
     let health = std.json.decode_bytes<botel.server.Health>(response.bytes()) catch {
         std.json.Bad { .. } => fail NotFound { message: "$url is in use by something that doesn't answer as Botel" },
     }

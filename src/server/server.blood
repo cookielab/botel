@@ -19,7 +19,7 @@ pub struct Health {
 }
 
 /// Answers over this many bytes become an error. A trace of 50,000 spans without attributes is 12 MB.
-priv const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024
+pub const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024
 
 // The IDs of the routes that aren't in `Api`, far above those that it counts up from 0.
 priv const TRACES_ROUTE: u32 = 1000

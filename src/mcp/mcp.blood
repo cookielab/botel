@@ -7,6 +7,9 @@ priv const REVISIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "202
 /// Longer than the server lets a query run.
 priv const PATIENCE_MS: u64 = 10_000
 
+/// The longest answer of the server to pass on. A trace of 50,000 spans is 12 MB.
+priv const MAX_ANSWER: u64 = 16 * 1024 * 1024
+
 @derive(std.Json)
 priv struct Failure {
     error: str,
@@ -58,7 +61,7 @@ priv fn ask(config: botel.Config, tool: Tool, arguments: str) -> str
     try {
         let path = route(tool, arguments)?
         let url = find_server(config)?.url
-        let response = botel.get("$url$path", PATIENCE_MS)?
+        let response = botel.get("$url$path", PATIENCE_MS, MAX_ANSWER)?
         let body = response.text()?
         if !response.is_ok() { fail CallFailed { message: "Botel returned HTTP ${response.status}: ${body.trim()}" } }
         if tool.name == GET_DOC { return std.json.encode(Document { data: body }) }
@@ -69,6 +72,8 @@ priv fn ask(config: botel.Config, tool: Tool, arguments: str) -> str
         BadArgument { message } => fail CallFailed { message },
         NotFound { message } => fail CallFailed { message },
         std.json.Bad { .. } => fail CallFailed { message: "Botel's answer is not JSON" },
+        http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } =>
+            fail CallFailed { message: "the answer is larger than 16 MB. Search for a part of it instead" },
         error => fail CallFailed { message: "asking Botel failed: ${botel.why(error)}" },
     }
 }

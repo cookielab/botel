@@ -46,13 +46,13 @@ priv fn span(span_id: str, config: Config) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { QueryFailed }
 {
-    let server = address(config.host, config.port)
-    let url = "$server/api/spans/"
+    let origin = address(config.host, config.port)
+    let url = "$origin/api/spans/"
     std.url.encode_component(mut url, span_id)
-    let response = get(url, 10_000) catch { error => fail QueryFailed { message: "cannot ask the server at $server: ${why(error)}. Run botel start" } }
+    let response = get(url, 10_000, server.MAX_RESPONSE_BYTES) catch { error => fail QueryFailed { message: "cannot ask the server at $origin: ${why(error)}" } }
     let text = response.text() ?? ""
     if !(response.header("content-type") ?? "").starts_with("application/json") {
-        fail QueryFailed { message: "the server at $server answers ${response.status}: ${text.trim()}" }
+        fail QueryFailed { message: "the server at $origin answers ${response.status}: ${text.trim()}" }
     }
     text
 }

@@ -1,16 +1,13 @@
 namespace botel
 
-/// The longest answer to keep. A trace of 50,000 spans is 12 MB.
-priv const MAX_ANSWER: u64 = 16 * 1024 * 1024
-
-/// Asks a server for `url` and waits at most `wait_ms`.
-pub fn get(url: str, wait_ms: u64) -> http.ClientResponse
+/// Asks a server for `url`, waits at most `wait_ms` and takes at most `max_bytes`.
+pub fn get(url: str, wait_ms: u64, max_bytes: u64) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { http.ClientError }
 {
     let timeout = http.ClientTimeout { connect_ms: wait_ms, headers_ms: wait_ms, total_ms: wait_ms, idle_ms: wait_ms }
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        http.Client.execute(http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(MAX_ANSWER))?
+        http.Client.execute(http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(max_bytes))?
     }
 }
 
@@ -18,9 +15,9 @@ pub fn get(url: str, wait_ms: u64) -> http.ClientResponse
 pub fn why(error: http.ClientError) -> str {
     match error {
         .Request { kind: .Timeout { .. }, .. } => "it took too long",
-        .Request { kind: .Connect { .. }, .. } => "nothing accepts the connection",
+        .Request { kind: .Connect { .. }, .. } => "nothing accepts the connection. Run botel start",
         .Request { kind: .Dns { .. }, .. } => "its host is unknown",
-        .Response { kind: .BodyTooLarge { .. }, .. } => "the answer is larger than 16 MB. Search for a part of it instead",
+        .Response { kind: .BodyTooLarge { .. }, .. } => "the answer is too large",
         _ => "the connection broke",
     }
 }
