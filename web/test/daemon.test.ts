@@ -452,6 +452,10 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		const settings = { BOTEL_OTEL_PORT: `${port}` }
 		expect(await daemon.succeed("status")).toMatchObject({ managed: true, pid: first.pid })
 		expect(await daemon.succeed("status", daemon.root, settings)).toMatchObject({ managed: true, pid: second.pid })
+		// The other one would keep `start` from replacing it.
+		const restarted = await daemon.run("restart", daemon.root, settings)
+		expect(restarted).toMatchObject({ code: 1, status: null, stderr: expect.stringContaining(`pid ${first.pid} at ${daemon.url}`) })
+		expect(second.exitCode ?? second.signalCode).toBe(null)
 		// What is left is the other one, which still runs.
 		expect(await daemon.succeed("stop", daemon.root, settings)).toMatchObject({ managed: true, pid: first.pid })
 		expect(second.signalCode).toBe("SIGTERM")

@@ -284,7 +284,13 @@ priv fn check_replaceable(config: botel.Config, entry: Entry)
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { std.sys.IoError, DaemonFailed }
 {
-    for other in running_entries(config)? { if other.instance_id is .None { fail DaemonFailed { message: in_foreground(other) } } }
+    for other in running_entries(config)? {
+        if other.instance_id is .None { fail DaemonFailed { message: in_foreground(other) } }
+        // `start` would find it and refuse.
+        if other.pid != entry.pid {
+            fail DaemonFailed { message: "another daemon of this database runs with pid ${other.pid} at ${other.url}. Run botel stop until none is left, then botel start." }
+        }
+    }
     // The daemon itself has its port. Then any free port shows whether this machine has the host.
     let port = if entry.url.ends_with(":${config.port}") { 0 } else { config.port }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port }) catch {
