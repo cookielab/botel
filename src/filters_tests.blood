@@ -3,18 +3,33 @@ namespace botel
 // Motel's tests on filters in the arguments of a command.
 
 test "parses attr filters consistently for CLI-style args" {
-    assert filters_from_args(["attr.sessionID=sess_123", "attr.tool=search", "sessionID=sess_123", "attr.tool"]).exact == [("sessionID", "sess_123"), ("tool", "search")]
+    assert filters_from_args(["attr.sessionID=sess_123", "attr.tool=search", "sessionID=sess_123", "attr.tool"])?.exact == [("sessionID", "sess_123"), ("tool", "search")]
     // Only the first `=` separates.
-    assert filters_from_args(["attr.query=a=b"]).exact == [("query", "a=b")]
+    assert filters_from_args(["attr.query=a=b"])?.exact == [("query", "a=b")]
 }
 
 test "parses attrContains filters for CLI-style args" {
-    let filters = filters_from_args(["attrContains.ai.prompt=hello world", "attr.exact=match"])
+    let filters = filters_from_args(["attrContains.ai.prompt=hello world", "attr.exact=match"])?
     assert filters.contains == [("ai.prompt", "hello world")]
 }
 
 test "attr filters exclude attrContains tokens" {
-    let filters = filters_from_args(["attr.key=exact", "attrContains.key=substring"])
+    let filters = filters_from_args(["attr.key=exact", "attrContains.key=substring"])?
     assert filters.exact == [("key", "exact")]
     assert filters.contains == [("key", "substring")]
+}
+
+test "only a text without words has a limit, because every value is searched for it" {
+    let longest = std.text.repeat("é", 200)
+    assert substring("body", .Some(longest.clone()))? == .Some(longest.clone())
+    assert words("body", .Some(longest.clone()))? == .Some(longest.clone())
+    let long = "${longest}é"
+    for refused in [try words("body", .Some(long.clone())), try substring("body", .Some(long.clone()))] {
+        assert refused is .Err(BadFilter { message: "body must have at most 200 characters" })
+    }
+    assert (try filters_from_args(["attrContains.key=$long"])) is .Err(_)
+    assert filters_from_args(["attr.key=$long"])?.exact.len() == 1
+    let sentence = std.text.repeat("rate limit ", 100)
+    assert words("body", .Some(sentence.clone()))? == .Some(sentence)
+    assert words("body", .Some(""))? is .None && words("body", .None)? is .None
 }

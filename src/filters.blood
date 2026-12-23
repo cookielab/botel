@@ -8,6 +8,28 @@ pub struct AttributeFilters {
     pub contains: Vec<(str, str)> = [],
 }
 
+/// A filter that Botel refuses.
+pub struct BadFilter {
+    pub message: str,
+}
+
+/// The most characters of a text that is looked for inside whole values. SQLite may compare it at every position, and
+/// no deadline ends that within one value. 200 take up to 0.2 s for a value of 300 KB, and 5,000 take 6 s.
+priv const MAX_SUBSTRING: u64 = 200
+
+/// `text`, which must be a part of a value, or `.None` if it is absent or empty. `name` is that of the filter.
+pub fn substring(name: str, text: Option<str>) -> Option<str> fails { BadFilter } {
+    let .Some(part) = text else { return .None }
+    if std.text.char_count(part) > MAX_SUBSTRING { fail BadFilter { message: "$name must have at most $MAX_SUBSTRING characters" } }
+    if part.is_empty() { .None } else { .Some(part.clone()) }
+}
+
+/// The same for a text whose words are looked up in an index. It is a substring only if it has no word.
+pub fn words(name: str, text: Option<str>) -> Option<str> fails { BadFilter } {
+    if text is .Some(wanted) && store.match_query(wanted) is .Some(_) { return .Some(wanted.clone()) }
+    substring(name, text)?
+}
+
 /// The last text for a key counts.
 priv fn put(mut filters: Vec<(str, str)>, move key: str, text: str) {
     for filter in mut filters {
@@ -20,24 +42,25 @@ priv fn put(mut filters: Vec<(str, str)>, move key: str, text: str) {
 }
 
 /// Picks `attr.<key>` and `attrContains.<key>` out of the parameters of a URL.
-pub fn AttributeFilters.from_params(params: [(str, str)]) -> AttributeFilters {
+pub fn AttributeFilters.from_params(params: [(str, str)]) -> AttributeFilters fails { BadFilter } {
     let filters = AttributeFilters {}
     for (name, text) in params {
         if name.starts_with("attr.") {
             put(mut filters.exact, name["attr.".len()..].clone(), text)
         } else if name.starts_with("attrContains.") {
+            let _ = substring("attrContains", .Some(text.clone()))?
             put(mut filters.contains, name["attrContains.".len()..].clone(), text)
         }
     }
     filters
 }
 
-/// Picks `attr.<key>=<value>` and `attrContains.<key>=<text>` out of the arguments of a command. For the CLI in 1.9.
-priv fn filters_from_args(args: [str]) -> AttributeFilters {
+/// Picks `attr.<key>=<value>` and `attrContains.<key>=<text>` out of the arguments of a command.
+priv fn filters_from_args(args: [str]) -> AttributeFilters fails { BadFilter } {
     let params: Vec<(str, str)> = []
     for arg in args {
         let at = arg.find("=") catch { NotFound => continue }
         params.push((arg[..at].clone(), arg[at + 1..].clone()))
     }
-    AttributeFilters.from_params(params)
+    AttributeFilters.from_params(params)?
 }

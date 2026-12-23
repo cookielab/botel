@@ -45,7 +45,7 @@ priv fn contains(column: str, part: str) -> sql.Query {
 
 /// A full-text query for names in which each word of `text` begins a word, or `.None` if `text` has no word of two or
 /// more characters. The quotes keep words such as `OR` from being operators.
-priv fn match_query(text: str) -> Option<str> {
+pub fn match_query(text: str) -> Option<str> {
     let words: Vec<str> = []
     let start: u64 = 0
     for i in 0..=text.len() {

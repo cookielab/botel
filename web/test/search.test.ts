@@ -98,6 +98,8 @@ test("parameters that cannot be read are refused", async () => {
 		"facets?type=metrics&field=service",
 		"facets?type=logs",
 		"facets?type=logs&field=service&limit=x",
+		// Without a word for the index, each of these would be compared with every value.
+		...["spans/search?attrContains.a=", "spans/search?parentOperation=", "traces/search?operation=", "logs?body=", "ai/calls?text="].map((start) => start + "-".repeat(201)),
 	]) {
 		const response = await fetch(`${url}/api/${query}`)
 		expect([query, response.status, await response.json()]).toEqual([query, 400, { error: expect.any(String) }])

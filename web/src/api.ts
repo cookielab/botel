@@ -57,7 +57,7 @@ const CursorParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Opaque pagination cursor from a previous response" }),
 )
 const OperationParam = Schema.optionalKey(Schema.String).pipe(
-	Schema.annotateKey({ description: "Words that begin words in the operation name, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring" }),
+	Schema.annotateKey({ description: "Words that begin words in the operation name, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters" }),
 )
 const MinDurationParam = Schema.optionalKey(Schema.Number).pipe(
 	Schema.annotateKey({ description: "Only traces that took at least this long (milliseconds). A running trace counts with its time so far" }),
@@ -75,7 +75,7 @@ const LogSpanParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter logs by span ID" }),
 )
 const BodyParam = Schema.optionalKey(Schema.String).pipe(
-	Schema.annotateKey({ description: "Words that begin words in the log body, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring" }),
+	Schema.annotateKey({ description: "Words that begin words in the log body, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters" }),
 )
 const ServiceParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter by service name" }),
@@ -246,7 +246,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						),
 						operation: OperationParam,
 						parentOperation: Schema.optionalKey(Schema.String).pipe(
-							Schema.annotateKey({ description: "Substring of the parent's operation name (case-insensitive)" }),
+							Schema.annotateKey({ description: "Substring of the parent's operation name (case-insensitive), at most 200 characters" }),
 						),
 						status: Schema.optionalKey(TraceSpanStatus),
 						lookback: LookbackParam,
@@ -350,7 +350,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					query: {
 						...aiFilters,
 						text: Schema.optionalKey(Schema.String).pipe(
-							Schema.annotateKey({ description: "Words that begin words in one prompt, response or tool text of the call, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring" }),
+							Schema.annotateKey({ description: "Words that begin words in one prompt, response or tool text of the call, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters" }),
 						),
 						lookback: LookbackParam,
 						limit: LimitParam,

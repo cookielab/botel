@@ -145,9 +145,15 @@ priv fn parse_ai_aggregate(value: Option<str>) -> Option<botel.store.AiAggregate
     }
 }
 
+/// `value`, whose words are searched for, unless it is empty.
+priv fn wanted_words(name: str, value: Option<str>) -> Option<str> fails { BadParameter } {
+    botel.words(name, value) catch { botel.BadFilter { message } => fail BadParameter { message } }
+}
+
 priv fn attribute_filters(req: http.Request) -> botel.AttributeFilters fails { BadParameter } {
     let query = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => fail BadParameter { message: "the query is not UTF-8" } }
-    botel.AttributeFilters.from_params(http.parse_query_pairs(query) catch { e => fail BadParameter { message: "$e" } })
+    let params = http.parse_query_pairs(query) catch { e => fail BadParameter { message: "$e" } }
+    botel.AttributeFilters.from_params(params) catch { botel.BadFilter { message } => fail BadParameter { message } }
 }
 
 /// The filter that trace search and trace statistics share.
@@ -157,7 +163,7 @@ priv fn trace_filter(since_ms: i64, service: Option<str>, operation: Option<str>
     botel.store.TraceFilter {
         since_ms,
         service: wanted(service),
-        operation: wanted(operation),
+        operation: wanted_words("operation", operation)?,
         status: parse_status(status)?,
         min_duration_ms: parse_number("minDurationMs", min_duration)?,
         attributes: attribute_filters(req)?,
@@ -171,6 +177,7 @@ priv fn get_logs(move filter: botel.store.LogFilter, limit: Option<str>, lookbac
     try {
         let params = list_params(LOG_LIST, limit, lookback, cursor)?
         filter.since_ms = params.since(now_ms())
+        filter.body = wanted_words("body", filter.body)?
         filter.attributes = attribute_filters(req)?
         if params.after("log") is .Some((time_ms, id)) && (try std.num.parse_i64(id)).ok() is .Some(number) { filter.after = .Some((time_ms, number)) }
         let found = provide { sqlite.Connection(.Reader) } { botel.store.search_logs(filter, params.limit + 1)? }
@@ -274,8 +281,8 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
                 since_ms: params.since(now),
                 service: wanted(service),
                 trace_id: wanted(trace_id),
-                operation: wanted(operation),
-                parent_operation: wanted(parent_operation),
+                operation: wanted_words("operation", operation)?,
+                parent_operation: botel.substring("parentOperation", parent_operation) catch { botel.BadFilter { message } => fail BadParameter { message } },
                 status: parse_status(status)?,
                 attributes: attribute_filters(req)?,
             }
@@ -296,10 +303,10 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
         get_logs(botel.store.LogFilter { since_ms: 0, span_id: .Some(span_id.clone()) }, limit, lookback, cursor, req)
     }
     fn logs(service: Option<str>, severity: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: wanted(body) }, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, limit, lookback, cursor, req)
     }
     fn search_logs(service: Option<str>, severity: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: wanted(body) }, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, limit, lookback, cursor, req)
     }
     fn log_stats(group_by: Option<str>, agg: Option<str>, service: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, req: http.Request) -> http.Response {
         try {
@@ -311,7 +318,7 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
                 service: wanted(service),
                 trace_id: wanted(trace_id),
                 span_id: wanted(span_id),
-                body: wanted(body),
+                body: wanted_words("body", body)?,
                 attributes: attribute_filters(req)?,
             }
             let data = provide { sqlite.Connection(.Reader) } { botel.store.log_stats(filter, group, params.limit)? }
@@ -353,7 +360,7 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
                 operation: wanted(operation),
                 status: parse_status(status)?,
                 min_duration_ms: parse_number("minDurationMs", min_duration)?,
-                text: wanted(text),
+                text: wanted_words("text", text)?,
             }
             let found = provide { sqlite.Connection(.Reader) } { botel.store.search_ai_calls(filter, params.limit + 1)? }
             http.Response.json(200, page(found, params) { _ => .None })
