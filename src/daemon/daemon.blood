@@ -76,8 +76,10 @@ priv fn take_lock(config: botel.Config) -> std.os.Fd needs { std.sys.Fs, std.sys
 /// What is at the address of the daemon.
 priv enum Listener {
     Nothing,
-    /// Something accepts connections but doesn't answer like Botel or Motel, or not in time.
-    Unknown,
+    /// Something accepts connections but gives no complete answer in time, like a daemon that hangs.
+    Silent,
+    /// Something answers, but not like Botel or Motel.
+    Other,
     Server(botel.server.Health),
 }
 
@@ -96,11 +98,12 @@ priv fn listener(url: str, wait: std.time.Duration) -> Listener needs { std.sys.
     let ms = std.num.max(wait.ns.to_u64() / 1_000_000, 1)
     let response = request(.Get, "$url/api/health", http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }) catch {
         http.ClientError.Request { kind: .Connect { .. }, .. } => return .Nothing,
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Unknown,
+        http.ClientError.Request { .. } => return .Silent,
+        http.ClientError.Response { .. } => return .Other,
     }
     match (try std.json.decode_bytes<botel.server.Health>(response.bytes())) {
         .Ok(health) => .Server(health),
-        .Err(_) => .Unknown,
+        .Err(_) => .Other,
     }
 }
 
@@ -136,7 +139,7 @@ priv fn look(config: botel.Config, wait: std.time.Duration) -> View
         let view = View { listener: listener(url, std.time.Duration { ns: left.to_i64() }), entry, url }
         // A server registers itself before it answers, so one that has just started is found the next time.
         // An answer settles it too. Asked again, a slow server might not answer in time and then look like a hung daemon.
-        let is_settled = view.is_managed() || (view.listener is .Server(_) || view.entry is .None) && find_entry(config)? == view.entry
+        let is_settled = view.is_managed() || (view.listener is .Server(_) || view.listener is .Other || view.entry is .None) && find_entry(config)? == view.entry
         if is_settled || std.sys.Clock.now() >= end { return view }
         std.sys.Clock.sleep(POLL)
     }
@@ -146,7 +149,7 @@ priv fn look(config: botel.Config, wait: std.time.Duration) -> View
 priv fn mismatch(config: botel.Config, view: View) -> Option<str> {
     match view.listener {
         .Nothing => .None,
-        .Unknown => .Some("${view.url} is in use by something that doesn't answer as Botel."),
+        .Silent | .Other => .Some("${view.url} is in use by something that doesn't answer as Botel."),
         .Server(health) if health.service != botel.server.SERVICE_ID =>
             .Some("${view.url} is in use by ${std.json.encode(health.service)}, not ${botel.server.SERVICE_ID}."),
         .Server(health) if health.database_path != config.database_path =>
@@ -311,6 +314,7 @@ priv fn stop_daemon(config: botel.Config, is_restart: bool)
         fail DaemonFailed { message: "refusing to stop pid $pid: ${stranger(config, view, health)}" }
     }
     let .Some(entry) = found else { return }
+    if view.listener is .Other && mismatch(config, view) is .Some(why) { fail DaemonFailed { message: "refusing to stop pid ${entry.pid}: $why" } }
     if is_restart { check_replaceable(config, entry)? }
     stop_server(config.state_dir, entry)?
 }
@@ -436,7 +440,7 @@ priv fn find_or_launch(config: botel.Config) -> Entry
             }
         }
         if view.is_managed() { return entry.clone() }
-        if !(view.listener is .Server(_)) {
+        if view.listener is .Nothing || view.listener is .Silent {
             std.sys.Stdio.eprintln("botel: the daemon with pid ${entry.pid} doesn't answer, so it is replaced")
             stop_server(config.state_dir, entry)?
             return launch(config)?
