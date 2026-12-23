@@ -188,3 +188,45 @@ test("log lists have Motel's bounds", async () => {
 	expect(await meta("/api/spans/none/logs")).toEqual([100, "1h", 0, false])
 	expect(await meta("/api/traces/t/logs?limit=abc")).toBe(400)
 })
+
+test("logs are filtered, counted and paged by what the request asks for, which is only ever data", async () => {
+	const botel = await startBotel(temporaryDatabase())
+	const key = `it's "odd" ?1 %`
+	const attributes = (values: Record<string, string>) => Object.entries(values).map(([key, stringValue]) => ({ key, value: { stringValue } }))
+	await post(botel, "/v1/logs", "application/json", logsJson(
+		{ severityText: "Error", body: { stringValue: "payment failed:\ncard declined" }, traceId: "t", spanId: "s", attributes: attributes({ [key]: "x' OR 1=1 --", tenant: "Acme" }) },
+		{ severityText: "error", body: { stringValue: "payment retried" }, traceId: "t", attributes: attributes({ tenant: "other" }) },
+		{ body: { stringValue: "100% café" } },
+	))
+	const bodies = async (path: string, params: Record<string, string>) => {
+		const response = await fetch(`${botel.url}/api/${path}?${new URLSearchParams(params)}`)
+		expect(response.status).toBe(200)
+		return ((await response.json()) as { data: ReadonlyArray<{ body: string }> }).data.map((log) => log.body.split(/[ :]/, 2).join(" "))
+	}
+	const cases: ReadonlyArray<readonly [Record<string, string>, ReadonlyArray<string>]> = [
+		[{ severity: "ERROR" }, ["payment retried", "payment failed"]],
+		[{ severity: "' OR 1=1 --" }, []],
+		[{ body: "declined PAY" }, ["payment failed"]],
+		[{ body: 'pay" OR body : "x' }, []],
+		[{ body: "é" }, ["100% café"]],
+		[{ traceId: "t", spanId: "s" }, ["payment failed"]],
+		[{ [`attr.${key}`]: "x' OR 1=1 --" }, ["payment failed"]],
+		[{ "attr.' OR 1=1 --": "x" }, []],
+		[{ "attrContains.tenant": "CM", severity: "error" }, ["payment failed"]],
+		[{ "attrContains.tenant": "%" }, []],
+	]
+	for (const [params, expected] of cases) {
+		expect([params, await bodies("logs", params)]).toEqual([params, expected])
+		expect([params, await bodies("logs/search", params)]).toEqual([params, expected])
+	}
+	expect(await bodies("traces/t/logs", { "attr.tenant": "other" })).toEqual(["payment retried"])
+	expect(await bodies("spans/s/logs", { "attr.tenant": "other" })).toEqual([])
+
+	const first = await run(botel.api.searchLogs({ query: { body: "payment", limit: 1 } }))
+	const second = await run(botel.api.searchLogs({ query: { body: "payment", limit: 1, cursor: first.meta.nextCursor! } }))
+	expect([first, second].map((page) => [page.data[0]!.severityText, page.meta.truncated])).toEqual([["error", true], ["Error", false]])
+
+	const stats = await run(botel.api.logStats({ query: { groupBy: "severity", agg: "count" } }))
+	expect(stats.data).toEqual([{ group: "ERROR", value: 2, count: 2 }, { group: "INFO", value: 1, count: 1 }])
+	expect((await run(botel.api.logStats({ query: { groupBy: "attr.tenant", agg: "count", body: "retried" } }))).data).toEqual([{ group: "other", value: 1, count: 1 }])
+})

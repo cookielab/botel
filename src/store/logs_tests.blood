@@ -13,8 +13,47 @@ priv fn store_logs(service: str, move logs: Vec<LogRecord>) -> u64 needs { sql.D
     ingest_logs([ResourceLogs { service_name: service.clone(), attributes, logs }])?
 }
 
-priv fn bodies(filter: LogFilter, since_ms: i64, limit: u64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    [found.body.clone() for found in list_logs(filter, since_ms, .None, limit)?]
+/// What `EXPLAIN QUERY PLAN` answers.
+@derive(sql.Row)
+priv struct PlanStep {
+    pub id: i64,
+    pub parent: i64,
+    pub notused: i64,
+    pub detail: str,
+}
+
+priv fn bodies(filter: LogFilter, limit: u64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    [found.body.clone() for found in search_logs(filter, limit)?]
+}
+
+/// `group count` of every group, largest first.
+priv fn log_groups(group_by: str, filter: LogFilter) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    ["${stat.group} ${stat.count}" for stat in log_stats(filter, group_by, 20)?]
+}
+
+/// The logs of Motel's `telemetry.test.ts`.
+priv fn seed_logs() needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError, WrongDatabase } {
+    set_up()?
+    let started = log(NOW + 500, "tool call started", .Some("trace-1"), .Some("child-1"))?
+    started.attributes.insert("tool", "search")
+    let failed = log(NOW + 11_000, "stream failed", .Some("trace-2"), .Some("root-2"))?
+    failed.attributes.insert("tool", "none")
+    failed.severity = "ERROR"
+    failed.scope_name = .Some("app")
+    let _ = store_logs("test-api", [started, failed])?
+}
+
+/// And those of its tests on severities that differ in case.
+priv fn seed_severities() needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError, WrongDatabase } {
+    seed_logs()?
+    let logs: Vec<LogRecord> = []
+    for severity in ["Info", "INFO", "info", "Error"] {
+        let entry = log(NOW, "severity-case-${logs.len()}", .None, .None)?
+        entry.severity = severity.clone()
+        entry.attributes.insert("batch", if logs.len() < 2 { "included" } else { "excluded" })
+        logs.push(entry)
+    }
+    let _ = store_logs("severity-case-test", logs)?
 }
 
 test "each log of a batch keeps its own attributes" {
@@ -51,20 +90,291 @@ test "lists logs by service, trace and span, newest first" {
             assert store_logs("worker", [log(NOW + 1, "other", .Some("u"), .Some("s"))?])? == 1
 
             // Logs of one millisecond come in reverse order of arrival.
-            assert bodies(.All, 0, 10)? == ["other", "second", "first", "older"]
-            assert bodies(.All, NOW, 2)? == ["other", "second"]
-            assert bodies(.Service("api"), NOW, 10)? == ["second", "first"]
-            assert bodies(.Trace("t"), 0, 10)? == ["second", "first"]
-            assert bodies(.Span("s"), 0, 10)? == ["other", "first"]
-            assert bodies(.Service("' OR 1=1 --"), 0, 10)?.is_empty()
+            assert bodies(LogFilter { since_ms: 0 }, 10)? == ["other", "second", "first", "older"]
+            assert bodies(LogFilter { since_ms: NOW }, 2)? == ["other", "second"]
+            assert bodies(LogFilter { since_ms: NOW, service: .Some("api") }, 10)? == ["second", "first"]
+            assert bodies(LogFilter { since_ms: 0, trace_id: .Some("t") }, 10)? == ["second", "first"]
+            assert bodies(LogFilter { since_ms: 0, span_id: .Some("s") }, 10)? == ["other", "first"]
+            assert bodies(LogFilter { since_ms: 0, service: .Some("' OR 1=1 --") }, 10)?.is_empty()
 
-            let first = list_logs(.Trace("t"), 0, .None, 10)?[1].clone()
+            let first = search_logs(LogFilter { since_ms: 0, trace_id: .Some("t") }, 10)?[1].clone()
             assert first.timestamp == "2027-01-15T08:00:00.000Z" && first.service_name == "api"
             assert first.trace_id == .Some("t") && first.span_id == .Some("s")
             assert first.attributes.contains("\"env\":\"log\"") && first.attributes.contains("\"service.name\":\"api\"")
             assert sql"SELECT value FROM log_attributes WHERE log_id = 1 AND key = 'env'".scalar<str>()? == "log"
             assert sql"SELECT count(*) FROM log_attributes".scalar<i64>()? == 8
             assert list_services(NOW + 1)? == ["worker"]
+        }
+    }
+}
+
+test "filters logs by spanId" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_logs()?
+            assert bodies(LogFilter { since_ms: 0, span_id: .Some("child-1") }, 80)? == ["tool call started"]
+        }
+    }
+}
+
+test "filters logs by severity" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_logs()?
+            let found = search_logs(LogFilter { since_ms: 0, service: .Some("test-api"), severity: .Some("ERROR") }, 80)?
+            assert found.len() == 1 && found[0].body == "stream failed" && found[0].severity_text == "ERROR"
+        }
+    }
+}
+
+test "filters logs by severity case-insensitively" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_logs()?
+            let found = search_logs(LogFilter { since_ms: 0, service: .Some("test-api"), severity: .Some("error") }, 80)?
+            assert found.len() == 1 && found[0].severity_text == "ERROR"
+        }
+    }
+}
+
+test "filters INFO, Info and info without changing returned severity text" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_severities()?
+            for severity in ["INFO", "Info", "info"] {
+                let found = search_logs(LogFilter { since_ms: 0, service: .Some("severity-case-test"), severity: .Some(severity.clone()) }, 80)?
+                assert [entry.severity_text.clone() for entry in found] == ["info", "INFO", "Info"]
+            }
+        }
+    }
+}
+
+test "groups severity variants in SQL stats" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_severities()?
+            assert log_groups("severity", LogFilter { since_ms: 0, service: .Some("severity-case-test") })? == ["INFO 3", "ERROR 1"]
+        }
+    }
+}
+
+test "groups severity variants in attribute-filtered stats" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_severities()?
+            assert log_groups("severity", LogFilter { since_ms: 0, service: .Some("severity-case-test"), attributes: having([("batch", "included")], []) })? == ["INFO 2"]
+        }
+    }
+}
+
+test "indexes case-insensitive severity searches" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let filter = LogFilter { since_ms: 0, severity: .Some("INFO"), service: .Some("api") }
+            let plan = sql"EXPLAIN QUERY PLAN SELECT id FROM logs WHERE ${in_log_columns(filter, false)} ORDER BY timestamp_ms DESC, id DESC LIMIT 80".query_as<PlanStep>()?
+            assert plan[0].detail.contains("COVERING INDEX idx_logs_severity_nocase_time (severity_text=?")
+        }
+    }
+}
+
+test "searches log body case-insensitively" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_logs()?
+            assert bodies(LogFilter { since_ms: 0, service: .Some("test-api"), body: .Some("STREAM FAILED") }, 80)? == ["stream failed"]
+        }
+    }
+}
+
+test "searches logs with attrContains substring filter" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_logs()?
+            assert bodies(LogFilter { since_ms: 0, service: .Some("test-api"), attributes: having([], [("tool", "sea")]) }, 80)? == ["tool call started"]
+        }
+    }
+}
+
+test "combines severity and body filters" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_logs()?
+            assert bodies(LogFilter { since_ms: 0, service: .Some("test-api"), severity: .Some("INFO"), body: .Some("tool") }, 80)? == ["tool call started"]
+        }
+    }
+}
+
+test "aggregates log stats by severity" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_logs()?
+            assert log_groups("severity", LogFilter { since_ms: 0, service: .Some("test-api") })? == ["ERROR 1", "INFO 1"]
+        }
+    }
+}
+
+test "computes logStats with SQL aggregation" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_logs()?
+            let groups = log_stats(LogFilter { since_ms: 0, service: .Some("test-api") }, "service", 20)?
+            assert groups.len() == 1 && groups[0].group == "test-api" && groups[0].value == 2.0
+        }
+    }
+}
+
+test "bodies match by the start of their words, or by substring if there are none" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let texts = ["GET /api/user_profile -> 200 (OK)", "first line\nsecond LINE: 100% done", "caf\u{e9} \u{fc}ber \u{65e5}\u{672c}\u{8a9e}", ""]
+            let _ = store_logs("api", [log(NOW, text, .None, .None)? for text in texts])?
+            // Each with the text that it finds, or 9 for none.
+            let cases: [(str, u64); 12] = [
+                ("(ok) GET", 0),
+                ("user_prof", 0),
+                ("rofile", 9),
+                // Across the end of a line, and in any order.
+                ("line second", 1),
+                ("done OR missing", 9),
+                ("\" NEAR(", 9),
+                ("caf", 2),
+                // One character is no word, so these are substrings.
+                ("\u{672c}\u{8a9e}", 2),
+                ("%", 1),
+                ("e\ns", 1),
+                ("/", 0),
+                ("D", 1),
+            ]
+            for (text, at) in cases {
+                let expected: Vec<str> = if at < texts.len() { [texts[at].clone()] } else { [] }
+                std.test.assert_eq(text, bodies(LogFilter { since_ms: 0, body: .Some(text.clone()) }, 80)?, expected)
+                let counted: Vec<str> = if expected.is_empty() { [] } else { ["api 1"] }
+                std.test.assert_eq(text, log_groups("service", LogFilter { since_ms: 0, body: .Some(text.clone()) })?, counted)
+            }
+        }
+    }
+}
+
+test "a page is the same whether the newest logs fill it or not" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let long = "x".repeat(100)
+            let logs: Vec<LogRecord> = []
+            // Every other log arrives late. One in fifty matches, so that 20 logs for each one wanted are not enough.
+            for i in 0..400 {
+                let entry = log(NOW + (if i % 2 == 0 { i } else { 400 - i }).to_i64(), "request $i", .Some(if i < 200 { "t" } else { "u" }), .None)?
+                entry.attributes.insert("rare", if i % 50 == 0 { "${long}yes" } else { "${long}no" })
+                if i % 50 == 0 { entry.body.push(" needle") }
+                logs.push(entry)
+            }
+            let _ = store_logs("api", logs)?
+            let filters = [
+                LogFilter { since_ms: 0, body: .Some("needle") },
+                LogFilter { since_ms: 0, attributes: having([("rare", "${long}yes")], []) },
+                LogFilter { since_ms: 0, attributes: having([("env", "log")], [("rare", "XYES")]) },
+                LogFilter { since_ms: 0, body: .Some("request needle"), severity: .Some("info"), service: .Some("api"), attributes: having([], [("rare", "yes")]) },
+            ]
+            for filter in mut filters {
+                for limit in [1u64, 3, 8, 100] {
+                    filter.after = .None
+                    let seen: Vec<str> = []
+                    loop {
+                        let page = search_logs(filter, limit)?
+                        for entry in page { seen.push(entry.body.clone()) }
+                        if page.len() < limit { break }
+                        let last = page[page.len() - 1].clone()
+                        filter.after = .Some((std.time.parse_rfc3339(last.timestamp)?.ns / botel.NS_PER_MS, std.num.parse_i64(last.id)?))
+                    }
+                    assert seen == [ "request ${7 * 50 - i * 50} needle" for i in 0..8 ]
+                }
+                filter.after = .None
+                filter.trace_id = .Some("t")
+                assert log_groups("severity", filter)? == ["INFO 4"] && search_logs(filter, 100)?.len() == 4
+            }
+        }
+    }
+}
+
+test "values that differ only after a NUL are different" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // SQLite's text functions stop at a NUL.
+            let values = ["a", "a\0b", "a\0c"]
+            for value in values {
+                let entry = log(NOW, value, .None, .None)?
+                entry.attributes.insert("v", value.clone())
+                let _ = store_logs("api", [entry])?
+            }
+            for value in values {
+                let filter = LogFilter { since_ms: 0, attributes: having([("v", value.clone())], []) }
+                assert bodies(filter, 10)? == [value.clone()]
+                assert log_groups("service", filter)? == ["api 1"]
+            }
+        }
+    }
+}
+
+test "log statistics group by scope and attribute, and an own attribute wins" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_severities()?
+            assert log_groups("scope", LogFilter { since_ms: 0 })? == ["unknown 5", "app 1"]
+            assert log_groups("attr.batch", LogFilter { since_ms: 0 })? == ["excluded 2", "included 2", "unknown 2"]
+            assert log_groups("attr.env", LogFilter { since_ms: 0, trace_id: .Some("trace-1") })? == ["log 1"]
+            assert log_groups("nonsense", LogFilter { since_ms: NOW + 1 })? == ["unknown 2"]
+            assert log_stats(LogFilter { since_ms: 0 }, "service", 1)?.len() == 1
         }
     }
 }

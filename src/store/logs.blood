@@ -14,30 +14,90 @@ priv struct LogRow {
     pub resource_json: str,
 }
 
-/// Which logs to list.
-pub enum LogFilter {
-    All,
-    Service(str),
-    Trace(str),
-    Span(str),
+/// Which logs to list or count. Conditions that are absent don't matter.
+pub struct LogFilter {
+    /// Logs from this time or later.
+    pub since_ms: i64,
+    /// Logs that come after this time and ID in a list, newest first.
+    pub after: Option<(i64, i64)> = .None,
+    pub service: Option<str> = .None,
+    /// In any case.
+    pub severity: Option<str> = .None,
+    pub trace_id: Option<str> = .None,
+    pub span_id: Option<str> = .None,
+    /// Words that begin words in the body.
+    pub body: Option<str> = .None,
+    pub attributes: botel.AttributeFilters = botel.AttributeFilters {},
 }
 
-/// Logs from `since_ms` or later, newest first. With `after`, only those that come after this time and ID.
-pub fn list_logs(filter: LogFilter, since_ms: i64, after: Option<(i64, i64)>, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let wanted = sql.where_all([
+/// Conditions on the columns of `logs`. Only one of them may choose the index, or SQLite would have to guess: a span
+/// has fewer logs than a trace, and so on. The index on severities has the service too, so it also serves counts by
+/// severity.
+priv fn in_log_columns(filter: LogFilter, by_severity: bool) -> sql.Query {
+    let since_ms = filter.since_ms
+    let parts: Vec<sql.Query> = [
         sql"timestamp_ms >= $since_ms",
-        match filter {
-            .All => sql.frag(""),
-            .Service(name) => sql"service_name = $name",
-            .Trace(id) => sql"trace_id = $id",
-            .Span(id) => sql"span_id = $id",
-        },
-        sql.opt(after) { last => sql"(timestamp_ms, id) < (${last.0}, ${last.1})" },
+        sql.opt(filter.after) { last => sql"(timestamp_ms, id) < (${last.0}, ${last.1})" },
+    ]
+    let chosen = false
+    let columns: [(str, Option<str>); 4] = [
+        ("span_id", filter.span_id.clone()),
+        ("trace_id", filter.trace_id.clone()),
+        ("severity_text COLLATE NOCASE", filter.severity.clone()),
+        ("service_name", filter.service.clone()),
+    ]
+    for (column, wanted) in columns {
+        let .Some(value) = wanted else { continue }
+        // The `+` keeps SQLite from the index.
+        let plus = if chosen || by_severity && column == "service_name" { "+" } else { "" }
+        parts.push(sql"${sql.frag("$plus$column")} = $value")
+        chosen = true
+    }
+    sql.and_all(parts)
+}
+
+/// Conditions on the text and the attributes of `logs`, which collect all matches first. Then SQLite goes through the
+/// logs by time, which the `+` is for. Going through many matches and sorting them takes longer.
+priv fn in_log_text(filter: LogFilter) -> sql.Query {
+    let attributes = ids_with(filter.attributes, "log_id", "log_attributes")
+    sql.and_all([
+        if attributes.is_empty() { attributes } else { sql"+id IN ($attributes)" },
+        sql.opt(filter.body) { text => has_words(text, sql"") },
     ])
-    let rows = sql"
+}
+
+/// Condition on `logs` for a body. `range` narrows the search in the full-text index.
+priv fn has_words(text: str, range: sql.Query) -> sql.Query {
+    match match_query(text) {
+        .Some(query) => sql"+id IN (SELECT rowid FROM log_body_fts WHERE log_body_fts MATCH $query $range)",
+        .None => contains("body", text),
+    }
+}
+
+priv fn query_logs(wanted: [sql.Query], limit: u64) -> Vec<LogRow> needs { sql.Db } fails { sql.Error } {
+    // Picks the rows before it reads them whole, because the indexes hold most of what the conditions need.
+    sql"
         SELECT id, trace_id, span_id, service_name, scope_name, severity_text, timestamp_ms, body, attributes_json, resource_json
-        FROM logs $wanted ORDER BY timestamp_ms DESC, id DESC LIMIT $limit
+        FROM logs WHERE id IN (SELECT id FROM logs ${sql.where_all(wanted)} ORDER BY timestamp_ms DESC, id DESC LIMIT $limit)
+        ORDER BY timestamp_ms DESC, id DESC
     ".query_as<LogRow>()?
+}
+
+/// Logs, newest first.
+pub fn search_logs(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let in_columns = in_log_columns(filter, false)
+    let in_text = in_log_text(filter)
+    let rows: Vec<LogRow> = []
+    // A filter that many logs match fills the page from the newest ones, as in `search_spans`.
+    if !in_text.is_empty() {
+        let newest = sql"SELECT id FROM logs WHERE $in_columns ORDER BY timestamp_ms DESC, id DESC LIMIT ${limit * NEWEST_PER_ROW}"
+        rows = query_logs([
+            sql"id IN ($newest)",
+            has_attributes(filter.attributes, sql"SELECT 1 FROM log_attributes a WHERE a.log_id = logs.id"),
+            sql.opt(filter.body) { text => has_words(text, sql"AND rowid >= (SELECT min(id) FROM ($newest))") },
+        ], limit)?
+    }
+    if rows.len() < limit { rows = query_logs([in_columns, in_text], limit)? }
     let logs: Vec<botel.Log> = []
     for row in move rows {
         logs.push(botel.Log {
@@ -53,4 +113,26 @@ pub fn list_logs(filter: LogFilter, since_ms: i64, after: Option<(i64, i64)>, li
         })
     }
     logs
+}
+
+/// The largest groups of logs. `group_by` is `service`, `severity`, `scope` or `attr.<key>`, and anything else puts all
+/// logs into the group `unknown`.
+pub fn log_stats(filter: LogFilter, group_by: str, limit: u64) -> Vec<botel.Stat> needs { sql.Db } fails { sql.Error } {
+    let by_severity = group_by == "severity"
+    let group = match group_by {
+        "service" => sql"service_name",
+        "severity" => sql"upper(severity_text)",
+        "scope" => sql"coalesce(scope_name, 'unknown')",
+        _ if group_by.starts_with("attr.") => {
+            sql"coalesce((SELECT value FROM log_attributes WHERE log_id = logs.id AND key = ${group_by["attr.".len()..]}), 'unknown')"
+        },
+        _ => sql"'unknown'",
+    }
+    // In the order of the index, which saves sorting all logs.
+    let order = if by_severity { sql"severity_text COLLATE NOCASE" } else { sql"1" }
+    sql"
+        SELECT $group AS \"group\", CAST(count(*) AS REAL) AS value, count(*) AS count
+        FROM logs ${sql.where_all([in_log_columns(filter, by_severity), in_log_text(filter)])}
+        GROUP BY $order ORDER BY count DESC, 1 LIMIT $limit
+    ".query_as<botel.Stat>()?
 }

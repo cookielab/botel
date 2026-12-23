@@ -52,6 +52,5 @@ test "formats log page metadata and emits a cursor" {
 }
 
 test "keeps aggregate log queries bounded to twenty groups by default" {
-    // The bounds of log statistics come with their route in 1.6. Those of trace statistics are the same.
-    assert list_params(TRACE_STATS, .None, .None, .None)?.limit == 20
+    assert list_params(LOG_STATS, .None, .None, .None)?.limit == 20
 }

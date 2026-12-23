@@ -2,7 +2,7 @@ namespace botel.store
 
 /// "Botl", in the header of every Botel database.
 priv const APPLICATION_ID: i64 = 0x426f_746c
-priv const SCHEMA_VERSION: i64 = 4
+priv const SCHEMA_VERSION: i64 = 5
 
 /// Version 1: Motel's tables for traces. `duration_ms` is there for the queries that sort and aggregate by it.
 priv const TRACES_SCHEMA: str = """
@@ -163,6 +163,17 @@ priv const FILTER_SCHEMA: str = """
     COMMIT;
     """
 
+/// Version 5: indexes for logs by severity and by attribute. The last columns of each save reading the table.
+priv const LOG_FILTER_SCHEMA: str = """
+    BEGIN IMMEDIATE;
+
+    CREATE INDEX idx_logs_severity_nocase_time ON logs(severity_text COLLATE NOCASE, timestamp_ms DESC, service_name);
+    CREATE INDEX idx_log_attributes_key_value ON log_attributes(key, substr(value, 1, 64), octet_length(value), log_id);
+
+    PRAGMA user_version = 5;
+    COMMIT;
+    """
+
 /// The database has content that this Botel cannot use.
 pub struct WrongDatabase {
     pub message: str,
@@ -190,4 +201,5 @@ pub fn set_up() needs { sql.Db } fails { sql.Error, WrongDatabase } {
     if version < 2 { sql.exec_script(LOGS_SCHEMA)? }
     if version < 3 { sql.exec_script(SEARCH_SCHEMA)? }
     if version < 4 { sql.exec_script(FILTER_SCHEMA)? }
+    if version < 5 { sql.exec_script(LOG_FILTER_SCHEMA)? }
 }
