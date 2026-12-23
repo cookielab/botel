@@ -1,0 +1,85 @@
+@import "tailwindcss";
+@import "@fontsource/ibm-plex-sans-condensed/latin-400.css";
+@import "@fontsource/ibm-plex-sans-condensed/latin-500.css";
+@import "@fontsource/ibm-plex-sans-condensed/latin-600.css";
+@import "@fontsource/ibm-plex-sans-condensed/latin-ext-400.css";
+@import "@fontsource/ibm-plex-mono/latin-400.css";
+@import "@fontsource/ibm-plex-mono/latin-ext-400.css";
+
+@theme {
+	--font-sans: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+	--font-mono: "IBM Plex Mono", ui-monospace, monospace;
+
+	--color-*: initial;
+	--color-page: light-dark(#f7f8f8, #121516);
+	--color-panel: light-dark(#ffffff, #171b1c);
+	--color-raised: light-dark(#e9eeee, #222829);
+	--color-line: light-dark(#dbe1e1, #2a3132);
+	--color-ink: light-dark(#17201f, #e6eaea);
+	--color-ink-2: light-dark(#4d5958, #a5aeae);
+	--color-ink-3: light-dark(#5f6b6a, #8f9999);
+	--color-teal: light-dark(#0b6a6f, #66c4c4);
+	--color-error: light-dark(#b3261e, #f28b82);
+	--color-warning: light-dark(#8a5a00, #e0b252);
+}
+
+/* Static, because the code puts their names together. */
+@theme static {
+	/* The bars of services, in the order in which they start in a trace. Checked for color blindness side by side. */
+	--color-service-0: light-dark(#257de0, #338ced);
+	--color-service-1: light-dark(#a87400, #c08400);
+	--color-service-2: light-dark(#00917a, #00a888);
+	--color-service-3: light-dark(#6a4ce2, #9887ef);
+	--color-service-4: light-dark(#c9509a, #e24d8b);
+	--color-service-5: light-dark(#3f8f12, #4f9e1c);
+	--color-service-more: light-dark(#7b8786, #7d8787);
+}
+
+@layer base {
+	:root {
+		color-scheme: light dark;
+	}
+	body {
+		@apply bg-page font-sans text-sm text-ink;
+		scrollbar-color: var(--color-ink-3) transparent;
+	}
+	button,
+	summary {
+		cursor: pointer;
+	}
+	:focus-visible {
+		outline: 2px solid var(--color-teal);
+		outline-offset: 1px;
+	}
+	/* A query that is answered at once shows no flash of its loading state. */
+	.late {
+		animation: appear 0s 200ms both;
+	}
+	@keyframes appear {
+		from {
+			visibility: hidden;
+		}
+	}
+}
+
+@layer components {
+	/* The columns of the waterfall: name, duration, timeline. */
+	.waterfall-row {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) 4.5rem 30%;
+		height: 28px;
+	}
+	@media (width >= 48rem) {
+		.waterfall-row {
+			grid-template-columns: minmax(14rem, 36%) 5rem minmax(0, 1fr);
+		}
+	}
+	/* The bars are their background, which a forced palette would drop. */
+	[data-bar] {
+		forced-color-adjust: none;
+	}
+	/* One hairline per level. */
+	.levels {
+		background: repeating-linear-gradient(to right, var(--color-line) 0 1px, transparent 1px 12px);
+	}
+}

@@ -1,0 +1,82 @@
+import { Effect, Option } from "effect"
+import { HttpApiClientError } from "effect/http-api"
+import type { AsyncResult } from "effect/reactivity"
+import { AsyncResult as Result } from "effect/reactivity"
+import { Command, type View } from "effect/ui"
+import type { Html } from "effect/ui/html"
+import { GetOpenApi, GetTrace, ListServices, ListTraceLogs, ListTraces } from "../client.ts"
+
+/** Asks again for everything that is on the page. */
+export class Refresh extends Command.Service<Refresh>()("Refresh", {
+	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, GetOpenApi],
+}) {
+	static readonly layer = this.toLayer(() => Effect.void)
+}
+
+export const TextButton = <M>(h: Html.H<M>) =>
+	h.button.attr("type", "button").class("rounded border border-line bg-panel px-2.5 py-1 text-ink-2 hover:bg-raised hover:text-ink")
+
+/** What a page shows in place of its content. `isPage` if the page has no other heading. */
+export const Notice = <M, C extends View.Children<M> = []>(h: Html.H<M>, options: { readonly title: string; readonly isPage?: boolean; readonly children?: C }) =>
+	h.div.class("max-w-prose px-4 py-12 md:px-6").children(
+		(options.isPage === true ? h.h1 : h.h2).class("mb-1 text-base font-medium").children(options.title),
+		h.div.class("space-y-3 text-ink-2").children(options.children),
+	)
+
+export const Loading = <M>(h: Html.H<M>, what: string) => h.p.class("late px-4 py-12 text-ink-2 md:px-6").attr("role", "status").children(`Loading ${what}…`)
+
+type Failure = HttpApiClientError.HttpApiClientError | { readonly error: string } | string
+
+/** What went wrong and what to do about it. */
+export const explain = (error: Failure | undefined): string => {
+	if (error instanceof HttpApiClientError.HttpApiClientError) {
+		if (error.kind === "TransportError") return "Botel does not answer. The command botel status says whether it runs."
+		if (error.status === 503) return "The database is busy with other requests. Try again in a moment."
+		if (error.status === 500) return "Botel failed to answer. The file daemon.log in its state directory may say why."
+		return `Botel sent an answer that this page cannot use: ${error.message}. After an update of Botel, reload the page.`
+	}
+	if (typeof error === "string") return error
+	return error?.error ?? "This page failed. Reload it."
+}
+
+/** Draws the state of a query. A failed refresh keeps the data and says so. */
+export const Loaded = <M, A, C extends View.Content<M, any>>(
+	h: Html.H<M>,
+	result: AsyncResult.AsyncResult<A, Failure>,
+	options: { readonly what: string; readonly isPage?: boolean; readonly retry: M; readonly children: (value: A) => C },
+) => {
+	const problem = Option.getOrUndefined(Result.error(result))
+	const value = Result.value(result)
+	if (Option.isSome(value)) {
+		return [
+			Result.isFailure(result) &&
+				h.p.key("stale").attr("role", "status").class("border-b border-line bg-raised px-4 py-2 text-warning md:px-6").children(
+					`This is the last answer, because the newest request failed. ${explain(problem)}`,
+				),
+			options.children(value.value),
+		]
+	}
+	if (!Result.isFailure(result)) return [Loading(h, options.what)]
+	return [
+		h.div.attr("role", "alert").children(
+			Notice(h, {
+				title: `Can't load ${options.what}`,
+				isPage: options.isPage === true,
+				children: [h.p(explain(problem)), TextButton(h).on("click", options.retry).children("Try again")],
+			}),
+		),
+	]
+}
+
+export const ErrorSign = <M>(h: Html.H<M>) =>
+	h.span.class("inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-error text-xs leading-none font-semibold text-page").children(
+		h.span.attr("aria-hidden", "true").children("!"),
+		h.span.class("sr-only").children("error"),
+	)
+
+export const RunningSign = <M>(h: Html.H<M>) => h.span.class("shrink-0 text-xs text-teal").children("running")
+
+const SEVERITY_COLORS: Record<string, string> = { FATAL: "text-error", ERROR: "text-error", WARN: "text-warning" }
+
+export const Severity = <M>(h: Html.H<M>, severity: string) =>
+	h.span.class("font-medium", SEVERITY_COLORS[severity.toUpperCase()] ?? "text-ink-2").children(severity)

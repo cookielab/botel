@@ -1,0 +1,74 @@
+import { Context, Effect, Layer, Schedule, Schema, Semaphore } from "effect"
+import { HttpClient, HttpClientResponse } from "effect/http"
+import { HttpApiClient } from "effect/http-api"
+import { Query, UiHttpApi } from "effect/ui"
+import { BotelHttpApi } from "./api.ts"
+import { OpenApiDocument } from "./openapiDocument.ts"
+
+/** The server has four readers for everyone, so a third request waits here and not there. */
+const turns = Semaphore.makeUnsafe(2)
+
+/** After 250 ms, 500 ms, 1 s and 2 s. It gives up sooner if the server needed seconds for each answer. */
+const whenBusy = Schedule.exponential("250 millis").pipe(Schedule.while(({ attempt, elapsed }) => attempt <= 4 && elapsed < 8000))
+
+/** Waits for its turn, and tries again if the server is busy. */
+const patient = (client: HttpClient.HttpClient) =>
+	client.pipe(
+		HttpClient.transformResponse(turns.withPermit),
+		HttpClient.retryTransient({ retryOn: "response-only", schedule: whenBusy }),
+	)
+
+/** Everything that the app asks the server. */
+export class BotelClient extends Context.Service<BotelClient, HttpApiClient.ForApi<typeof BotelHttpApi>>()("BotelClient") {
+	static readonly layer = Layer.effect(BotelClient, HttpApiClient.make(BotelHttpApi, { transformClient: patient }))
+}
+
+const telemetry = { api: BotelHttpApi, client: BotelClient, group: "telemetry", staleTime: "2 seconds" } as const
+
+export class ListServices extends UiHttpApi.QueryService<ListServices>()("ListServices", {
+	...telemetry,
+	endpoint: "services",
+	refetchInterval: "15 seconds",
+}) {}
+
+export class ListTraces extends UiHttpApi.QueryService<ListTraces>()("ListTraces", {
+	...telemetry,
+	endpoint: "traces",
+	args: { service: Schema.optional(Schema.String) },
+	request: ({ service }) => ({ query: { ...(service === undefined ? {} : { service }), limit: 100, lookback: "1d" } }),
+	refetchInterval: "5 seconds",
+}) {}
+
+export class GetTrace extends UiHttpApi.QueryService<GetTrace>()("GetTrace", {
+	...telemetry,
+	endpoint: "trace",
+	args: { traceId: Schema.String },
+	request: ({ traceId }) => ({ params: { traceId } }),
+	refetchInterval: (result) => (result._tag === "Success" && result.value.data.isRunning ? "5 seconds" : undefined),
+}) {}
+
+/** `running` says whether more logs may come. It is an argument so that they are asked for once more when the trace ends. */
+export class ListTraceLogs extends UiHttpApi.QueryService<ListTraceLogs>()("ListTraceLogs", {
+	...telemetry,
+	endpoint: "traceLogs",
+	args: { traceId: Schema.String, running: Schema.Boolean },
+	request: ({ traceId }) => ({ params: { traceId }, query: { limit: 200, lookback: "1d" } }),
+	refetchInterval: (_result, { running }) => (running ? "5 seconds" : undefined),
+}) {}
+
+export class GetOpenApi extends Query.Service<GetOpenApi>()("GetOpenApi", {
+	success: OpenApiDocument,
+	error: Schema.String,
+	staleTime: "Infinity",
+}) {
+	static readonly layer = this.toLayer(
+		Effect.gen(function* () {
+			const client = HttpClient.filterStatusOk(patient(yield* HttpClient.HttpClient))
+			return () =>
+				client.get("/openapi.json").pipe(
+					Effect.flatMap(HttpClientResponse.schemaBodyJson(OpenApiDocument)),
+					Effect.mapError((error) => error.message),
+				)
+		}),
+	)
+}
