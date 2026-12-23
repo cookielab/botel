@@ -76,11 +76,11 @@ Phase 1 keeps Motel's tables: `spans`, `span_attributes`, `logs`, `log_attribute
 |---|---|
 | All three full-text indexes use external content. Ingest adds a batch with one statement, and triggers remove deleted rows | Motel's layout scans the index for each batch. A 250-span request over 20,000 spans took 916 ms, against 10 ms. Triggers that add rows made ingest up to four times slower, because FTS5 writes to disk after every statement |
 | Add `logs(timestamp_ms DESC, id DESC)`, `spans(start_time_ms DESC)` and `trace_summaries(ended_at_ms)` for finished traces | Unfiltered lists and age retention scan the table today |
-| Drop `idx_span_attributes_trace_span` and `idx_log_attributes_log_id` | The primary keys cover them |
-| The index on attributes holds the first 64 characters of a value, and the one on span status only errors | Motel's hold whole values, so prompts are stored twice, and all spans |
+| Drop `idx_span_attributes_trace_span`, `idx_log_attributes_log_id` and `idx_logs_severity_time` | The primary keys cover the first two. Every search by severity ignores case |
+| The indexes on attributes hold the first 64 characters of a value, and the one on span status only errors | Motel's hold whole values, so prompts are stored twice, and all spans |
 | `merge` passes its budget through `rank` | Motel sends `merge=100`, SQLite rejects it and Motel ignores the error, so its indexes are never merged |
 
-The plans are in the specs of [1.4](specs/1.4-retention-search-indexes.md#query-plans) and [1.5](specs/1.5-search.md#query-plans).
+The plans are in the specs of [1.4](specs/1.4-retention-search-indexes.md#query-plans), [1.5](specs/1.5-search.md#query-plans) and [1.6](specs/1.6-logs-facets.md#query-plans).
 
 Metrics, in 3.1:
 
