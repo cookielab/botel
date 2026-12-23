@@ -20,8 +20,9 @@ export const TextButton = <M>(h: Html.H<M>) =>
 const FOLD = 1000
 
 /**
- * A text from telemetry, of any length. The browser needs seconds to break 100 kB into lines in the bundled fonts, and
- * milliseconds in one of the system, so long texts get that.
+ * A text from telemetry, of any length. The browser needs seconds to break 100 kB of Latin text into lines in the
+ * bundled fonts, and milliseconds in one of the system, so long texts get that. Characters that the font lacks, such as
+ * Chinese or emoji, can still take a second or more.
  */
 export const LongText = <M>(h: Html.H<M>, text: string) =>
 	text.length <= FOLD
