@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP and answers queries about them over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
+A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP, shows traces in the browser, and answers queries over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
 
 ## Build and run
 
@@ -14,7 +14,9 @@ build/botel start
 
 `botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. If it runs at another address than the settings want, `start` fails, and `botel restart` moves it. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON. `botel server` runs in the foreground instead, until Ctrl-C. The other commands don't start a second server beside it and don't stop it.
 
-Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then read the data back:
+Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see.
+
+Programs read the same data over HTTP:
 
 ```sh
 curl http://127.0.0.1:27686/api/services
@@ -28,7 +30,7 @@ curl 'http://127.0.0.1:27686/api/traces/stats?groupBy=operation&agg=p95_duration
 curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
 ```
 
-`/openapi.json` describes every route, and `/api/docs` lists the documents for agents. The server reads them from the directory `web` beside its executable, so keep the two together.
+`/docs` describes every route, `/openapi.json` does the same for programs, and `/api/docs` lists the documents for agents. The server reads all of them and the pages from the directory `web` beside its executable, so keep the two together.
 
 The same data on the command line, as JSON:
 
@@ -61,7 +63,7 @@ The first build compiles SQLite, which takes about a minute.
 
 The state directory, `~/.local/state/botel` by default, holds the database, the log `daemon.log`, and the list of running servers in `instances`. After an update of Botel run `botel restart`, because `botel start` keeps the old server if it still runs. The new one may have to upgrade a large database, which takes minutes. `start` and `restart` wait for that and say so. If you interrupt it, the server goes on.
 
-`mise run ci` runs every check, the same way CI does. `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
+`mise run ci` runs every check, the same way CI does. It downloads a browser for the tests of the pages, which on Linux needs [some libraries](https://playwright.dev/docs/browsers#install-system-dependencies). `pnpm dev` in `web/` serves the pages while you change them, with the data of the server at `BOTEL_URL`, by default the one on port 27686. `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
 
 ## Settings
 
