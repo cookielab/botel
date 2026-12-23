@@ -3,6 +3,7 @@ import { AsyncResult } from "effect/reactivity"
 import { Command, Component, Head, Subscription, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, ListServices, ListTraces } from "../client.ts"
+import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, ErrorSign, Loaded, Notice, Refresh, RunningSign, TextButton } from "../components/shared.ts"
 import type { TraceSummaryItem } from "../domain.ts"
 import { formatDuration, formatRelativeTime, formatTimestamp, plural } from "../format.ts"
@@ -48,17 +49,6 @@ export const TracesPageNoDeps = Html.component({
 	head: ({ props }) => [Head.title(props.route.search.service === undefined ? "Traces" : `Traces of ${clip(props.route.search.service)}`)],
 	view: (h, { now }) => {
 		const { service } = h.props.route.search
-		const listed = AsyncResult.getOrElse(h.queries.services, () => ({ data: [] as ReadonlyArray<string> })).data
-		const services = service === undefined || listed.includes(service) ? listed : [service, ...listed]
-
-		const serviceLink = (name: string | undefined) =>
-			h.li.key(name ?? "").class("shrink-0").children(
-				h.a.attr("href", AppRoute.Traces.href({ search: { service: name } }))
-					.attr("aria-current", name === service ? "true" : undefined)
-					.class("block max-w-56 truncate rounded px-2 py-1.5", name === service ? "bg-raised font-medium text-ink" : "text-ink-2 hover:bg-raised/50 hover:text-ink")
-					.children(clip(name ?? "All services")),
-			)
-
 		const table = (traces: ReadonlyArray<TraceSummaryItem>) => {
 			const { low, high } = scaleOf(traces)
 			const place = (power: number) => `${(((power - low) / (high - low)) * 100).toFixed(2)}%`
@@ -119,9 +109,7 @@ export const TracesPageNoDeps = Html.component({
 		}
 
 		return h.div.class("flex flex-1 flex-col md:flex-row").children(
-			h.nav.attr("aria-label", "Services").class("shrink-0 border-b border-line md:w-52 md:border-r md:border-b-0").children(
-				h.ul.class("flex gap-0.5 overflow-x-auto p-2 md:sticky md:top-0 md:max-h-dvh md:flex-col md:overflow-y-auto").children([undefined, ...services].map(serviceLink)),
-			),
+			ServiceNav(h, { services: h.queries.services, selected: service, hrefOf: (service) => AppRoute.Traces.href({ search: { service } }) }),
 			h.section.class("min-w-0 flex-1").children(
 				h.div.class("flex min-h-12 items-center gap-4 px-4 py-2 md:px-6").children(
 					h.h1.class("truncate text-base font-medium").children(clip(service ?? "All services")),

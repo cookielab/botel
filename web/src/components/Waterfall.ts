@@ -5,7 +5,7 @@ import { VirtualList, VirtualListScrollTarget, VirtualListScrollTo } from "effec
 import { TraceSpanItem } from "../domain.ts"
 import { formatDuration, plural } from "../format.ts"
 import * as Tree from "../waterfall.ts"
-import { clip, ErrorSign, RunningSign } from "./shared.ts"
+import { Chevron, clip, ErrorSign, RunningSign } from "./shared.ts"
 
 const ROW_HEIGHT = 28
 const INDENT = 12
@@ -85,11 +85,6 @@ export const outlineOf = (spans: ReadonlyArray<TraceSpanItem>): Outline => {
 	outlines.set(spans, outline)
 	return outline
 }
-
-/** Not a minus, which zooms out. */
-const Chevron = <M>(h: Html.H<M>, isOpen: boolean) =>
-	h.svg.attrs({ viewBox: "0 0 8 8", width: "8", height: "8", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "aria-hidden": "true" })
-		.children(h.path.attr("d", isOpen ? "M1 2.5l3 3 3-3" : "M2.5 1l3 3-3 3"))
 
 const SERVICE_COLORS = ["service-0", "service-1", "service-2", "service-3", "service-4", "service-5"]
 

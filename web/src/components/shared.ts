@@ -5,6 +5,8 @@ import { AsyncResult as Result } from "effect/reactivity"
 import { Command, type View } from "effect/ui"
 import type { Html } from "effect/ui/html"
 import { GetOpenApi, GetTrace, ListServices, ListTraceLogs, ListTraces } from "../client.ts"
+import type { LogItem } from "../domain.ts"
+import { formatTimestamp } from "../format.ts"
 
 /** Asks again for everything that is on the page. */
 export class Refresh extends Command.Service<Refresh>()("Refresh", {
@@ -87,6 +89,11 @@ export const Loaded = <M, A, C extends View.Content<M, any>>(
 	]
 }
 
+/** Not a minus, which zooms out in the waterfall. */
+export const Chevron = <M>(h: Html.H<M>, isOpen: boolean) =>
+	h.svg.attrs({ viewBox: "0 0 8 8", width: "8", height: "8", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "aria-hidden": "true" })
+		.children(h.path.attr("d", isOpen ? "M1 2.5l3 3 3-3" : "M2.5 1l3 3-3 3"))
+
 export const ErrorSign = <M>(h: Html.H<M>) =>
 	h.span.class("inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-error text-xs leading-none font-semibold text-page").children(
 		h.span.attr("aria-hidden", "true").children("!"),
@@ -99,3 +106,25 @@ const SEVERITY_COLORS: Record<string, string> = { FATAL: "text-error", ERROR: "t
 
 export const Severity = <M>(h: Html.H<M>, severity: string) =>
 	h.span.class("font-medium", SEVERITY_COLORS[severity.toUpperCase()] ?? "text-ink-2").children(severity)
+
+/** Keys and values. Both come from telemetry, so they only ever become text. */
+export const Attributes = <M>(h: Html.H<M>, attributes: Readonly<Record<string, string>>) =>
+	h.dl.class("space-y-1 font-mono text-xs/5").children(
+		Object.entries(attributes).map(([key, value]) =>
+			h.div.key(key).class("grid gap-x-3 sm:grid-cols-[2fr_3fr]").children(
+				h.dt.class("wrap-anywhere text-ink-2").children(LongText(h, key)),
+				h.dd.class("whitespace-pre-wrap wrap-anywhere").children(LongText(h, value)),
+			)
+		),
+	)
+
+/** The logs of one span. */
+export const SpanLogs = <M>(h: Html.H<M>, logs: ReadonlyArray<LogItem>) =>
+	h.ol.class("space-y-2").children(
+		logs.map((log) =>
+			h.li.key(log.id).children(
+				h.div.class("flex gap-3").children(h.span.class("text-ink-3 tabular-nums").children(formatTimestamp(log.timestamp)), Severity(h, log.severityText)),
+				h.div.class("whitespace-pre-wrap wrap-anywhere").children(LongText(h, log.body)),
+			)
+		),
+	)

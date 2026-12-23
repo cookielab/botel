@@ -1,21 +1,18 @@
 import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { TestClock } from "effect/testing"
-import { Query, type Renderer, Router } from "effect/ui"
-import { HtmlLocator, HtmlPlay } from "effect/ui/html/testing"
-import { Locator, TestHost } from "effect/ui/testing"
+import { Query } from "effect/ui"
+import { HtmlLocator } from "effect/ui/html/testing"
+import { Locator } from "effect/ui/testing"
 import { expect, test } from "vitest"
-import { App } from "../src/App.ts"
 import { BotelClient, ListTraces } from "../src/client.ts"
 import { TraceItem, type TraceSpanItem } from "../src/domain.ts"
-import { AppRoute } from "../src/routes.ts"
+import { type Answer, busy, fakeServer as emptyServer, follow, heading, list, open, text } from "./fakeServer.ts"
 import { namesOf } from "./play.ts"
 import { span, START } from "./spans.ts"
 
 const summary = (traceId: string, serviceName: string, rootOperationName: string) => ({
 	traceId, serviceName, rootOperationName, startedAt: new Date(START).toISOString(), isRunning: false, durationMs: 100, spanCount: 1, errorCount: 0, warnings: [],
 })
-const list = (data: ReadonlyArray<unknown>) => ({ data, meta: { limit: 100, lookback: "1d", returned: data.length, truncated: false, nextCursor: null } })
 
 const trace = (spans: ReadonlyArray<TraceSpanItem>, isRunning = false) => ({
 	data: Schema.encodeSync(TraceItem)({
@@ -25,50 +22,14 @@ const trace = (spans: ReadonlyArray<TraceSpanItem>, isRunning = false) => ({
 const cart = [span("GET /cart", 0, 0, { spanId: "a" }), span("SELECT", 1, 0, { spanId: "b", tags: { "db.system": "postgresql" } })]
 const log = { id: "1", timestamp: new Date(START).toISOString(), serviceName: "shop", severityText: "WARN", body: "slow query", traceId: "t1", spanId: "b", scopeName: null, attributes: {} }
 
-type Answer = Response | Effect.Effect<Response>
-/** Answers like the server, unless `routes` has something else for the path. Counts the requests by path. */
-const fakeServer = (routes: Record<string, (url: URL) => Answer> = {}) => {
-	const requests: Record<string, number> = {}
-	const answers: Record<string, (url: URL) => Answer> = {
-		"/api/services": () => Response.json({ data: ["mail", "shop"] }),
+const fakeServer = (routes: Record<string, (url: URL) => Answer> = {}) =>
+	emptyServer({
 		"/api/traces": ({ searchParams }) =>
 			Response.json(list([summary("t1", "shop", "GET /cart"), summary("t2", "mail", "send")].filter(({ serviceName }) => [null, serviceName].includes(searchParams.get("service"))))),
 		"/api/traces/t1": () => Response.json(trace(cart)),
 		"/api/traces/t1/logs": () => Response.json(list([log])),
 		...routes,
-	}
-	const client = HttpClient.make((request, url) =>
-		Effect.suspend(() => {
-			requests[url.pathname] = (requests[url.pathname] ?? 0) + 1
-			const answer = answers[url.pathname]?.(url) ?? Response.json({ error: "Trace not found" }, { status: 404 })
-			return Effect.map(Effect.isEffect(answer) ? answer : Effect.succeed(answer), (response) => HttpClientResponse.fromWeb(request, response))
-		})
-	).pipe(HttpClient.mapRequestInput(HttpClientRequest.prependUrl("http://botel.test")))
-	return { requests, layer: Layer.succeed(HttpClient.HttpClient, client) }
-}
-
-/** Opens the app at `url` and runs `steps`. `address` is what the address bar shows. */
-const open = <E>(
-	url: string,
-	server: ReturnType<typeof fakeServer>,
-	steps: (play: Effect.Success<ReturnType<typeof mount>>, address: () => string) => Effect.Effect<void, E, Router.Router | TestHost.TestHost | Renderer.Renderer>,
-) => {
-	const history = Router.memoryHistory(url)
-	return mount().pipe(
-		Effect.flatMap((play) => steps(play, () => history.current().url)),
-		Effect.scoped,
-		Effect.provide(Layer.merge(Router.memory({ routes: AppRoute, history }), server.layer).pipe(Layer.provideMerge(TestHost.layer()), Layer.provideMerge(TestClock.layer()))),
-		Effect.runPromise,
-	)
-}
-const mount = () => HtmlPlay.make(App, Router.props(AppRoute))
-
-const text = (value: string | RegExp) => ({ name: value })
-/** Goes where a link leads. The browser's router follows the click itself, which `browser.test.ts` checks. */
-const follow = (play: Effect.Success<ReturnType<typeof mount>>, name: string) =>
-	Effect.flatMap(Router.Router, (router) => router.navigate(HtmlLocator.getByRole(play.root.container, "link", { name }).attrs!.href!)).pipe(Effect.andThen(TestHost.settle))
-const heading = (name: string) => HtmlLocator.role("heading", text(name))
-const busy = () => Response.json({ error: "the database is busy" }, { status: 503 })
+	})
 
 test("choosing a service filters the list and changes the address, and all services bring it back", () =>
 	open("/", fakeServer(), (play, address) =>

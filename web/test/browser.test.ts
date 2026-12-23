@@ -4,19 +4,9 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto"
 import { resourceFromAttributes } from "@opentelemetry/resources"
 import { LoggerProvider, SimpleLogRecordProcessor } from "@opentelemetry/sdk-logs"
 import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace"
-import axe from "axe-core"
-import { type Browser, chromium, type Page } from "playwright"
-import { afterAll, beforeAll, expect, test, vi } from "vitest"
+import { expect, test } from "vitest"
 import { startBotel, temporaryDatabase } from "./botel.ts"
-
-// A browser on a busy CI runner is slow.
-vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
-
-let browser: Browser
-beforeAll(async () => {
-	browser = await chromium.launch()
-})
-afterAll(() => browser?.close())
+import { attribute, openPage, send, violations } from "./browser.ts"
 
 /** What an attacker would send, also with characters that the server refuses in an address unless they are escaped. */
 const HOSTILE = `<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>{a|b}^`
@@ -35,17 +25,6 @@ const exportFailedRequest = async (url: string, serviceName: string, text: strin
 	child.end()
 	root.end()
 	await Promise.all([spans.shutdown(), logs.shutdown()])
-}
-
-/** Opens a page, and collects its errors and every address that it asks for. */
-const openPage = async (options: Parameters<Browser["newPage"]>[0] = {}) => {
-	const page = await browser.newPage(options)
-	const errors: Array<string> = []
-	const asked: Array<string> = []
-	page.on("pageerror", (error) => errors.push(error.message))
-	page.on("console", (message) => message.type() === "error" && errors.push(message.text()))
-	page.on("request", (request) => asked.push(request.url()))
-	return { page, errors, asked }
 }
 
 test("a trace from an OpenTelemetry app opens in the app that the binary serves, and survives a reload", async () => {
@@ -95,24 +74,6 @@ test("telemetry with markup in it is shown as text", async () => {
 	expect(await page.evaluate(() => [document.querySelectorAll("#app img, #app script").length, "pwned" in window])).toEqual([0, false])
 	expect(errors).toEqual([])
 })
-
-/** Sends spans and logs as they are. IDs are filled up with zeros. */
-const send = async (url: string, spans: ReadonlyArray<Record<string, unknown>>, logs: ReadonlyArray<Record<string, unknown>> = []) => {
-	const traceId = "1".padStart(32, "0")
-	const time = (at: number) => `${BigInt(at) * 1_000_000n}`
-	const resource = { attributes: [{ key: "service.name", value: { stringValue: "shop" } }] }
-	const now = Date.now()
-	const bodies = {
-		traces: { resourceSpans: [{ resource, scopeSpans: [{ spans: spans.map(({ id, parent, at = now, ...span }) => ({ traceId, spanId: `${id}`.padStart(16, "0"), parentSpanId: parent === undefined ? "" : `${parent}`.padStart(16, "0"), startTimeUnixNano: time(at as number), endTimeUnixNano: time((at as number) + 100), ...span })) }] }] },
-		logs: { resourceLogs: [{ resource, scopeLogs: [{ logRecords: logs.map(({ span, at = now, body }) => ({ traceId, spanId: `${span}`.padStart(16, "0"), timeUnixNano: time(at as number), severityText: "INFO", body: { stringValue: body } })) }] }] },
-	}
-	for (const [signal, body] of Object.entries(bodies)) {
-		const response = await fetch(`${url}/v1/${signal}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
-		expect(response.status).toBe(200)
-	}
-	return `${url}/trace/${traceId}`
-}
-const attribute = (key: string, stringValue: string) => ({ key, value: { stringValue } })
 
 test("text of any length does not freeze the page", async () => {
 	const { url } = await startBotel(temporaryDatabase())
@@ -212,9 +173,6 @@ test("the first link skips to the content", async () => {
 		await page.getByRole("heading", { level: 1 }).waitFor()
 	}
 })
-
-const violations = (page: Page) =>
-	page.evaluate(`${axe.source}; axe.run().then(({ violations }) => violations.map(({ id, nodes }) => id + ": " + nodes.map((node) => node.html).join(" ")))`)
 
 test.for(["light", "dark"] as const)("axe finds no problem on any page in %s", async (colorScheme) => {
 	const { url } = await startBotel(temporaryDatabase())

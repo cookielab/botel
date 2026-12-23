@@ -2,21 +2,10 @@ import type { Html } from "effect/ui/html"
 import type { LogItem, TraceSpanItem } from "../domain.ts"
 import { formatDuration, formatTimestamp } from "../format.ts"
 import { serviceColor } from "./Waterfall.ts"
-import { clip, ErrorSign, LongText, RunningSign, Severity } from "./shared.ts"
+import { Attributes, clip, ErrorSign, LongText, RunningSign, SpanLogs } from "./shared.ts"
 
 const Section = <M>(h: Html.H<M>, title: string, id: string) =>
 	h.section.attr("aria-labelledby", id).class("border-t border-line px-4 py-3").children(h.h3.id(id).class("mb-2 font-medium").children(title))
-
-/** Keys and values. Both come from telemetry, so they only ever become text. */
-const Attributes = <M>(h: Html.H<M>, attributes: Readonly<Record<string, string>>) =>
-	h.dl.class("space-y-1 font-mono text-xs/5").children(
-		Object.entries(attributes).map(([key, value]) =>
-			h.div.key(key).class("grid gap-x-3 sm:grid-cols-[2fr_3fr]").children(
-				h.dt.class("wrap-anywhere text-ink-2").children(LongText(h, key)),
-				h.dd.class("whitespace-pre-wrap wrap-anywhere").children(LongText(h, value)),
-			)
-		),
-	)
 
 export const SpanDetail = <M>(
 	h: Html.H<M>,
@@ -77,15 +66,6 @@ export const SpanDetail = <M>(
 					),
 				),
 			logs.length > 0 &&
-				Section(h, `Logs (${logs.length})`, "span-logs").children(
-					h.ol.class("space-y-2").children(
-						logs.map((log) =>
-							h.li.key(log.id).children(
-								h.div.class("flex gap-3").children(h.span.class("text-ink-3 tabular-nums").children(formatTimestamp(log.timestamp)), Severity(h, log.severityText)),
-								h.div.class("whitespace-pre-wrap wrap-anywhere").children(LongText(h, log.body)),
-							)
-						),
-					),
-				),
+				Section(h, `Logs (${logs.length})`, "span-logs").children(SpanLogs(h, logs)),
 		)
 }
