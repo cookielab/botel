@@ -173,7 +173,7 @@ If `meta.truncated` is `true`, there are more results. Lists of traces and logs 
 
 ## Calls to language models
 
-Botel recognizes the calls of the [AI SDK](https://ai-sdk.dev) by their `ai.*` spans.
+Botel recognizes the calls of the [AI SDK](https://ai-sdk.dev) by their `ai.*` spans, and those of version 7 by their `gen_ai.operation.name`.
 
 ```bash
 # Short summaries with the start of prompt and response, tokens and the number of tool calls
@@ -190,19 +190,27 @@ curl "http://127.0.0.1:27686/api/ai/stats?groupBy=model&agg=total_input_tokens"
 curl "http://127.0.0.1:27686/api/traces/search?aiText=<words>"
 ```
 
-AI SDK 7 sends `ai.*` spans only through `LegacyOpenTelemetry` from `@ai-sdk/otel`:
+AI SDK 7 sends spans through `OpenTelemetry` from `@ai-sdk/otel`:
 
 ```ts
-import { LegacyOpenTelemetry } from "@ai-sdk/otel"
+import { OpenTelemetry } from "@ai-sdk/otel"
 import { registerTelemetry } from "ai"
 
 // After the OpenTelemetry tracer provider is set up, or no span may arrive
-registerTelemetry(new LegacyOpenTelemetry())
+registerTelemetry(new OpenTelemetry())
 ```
 
-Version 7 has no telemetry metadata, so `sessionId` and `userId` stay empty and `/api/ai/calls?sessionId=<session>` finds nothing. Pass the ID in `runtimeContext`, and name it in `includeRuntimeContext`, because the SDK leaves out the rest:
+A call to `generateText` or `streamText` then has the operation `invoke_agent`, an embedding `embeddings` and a tool call `execute_tool`. While a call is running, its finished requests to the model are listed as `chat`. The call replaces them when it ends.
+
+These fields stay empty with this integration: `sessionId`, `userId`, `usage.totalTokens`, `usage.reasoningTokens`, `timing` and `providerMetadata`. Embeddings also have no `functionId` and no texts. To find the calls of a session, pass its ID in `runtimeContext`, name it in `includeRuntimeContext`, because the SDK leaves out the rest, and register the integration like this instead, which copies the ID to the attribute that Botel reads:
 
 ```ts
+registerTelemetry(
+	new OpenTelemetry({
+		enrichSpan: ({ runtimeContext }) => ({ "ai.telemetry.metadata.sessionId": runtimeContext?.sessionId as string | undefined }),
+	}),
+)
+
 const result = streamText({
 	model,
 	prompt,
@@ -211,13 +219,7 @@ const result = streamText({
 })
 ```
 
-Then search the spans:
-
-```bash
-curl "http://127.0.0.1:27686/api/spans/search?attr.ai.settings.context.sessionId=<session>"
-```
-
-With the package's `OpenTelemetry` integration the spans have `gen_ai.*` attributes. `/api/ai/calls` doesn't list those. Find them with `aiText` and the span search.
+`LegacyOpenTelemetry` from the same package sends `ai.*` spans. Botel lists those too, so leave it if the app has it, but don't register both, or every call appears twice.
 
 Prompts and responses are private data. Quote only what the user needs to see.
 
