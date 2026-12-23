@@ -223,6 +223,26 @@ test "a running span grows until its end arrives" {
     }
 }
 
+test "a span sent again is found by its new text only" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                assert ingest("api", [ai_span("t", "first", 0)])? == 1
+                // Twice in one request, where the last one counts.
+                assert ingest("api", [ai_span("t", "second", 0), ai_span("u", "other", 0), ai_span("t", "third", 0)])? == 3
+                assert trace_of("t")?.root_operation_name == "op third" && summary_of("t")?.span_count == 1
+            }
+            assert found("first")? == [0, 0, 0] && found("second")? == [0, 0, 0]
+            assert found("third")? == [1, 0, 1] && found("other")? == [1, 0, 1]
+            check_integrity()?
+        }
+    }
+}
+
 test "spans whose parents form a circle are all shown once" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

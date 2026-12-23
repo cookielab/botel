@@ -17,6 +17,25 @@ priv fn bodies(filter: LogFilter, since_ms: i64, limit: u64) -> Vec<str> needs {
     [found.body.clone() for found in list_logs(filter, since_ms, limit)?]
 }
 
+test "each log of a batch keeps its own attributes" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Indexing a batch writes to other tables, which must not change the IDs in the next one.
+            for batch in 0..3 {
+                let logs = [ log(NOW, "body $batch $i", .None, .None)? for i in 0..4 ]
+                for i in 0..4 { logs[i].attributes.insert("own", "body $batch $i") }
+                assert store_logs("api", logs)? == 4
+            }
+            assert sql"SELECT count(*) FROM logs JOIN log_attributes ON log_id = id AND key = 'own' AND value = body".scalar<i64>()? == 12
+            assert sql"SELECT count(*) FROM log_attributes".scalar<i64>()? == 36
+        }
+    }
+}
+
 test "lists logs by service, trace and span, newest first" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

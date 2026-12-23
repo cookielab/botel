@@ -69,21 +69,7 @@ priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resour
             ${span.trace_id}, ${span.span_id}, ${span.parent_span_id}, ${resource.service_name}, ${span.scope_name}, ${span.operation_name}, ${span.kind},
             ${span.start_ms}, ${span.end_ms}, $duration_ms, $status, $attributes_json, $resource_json, $events_json
         )
-        ON CONFLICT(trace_id, span_id) DO UPDATE SET
-            parent_span_id = excluded.parent_span_id,
-            service_name = excluded.service_name,
-            scope_name = excluded.scope_name,
-            operation_name = excluded.operation_name,
-            kind = excluded.kind,
-            start_time_ms = excluded.start_time_ms,
-            end_time_ms = excluded.end_time_ms,
-            duration_ms = excluded.duration_ms,
-            status = excluded.status,
-            attributes_json = excluded.attributes_json,
-            resource_json = excluded.resource_json,
-            events_json = excluded.events_json
     ")?
-    let _ = tx.exec(sql"DELETE FROM span_attributes WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id}")?
     write_attributes(tx, span, span.attributes)?
     write_attributes(tx, span, resource.attributes)?
 }
@@ -111,23 +97,56 @@ priv fn write_summary(tx: sql.Tx, trace_id: str) needs { sql.Db } fails { sql.Er
     ")?
 }
 
+// These add every row with a higher `rowid` than the number that follows to a full-text index. One statement does it
+// for a whole batch, because FTS5 writes to disk after each one. Triggers that add row by row take ten times as long.
+priv const INDEX_OPERATIONS: str = "INSERT INTO span_operation_fts(rowid, operation_name) SELECT rowid, operation_name FROM spans WHERE rowid >"
+priv const INDEX_ATTRIBUTES: str = "INSERT INTO span_attr_fts(rowid, value) SELECT rowid, value FROM span_attributes WHERE CASE key $AI_KEYS END AND rowid >"
+priv const INDEX_BODIES: str = "INSERT INTO log_body_fts(rowid, body) SELECT id, body FROM logs WHERE id >"
+
+/// A span's IDs as one text. The length keeps two spans from having the same.
+priv fn span_key(span: SpanRecord) -> str { "${span.trace_id.len()} ${span.trace_id}${span.span_id}" }
+
+/// Removes the span if it is stored already, for a newer version.
+priv fn delete_span(tx: sql.Tx, span: SpanRecord) needs { sql.Db } fails { sql.Error } {
+    if tx.exec(sql"DELETE FROM spans WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id}")? == 0 { return }
+    let _ = tx.exec(sql"DELETE FROM span_attributes WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id}")?
+}
+
 /// Stores the spans and brings the summaries of their traces up to date, all or nothing. Returns how many it stored.
-pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db } fails { sql.Error } {
+pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError } {
     let trace_ids: Vec<str> = []
+    // Of a span that comes twice, the last one counts.
+    let last: std.SecureMap<str, u64> = std.SecureMap.new()?
     for resource in resources {
-        for span in resource.spans { trace_ids.push(span.trace_id.clone()) }
+        for span in resource.spans {
+            last.insert(span_key(span), trace_ids.len())
+            trace_ids.push(span.trace_id.clone())
+        }
     }
+    let count = trace_ids.len()
     trace_ids.sort_unstable()
     sql.tx_write { mut tx =>
+        // All before the first insert, so that every new row gets a higher `rowid` than the old ones.
+        for resource in resources {
+            for span in resource.spans { delete_span(tx, span)? }
+        }
+        let last_span = tx.scalar<i64>(sql"SELECT coalesce(max(rowid), 0) FROM spans")?
+        let last_attribute = tx.scalar<i64>(sql"SELECT coalesce(max(rowid), 0) FROM span_attributes")?
+        let position: u64 = 0
         for resource in resources {
             let resource_json = std.json.encode_secure_map(resource.attributes)
-            for span in resource.spans { write_span(tx, span, resource, resource_json)? }
+            for span in resource.spans {
+                if last.get_cloned(span_key(span)) == .Some(position) { write_span(tx, span, resource, resource_json)? }
+                position += 1
+            }
         }
+        let _ = tx.exec(sql"${sql.frag(INDEX_OPERATIONS)} $last_span")?
+        let _ = tx.exec(sql"${sql.frag(INDEX_ATTRIBUTES)} $last_attribute")?
         for i in 0..trace_ids.len() {
             if i == 0 || trace_ids[i] != trace_ids[i - 1] { write_summary(tx, trace_ids[i])? }
         }
     }?
-    trace_ids.len()
+    count
 }
 
 priv fn write_log_attributes(tx: sql.Tx, log_id: i64, attributes: std.SecureMap<str, str>) needs { sql.Db } fails { sql.Error } {
@@ -143,6 +162,7 @@ priv fn write_log_attributes(tx: sql.Tx, log_id: i64, attributes: std.SecureMap<
 pub fn ingest_logs(resources: [ResourceLogs]) -> u64 needs { sql.Db } fails { sql.Error } {
     let count: u64 = 0
     sql.tx_write { mut tx =>
+        let last_log = tx.scalar<i64>(sql"SELECT coalesce(max(id), 0) FROM logs")?
         for resource in resources {
             let resource_json = std.json.encode_secure_map(resource.attributes)
             for log in resource.logs {
@@ -160,6 +180,7 @@ pub fn ingest_logs(resources: [ResourceLogs]) -> u64 needs { sql.Db } fails { sq
                 write_log_attributes(tx, log_id, resource.attributes)?
             }
         }
+        let _ = tx.exec(sql"${sql.frag(INDEX_BODIES)} $last_log")?
     }?
     for resource in resources { count += resource.logs.len() }
     count

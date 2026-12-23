@@ -97,7 +97,8 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
         // One fewer than the workers, so slow reads cannot take them all.
         let readers = std.num.max(workers - 1, 1)
         provide { sqlite.File.Open(path, readers: readers) } {
-            provide { sqlite.Connection(.Writer) } { botel.store.set_up()? }
+            // An upgrade of a large database takes longer than a request may.
+            provide { sqlite.Connection(.Upkeep) } { botel.store.set_up()? }
             provide { Worker(config.trace_lookback_minutes), http.SseHub.None } { pool.run() }
         }
     } catch {

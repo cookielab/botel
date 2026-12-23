@@ -12,6 +12,38 @@ priv fn refusal(script: str) -> str needs { sql.Db } fails { sql.Error } {
     }
 }
 
+priv fn number(query: sql.Query) -> i64 needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    provide { sqlite.Connection(.Reader) } { query.scalar<i64>()? }
+}
+
+/// How many operation names, log bodies and AI attributes contain `word`.
+priv fn found(word: str) -> [i64; 3] needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    [
+        number(sql"SELECT count(*) FROM span_operation_fts WHERE span_operation_fts MATCH $word")?,
+        number(sql"SELECT count(*) FROM log_body_fts WHERE log_body_fts MATCH $word")?,
+        number(sql"SELECT count(*) FROM span_attr_fts WHERE span_attr_fts MATCH $word")?,
+    ]
+}
+
+/// Fails if the database is damaged or a full-text index doesn't match its table.
+priv fn check_integrity() needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.test.Asserts } fails { sql.Error } {
+    provide { sqlite.Connection(.Writer) } {
+        assert sql"PRAGMA integrity_check".scalar<str>()? == "ok"
+        sql.exec_script("
+            INSERT INTO span_operation_fts(span_operation_fts, rank) VALUES ('integrity-check', 1);
+            INSERT INTO log_body_fts(log_body_fts, rank) VALUES ('integrity-check', 1);
+            INSERT INTO span_attr_fts(span_attr_fts) VALUES ('integrity-check')
+        ")?
+        // The index holds the AI attributes and nothing else, so SQLite cannot compare it with the table by itself.
+        assert sql"SELECT count(*) FROM span_attr_fts_docsize".scalar<i64>()? == sql"SELECT count(*) FROM span_attributes WHERE CASE key ${sql.frag(AI_KEYS)} END".scalar<i64>()?
+    }
+}
+
+/// A finished trace of one span with an AI attribute. `word` is in its name and its answer.
+priv fn ai_span(trace: str, word: str, start: i64) -> str {
+    span_json(trace, "s", "", "op $word", start, start + 1, ",\"attributes\":[{\"key\":\"ai.response.text\",\"value\":{\"stringValue\":\"said $word\"}}]")
+}
+
 test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
@@ -22,24 +54,31 @@ test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
             assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
             // Setting up again finds the tables and changes nothing.
             set_up()?
-            assert schema_version()? == 2
+            assert schema_version()? == 3
         }
     }
 }
 
-test "a database with version 1 keeps its traces and gets the tables for logs" {
+test "incrementally backfills historical AI FTS content" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             sql.exec_script(TRACES_SCHEMA)?
-            let _ = ingest("old", [span_json("t", "s", "", "op", 0, 1, "")])?
-            assert schema_version()? == 1
-            set_up()?
+            sql.exec_script(LOGS_SCHEMA)?
+            sql.exec_script("
+                INSERT INTO spans VALUES ('t', 's', NULL, 'api', NULL, 'historical op', NULL, 1, 2, 1, 'ok', '{}', '{}', '[]');
+                INSERT INTO span_attributes VALUES ('t', 's', 'ai.response.text', 'historical-backfill-token'), ('t', 's', 'other', 'historical');
+                INSERT INTO logs VALUES (7, 't', 's', 'api', NULL, 'INFO', 1, 'historical body', '{}', '{}')
+            ")?
             assert schema_version()? == 2
-            assert find_trace("t", NOW)? is .Some(_)
-            assert list_logs(.All, 0, 10)?.is_empty()
+            set_up()?
+            assert schema_version()? == 3
+        }
+        provide { sqlite.File.Open(path, .{}) } {
+            assert found("historical")? == [1, 1, 1] && found("backfill")? == [0, 0, 1]
+            check_integrity()?
         }
     }
 }
@@ -50,9 +89,9 @@ test "a database with other content is refused" {
         defer std.test.TempDir.close_quiet(move dir)
         let cases: Vec<(str, str)> = [
             ("CREATE TABLE notes(x)", "it is not a Botel database"),
-            ("PRAGMA user_version = 3", "it is not a Botel database"),
+            ("PRAGMA user_version = 4", "it is not a Botel database"),
             ("PRAGMA application_id = 5", "it is not a Botel database"),
-            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 3", "it has schema version 3, but this Botel needs 2"),
+            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 4", "it has schema version 4, but this Botel needs 3"),
         ]
         for i in 0..cases.len() {
             let path = dir.join("$i.sqlite")?

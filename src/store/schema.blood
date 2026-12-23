@@ -2,7 +2,7 @@ namespace botel.store
 
 /// "Botl", in the header of every Botel database.
 priv const APPLICATION_ID: i64 = 0x426f_746c
-priv const SCHEMA_VERSION: i64 = 2
+priv const SCHEMA_VERSION: i64 = 3
 
 /// Version 1: Motel's tables for traces. `duration_ms` is there for the queries that sort and aggregate by it.
 priv const TRACES_SCHEMA: str = """
@@ -93,6 +93,59 @@ priv const LOGS_SCHEMA: str = """
     COMMIT;
     """
 
+/// Motel's `AI_FTS_KEYS`, the attributes that hold what was said to a model and what it answered, for a `CASE` on the
+/// key. In a trigger `IN` takes three times as long, because SQLite builds the list again for every row.
+priv const AI_KEYS: str = """
+    WHEN 'ai.prompt' THEN 1
+    WHEN 'ai.prompt.messages' THEN 1
+    WHEN 'ai.prompt.tools' THEN 1
+    WHEN 'ai.prompt.toolChoice' THEN 1
+    WHEN 'ai.response.text' THEN 1
+    WHEN 'ai.response.toolCalls' THEN 1
+    WHEN 'ai.response.reasoning' THEN 1
+    WHEN 'ai.response.object' THEN 1
+    WHEN 'ai.toolCall.args' THEN 1
+    WHEN 'ai.toolCall.result' THEN 1
+    WHEN 'gen_ai.prompt' THEN 1
+    WHEN 'gen_ai.completion' THEN 1
+    WHEN 'gen_ai.input.messages' THEN 1
+    WHEN 'gen_ai.output.messages' THEN 1
+    WHEN 'gen_ai.system_instructions' THEN 1
+    WHEN 'gen_ai.tool.definitions' THEN 1
+    WHEN 'gen_ai.tool.message.content' THEN 1
+    WHEN 'input.value' THEN 1
+    WHEN 'output.value' THEN 1
+    """
+
+/// Version 3: full-text indexes, and an index to find old traces. The full-text tables hold no text of
+/// their own but read it from the table they index. Ingest adds its new rows to them. A row that goes takes its
+/// entries along through a trigger, which knows the old text.
+priv const SEARCH_SCHEMA: str = """
+    BEGIN IMMEDIATE;
+
+    CREATE INDEX idx_trace_summaries_finished ON trace_summaries(ended_at_ms) WHERE active_span_count = 0;
+
+    CREATE VIRTUAL TABLE span_operation_fts USING fts5(operation_name, content='spans', tokenize='unicode61');
+    CREATE TRIGGER span_operation_fts_delete AFTER DELETE ON spans BEGIN
+        INSERT INTO span_operation_fts(span_operation_fts, rowid, operation_name) VALUES ('delete', old.rowid, old.operation_name);
+    END;
+    CREATE VIRTUAL TABLE span_attr_fts USING fts5(value, content='span_attributes', tokenize='unicode61 remove_diacritics 2');
+    CREATE TRIGGER span_attr_fts_delete AFTER DELETE ON span_attributes WHEN CASE old.key $AI_KEYS END BEGIN
+        INSERT INTO span_attr_fts(span_attr_fts, rowid, value) VALUES ('delete', old.rowid, old.value);
+    END;
+    CREATE VIRTUAL TABLE log_body_fts USING fts5(body, content='logs', content_rowid='id', tokenize='unicode61');
+    CREATE TRIGGER log_body_fts_delete AFTER DELETE ON logs BEGIN
+        INSERT INTO log_body_fts(log_body_fts, rowid, body) VALUES ('delete', old.id, old.body);
+    END;
+
+    $INDEX_OPERATIONS 0;
+    $INDEX_ATTRIBUTES 0;
+    $INDEX_BODIES 0;
+
+    PRAGMA user_version = 3;
+    COMMIT;
+    """
+
 /// The database has content that this Botel cannot use.
 pub struct WrongDatabase {
     pub message: str,
@@ -118,4 +171,5 @@ pub fn set_up() needs { sql.Db } fails { sql.Error, WrongDatabase } {
     let version = schema_version()?
     if version < 1 { sql.exec_script(TRACES_SCHEMA)? }
     if version < 2 { sql.exec_script(LOGS_SCHEMA)? }
+    if version < 3 { sql.exec_script(SEARCH_SCHEMA)? }
 }
