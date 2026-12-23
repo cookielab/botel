@@ -27,6 +27,8 @@ export const SpanDetail = <M>(
 		value !== null && h.div.key(name).class("grid grid-cols-[5rem_1fr] gap-3").children(h.dt.class("text-ink-3").children(name), h.dd.class("whitespace-pre-wrap wrap-anywhere tabular-nums").children(LongText(h, value)))
 
 	return h.aside
+		// Another span starts folded and at the top.
+		.key(span.spanId)
 		.attr("aria-label", "Selected span")
 		.class("max-h-[55%] shrink-0 overflow-y-auto border-t border-line bg-panel md:max-h-none md:w-96 md:border-t-0 md:border-l xl:w-[28rem]")
 		.children(

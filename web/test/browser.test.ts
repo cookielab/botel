@@ -139,6 +139,28 @@ test("text of any length does not freeze the page", async () => {
 	expect(await longest()).toBeLessThan(1000)
 })
 
+test("a long name leaves the details within reach, and the next span starts folded and at the top", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const prompt = attribute("prompt", "word ".repeat(1000))
+	const address = await send(url, [
+		{ id: 1, name: "SELECT column_name, ".repeat(100), attributes: [prompt, attribute("db.system", "postgresql")] },
+		{ id: 2, parent: 1, name: "second", attributes: [prompt] },
+	])
+	const { page } = await openPage({ viewport: { width: 1440, height: 700 } })
+	await page.goto(address)
+	await page.getByRole("treegrid").press("Home")
+	const details = page.getByRole("complementary")
+	// A trial checks that nothing covers it.
+	await details.getByText("postgresql").click({ trial: true, timeout: 5000 })
+	await details.locator("details").last().locator("summary").click()
+	await details.evaluate((element) => element.scrollTo(0, 500))
+
+	await page.getByRole("treegrid").press("End")
+	await details.getByRole("heading", { name: "second" }).waitFor()
+	expect(await details.locator("details[open]").count()).toBe(0)
+	expect(await details.evaluate((element) => element.scrollTop)).toBe(0)
+})
+
 const violations = (page: Page) =>
 	page.evaluate(`${axe.source}; axe.run().then(({ violations }) => violations.map(({ id, nodes }) => id + ": " + nodes.map((node) => node.html).join(" ")))`)
 
