@@ -3,6 +3,14 @@ namespace botel.store
 @derive(Copy, Eq)
 pub enum FacetType { Traces, Logs }
 
+pub fn FacetType.parse(name: str) -> Option<FacetType> {
+    match name {
+        "traces" => .Some(.Traces),
+        "logs" => .Some(.Logs),
+        _ => .None,
+    }
+}
+
 /// Attributes of `traces` whose values are at most 511 characters long. Nobody picks a prompt from a list. The bytes have
 /// a limit too, because `length` stops at a NUL. They come first, because `length` reads the whole value.
 priv fn short_attributes(traces: sql.Query) -> sql.Query {

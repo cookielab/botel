@@ -315,6 +315,16 @@ priv fn reduce_groups(rows: sql.Query, reduction: Reduction, limit: u64) -> Vec<
 @derive(Copy, Eq)
 pub enum TraceAggregate { Count, AverageDuration, P95Duration, ErrorRate }
 
+pub fn TraceAggregate.parse(name: str) -> Option<TraceAggregate> {
+    match name {
+        "count" => .Some(.Count),
+        "avg_duration" => .Some(.AverageDuration),
+        "p95_duration" => .Some(.P95Duration),
+        "error_rate" => .Some(.ErrorRate),
+        _ => .None,
+    }
+}
+
 /// The highest values of `aggregate` over groups of traces. `group_by` is `service`, `operation`, `status` or
 /// `attr.<key>`, and anything else puts all traces into the group `unknown`.
 pub fn trace_stats(filter: TraceFilter, group_by: str, aggregate: TraceAggregate, limit: u64, now_ms: i64) -> Vec<botel.Stat> needs { sql.Db } fails { sql.Error } {
