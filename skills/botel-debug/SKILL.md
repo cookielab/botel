@@ -141,7 +141,7 @@ In other languages use their comment syntax, such as `# #region botel debug` in 
 
 ## Query patterns
 
-Searches and lists look back one hour by default. `lookback=6h` or `lookback=1d` looks further, up to one day. `limit` sets the number of results.
+Searches and lists look back one hour by default. `lookback=6h` or `lookback=1d` looks further, up to one day. The logs of one trace or span have no such limit. `limit` sets the number of results.
 
 Two prefixes filter by attribute:
 

@@ -50,6 +50,9 @@ const PlainText = Schema.String.pipe(HttpApiSchema.asText())
 const LookbackParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Time window to look back. Examples: 30m, 1h, 6h, 1d. Default: 1h, maximum: 1d" }),
 )
+const AnyLookbackParam = Schema.optionalKey(Schema.String).pipe(
+	Schema.annotateKey({ description: "Time window to look back, of any length. Examples: 30m, 6h, 7d. Default: 1h" }),
+)
 const LimitParam = Schema.optionalKey(Schema.Number).pipe(
 	Schema.annotateKey({ description: "Maximum number of results to return" }),
 )
@@ -189,7 +192,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						traceId: Schema.String.pipe(Schema.annotateKey({ description: "Full 32-character hex trace ID" })),
 					},
 					query: {
-						lookback: LookbackParam,
+						lookback: AnyLookbackParam,
 						limit: LimitParam,
 						cursor: CursorParam,
 					},
@@ -197,7 +200,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Get logs for a trace")
-					.annotate(OpenApi.Description, "Returns log records correlated with the given trace, across all spans. Ordered by timestamp descending. Supports cursor pagination, bounded lookback/limit defaults, and attr.<key> and attrContains.<key> filters in the query string."),
+					.annotate(OpenApi.Description, "Returns log records correlated with the given trace, across all spans. Ordered by timestamp descending. Supports cursor pagination, a lookback of any length, a bounded limit, and attr.<key> and attrContains.<key> filters in the query string."),
 
 				HttpApiEndpoint.get("traceSpans", "/api/traces/:traceId/spans", {
 					params: {
@@ -224,7 +227,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						spanId: Schema.String.pipe(Schema.annotateKey({ description: "Full 16-character hex span ID" })),
 					},
 					query: {
-						lookback: LookbackParam,
+						lookback: AnyLookbackParam,
 						limit: LimitParam,
 						cursor: CursorParam,
 					},
@@ -232,7 +235,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Get logs for a span")
-					.annotate(OpenApi.Description, "Returns log records correlated with the given span. Ordered by timestamp descending. Supports cursor pagination, bounded lookback/limit defaults, and attr.<key> and attrContains.<key> filters in the query string."),
+					.annotate(OpenApi.Description, "Returns log records correlated with the given span. Ordered by timestamp descending. Supports cursor pagination, a lookback of any length, a bounded limit, and attr.<key> and attrContains.<key> filters in the query string."),
 
 				HttpApiEndpoint.get("searchSpans", "/api/spans/search", {
 					query: {

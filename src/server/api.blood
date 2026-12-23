@@ -171,11 +171,11 @@ priv fn trace_filter(since_ms: i64, service: Option<str>, operation: Option<str>
 }
 
 /// A page of the logs that match `filter`, from the time and the attributes in the request.
-priv fn get_logs(move filter: botel.store.LogFilter, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response
+priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
 {
     try {
-        let params = list_params(LOG_LIST, limit, lookback, cursor)?
+        let params = list_params(bounds, limit, lookback, cursor)?
         filter.since_ms = params.since(now_ms())
         filter.body = wanted_words("body", filter.body)?
         filter.attributes = attribute_filters(req)?
@@ -296,17 +296,17 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
     fn trace(trace_id: str) -> http.Response { get_trace(trace_id) }
     fn trace_spans(trace_id: str) -> http.Response { get_trace_spans(trace_id) }
     fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, trace_id: .Some(trace_id.clone()) }, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, trace_id: .Some(trace_id.clone()) }, OWN_LOGS, limit, lookback, cursor, req)
     }
     fn span(span_id: str) -> http.Response { get_span(span_id) }
     fn span_logs(span_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, span_id: .Some(span_id.clone()) }, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, span_id: .Some(span_id.clone()) }, OWN_LOGS, limit, lookback, cursor, req)
     }
     fn logs(service: Option<str>, severity: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, LOG_LIST, limit, lookback, cursor, req)
     }
     fn search_logs(service: Option<str>, severity: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, LOG_LIST, limit, lookback, cursor, req)
     }
     fn log_stats(group_by: Option<str>, agg: Option<str>, service: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, req: http.Request) -> http.Response {
         try {

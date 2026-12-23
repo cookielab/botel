@@ -19,6 +19,10 @@ priv fn summary(id: str, started_ms: i64) -> botel.TraceSummary {
 test "bounds list parameters and extracts attribute filters" {
     let params = list_params(LOG_LIST, .Some("9999"), .Some("9d"), .None)?
     assert params.limit == 500 && params.lookback_minutes == 24 * 60
+    // The logs of one trace or span go back as far as they are kept.
+    assert list_params(OWN_LOGS, .None, .Some("9d"), .None)?.lookback_minutes == 9 * 24 * 60
+    assert list_params(OWN_LOGS, .None, .None, .None)?.lookback_minutes == 60
+    assert list_params(OWN_LOGS, .None, .Some("99999999999d"), .None)?.lookback_minutes == botel.MAX_AMOUNT
     let filters = botel.AttributeFilters.from_params(http.parse_query_pairs("limit=9999&lookback=9d&attr.session.id=abc&attrContains.message=failed")?)?
     assert filters.exact == [("session.id", "abc")] && filters.contains == [("message", "failed")]
 }

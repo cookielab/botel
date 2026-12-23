@@ -185,6 +185,9 @@ test("log lists have Motel's bounds", async () => {
 	expect(await meta("/api/logs?limit=900&lookback=3h&service=raw")).toEqual([500, "3h", 102, false])
 	expect(await meta("/api/logs?service=nope")).toEqual([100, "1h", 0, false])
 	expect(await meta("/api/traces/t/logs?limit=101")).toEqual([101, "1h", 101, false])
+	// Those of one trace or span may be of any age.
+	expect(await meta("/api/traces/t/logs?limit=500&lookback=9d")).toEqual([500, "9d", 102, false])
+	expect(await meta("/api/logs?limit=500&lookback=9d&traceId=t")).toEqual([500, "1d", 102, false])
 	expect(await meta("/api/spans/none/logs")).toEqual([100, "1h", 0, false])
 	expect(await meta("/api/traces/t/logs?limit=abc")).toBe(400)
 })

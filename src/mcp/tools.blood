@@ -62,6 +62,8 @@ priv fn attribute_contains() -> Param {
     }
 }
 
+/// For the logs of one trace or span, which may be of any age.
+priv fn any_lookback() -> Param { text("lookback", "Time window to look back, e.g. '15m', '1h', '7d'. No maximum. Default 60m, so pass more for an older trace.") }
 priv fn lookback() -> Param { text("lookback", "Time window to look back, e.g. '15m', '1h', '6h', '1d'. Max 24h. Default 60m.") }
 
 priv fn limit() -> Param { number("limit", "Max items to return in this page. Tool defaults apply.") }
@@ -123,7 +125,7 @@ priv fn tools() -> Vec<Tool> {
             name: "botel_get_trace_logs",
             about: "Fetch log records correlated with a specific trace, across all spans. When investigating a failing trace, call this before botel_search_logs: it is the most scoped and usually the most informative log view.",
             path: "/api/traces/{traceId}/logs",
-            params: [trace_id(), lookback(), limit(), cursor()],
+            params: [trace_id(), any_lookback(), limit(), cursor()],
         },
         Tool {
             name: "botel_get_trace_spans",
@@ -157,7 +159,7 @@ priv fn tools() -> Vec<Tool> {
             name: "botel_get_span_logs",
             about: "Fetch log records correlated with a specific span. Use this after botel_get_span when you need the exact logs emitted from that one span, not the entire trace.",
             path: "/api/spans/{spanId}/logs",
-            params: [span_id(), lookback(), limit(), cursor()],
+            params: [span_id(), any_lookback(), limit(), cursor()],
         },
         Tool {
             name: "botel_search_logs",
