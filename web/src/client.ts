@@ -49,12 +49,15 @@ export class GetTrace extends UiHttpApi.QueryService<GetTrace>()("GetTrace", {
 	refetchInterval: (result) => (Option.exists(AsyncResult.value(result), ({ data }) => data.isRunning) ? "5 seconds" : undefined),
 }) {}
 
+/** A hundred years, which is the most that the server takes. */
+const EVER = "36500d"
+
 /** `running` says whether more logs may come. It is an argument so that they are asked for once more when the trace ends. */
 export class ListTraceLogs extends UiHttpApi.QueryService<ListTraceLogs>()("ListTraceLogs", {
 	...telemetry,
 	endpoint: "traceLogs",
 	args: { traceId: Schema.String, running: Schema.Boolean },
-	request: ({ traceId }) => ({ params: { traceId }, query: { limit: 200, lookback: "1d" } }),
+	request: ({ traceId }) => ({ params: { traceId }, query: { limit: 200, lookback: EVER } }),
 	refetchInterval: (_result, { running }) => (running ? "5 seconds" : undefined),
 }) {}
 

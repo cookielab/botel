@@ -161,6 +161,19 @@ test("a long name leaves the details within reach, and the next span starts fold
 	expect(await details.evaluate((element) => element.scrollTop)).toBe(0)
 })
 
+test("the logs of a trace from days ago are shown, also on a narrow screen, where they lead to their span", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const at = Date.now() - 3 * 86_400_000
+	const address = await send(url, [{ id: 1, name: "GET /cart", at }], [{ span: 1, at, body: "from days ago" }])
+	const { page } = await openPage({ viewport: { width: 390, height: 844 } })
+	await page.goto(`${address}?view=logs`)
+	await page.getByText("from days ago").waitFor({ timeout: 5000 })
+	await page.getByRole("button", { name: "GET /cart" }).click()
+	await page.getByRole("complementary", { name: "Selected span" }).waitFor()
+	await page.keyboard.press("Escape")
+	await page.getByRole("complementary", { name: "Selected span" }).waitFor({ state: "detached", timeout: 5000 })
+})
+
 test("the first link skips to the content", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const address = await send(url, [{ id: 1, name: "GET /cart" }])
