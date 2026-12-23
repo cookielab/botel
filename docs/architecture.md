@@ -130,9 +130,9 @@ Rejected: an OpenAPI renderer in Blood, because the contract already exists in t
 | TUI | Read-only, direct | Starts the daemon first |
 | `botel mcp` | None | Registry, then the identity in `/api/health` |
 
-- The daemon is `botel server` in a session of its own. Every server registers itself in `instances/<pid>.json` in the state directory, also one in the foreground.
+- The daemon is `botel server` in a session of its own. Every server registers itself in `instances/<pid>.json` in the state directory, also one in the foreground, which the commands never signal.
 - `start` and `stop` take turns through a kernel lock on `daemon.lock`. It cannot be stale, because it goes with the process that holds it.
-- A process is identified by its PID, user and start time, checked again before every signal. An instance ID ties the entry to the server that answers health.
+- A process is identified by its PID, user and start time, checked again before every signal. An instance ID, which only `start` gives, ties the entry to the server that answers health.
 - `start` returns once an empty request is stored. While the server upgrades a database, it waits and says so.
 - Read-only opens never create a file or change the schema.
 
