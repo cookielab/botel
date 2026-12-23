@@ -1,8 +1,9 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { extname, join, resolve } from "node:path"
 
-// This file must not contain a marker itself, because projects hold copies of it.
-const usage = `Usage: node clear-botel-debug.ts [directory]
+// Projects hold copies of this file. So it must not contain a marker itself, and it is `.mts`, because Node reads `.ts` as
+// CommonJS in some of them.
+const usage = `Usage: node clear-botel-debug.mts [directory]
 
 Removes every block that starts with a "#region" and ends with an "#endregion" named "botel debug" from the JavaScript and
 TypeScript files below the directory, by default the current one. A marker is a comment on a line of its own. If a marker

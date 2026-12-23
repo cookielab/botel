@@ -1,10 +1,10 @@
 import { execFileSync, spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { expect, onTestFinished, test } from "vitest"
 
-const script = resolve(import.meta.dirname, "../../skills/botel-debug/scripts/clear-botel-debug.ts")
+const script = resolve(import.meta.dirname, "../../skills/botel-debug/scripts/clear-botel-debug.mts")
 
 /** Writes the files into a new directory and returns a function that reads one. */
 const project = (files: Record<string, string | Buffer>) => {
@@ -23,7 +23,7 @@ test("the clean-up script removes marked blocks and nothing else", () => {
 		"src/b.jsx": "<a>\n{/* #region botel debug */}\n<b/>\n{/* #endregion botel debug */}\n</a>",
 		"latin.js": Buffer.from([0xe9, 0x0a, ...Buffer.from("// #region botel debug\nx\n// #endregion botel debug\n"), 0xff]),
 		// A project can hold a copy of the skill.
-		"skills/clear.ts": readFileSync(script),
+		"skills/clear.mts": readFileSync(script),
 		"other.ts": "// #region other\nkeep()\n// #endregion other\n",
 		"notes.md": "// #region botel debug\n",
 		"node_modules/c.js": "// #region botel debug\n",
@@ -32,7 +32,7 @@ test("the clean-up script removes marked blocks and nothing else", () => {
 	expect(read("a.ts").toString()).toBe("one\r\ntwo\r\n")
 	expect(read("src/b.jsx").toString()).toBe("<a>\n</a>")
 	expect([...read("latin.js")]).toEqual([0xe9, 0x0a, 0xff])
-	expect(read("skills/clear.ts")).toEqual(readFileSync(script))
+	expect(read("skills/clear.mts")).toEqual(readFileSync(script))
 	expect(read("other.ts").toString()).toContain("keep()")
 	expect(read("notes.md").toString()).toBe("// #region botel debug\n")
 	expect(read("node_modules/c.js").toString()).toBe("// #region botel debug\n")
@@ -64,5 +64,18 @@ test("the clean-up script changes nothing if a marker has no partner or a line o
 		expect([broken, status]).toEqual([broken, 1])
 		expect(stderr).toContain(`b.ts:${line}: `)
 		expect([read("a.ts"), read("b.ts"), read("c.ts")].map(String)).toEqual([complete, broken, complete])
+	}
+})
+
+test("the clean-up script runs from a copy of the skill in a project of either module format", () => {
+	const copy = `.claude/skills/${basename(script)}`
+	for (const type of ["commonjs", "module"]) {
+		const { root, read } = project({
+			"package.json": JSON.stringify({ type }),
+			[copy]: readFileSync(script),
+			"a.js": "keep()\n// #region botel debug\n// #endregion botel debug\n",
+		})
+		execFileSync(process.execPath, [copy, "."], { cwd: root })
+		expect(read("a.js").toString()).toBe("keep()\n")
 	}
 })

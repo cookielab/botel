@@ -227,10 +227,10 @@ If the target repo uses Effect, read `references/effect.md` before you change it
 
 ## Cleanup
 
-`scripts/clear-botel-debug.ts` removes every block between the two markers from the JavaScript and TypeScript files below a directory. It needs Node 22.18 or newer:
+`scripts/clear-botel-debug.mts` removes every block between the two markers from the JavaScript and TypeScript files below a directory. It needs Node 22.18 or newer:
 
 ```bash
-node <path-to-this-skill>/scripts/clear-botel-debug.ts <directory>
+node <path-to-this-skill>/scripts/clear-botel-debug.mts <directory>
 ```
 
 It changes no file if a marker has no partner, or if a line contains the text of a marker but isn't exactly the comment above. It then prints the lines. Correct them and run it again. In files of other languages, delete the blocks by hand.
