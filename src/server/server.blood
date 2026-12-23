@@ -140,7 +140,8 @@ priv fn read_asset(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs
 }
 
 /// The schema version of the file at `path`, or 0 if it is missing, empty or unfinished. Fails if it isn't a Botel database.
-/// It never changes the file, which opening it for writing would.
+/// It never changes the database itself, which opening it for writing would. SQLite may create or change `-wal` and `-shm`
+/// beside it.
 priv fn check_existing(path: str) -> i64 needs { sqlite.Sys, std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase }
 {
