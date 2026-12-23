@@ -27,7 +27,8 @@ export const App = Html.component({
 			{ label: "API reference", href: AppRoute.Docs.href(), active: route._tag === "Docs" },
 		]
 		return h.div.class("flex min-h-dvh flex-col").children(
-			h.a.attr("href", "#main").class("absolute -top-12 left-2 z-20 rounded bg-panel px-3 py-2 text-teal focus:top-1").children("Skip to content"),
+			// External, or the router would scroll there without moving the focus.
+			h.a.attrs({ href: "#main", rel: "external" }).class("absolute -top-12 left-2 z-20 rounded bg-panel px-3 py-2 text-teal focus:top-1").children("Skip to content"),
 			h.header.class("flex h-12 shrink-0 items-center gap-5 border-b border-line bg-panel px-4 md:px-6").children(
 				h.span.class("text-base font-semibold text-teal").children("Botel"),
 				NavigationLinks(h, {

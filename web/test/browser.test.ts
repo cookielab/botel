@@ -161,6 +161,20 @@ test("a long name leaves the details within reach, and the next span starts fold
 	expect(await details.evaluate((element) => element.scrollTop)).toBe(0)
 })
 
+test("the first link skips to the content", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const address = await send(url, [{ id: 1, name: "GET /cart" }])
+	const { page } = await openPage()
+	for (const path of [`${url}/traces`, address, `${url}/docs`]) {
+		await page.goto(path)
+		await page.getByRole("heading", { level: 1 }).waitFor()
+		await page.keyboard.press("Tab")
+		await page.keyboard.press("Enter")
+		expect(await page.evaluate(() => document.activeElement?.id)).toBe("main")
+		await page.getByRole("heading", { level: 1 }).waitFor()
+	}
+})
+
 const violations = (page: Page) =>
 	page.evaluate(`${axe.source}; axe.run().then(({ violations }) => violations.map(({ id, nodes }) => id + ": " + nodes.map((node) => node.html).join(" ")))`)
 
