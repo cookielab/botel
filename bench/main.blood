@@ -1,6 +1,7 @@
 namespace bench
 
-// Motel's `bench-ingest-logs.ts` and `bench-ingest-traces.ts` with the same data, and a hundred rounds of retention.
+// Motel's `bench-ingest-logs.ts`, `bench-ingest-traces.ts` and `bench-search-spans.ts` with the same data, and a hundred
+// rounds of retention.
 // `mise run bench` runs it.
 
 priv const RUNS: u64 = 5
@@ -90,6 +91,69 @@ priv fn bench_ingest(name: str, is_logs: bool) needs { sqlite.Sys, std.sys.Clock
     std.sys.Stdio.write_out("METRIC ${name}_us=${times[RUNS / 2]} best=${times[0]} worst=${times[RUNS - 1]}\n")?
 }
 
+priv const SEARCH_TRACES: u64 = 250
+priv const SEARCH_SPANS_PER_TRACE: u64 = 48
+priv const SEARCHES: u64 = 7
+
+/// A trace whose eighth span is the one to find, below a root with a name of its own.
+priv fn search_trace(index: u64, start_ms: i64) -> [botel.store.ResourceSpans; 1] needs { std.sys.Random } fails { std.sys.IoError } {
+    let trace_id = "bench-trace-$index"
+    let spans: Vec<botel.store.SpanRecord> = []
+    for i in 0..SEARCH_SPANS_PER_TRACE {
+        let values = if i == 0 { attributes([("trace.kind", "bench")])? } else { attributes([("tenant", "tenant-${index % 10}"), ("workflow", "workflow-${index % 4}")])? }
+        if i == 7 { values.insert("target", "yes") }
+        spans.push(botel.store.SpanRecord {
+            trace_id: trace_id.clone(),
+            span_id: if i == 0 { "$trace_id-root" } else { "$trace_id-span-$i" },
+            parent_span_id: if i == 0 { .None } else if i == 1 || i > 6 { .Some("$trace_id-root") } else { .Some("$trace_id-span-${i - 1}") },
+            scope_name: .Some("bench"),
+            operation_name: if i == 0 { "request.root" } else if i == 7 { "search.target" } else { "worker.step.${i % 5}" },
+            kind: .Some(if i == 0 { "server" } else { "internal" }),
+            start_ms: start_ms + i.to_i64() * 1000,
+            end_ms: start_ms + (if i == 0 { SEARCH_SPANS_PER_TRACE } else { i + 1 }).to_i64() * 1000,
+            failed: false,
+            attributes: values,
+            events: [],
+        })
+    }
+    [botel.store.ResourceSpans { service_name: "bench-api", attributes: resource()?, spans }]
+}
+
+/// Prints the median of the searches after the first.
+priv fn bench_search() needs { sqlite.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken }
+{
+    let dir = std.test.TempDir.with_prefix("botel-bench")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path = dir.join("t.sqlite")?
+    let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
+    let filter = botel.store.SpanFilter {
+        since_ms: now_ms,
+        service: .Some("bench-api"),
+        operation: .Some("search.target"),
+        parent_operation: .Some("request.root"),
+    }
+    let times: Vec<u64> = []
+    provide { sqlite.File.Open(path, readers: 1) } {
+        provide { sqlite.Connection(.Writer) } {
+            botel.store.set_up()?
+            for i in 0..SEARCH_TRACES {
+                let _ = botel.store.ingest_spans(search_trace(i, now_ms + (i * SEARCH_SPANS_PER_TRACE).to_i64() * 1000)?)?
+            }
+        }
+        provide { sqlite.Connection(.Reader) } {
+            for run in 0..=SEARCHES {
+                let started = std.sys.Clock.now()
+                let found = botel.store.search_spans(filter, 100, now_ms)?.len()
+                if found != 100 { fail Broken { what: "the search found $found spans" } }
+                if run > 0 { times.push((std.sys.Clock.now() - started) / 1000) }
+            }
+        }
+    }
+    times.sort()
+    std.sys.Stdio.write_out("METRIC search_spans_us=${times[SEARCHES / 2]} best=${times[0]} worst=${times[SEARCHES - 1]}\n")?
+}
+
 priv const ROUNDS: u64 = 100
 priv const ROUND_LOGS: u64 = 4000
 priv const ROUND_TRACES: u64 = 20
@@ -106,7 +170,7 @@ priv fn found(word: str) -> (i64, i64) needs { sqlite.File, sqlite.Sys, std.sys.
     )
 }
 
-/// Retention did not keep its promise.
+/// The store did not do what the benchmark expects.
 priv struct Broken {
     what: str,
 }
@@ -160,6 +224,7 @@ pub fn main() fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store
     provide { std.sys.Host, sqlite.Sys } {
         bench_ingest("ingest_logs", true)?
         bench_ingest("ingest_traces", false)?
+        bench_search()?
         // Its days pass at once.
         provide { std.sys.Clock.Test } { bench_retention()? }
     }
