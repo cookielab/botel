@@ -26,25 +26,75 @@ priv const TRACES_ROUTE: u32 = 1000
 priv const LOGS_ROUTE: u32 = 1001
 priv const HEALTH_ROUTE: u32 = 1002
 priv const OPENAPI_ROUTE: u32 = 1003
+priv const ROOT_ROUTE: u32 = 1004
+priv const DOCS_ROUTE: u32 = 1005
+priv const DOC_ROUTE: u32 = 1006
+
+/// The files in the directory `web` beside the executable. One that cannot be read is absent.
+pub struct Assets {
+    pub openapi: Option<str> = .None,
+    pub debug: Option<str> = .None,
+    pub effect: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct DocIndex {
+    docs: Vec<Doc>,
+}
+
+@derive(std.Json)
+priv struct Doc {
+    name: str,
+    title: str,
+    path: str,
+}
+
+/// Every route, for a person who opens the address of the server.
+priv fn overview() -> str {
+    let lines: Vec<str> = ["botel local telemetry server", "", "POST /v1/traces", "POST /v1/logs"]
+    for endpoint in Api.contract().endpoints { lines.push("GET ${endpoint.path.replace("{", "<").replace("}", ">").replace("_", "-")}") }
+    for path in ["/api/docs", "/api/docs/<name>", "/api/health", "/openapi.json"] { lines.push("GET $path") }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// The asset `name` as `content_type`, or a 404 that says why there is none.
+priv fn asset(text: Option<str>, name: str, content_type: str) -> http.Response {
+    match text {
+        .Some(found) => http.Response.text(200, found.clone()).with_content_type(content_type),
+        .None => failure(404, "$name is missing from the directory web beside the server"),
+    }
+}
 
 /// Registers every route, and answers those that need no database, and unknown paths, on the reactor thread.
-pub layer Routes(health: Health, openapi: Option<str>): http.Exchange {
+pub layer Routes(health: Health, assets: Assets): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = Api.Routes.register(mut b, 0)?
         b.add_with_plan(.Get, "/api/health", HEALTH_ROUTE, .Discard)?
         b.add_with_plan(.Get, "/openapi.json", OPENAPI_ROUTE, .Discard)?
+        b.add_with_plan(.Get, "/", ROOT_ROUTE, .Discard)?
+        b.add_with_plan(.Get, "/api/docs", DOCS_ROUTE, .Discard)?
+        b.add_with_plan(.Get, "/api/docs/{name}", DOC_ROUTE, .Discard)?
         // Not in `Api`, because its worker routes cannot raise the limit of the whole server.
         let otlp = http.RoutePolicy { max_body: .Some(MAX_OTLP_BYTES), body_plan: .Worker {} }
         b.add(.Post, "/v1/traces", TRACES_ROUTE, otlp)?
         b.add(.Post, "/v1/logs", LOGS_ROUTE, otlp)?
     }
 
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(match meta.route_id {
             _ if meta.match_status != 200 => http.Response.status(meta.match_status),
-            OPENAPI_ROUTE => match openapi {
-                .Some(text) => http.Response.text(200, text.clone()).with_content_type("application/json"),
-                .None => failure(404, "openapi.json is missing from the directory web beside the server"),
+            OPENAPI_ROUTE => asset(assets.openapi, "openapi.json", "application/json"),
+            ROOT_ROUTE => http.Response.text(200, overview()),
+            DOCS_ROUTE => http.Response.json(200, DocIndex {
+                docs: [
+                    Doc { name: "debug", title: "Botel Debug Workflow", path: "/api/docs/debug" },
+                    Doc { name: "effect", title: "Effect Instrumentation Guide", path: "/api/docs/effect" },
+                ],
+            }),
+            DOC_ROUTE => match req.param(0) ?? "" {
+                "debug" => asset(assets.debug, "debug.md", PLAIN),
+                "effect" => asset(assets.effect, "effect.md", PLAIN),
+                _ => failure(404, "Unknown doc. Available: debug, effect"),
             },
             _ => http.Response.json(200, health),
         })
@@ -81,6 +131,8 @@ pub layer Worker(trace_lookback_minutes: u64): http.WorkerHandler needs { sqlite
 pub struct ServerFailed {
     pub message: str,
 }
+
+priv const PLAIN: str = "text/plain; charset=utf-8"
 
 /// The text of `name` in the directory `web` beside the executable, or `.None` if it cannot be read.
 priv fn read_asset(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
@@ -154,12 +206,12 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
 }
 
 /// Serves HTTP until a signal or `ServerHandle.shutdown`, then closes `pool`.
-priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pool: http.WorkerPool, health: Health, openapi: Option<str>)
+priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pool: http.WorkerPool, health: Health, assets: Assets)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { ServerFailed }
 {
     defer pool.close()
-    provide { Routes(health, openapi), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+    provide { Routes(health, assets), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
         server.run_on_signals(signals) catch {
             std.sys.IoError { kind, .. } => fail ServerFailed { message: kind.message() },
             conflict => fail ServerFailed { message: "$conflict" },
@@ -194,10 +246,11 @@ pub fn serve(move config: botel.Config)
         version: VERSION,
         instance_id: config.instance_id.clone(),
     }
+    let assets = Assets { openapi: read_asset("openapi.json"), debug: read_asset("debug.md"), effect: read_asset("effect.md") }
     std.sys.Stdio.eprintln("botel: listening on ${config.host.text()}:${handle.port()}")
     scope {
         let database = fork { run_database(config, workers, pool, handle)? }
-        let served = try run_reactor(move server, signals, pool, health, read_asset("openapi.json"))
+        let served = try run_reactor(move server, signals, pool, health, assets)
         database.join()?
         served?
     }

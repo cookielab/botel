@@ -37,6 +37,14 @@ const FacetList = Schema.Struct({ data: Schema.Array(FacetItem) })
 const StatList = Schema.Struct({ data: Schema.Array(StatsItem) })
 const AiCallList = Schema.Struct({ data: Schema.Array(AiCallSummary), meta: Meta })
 const AiCallDetailResponse = Schema.Struct({ data: AiCallDetail })
+const DocIndex = Schema.Struct({
+	docs: Schema.Array(Schema.Struct({
+		name: Schema.String.pipe(Schema.annotateKey({ description: "Document identifier used in the URL path" })),
+		title: Schema.String.pipe(Schema.annotateKey({ description: "Human-readable title" })),
+		path: Schema.String.pipe(Schema.annotateKey({ description: "API path to fetch this document" })),
+	})),
+}).annotate({ identifier: "DocIndex" })
+const PlainText = Schema.String.pipe(HttpApiSchema.asText())
 
 // Shared query parameter schemas
 const LookbackParam = Schema.optionalKey(Schema.String).pipe(
@@ -93,6 +101,10 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 		HttpApiGroup.make("telemetry")
 			.annotate(OpenApi.Description, "Query traces, spans, logs, and service metadata from the local telemetry store")
 			.add(
+				HttpApiEndpoint.get("root", "/", { success: PlainText })
+					.annotate(OpenApi.Summary, "Root endpoint")
+					.annotate(OpenApi.Description, "Human-readable overview of the local telemetry server routes."),
+
 				HttpApiEndpoint.get("health", "/api/health", { success: Health })
 					.annotate(OpenApi.Summary, "Health check and identity handshake")
 					.annotate(OpenApi.Description, "Returns liveness plus identity fields (pid, url, workdir, startedAt, version). Doubles as the MCP discovery handshake: clients compare the returned pid against a registry entry to detect stale registrations that now point at an impostor process on the same port."),
@@ -319,6 +331,20 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				})
 					.annotate(OpenApi.Summary, "Get facet value counts")
 					.annotate(OpenApi.Description, "Returns distinct values and their counts for a given field, useful for discovering what data exists before querying. Examples: ?type=logs&field=severity returns log level distribution; ?type=traces&field=attribute_keys&service=opencode lists top span attribute keys; ?type=traces&field=attribute_values&key=ai.model.id lists values seen for that key."),
+
+				HttpApiEndpoint.get("docs", "/api/docs", { success: DocIndex })
+					.annotate(OpenApi.Summary, "List available documentation")
+					.annotate(OpenApi.Description, "Returns an index of available documentation pages. Use GET /api/docs/{name} to fetch the full content of a specific document."),
+
+				HttpApiEndpoint.get("doc", "/api/docs/:name", {
+					params: {
+						name: Schema.String.pipe(Schema.annotateKey({ description: "Document name: 'debug' for the debug workflow skill, 'effect' for Effect-specific instrumentation guidance" })),
+					},
+					success: PlainText,
+					error: NotFound,
+				})
+					.annotate(OpenApi.Summary, "Get a documentation page")
+					.annotate(OpenApi.Description, "Returns the full markdown content of a documentation page. Available documents: 'debug' (hypothesis-driven debugging workflow using Botel), 'effect' (Effect-specific instrumentation and runtime guidance)."),
 
 				HttpApiEndpoint.get("aiCalls", "/api/ai/calls", {
 					query: {

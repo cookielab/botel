@@ -13,14 +13,19 @@ description = "Install the locked packages of web/"
 dir = "web"
 run = "pnpm install --frozen-lockfile"
 
-[tasks.openapi]
-description = "Write build/web/openapi.json from the contract in web/"
+[tasks.assets]
+description = "Write the files that the server reads from build/web"
 depends = ["web-packages"]
-run = ["mkdir -p build/web", "node web/src/openapi.ts >build/web/openapi.json"]
+run = [
+  "mkdir -p build/web",
+  "node web/src/openapi.ts >build/web/openapi.json",
+  "cp skills/botel-debug/SKILL.md build/web/debug.md",
+  "cp skills/botel-debug/references/effect.md build/web/effect.md",
+]
 
 [tasks.build]
 description = "Build build/botel and the files it serves"
-depends = ["packages", "sqlite", "openapi"]
+depends = ["packages", "sqlite", "assets"]
 run = ["mkdir -p build", "blood build botel.main -o build/botel"]
 
 [tasks.web]
@@ -36,7 +41,7 @@ run = ["mkdir -p build", "blood build bench.main -o build/bench", "build/bench"]
 
 [tasks.ci]
 description = "Run every gate"
-depends = ["packages", "sqlite", "openapi"]
+depends = ["packages", "sqlite", "assets"]
 run = [
   "uname -m",
   "blood check",
