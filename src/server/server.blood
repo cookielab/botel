@@ -58,7 +58,7 @@ priv fn check_existing(path: str) needs { sqlite.Sys, std.sys.Fs, std.sys.Clock 
 {
     if !std.sys.Fs.exists(path)? { return }
     provide { sqlite.File.Open(path, read_only: true, readers: 1) } {
-        provide { sqlite.Connection(.Reader) } { let _ = botel.store.has_schema()? }
+        provide { sqlite.Connection(.Reader) } { let _ = botel.store.schema_version()? }
     }
 }
 

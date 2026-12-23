@@ -31,10 +31,15 @@ priv struct SpanRow {
 
 priv const SPAN_COLUMNS: str = "trace_id, span_id, parent_span_id, service_name, scope_name, operation_name, kind, start_time_ms, end_time_ms, status, attributes_json, resource_json, events_json"
 
-/// Names of the services with a span that started at `since_ms` or later. It looks at spans, not traces, because
-/// a long trace can still get new spans after its root is too old.
+/// Names of the services with a log, or a span that started, at `since_ms` or later. It looks at spans, not traces,
+/// because a long trace can still get new spans after its root is too old.
 pub fn list_services(since_ms: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    sql.column<str>(sql"SELECT DISTINCT service_name FROM spans WHERE start_time_ms >= $since_ms ORDER BY service_name")?
+    sql.column<str>(sql"
+        SELECT service_name FROM spans WHERE start_time_ms >= $since_ms
+        UNION
+        SELECT service_name FROM logs WHERE timestamp_ms >= $since_ms
+        ORDER BY service_name
+    ")?
 }
 
 /// Traces that started at `since_ms` or later, newest first.
@@ -70,7 +75,7 @@ pub fn list_trace_summaries(service: Option<str>, since_ms: i64, limit: u64, now
 
 priv fn duration(start_ms: i64, end_ms: i64) -> i64 { std.num.max(0, end_ms - start_ms) }
 
-/// Resource and span attributes as one JSON object. The span's win.
+/// Resource attributes and those of a span or log as one JSON object. The resource's lose.
 priv fn merge_tags(resource_json: str, attributes_json: str) -> str needs { std.sys.Random } fails { sql.Error } {
     try {
         let tags = std.json.decode_secure_map<str>(resource_json)?

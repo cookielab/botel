@@ -2,10 +2,10 @@ namespace botel.store
 
 /// "Botl", in the header of every Botel database.
 priv const APPLICATION_ID: i64 = 0x426f_746c
-priv const SCHEMA_VERSION: i64 = 1
+priv const SCHEMA_VERSION: i64 = 2
 
-/// Motel's tables. `duration_ms` is there for the queries that sort and aggregate by it.
-priv const SCHEMA: str = """
+/// Version 1: Motel's tables for traces. `duration_ms` is there for the queries that sort and aggregate by it.
+priv const TRACES_SCHEMA: str = """
     BEGIN IMMEDIATE;
 
     CREATE TABLE IF NOT EXISTS spans (
@@ -61,27 +61,61 @@ priv const SCHEMA: str = """
     COMMIT;
     """
 
+/// Version 2: Motel's tables for logs, and an index by time alone for lists that aren't filtered.
+priv const LOGS_SCHEMA: str = """
+    BEGIN IMMEDIATE;
+
+    CREATE TABLE IF NOT EXISTS logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trace_id TEXT,
+        span_id TEXT,
+        service_name TEXT NOT NULL,
+        scope_name TEXT,
+        severity_text TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        attributes_json TEXT NOT NULL,
+        resource_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_logs_time ON logs(timestamp_ms DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_logs_service_time ON logs(service_name, timestamp_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_logs_trace_time ON logs(trace_id, timestamp_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_logs_span_time ON logs(span_id, timestamp_ms DESC);
+
+    CREATE TABLE IF NOT EXISTS log_attributes (
+        log_id INTEGER NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (log_id, key)
+    );
+
+    PRAGMA user_version = 2;
+    COMMIT;
+    """
+
 /// The database has content that this Botel cannot use.
 pub struct WrongDatabase {
     pub message: str,
 }
 
-/// Whether the tables are there. Fails for a database that is neither empty nor ours.
-pub fn has_schema() -> bool needs { sql.Db } fails { sql.Error, WrongDatabase } {
+/// The version of the tables, or 0 for an empty database. Fails for a database that this Botel cannot use.
+pub fn schema_version() -> i64 needs { sql.Db } fails { sql.Error, WrongDatabase } {
     let application_id = sql"PRAGMA application_id".scalar<i64>()?
     let version = sql"PRAGMA user_version".scalar<i64>()?
     if application_id == APPLICATION_ID {
-        if version == SCHEMA_VERSION { return true }
+        if version >= 1 && version <= SCHEMA_VERSION { return version }
         fail WrongDatabase { message: "it has schema version $version, but this Botel needs $SCHEMA_VERSION" }
     }
     let objects = sql"SELECT count(*) FROM sqlite_schema".scalar<i64>()?
     if application_id != 0 || version != 0 || objects != 0 {
         fail WrongDatabase { message: "it is not a Botel database" }
     }
-    false
+    0
 }
 
-/// Creates the tables in an empty database.
+/// Creates the tables in an empty database, or adds what an older version lacks.
 pub fn set_up() needs { sql.Db } fails { sql.Error, WrongDatabase } {
-    if !has_schema()? { sql.exec_script(SCHEMA)? }
+    let version = schema_version()?
+    if version < 1 { sql.exec_script(TRACES_SCHEMA)? }
+    if version < 2 { sql.exec_script(LOGS_SCHEMA)? }
 }

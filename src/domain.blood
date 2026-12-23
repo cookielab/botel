@@ -69,6 +69,21 @@ pub struct SpanItem {
     pub span: Span,
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Log {
+    pub id: str,
+    pub timestamp: str,
+    pub service_name: str,
+    pub severity_text: str,
+    pub body: str,
+    pub trace_id: Option<str>,
+    pub span_id: Option<str>,
+    pub scope_name: Option<str>,
+    /// Resource and log attributes as one JSON object.
+    @std.Json(raw: true) pub attributes: str,
+}
+
 pub const NS_PER_MS: i64 = 1_000_000
 
 /// `ms` since 1970 as JavaScript's `Date.toISOString` writes it, always with three decimals.

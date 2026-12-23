@@ -30,6 +30,23 @@ pub struct EventRecord {
     @std.Json(raw: true) pub attributes: str,
 }
 
+/// Logs as decoders hand them over, with what they share.
+pub struct ResourceLogs {
+    pub service_name: str,
+    pub attributes: std.SecureMap<str, str>,
+    pub logs: Vec<LogRecord>,
+}
+
+pub struct LogRecord {
+    pub trace_id: Option<str>,
+    pub span_id: Option<str>,
+    pub scope_name: Option<str>,
+    pub severity: str,
+    pub time_ms: i64,
+    pub body: str,
+    pub attributes: std.SecureMap<str, str>,
+}
+
 priv fn write_attributes(tx: sql.Tx, span: SpanRecord, attributes: std.SecureMap<str, str>) needs { sql.Db } fails { sql.Error } {
     let keys = attributes.keys_view()
     let values = attributes.values_view()
@@ -109,4 +126,38 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db } fails { 
         }
     }?
     trace_ids.len()
+}
+
+priv fn write_log_attributes(tx: sql.Tx, log_id: i64, attributes: std.SecureMap<str, str>) needs { sql.Db } fails { sql.Error } {
+    let keys = attributes.keys_view()
+    let values = attributes.values_view()
+    for i in 0..keys.len() {
+        // The log's own attributes are written first, so they win.
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO log_attributes (log_id, key, value) VALUES ($log_id, ${keys[i]}, ${values[i]})")?
+    }
+}
+
+/// Stores the logs, all or nothing. Returns how many it stored.
+pub fn ingest_logs(resources: [ResourceLogs]) -> u64 needs { sql.Db } fails { sql.Error } {
+    let count: u64 = 0
+    sql.tx_write { mut tx =>
+        for resource in resources {
+            let resource_json = std.json.encode_secure_map(resource.attributes)
+            for log in resource.logs {
+                let attributes_json = std.json.encode_secure_map(log.attributes)
+                let log_id = tx.scalar<i64>(sql"
+                    INSERT INTO logs (trace_id, span_id, service_name, scope_name, severity_text, timestamp_ms, body, attributes_json, resource_json)
+                    VALUES (
+                        ${log.trace_id}, ${log.span_id}, ${resource.service_name}, ${log.scope_name}, ${log.severity},
+                        ${log.time_ms}, ${log.body}, $attributes_json, $resource_json
+                    )
+                    RETURNING id
+                ")?
+                write_log_attributes(tx, log_id, log.attributes)?
+                write_log_attributes(tx, log_id, resource.attributes)?
+            }
+        }
+    }?
+    for resource in resources { count += resource.logs.len() }
+    count
 }

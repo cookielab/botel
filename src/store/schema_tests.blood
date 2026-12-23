@@ -22,7 +22,24 @@ test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
             assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
             // Setting up again finds the tables and changes nothing.
             set_up()?
-            assert has_schema()?
+            assert schema_version()? == 2
+        }
+    }
+}
+
+test "a database with version 1 keeps its traces and gets the tables for logs" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            sql.exec_script(TRACES_SCHEMA)?
+            let _ = ingest("old", [span_json("t", "s", "", "op", 0, 1, "")])?
+            assert schema_version()? == 1
+            set_up()?
+            assert schema_version()? == 2
+            assert find_trace("t", NOW)? is .Some(_)
+            assert list_logs(.All, 0, 10)?.is_empty()
         }
     }
 }
@@ -35,7 +52,7 @@ test "a database with other content is refused" {
             ("CREATE TABLE notes(x)", "it is not a Botel database"),
             ("PRAGMA user_version = 3", "it is not a Botel database"),
             ("PRAGMA application_id = 5", "it is not a Botel database"),
-            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 2", "it has schema version 2, but this Botel needs 1"),
+            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 3", "it has schema version 3, but this Botel needs 2"),
         ]
         for i in 0..cases.len() {
             let path = dir.join("$i.sqlite")?

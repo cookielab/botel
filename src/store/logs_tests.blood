@@ -1,0 +1,51 @@
+namespace botel.store
+
+priv fn log(time_ms: i64, body: str, move trace_id: Option<str>, move span_id: Option<str>) -> LogRecord needs { std.sys.Random } fails { std.sys.IoError } {
+    let attributes: std.SecureMap<str, str> = std.SecureMap.new()?
+    attributes.insert("env", "log")
+    LogRecord { trace_id, span_id, scope_name: .None, severity: "INFO", time_ms, body: body.clone(), attributes }
+}
+
+priv fn store_logs(service: str, move logs: Vec<LogRecord>) -> u64 needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    let attributes: std.SecureMap<str, str> = std.SecureMap.new()?
+    attributes.insert("service.name", service.clone())
+    attributes.insert("env", "resource")
+    ingest_logs([ResourceLogs { service_name: service.clone(), attributes, logs }])?
+}
+
+priv fn bodies(filter: LogFilter, since_ms: i64, limit: u64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    [found.body.clone() for found in list_logs(filter, since_ms, limit)?]
+}
+
+test "lists logs by service, trace and span, newest first" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            assert store_logs("api", [
+                log(NOW, "first", .Some("t"), .Some("s"))?,
+                log(NOW, "second", .Some("t"), .None)?,
+                log(NOW - 5, "older", .None, .None)?,
+            ])? == 3
+            assert store_logs("worker", [log(NOW + 1, "other", .Some("u"), .Some("s"))?])? == 1
+
+            // Logs of one millisecond come in reverse order of arrival.
+            assert bodies(.All, 0, 10)? == ["other", "second", "first", "older"]
+            assert bodies(.All, NOW, 2)? == ["other", "second"]
+            assert bodies(.Service("api"), NOW, 10)? == ["second", "first"]
+            assert bodies(.Trace("t"), 0, 10)? == ["second", "first"]
+            assert bodies(.Span("s"), 0, 10)? == ["other", "first"]
+            assert bodies(.Service("' OR 1=1 --"), 0, 10)?.is_empty()
+
+            let first = list_logs(.Trace("t"), 0, 10)?[1].clone()
+            assert first.timestamp == "2027-01-15T08:00:00.000Z" && first.service_name == "api"
+            assert first.trace_id == .Some("t") && first.span_id == .Some("s")
+            assert first.attributes.contains("\"env\":\"log\"") && first.attributes.contains("\"service.name\":\"api\"")
+            assert sql"SELECT value FROM log_attributes WHERE log_id = 1 AND key = 'env'".scalar<str>()? == "log"
+            assert sql"SELECT count(*) FROM log_attributes".scalar<i64>()? == 8
+            assert list_services(NOW + 1)? == ["worker"]
+        }
+    }
+}
