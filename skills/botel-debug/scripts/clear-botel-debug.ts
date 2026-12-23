@@ -57,7 +57,14 @@ if (argument === "--help" || argument === "-h") {
 	} else if (changed.length === 0) {
 		console.log(`No debug blocks below ${root}`)
 	} else {
-		for (const file of changed) writeFileSync(file.path, file.text, "latin1")
-		console.log(`Removed the debug blocks from:\n${changed.map((file) => file.path).join("\n")}`)
+		for (const file of changed) {
+			try {
+				writeFileSync(file.path, file.text, "latin1")
+				console.log(`Removed the debug blocks from ${file.path}`)
+			} catch (error) {
+				console.error(`Could not write ${file.path}: ${error instanceof Error ? error.message : error}`)
+				process.exitCode = 1
+			}
+		}
 	}
 }
