@@ -51,7 +51,14 @@ const setUp = async ({ onTestFinished }: TestContext) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "botel-daemon-")))
 	onTestFinished(async () => {
 		while (processesWith(root).length > 0) {
-			for (const pid of processesWith(root)) process.kill(pid, "SIGKILL")
+			for (const pid of processesWith(root)) {
+				try {
+					process.kill(pid, "SIGKILL")
+				} catch (error) {
+					// It has just ended by itself.
+					if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
+				}
+			}
 			await sleep(20)
 		}
 		rmSync(root, { recursive: true, force: true })
