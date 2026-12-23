@@ -5,7 +5,7 @@ import { Html } from "effect/ui/html"
 import { Tabs } from "effect/ui/kit"
 import { BotelClient, GetTrace, ListTraceLogs } from "../client.ts"
 import { SpanDetail } from "../components/SpanDetail.ts"
-import { Loaded, Notice, Refresh, RunningSign, Severity, TextButton } from "../components/shared.ts"
+import { clip, Loaded, LongText, Notice, Refresh, RunningSign, Severity, TextButton } from "../components/shared.ts"
 import { outlineOf, serviceColor, Waterfall, WATERFALL_ID } from "../components/Waterfall.ts"
 import type { LogItem, TraceItem } from "../domain.ts"
 import { formatDuration, formatTimestamp } from "../format.ts"
@@ -50,7 +50,7 @@ export const TraceDetailPageNoDeps = Html.component({
 		})
 	},
 	head: ({ props, queries }) => [
-		Head.title(Option.match(AsyncResult.value(queries.trace), { onNone: () => `Trace ${props.route.params.traceId}`, onSome: ({ data }) => data.rootOperationName })),
+		Head.title(Option.match(AsyncResult.value(queries.trace), { onNone: () => `Trace ${props.route.params.traceId}`, onSome: ({ data }) => clip(data.rootOperationName) })),
 	],
 	view: (h) => {
 		const { span: selected, view } = h.props.route.search
@@ -64,7 +64,7 @@ export const TraceDetailPageNoDeps = Html.component({
 			return h.header.class("flex items-start gap-4 px-4 pt-3 pb-2 md:px-6").children(
 				h.div.class("min-w-0 flex-1").children(
 					h.div.class("flex items-center gap-2").children(
-						h.h1.class("truncate text-base font-medium").attr("title", trace.rootOperationName).children(trace.rootOperationName),
+						h.h1.class("truncate text-base font-medium").attr("title", clip(trace.rootOperationName)).children(clip(trace.rootOperationName)),
 						trace.isRunning && RunningSign(h),
 					),
 					h.dl.class("mt-1 flex flex-wrap gap-x-5 gap-y-0.5").children(
@@ -77,7 +77,7 @@ export const TraceDetailPageNoDeps = Html.component({
 							services.slice(0, 6).map((name) =>
 								h.dd.key(name).class("flex items-center gap-1.5").children(
 									h.span.attr("aria-hidden", "true").class("size-2.5 shrink-0 rounded-xs").style({ backgroundColor: serviceColor(services, name) }),
-									h.span.class("max-w-48 truncate").children(name),
+									h.span.class("max-w-48 truncate").children(clip(name)),
 								)
 							),
 							services.length > 6 &&
@@ -112,7 +112,7 @@ export const TraceDetailPageNoDeps = Html.component({
 							return h.tr.key(log.id).class(log.spanId !== null && log.spanId === selected && "bg-raised").children(
 								h.td.class(cell, "pl-4 text-ink-3 tabular-nums md:pl-6").children(formatTimestamp(log.timestamp)),
 								h.td.class(cell).children(Severity(h, log.severityText)),
-								h.td.class(cell, "whitespace-pre-wrap wrap-anywhere").children(log.body),
+								h.td.class(cell, "whitespace-pre-wrap wrap-anywhere").children(LongText(h, log.body)),
 								h.td.class(cell, "hidden sm:table-cell").children(
 									index !== undefined &&
 										h.button.attr("type", "button").class("max-w-52 truncate text-left text-teal hover:underline")

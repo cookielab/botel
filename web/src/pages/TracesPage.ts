@@ -3,7 +3,7 @@ import { AsyncResult } from "effect/reactivity"
 import { Command, Component, Head, Subscription, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, ListServices, ListTraces } from "../client.ts"
-import { ErrorSign, Loaded, Notice, Refresh, RunningSign, TextButton } from "../components/shared.ts"
+import { clip, ErrorSign, Loaded, Notice, Refresh, RunningSign, TextButton } from "../components/shared.ts"
 import type { TraceSummaryItem } from "../domain.ts"
 import { formatDuration, formatRelativeTime, formatTimestamp, plural } from "../format.ts"
 import { AppRoute } from "../routes.ts"
@@ -45,7 +45,7 @@ export const TracesPageNoDeps = Html.component({
 	subscriptions: () => [
 		Subscription.make("clock", Stream.tick("1 second").pipe(Stream.mapEffect(() => Clock.currentTimeMillis), Stream.map((now) => TracesPageMessage.Ticked({ now })))),
 	],
-	head: ({ props }) => [Head.title(props.route.search.service === undefined ? "Traces" : `Traces of ${props.route.search.service}`)],
+	head: ({ props }) => [Head.title(props.route.search.service === undefined ? "Traces" : `Traces of ${clip(props.route.search.service)}`)],
 	view: (h, { now }) => {
 		const { service } = h.props.route.search
 		const listed = AsyncResult.getOrElse(h.queries.services, () => ({ data: [] as ReadonlyArray<string> })).data
@@ -56,7 +56,7 @@ export const TracesPageNoDeps = Html.component({
 				h.a.attr("href", AppRoute.Traces.href({ search: { service: name } }))
 					.attr("aria-current", name === service ? "true" : undefined)
 					.class("block max-w-56 truncate rounded px-2 py-1.5", name === service ? "bg-raised font-medium text-ink" : "text-ink-2 hover:bg-raised/50 hover:text-ink")
-					.children(name ?? "All services"),
+					.children(clip(name ?? "All services")),
 			)
 
 		const table = (traces: ReadonlyArray<TraceSummaryItem>) => {
@@ -91,16 +91,16 @@ export const TracesPageNoDeps = Html.component({
 								trace.errorCount > 0 && ErrorSign(h),
 								// The link covers the whole row.
 								h.a.attr("href", AppRoute.Trace.href({ params: { traceId: trace.traceId } }))
-									.attr("title", trace.rootOperationName)
-									.class("truncate after:absolute after:inset-0").children(trace.rootOperationName),
+									.attr("title", clip(trace.rootOperationName))
+									.class("truncate after:absolute after:inset-0").children(clip(trace.rootOperationName)),
 								trace.isRunning && RunningSign(h),
 							),
 							h.div.class("flex gap-3 text-xs text-ink-3 md:hidden").children(
-								h.span.class("truncate").children(trace.serviceName),
+								h.span.class("truncate").children(clip(trace.serviceName)),
 								h.span.class("shrink-0 sm:hidden").children(ago),
 							),
 						),
-						h.td.class(cell, "hidden truncate text-ink-2 md:table-cell").children(trace.serviceName),
+						h.td.class(cell, "hidden truncate text-ink-2 md:table-cell").children(clip(trace.serviceName)),
 						h.td.class(cell, "text-right tabular-nums").children(formatDuration(trace.durationMs)),
 						h.td.class(cell, "hidden lg:table-cell").attr("aria-hidden", "true").children(
 							h.span.class("relative mx-3 block h-9").children(
@@ -124,7 +124,7 @@ export const TracesPageNoDeps = Html.component({
 			),
 			h.section.class("min-w-0 flex-1").children(
 				h.div.class("flex min-h-12 items-center gap-4 px-4 py-2 md:px-6").children(
-					h.h1.class("truncate text-base font-medium").children(service ?? "All services"),
+					h.h1.class("truncate text-base font-medium").children(clip(service ?? "All services")),
 					AsyncResult.isSuccess(h.queries.traces) &&
 						h.p.class("shrink-0 text-ink-3").children(
 							h.queries.traces.value.meta.truncated
@@ -148,7 +148,7 @@ export const TracesPageNoDeps = Html.component({
 								],
 							})
 							: Notice(h, {
-								title: `No traces of ${service}`,
+								title: `No traces of ${clip(service)}`,
 								children: [
 									h.p("The service has started none in the last 24 hours."),
 									h.p(h.a.attr("href", AppRoute.Traces.href()).class("text-teal underline").children("Show all services")),

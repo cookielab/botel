@@ -96,6 +96,49 @@ test("telemetry with markup in it is shown as text", async () => {
 	expect(errors).toEqual([])
 })
 
+/** Sends spans and logs as they are. IDs are filled up with zeros. */
+const send = async (url: string, spans: ReadonlyArray<Record<string, unknown>>, logs: ReadonlyArray<Record<string, unknown>> = []) => {
+	const traceId = "1".padStart(32, "0")
+	const time = (at: number) => `${BigInt(at) * 1_000_000n}`
+	const resource = { attributes: [{ key: "service.name", value: { stringValue: "shop" } }] }
+	const now = Date.now()
+	const bodies = {
+		traces: { resourceSpans: [{ resource, scopeSpans: [{ spans: spans.map(({ id, parent, at = now, ...span }) => ({ traceId, spanId: `${id}`.padStart(16, "0"), parentSpanId: parent === undefined ? "" : `${parent}`.padStart(16, "0"), startTimeUnixNano: time(at as number), endTimeUnixNano: time((at as number) + 100), ...span })) }] }] },
+		logs: { resourceLogs: [{ resource, scopeLogs: [{ logRecords: logs.map(({ span, at = now, body }) => ({ traceId, spanId: `${span}`.padStart(16, "0"), timeUnixNano: time(at as number), severityText: "INFO", body: { stringValue: body } })) }] }] },
+	}
+	for (const [signal, body] of Object.entries(bodies)) {
+		const response = await fetch(`${url}/v1/${signal}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
+		expect(response.status).toBe(200)
+	}
+	return `${url}/trace/${traceId}`
+}
+const attribute = (key: string, stringValue: string) => ({ key, value: { stringValue } })
+
+test("text of any length does not freeze the page", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const long = "SELECT column_name, ".repeat(5_000)
+	await send(url, [{ id: 1, name: long, attributes: [attribute("prompt", long), attribute(long, "x")], events: [{ name: long, timeUnixNano: "1" }] }], [{ span: 1, body: long }])
+	const { page } = await openPage()
+	await page.addInitScript("window.tasks = [0]; new PerformanceObserver((list) => tasks.push(...list.getEntries().map((entry) => entry.duration))).observe({ type: 'longtask', buffered: true })")
+	// In the bundled fonts, one of these texts takes more than two seconds on a fast computer.
+	const longest = async () => {
+		await page.waitForTimeout(100)
+		return page.evaluate<number>("Math.max(...tasks)")
+	}
+
+	await page.goto(`${url}/traces`)
+	await page.getByRole("link", { name: "SELECT column_name" }).click()
+	await page.getByRole("treegrid").press("End")
+	const details = page.getByRole("complementary")
+	const folded = details.locator("summary")
+	await folded.nth(4).waitFor()
+	expect(await folded.count()).toBe(5)
+	for (const summary of await folded.all()) await summary.click()
+	await page.getByRole("tab", { name: "Logs (1)" }).click()
+	await page.getByRole("table").locator("summary").click()
+	expect(await longest()).toBeLessThan(1000)
+})
+
 const violations = (page: Page) =>
 	page.evaluate(`${axe.source}; axe.run().then(({ violations }) => violations.map(({ id, nodes }) => id + ": " + nodes.map((node) => node.html).join(" ")))`)
 

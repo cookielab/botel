@@ -16,6 +16,24 @@ export class Refresh extends Command.Service<Refresh>()("Refresh", {
 export const TextButton = <M>(h: Html.H<M>) =>
 	h.button.attr("type", "button").class("rounded border border-line bg-panel px-2.5 py-1 text-ink-2 hover:bg-raised hover:text-ink")
 
+/** Longer texts start folded, so that a prompt does not hide what comes after it. */
+const FOLD = 1000
+
+/**
+ * A text from telemetry, of any length. The browser needs seconds to break 100 kB into lines in the bundled fonts, and
+ * milliseconds in one of the system, so long texts get that.
+ */
+export const LongText = <M>(h: Html.H<M>, text: string) =>
+	text.length <= FOLD
+		? text
+		: h.details.class("font-[monospace]").children(
+			h.summary.class("text-ink-2").children(`${text.slice(0, 200)}… (${text.length.toLocaleString("en-US")} characters)`),
+			text,
+		)
+
+/** A name from telemetry for one line. The browser would measure all of a longer one, even if it shows only the start. */
+export const clip = (name: string) => (name.length <= 300 ? name : `${name.slice(0, 300)}…`)
+
 /** What a page shows in place of its content. `isPage` if the page has no other heading. */
 export const Notice = <M, C extends View.Children<M> = []>(h: Html.H<M>, options: { readonly title: string; readonly isPage?: boolean; readonly children?: C }) =>
 	h.div.class("max-w-prose px-4 py-12 md:px-6").children(

@@ -5,7 +5,7 @@ import { VirtualList, VirtualListScrollTarget, VirtualListScrollTo } from "effec
 import { TraceSpanItem } from "../domain.ts"
 import { formatDuration, plural } from "../format.ts"
 import * as Tree from "../waterfall.ts"
-import { ErrorSign, RunningSign } from "./shared.ts"
+import { clip, ErrorSign, RunningSign } from "./shared.ts"
 
 const ROW_HEIGHT = 28
 const INDENT = 12
@@ -228,8 +228,8 @@ export const Waterfall = Html.component({
 			const isSelected = span.spanId === selected
 			const label = [
 				span.status === "error" && "error",
-				span.operationName,
-				span.serviceName,
+				clip(span.operationName),
+				clip(span.serviceName),
 				formatDuration(span.durationMs),
 				span.isRunning && "running",
 				logs > 0 && plural(logs, "log"),
@@ -263,9 +263,9 @@ export const Waterfall = Html.component({
 								.children(isCollapsed ? `+${hidden}` : "−")
 							: h.span.class("w-6 shrink-0"),
 						span.status === "error" && ErrorSign(h),
-						h.span.class("truncate", isSelected && "font-medium").attr("title", span.operationName).children(span.operationName),
+						h.span.class("truncate", isSelected && "font-medium").attr("title", clip(span.operationName)).children(clip(span.operationName)),
 						(parent < 0 || spans[parent]!.serviceName !== span.serviceName) &&
-							h.span.class("hidden max-w-40 min-w-0 shrink-[4] truncate text-ink-3 md:inline").children(span.serviceName),
+							h.span.class("hidden max-w-40 min-w-0 shrink-[4] truncate text-ink-3 md:inline").children(clip(span.serviceName)),
 						span.isRunning && RunningSign(h),
 						logs > 0 && h.span.class("ml-auto shrink-0 text-xs text-ink-3 tabular-nums").children(plural(logs, "log")),
 					),
