@@ -86,6 +86,11 @@ export const outlineOf = (spans: ReadonlyArray<TraceSpanItem>): Outline => {
 	return outline
 }
 
+/** Not a minus, which zooms out. */
+const Chevron = <M>(h: Html.H<M>, isOpen: boolean) =>
+	h.svg.attrs({ viewBox: "0 0 8 8", width: "8", height: "8", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "aria-hidden": "true" })
+		.children(h.path.attr("d", isOpen ? "M1 2.5l3 3 3-3" : "M2.5 1l3 3-3 3"))
+
 const SERVICE_COLORS = ["service-0", "service-1", "service-2", "service-3", "service-4", "service-5"]
 
 /** The color variable of a service. All after the sixth share one, so no two that differ look alike by accident. */
@@ -259,9 +264,9 @@ export const Waterfall = Html.component({
 									tabindex: "-1",
 									"aria-label": `${isCollapsed ? "Expand" : "Collapse"} ${plural(hidden, "span")} below`,
 								})
-								.class("h-6 min-w-6 shrink-0 rounded-sm border px-1 text-xs text-ink-2 tabular-nums hover:border-line hover:bg-panel hover:text-ink", isCollapsed ? "border-line bg-panel" : "border-transparent")
+								.class("h-6 flex min-w-6 shrink-0 items-center justify-center gap-1 rounded-sm border px-1 text-xs text-ink-2 tabular-nums hover:border-line hover:bg-panel hover:text-ink", isCollapsed ? "border-line bg-panel" : "border-transparent")
 								.on("click", WaterfallMessage.ClickedToggle({ spanId: span.spanId }))
-								.children(isCollapsed ? `+${hidden}` : "−")
+								.children(Chevron(h, !isCollapsed), isCollapsed && `${hidden}`)
 							: h.span.class("w-6 shrink-0"),
 						span.status === "error" && ErrorSign(h),
 						h.span.class("truncate", isSelected && "font-medium").attr("title", clip(span.operationName)).children(clip(span.operationName)),
@@ -287,6 +292,7 @@ export const Waterfall = Html.component({
 			h.div.class("overflow-hidden border-b border-line bg-panel [scrollbar-gutter:stable]").children(
 				h.div.class("waterfall-row").children(
 					h.div.class("flex items-center gap-1 pl-2").children(
+						h.span.class("text-ink-3").children("Zoom"),
 						zoomButton("Zoom out", "−", 1.5),
 						zoomButton("Zoom in", "+", 1 / 1.5),
 						model.view !== null &&
