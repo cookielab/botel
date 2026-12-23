@@ -1,11 +1,16 @@
 namespace botel.store
 
-/// A span as decoders hand it over.
+/// Spans as decoders hand them over, with what they share.
+pub struct ResourceSpans {
+    pub service_name: str,
+    pub attributes: std.SecureMap<str, str>,
+    pub spans: Vec<SpanRecord>,
+}
+
 pub struct SpanRecord {
     pub trace_id: str,
     pub span_id: str,
     pub parent_span_id: Option<str>,
-    pub service_name: str,
     pub scope_name: Option<str>,
     pub operation_name: str,
     pub kind: Option<str>,
@@ -13,11 +18,8 @@ pub struct SpanRecord {
     /// 0 while the span is running.
     pub end_ms: i64,
     pub failed: bool,
-    pub attributes_json: str,
-    pub resource_json: str,
+    pub attributes: std.SecureMap<str, str>,
     pub events: Vec<EventRecord>,
-    /// Resource and span attributes together. The span's win.
-    pub tags: std.SecureMap<str, str>,
 }
 
 @derive(std.Json)
@@ -28,17 +30,27 @@ pub struct EventRecord {
     @std.Json(raw: true) pub attributes: str,
 }
 
-priv fn write_span(tx: sql.Tx, span: SpanRecord) needs { sql.Db } fails { sql.Error } {
+priv fn write_attributes(tx: sql.Tx, span: SpanRecord, attributes: std.SecureMap<str, str>) needs { sql.Db } fails { sql.Error } {
+    let keys = attributes.keys_view()
+    let values = attributes.values_view()
+    for i in 0..keys.len() {
+        // The span's own attributes are written first, so they win.
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO span_attributes (trace_id, span_id, key, value) VALUES (${span.trace_id}, ${span.span_id}, ${keys[i]}, ${values[i]})")?
+    }
+}
+
+priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resource_json: str) needs { sql.Db } fails { sql.Error } {
     let duration_ms = std.num.max(0, span.end_ms - span.start_ms)
     let status = if span.failed { "error" } else { "ok" }
+    let attributes_json = std.json.encode_secure_map(span.attributes)
     let events_json = std.json.encode(span.events)
     let _ = tx.exec(sql"
         INSERT INTO spans (
             trace_id, span_id, parent_span_id, service_name, scope_name, operation_name, kind,
             start_time_ms, end_time_ms, duration_ms, status, attributes_json, resource_json, events_json
         ) VALUES (
-            ${span.trace_id}, ${span.span_id}, ${span.parent_span_id}, ${span.service_name}, ${span.scope_name}, ${span.operation_name}, ${span.kind},
-            ${span.start_ms}, ${span.end_ms}, $duration_ms, $status, ${span.attributes_json}, ${span.resource_json}, $events_json
+            ${span.trace_id}, ${span.span_id}, ${span.parent_span_id}, ${resource.service_name}, ${span.scope_name}, ${span.operation_name}, ${span.kind},
+            ${span.start_ms}, ${span.end_ms}, $duration_ms, $status, $attributes_json, $resource_json, $events_json
         )
         ON CONFLICT(trace_id, span_id) DO UPDATE SET
             parent_span_id = excluded.parent_span_id,
@@ -55,11 +67,8 @@ priv fn write_span(tx: sql.Tx, span: SpanRecord) needs { sql.Db } fails { sql.Er
             events_json = excluded.events_json
     ")?
     let _ = tx.exec(sql"DELETE FROM span_attributes WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id}")?
-    let keys = span.tags.keys_view()
-    let values = span.tags.values_view()
-    for i in 0..keys.len() {
-        let _ = tx.exec(sql"INSERT INTO span_attributes (trace_id, span_id, key, value) VALUES (${span.trace_id}, ${span.span_id}, ${keys[i]}, ${values[i]})")?
-    }
+    write_attributes(tx, span, span.attributes)?
+    write_attributes(tx, span, resource.attributes)?
 }
 
 priv fn write_summary(tx: sql.Tx, trace_id: str) needs { sql.Db } fails { sql.Error } {
@@ -83,14 +92,21 @@ priv fn write_summary(tx: sql.Tx, trace_id: str) needs { sql.Db } fails { sql.Er
     ")?
 }
 
-/// Stores `spans` and brings the summaries of their traces up to date, all or nothing.
-pub fn ingest_spans(spans: [SpanRecord]) needs { sql.Db } fails { sql.Error } {
-    let trace_ids: Vec<str> = [span.trace_id.clone() for span in spans]
+/// Stores the spans and brings the summaries of their traces up to date, all or nothing. Returns how many it stored.
+pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db } fails { sql.Error } {
+    let trace_ids: Vec<str> = []
+    for resource in resources {
+        for span in resource.spans { trace_ids.push(span.trace_id.clone()) }
+    }
     trace_ids.sort_unstable()
     sql.tx_write { mut tx =>
-        for span in spans { write_span(tx, span)? }
+        for resource in resources {
+            let resource_json = std.json.encode_secure_map(resource.attributes)
+            for span in resource.spans { write_span(tx, span, resource, resource_json)? }
+        }
         for i in 0..trace_ids.len() {
             if i == 0 || trace_ids[i] != trace_ids[i - 1] { write_summary(tx, trace_ids[i])? }
         }
     }?
+    trace_ids.len()
 }

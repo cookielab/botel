@@ -104,11 +104,13 @@ priv fn format_lookback(minutes: u64) -> str {
 
 priv fn post_traces(body: [u8]) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     try {
-        let spans = botel.otlp.span_records(std.json.decode_bytes<botel.otlp.TraceExport>(body)?)?
-        if !spans.is_empty() {
-            provide { sqlite.Connection(.Writer) } { botel.store.ingest_spans(spans)? }
+        let resources = botel.otlp.resource_records(std.json.decode_bytes<botel.otlp.TraceExport>(body)?)?
+        let inserted_spans: u64 = if resources.is_empty() {
+            0
+        } else {
+            provide { sqlite.Connection(.Writer) } { botel.store.ingest_spans(resources)? }
         }
-        http.Response.json(200, Ingested { inserted_spans: spans.len() })
+        http.Response.json(200, Ingested { inserted_spans })
     } catch {
         std.json.Bad { at, expected, .. } => failure(500, "invalid OTLP JSON at byte $at: expected $expected"),
         std.sys.IoError { kind, .. } => failure(500, kind.message()),

@@ -248,50 +248,51 @@ priv fn filled(text: Option<str>) -> Option<str> {
     if text is .Some(value) && !value.is_empty() { .Some(value.clone()) } else { .None }
 }
 
-/// The spans in `export`, ready to store. A span without a trace or span ID is left out.
-pub fn span_records(export: TraceExport) -> Vec<botel.store.SpanRecord> needs { std.sys.Random } fails { std.sys.IoError } {
-    let records: Vec<botel.store.SpanRecord> = []
-    let .Some(groups) = export.resource_spans else { return records }
-    for group in groups {
-        let resource = attribute_map(if group.resource is .Some(found) { found.attributes.clone() } else { .None })?
-        let resource_json = std.json.encode_secure_map(resource)
-        let service_name = filled(resource.get_cloned_str("service.name"))
-            ?? filled(resource.get_cloned_str("service_name"))
-            ?? "unknown"
+priv fn span_record(span: Span, scope_name: Option<str>) -> Option<botel.store.SpanRecord> needs { std.sys.Random } fails { std.sys.IoError } {
+    let .Some(trace_id) = filled(span.trace_id.value) else { return .None }
+    let .Some(span_id) = filled(span.span_id.value) else { return .None }
+    let events: Vec<botel.store.EventRecord> = []
+    for event in span.events ?? [] {
+        events.push(botel.store.EventRecord {
+            name: event.name.value.clone() ?? "event",
+            timestamp: milliseconds(event.time_unix_nano),
+            attributes: std.json.encode_secure_map(attribute_map(event.attributes)?),
+        })
+    }
+    .Some(botel.store.SpanRecord {
+        trace_id,
+        span_id,
+        parent_span_id: filled(span.parent_span_id.value),
+        scope_name: scope_name.clone(),
+        operation_name: span.name.value.clone() ?? "unknown",
+        kind: kind_label(span.kind),
+        start_ms: milliseconds(span.start_time_unix_nano),
+        end_ms: milliseconds(span.end_time_unix_nano),
+        failed: span.status is .Some(Status { code: .Int(2) }),
+        attributes: attribute_map(span.attributes)?,
+        events,
+    })
+}
+
+/// The spans in `export` by resource, ready to store. A span without a trace or span ID is left out, and so is a
+/// resource without spans.
+pub fn resource_records(export: TraceExport) -> Vec<botel.store.ResourceSpans> needs { std.sys.Random } fails { std.sys.IoError } {
+    let records: Vec<botel.store.ResourceSpans> = []
+    for group in export.resource_spans ?? [] {
+        let spans: Vec<botel.store.SpanRecord> = []
         for scope_spans in group.scope_spans ?? [] {
             let scope_name: Option<str> = if scope_spans.scope is .Some(scope) { scope.name.value.clone() } else { .None }
             for span in scope_spans.spans ?? [] {
-                let .Some(trace_id) = filled(span.trace_id.value) else { continue }
-                let .Some(span_id) = filled(span.span_id.value) else { continue }
-                let attributes = attribute_map(span.attributes)?
-                let tags = resource.clone()
-                attributes.for_each { key, value => tags.insert(key.clone(), value.clone()) }
-                let events: Vec<botel.store.EventRecord> = []
-                for event in span.events ?? [] {
-                    events.push(botel.store.EventRecord {
-                        name: event.name.value.clone() ?? "event",
-                        timestamp: milliseconds(event.time_unix_nano),
-                        attributes: std.json.encode_secure_map(attribute_map(event.attributes)?),
-                    })
-                }
-                records.push(botel.store.SpanRecord {
-                    trace_id,
-                    span_id,
-                    parent_span_id: filled(span.parent_span_id.value),
-                    service_name: service_name.clone(),
-                    scope_name: scope_name.clone(),
-                    operation_name: span.name.value.clone() ?? "unknown",
-                    kind: kind_label(span.kind),
-                    start_ms: milliseconds(span.start_time_unix_nano),
-                    end_ms: milliseconds(span.end_time_unix_nano),
-                    failed: span.status is .Some(Status { code: .Int(2) }),
-                    attributes_json: std.json.encode_secure_map(attributes),
-                    resource_json: resource_json.clone(),
-                    events,
-                    tags,
-                })
+                if span_record(span, scope_name)? is .Some(record) { spans.push(record) }
             }
         }
+        if spans.is_empty() { continue }
+        let attributes = attribute_map(if group.resource is .Some(found) { found.attributes.clone() } else { .None })?
+        records.push(botel.store.ResourceSpans {
+            service_name: filled(attributes.get_cloned_str("service.name")) ?? filled(attributes.get_cloned_str("service_name")) ?? "unknown",
+            attributes,
+            spans,
+        })
     }
     records
 }
