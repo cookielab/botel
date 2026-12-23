@@ -13,7 +13,12 @@ pub struct Options {
 }
 
 @derive(Copy)
-pub enum Access { Reader, Writer }
+pub enum Access {
+    Reader,
+    Writer,
+    /// The writer without a deadline, for work that isn't a request. It still waits no longer for locks.
+    Upkeep,
+}
 
 /// The connections to one database file. Reach them through `Connection`.
 pub shareable service File {
@@ -27,7 +32,11 @@ priv struct Pool {
     readers: std.sync.Channel<Conn>,
     writer_wait: std.time.Duration,
     reader_wait: std.time.Duration,
+    deadline: std.time.Duration,
 }
+
+/// A hundred years.
+priv const NO_DEADLINE: std.time.Duration = std.time.Duration { ns: 3_153_600_000_000_000_000 }
 
 priv fn setting(mut conn: Conn, pragma: str) -> sql.Val needs { Sys, std.sys.Clock } fails { sql.Error } {
     match run(mut conn, .Query, pragma, [], 0)? {
@@ -89,6 +98,7 @@ priv fn open_pool(path: str, options: Options) -> Pool needs { Sys, std.sys.Cloc
         readers: move readers,
         writer_wait: options.writer_wait,
         reader_wait: options.reader_wait,
+        deadline: options.deadline,
     }
 }
 
@@ -102,10 +112,13 @@ priv fn close_pool(move pool: Pool) needs { Sys } {
 priv fn take_from(pool: Pool, access: Access) -> Conn fails { sql.Error } {
     let received = match access {
         .Reader => pool.readers.recv_timeout(pool.reader_wait.ns.to_u64()),
-        .Writer => pool.writer.recv_timeout(pool.writer_wait.ns.to_u64()),
+        .Writer | .Upkeep => pool.writer.recv_timeout(pool.writer_wait.ns.to_u64()),
     }
     match move received {
-        .Ok(conn) => move conn,
+        .Ok(conn) => {
+            conn.deadline = if access is .Upkeep { NO_DEADLINE } else { pool.deadline }
+            move conn
+        },
         .Err(.Timeout) => fail .Busy,
         .Err(.Closed) => fail .Usage,
     }
@@ -114,7 +127,7 @@ priv fn take_from(pool: Pool, access: Access) -> Conn fails { sql.Error } {
 priv fn put_back(pool: Pool, access: Access, move conn: Conn) needs { Sys } {
     match access {
         .Reader => put(pool.readers, move conn),
-        .Writer => put(pool.writer, move conn),
+        .Writer | .Upkeep => put(pool.writer, move conn),
     }
 }
 
