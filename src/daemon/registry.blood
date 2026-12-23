@@ -56,16 +56,21 @@ priv fn is_running(entry: Entry) -> bool needs { std.sys.Fs, std.sys.Process } {
     identify(entry.pid) is .Some(process) && process == entry.process
 }
 
-/// The running server of the database at `database_path`, first the one at `url` if there are several.
-priv fn find_entry(state_dir: str, database_path: str, url: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let found: Option<Entry> = .None
-    for pid in registered_pids(state_dir)? {
-        let .Some(entry) = read_entry(state_dir, pid) else { continue }
-        if entry.database_path != database_path || !is_running(entry) { continue }
-        if entry.url == url { return .Some(entry) }
-        found = .Some(entry)
+/// The running servers of the database.
+priv fn running_entries(config: botel.Config) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let entries: Vec<Entry> = []
+    for pid in registered_pids(config.state_dir)? {
+        let .Some(entry) = read_entry(config.state_dir, pid) else { continue }
+        if entry.database_path == config.database_path && is_running(entry) { entries.push(entry) }
     }
-    found
+    entries
+}
+
+/// The running server of the database, the one at the address in the settings if there are several.
+priv fn find_entry(config: botel.Config) -> Option<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let entries = running_entries(config)?
+    for entry in entries { if entry.url == url_of(config) { return .Some(entry.clone()) } }
+    entries.get_cloned(0)
 }
 
 /// Removes what processes left behind that are gone. Needs the startup lock.

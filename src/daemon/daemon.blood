@@ -108,6 +108,8 @@ priv fn listener(url: str, wait: std.time.Duration) -> Listener needs { std.sys.
 priv struct View {
     listener: Listener,
     entry: Option<Entry>,
+    /// Where `listener` is.
+    url: str,
 }
 
 /// Whether the server that answers is the registered one.
@@ -119,22 +121,22 @@ priv fn View.is_managed(view: View) -> bool {
     }
 }
 
-/// Looks until the registered server answers, `wait` is over, or there is none. A server that is just starting has an
-/// open port before it is registered, and is registered before it answers.
+/// Looks until the registered server of the database answers, `wait` is over, or there is none. Its entry says where it
+/// is, which may be another address than the one in the settings. Without an entry, that one counts.
 priv fn look(config: botel.Config, wait: std.time.Duration) -> View
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { std.sys.IoError }
 {
-    let url = url_of(config)
     let end = deadline(wait)
     loop {
+        let entry = find_entry(config)?
+        let url = match entry { .Some(found) => found.url.clone(), .None => url_of(config) }
         let now = std.sys.Clock.now()
         let left = if end > now { end - now } else { 0 }
-        let listener = listener(url, std.time.Duration { ns: left.to_i64() })
-        let view = View { listener, entry: find_entry(config.state_dir, config.database_path, url)? }
-        // Only a registered server at this address that doesn't answer may still change that.
-        let is_silent = !(view.listener is .Server(_)) && view.entry is .Some(entry) && entry.url == url
-        if !is_silent || std.sys.Clock.now() >= end { return view }
+        let view = View { listener: listener(url, std.time.Duration { ns: left.to_i64() }), entry, url }
+        // A server registers itself before it answers, so one that has just started is found the next time.
+        let is_settled = view.is_managed() || view.entry is .None && find_entry(config)? is .None
+        if is_settled || std.sys.Clock.now() >= end { return view }
         std.sys.Clock.sleep(POLL)
     }
 }
@@ -152,14 +154,9 @@ priv fn mismatch(config: botel.Config, listener: Listener) -> Option<str> {
     }
 }
 
-priv fn elsewhere(entry: Entry) -> str {
-    "Botel with pid ${entry.pid} serves ${entry.database_path} at ${entry.url}. Set BOTEL_OTEL_BASE_URL to that address."
-}
-
 priv fn is_within(dir: str, parent: str) -> bool { dir == parent || dir.starts_with(if parent.ends_with("/") { parent.clone() } else { "$parent/" }) }
 
 priv fn describe(config: botel.Config, view: View) -> Status {
-    let url = url_of(config)
     let registry_pid: Option<u32> = match view.entry { .Some(entry) => .Some(entry.pid), .None => .None }
     let problem = mismatch(config, view.listener)
     if view.listener is .Server(health) {
@@ -169,7 +166,7 @@ priv fn describe(config: botel.Config, view: View) -> Status {
             managed,
             service: .Some(health.service.clone()),
             pid: .Some(health.pid),
-            url,
+            url: view.url.clone(),
             database_path: health.database_path.clone(),
             workdir: .Some(health.workdir.clone()),
             started_at: .Some(health.started_at.clone()),
@@ -186,7 +183,7 @@ priv fn describe(config: botel.Config, view: View) -> Status {
         managed: false,
         service: .None,
         pid: registry_pid,
-        url,
+        url: view.url.clone(),
         database_path: config.database_path.clone(),
         workdir: .None,
         started_at: .None,
@@ -202,7 +199,7 @@ priv fn describe(config: botel.Config, view: View) -> Status {
         status.started_at = .Some(entry.started_at.clone())
         status.version = .Some(entry.version.clone())
         status.same_workdir = is_within(config.workdir, entry.workdir)
-        status.reason = .Some(if entry.url == status.url { "Registry entry exists but daemon is not healthy." } else { elsewhere(entry) })
+        status.reason = .Some("Registry entry exists but daemon is not healthy.")
     }
     status
 }
@@ -255,6 +252,7 @@ priv fn stop_server(state_dir: str, entry: Entry) needs { std.sys.Fs, std.sys.Pr
     unregister(state_dir, entry)
 }
 
+/// Stops the server of the database, whatever its address.
 pub fn stop(config: botel.Config) -> Status
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
     fails { std.sys.IoError, DaemonFailed }
@@ -268,7 +266,11 @@ pub fn stop(config: botel.Config) -> Status
         fail DaemonFailed { message: "refusing to stop pid ${health.pid}: $why" }
     }
     let .Some(entry) = view.entry else { return describe(config, view) }
-    if entry.url != url_of(config) { fail DaemonFailed { message: elsewhere(entry) } }
+    let entries = running_entries(config)?
+    if entries.len() > 1 && entry.url != url_of(config) {
+        let places = ["pid ${other.pid} at ${other.url}" for other in entries]
+        fail DaemonFailed { message: "several servers use ${config.database_path}: ${std.text.join(places, ", ")}. Set BOTEL_OTEL_BASE_URL to the address of the one to stop" }
+    }
     stop_server(config.state_dir, entry)?
     describe(config, look(config, QUICK_LOOK)?)
 }
@@ -360,7 +362,7 @@ priv fn launch(config: botel.Config) -> Entry
     }
 }
 
-/// The registered server that answers at the address, started if there is none.
+/// The registered server of the database, started if there is none.
 priv fn find_or_launch(config: botel.Config) -> Entry
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.ProcSys, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, DaemonFailed }
@@ -370,8 +372,12 @@ priv fn find_or_launch(config: botel.Config) -> Entry
     remove_stale(config.state_dir)?
     let view = look(config, PATIENT_LOOK)?
     if view.entry is .Some(entry) {
+        if entry.url != url_of(config) {
+            fail DaemonFailed {
+                message: "Botel with pid ${entry.pid} serves ${entry.database_path} at ${entry.url}, not at ${url_of(config)}. Run botel restart to move it.",
+            }
+        }
         if view.is_managed() { return entry.clone() }
-        if entry.url != url_of(config) { fail DaemonFailed { message: elsewhere(entry) } }
         if !(view.listener is .Server(_)) {
             std.sys.Stdio.eprintln("botel: the daemon with pid ${entry.pid} doesn't answer, so it is replaced")
             stop_server(config.state_dir, entry)?

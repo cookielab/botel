@@ -14,6 +14,7 @@ interface Status {
 	readonly running: boolean
 	readonly managed: boolean
 	readonly pid: number | null
+	readonly url: string
 	readonly databasePath: string
 	readonly workdir: string | null
 	readonly sameWorkdir: boolean
@@ -322,10 +323,6 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		await daemon.succeed("start")
 		const elsewhere = { BOTEL_OTEL_DB_PATH: join(daemon.root, "other.sqlite") }
 		expect((await daemon.run("start", daemon.root, elsewhere)).stderr).toContain(`expected ${elsewhere.BOTEL_OTEL_DB_PATH}`)
-		// The same database at another address would get a second writer.
-		const moved = { BOTEL_OTEL_BASE_URL: other.url.replace(`${other.port}`, `${await freePort()}`) }
-		expect((await daemon.run("start", daemon.root, moved)).stderr).toContain(`serves ${daemon.database} at ${daemon.url}`)
-		expect((await daemon.run("stop", daemon.root, moved)).code).toBe(1)
 		expect(daemon.servers()).toHaveLength(1)
 	})
 
@@ -356,6 +353,43 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		const daemon = await setUp(context)
 		await fakeRegistered(daemon, `response.end("{}", () => process.exit())`)
 		expect(await daemon.run("start")).toMatchObject({ code: 1, status: null, stderr: expect.stringContaining("was ready, but it no longer runs") })
+	})
+
+	test("commands find the daemon of the database at another address and print that one", async (context) => {
+		const { expect } = context
+		const { root, url, database, run, succeed, servers } = await setUp(context)
+		const { pid } = await succeed("start")
+		// Both reach the daemon, but only one is its address.
+		const everywhere = { BOTEL_OTEL_HOST: "0.0.0.0" }
+		expect(await succeed("status", root, everywhere)).toMatchObject({ managed: true, pid, url })
+		const moved = { BOTEL_OTEL_PORT: `${await freePort()}` }
+		expect(await succeed("status", root, moved)).toMatchObject({ managed: true, pid, url })
+		for (const [settings, wanted] of [[everywhere, url.replace("127.0.0.1", "0.0.0.0")], [moved, `http://127.0.0.1:${moved.BOTEL_OTEL_PORT}`]] as const) {
+			const { code, stderr, status } = await run("start", root, settings)
+			expect({ code, status }).toEqual({ code: 1, status: null })
+			expect(stderr).toContain(`Botel with pid ${pid} serves ${database} at ${url}, not at ${wanted}. Run botel restart to move it.`)
+		}
+		const restarted = await succeed("restart", root, moved)
+		expect(restarted).toMatchObject({ managed: true, url: `http://127.0.0.1:${moved.BOTEL_OTEL_PORT}` })
+		expect(servers()).toEqual([restarted.pid])
+		expect(await succeed("stop")).toMatchObject({ running: false, pid: null })
+		expect(servers()).toEqual([])
+	})
+
+	test("stop doesn't choose between several servers of the database", async (context) => {
+		const { expect } = context
+		const { root, url, run, succeed, servers } = await setUp(context)
+		const { pid } = await succeed("start")
+		const second = { BOTEL_OTEL_PORT: `${await freePort()}` }
+		const serving = run("server", root, second)
+		await expect.poll(async () => (await succeed("status", root, second)).url, { timeout: 5_000 }).toBe(`http://127.0.0.1:${second.BOTEL_OTEL_PORT}`)
+		const { code, stderr } = await run("stop", root, { BOTEL_OTEL_PORT: `${await freePort()}` })
+		expect(code).toBe(1)
+		expect(stderr).toContain(`pid ${pid} at ${url}`)
+		expect(servers()).toHaveLength(2)
+		await succeed("stop", root, second)
+		expect((await serving).code).toBe(0)
+		expect(servers()).toEqual([pid])
 	})
 
 	test("stop lets a running request finish", async (context) => {
