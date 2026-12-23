@@ -19,7 +19,7 @@ Default local server:
 
 Botel doesn't store metrics yet. If the user gives another URL, use it instead.
 
-If you have tools named `botel_*`, use them for the queries below: they ask the same routes. Only `aiText` and the facet `attribute_values` need `curl`. Call `botel_status` if a tool fails. Otherwise use `curl`, or the commands of `botel`, which print JSON and also work while the server is stopped:
+If you have tools named `botel_*`, use them for the queries below: they ask the same routes. Only `aiText`, the facet `attribute_values`, and `attrContains` in the trace search and in the statistics of traces and logs need `curl`. Call `botel_status` if a tool fails. Otherwise use `curl`, or the commands of `botel`, which print JSON and also work while the server is stopped:
 
 ```bash
 botel services
