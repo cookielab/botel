@@ -327,13 +327,15 @@ priv struct AiContentRow {
     pub tokens_per_second: Option<str>,
 }
 
-/// The text itself if it is JSON, otherwise the text as a JSON string.
+/// The same JSON if the text is JSON, otherwise the text as a JSON string. Half of an emoji, which JavaScript leaves in a
+/// text that is cut there, becomes U+FFFD, because strict readers refuse it.
 priv fn as_json(value: Option<str>) -> str {
     let .Some(text) = value else { return "null" }
     if text.is_empty() { return "null" }
-    let cursor = std.json.Cursor.new(text)
-    let is_json = (try cursor.skip_value()).is_ok() && cursor.at_end()
-    if is_json { text.clone() } else { std.json.encode(text) }
+    match (try std.json.decode<std.json.Value>(text)) {
+        .Ok(json) => std.json.encode(json),
+        .Err(_) => std.json.encode(text),
+    }
 }
 
 /// The messages as JSON, after the instructions that the `gen_ai` conventions keep apart from them.

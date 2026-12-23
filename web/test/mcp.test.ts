@@ -66,6 +66,24 @@ test("the official client lists 19 tools and gets an answer from each", async ()
 	for (const [name, [args, answer]] of Object.entries(calls)) expect({ name, ...(await call(name, args)) }).toEqual({ name, answer, isError: false })
 }, 20_000)
 
+test("a prompt that was cut inside an emoji or is nested very deep can be read", async () => {
+	const database = temporaryDatabase()
+	const { url } = await startBotel(database)
+	const time = `${Date.now() - 1000}000000`
+	const deep = "[".repeat(126) + "]".repeat(126)
+	const spans = [["cut", JSON.stringify([{ role: "user", content: "Great work 😀".slice(0, 12) }])], ["deep", deep]].map(([spanId, stringValue]) => ({
+		traceId: "t1", spanId, name: "ai.generateText", startTimeUnixNano: time, endTimeUnixNano: time, attributes: [{ key: "ai.prompt.messages", value: { stringValue } }],
+	}))
+	expect((await fetch(`${url}/v1/traces`, { method: "POST", body: JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans }] }] }) })).status).toBe(200)
+	const { client, call } = await connect(database)
+	expect((await call("get_ai_call", { spanId: "cut" })).answer.data.promptMessages).toEqual([{ role: "user", content: "Great work \ufffd" }])
+	// The library for the protocol reads 128 levels, so this one comes only as text.
+	const { content, structuredContent, isError } = await client.callTool({ name: "botel_get_ai_call", arguments: { spanId: "deep" } })
+	expect({ structuredContent, isError }).toEqual({ structuredContent: undefined, isError: false })
+	expect(JSON.stringify(JSON.parse((content[0] as { text: string }).text).data.promptMessages)).toBe(deep)
+	expect((await call("search_logs", { body: "cut \ud83d" })).answer.data).toEqual([])
+})
+
 test("a tool says what is wrong with its arguments", async () => {
 	const database = temporaryDatabase()
 	await startBotel(database)

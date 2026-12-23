@@ -39,12 +39,15 @@ priv struct CallFailed {
     message: str,
 }
 
-/// The result of a tool: `json`, an object, as text and as data.
+/// The result of a tool: `json`, an object, as text and as data. Only as text if `jsonrpc` would refuse the data, for
+/// example because a prompt in it is nested too deep.
 priv fn tool_result(json: str, is_error: bool) -> str {
     // Each message is one line. In valid JSON a line break is only space between two tokens.
     let line = json.replace("\r", " ").replace("\n", " ")
     let text = std.json.encode(line)
-    "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$line,\"isError\":$is_error}"
+    let start = "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":$is_error"
+    let result = "$start,\"structuredContent\":$line}"
+    if (try jsonrpc.validate_json_value_bytes(result)).is_ok() { result } else { "$start}" }
 }
 
 /// The server's JSON for a tool.
@@ -60,14 +63,12 @@ priv fn ask(config: botel.Config, tool: Tool, arguments: str) -> str
         if !response.is_ok() { fail CallFailed { message: "Botel returned HTTP ${response.status}: ${body.trim()}" } }
         if tool.name == GET_DOC { return std.json.encode(Document { data: body }) }
         if !((std.json.Cursor.new(body).kind()?) is .Object) { fail CallFailed { message: "Botel's answer is not an object" } }
-        jsonrpc.validate_json_value_bytes(body)?
         body
     } catch {
         CallFailed { message } => fail CallFailed { message },
         BadArgument { message } => fail CallFailed { message },
         NotFound { message } => fail CallFailed { message },
         std.json.Bad { .. } => fail CallFailed { message: "Botel's answer is not JSON" },
-        jsonrpc.Error { .. } => fail CallFailed { message: "Botel's answer is not JSON" },
         error => fail CallFailed { message: "asking Botel failed: ${botel.why(error)}" },
     }
 }
@@ -127,11 +128,13 @@ priv fn respond(config: botel.Config, item: jsonrpc.IncomingItem) -> Option<json
 }
 
 /// Appends the answer to one line of input to `out`, if it needs one.
-priv fn answer(config: botel.Config, line: [u8], mut out: std.bytes.Bytes)
+priv fn answer(config: botel.Config, line: str, mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
+    // `jsonrpc` refuses half of an emoji. This replaces it, and leaves what isn't JSON to `jsonrpc`.
+    let message = try { std.json.encode(std.json.decode_bytes<std.json.Value>(line)?) }.ok() ?? line
     try {
-        match jsonrpc.parse_incoming_bytes(line)? {
+        match jsonrpc.parse_incoming_bytes(message)? {
             .Single { item } => if respond(config, item) is .Some(response) { jsonrpc.encode_response_into(response, mut out)? },
             // Only the revision 2025-03-26 has them.
             .Batch { items } => {
