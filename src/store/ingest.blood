@@ -104,7 +104,7 @@ priv const INDEX_ATTRIBUTES: str = "INSERT INTO span_attr_fts(rowid, value) SELE
 priv const INDEX_BODIES: str = "INSERT INTO log_body_fts(rowid, body) SELECT id, body FROM logs WHERE id >"
 
 /// A span's IDs as one text. The length keeps two spans from having the same.
-priv fn span_key(span: SpanRecord) -> str { "${span.trace_id.len()} ${span.trace_id}${span.span_id}" }
+priv fn span_key(trace_id: str, span_id: str) -> str { "${trace_id.len()} $trace_id$span_id" }
 
 /// Removes the span if it is stored already, for a newer version.
 priv fn delete_span(tx: sql.Tx, span: SpanRecord) needs { sql.Db } fails { sql.Error } {
@@ -119,7 +119,7 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
     let last: std.SecureMap<str, u64> = std.SecureMap.new()?
     for resource in resources {
         for span in resource.spans {
-            last.insert(span_key(span), trace_ids.len())
+            last.insert(span_key(span.trace_id, span.span_id), trace_ids.len())
             trace_ids.push(span.trace_id.clone())
         }
     }
@@ -136,7 +136,7 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
         for resource in resources {
             let resource_json = std.json.encode_secure_map(resource.attributes)
             for span in resource.spans {
-                if last.get_cloned(span_key(span)) == .Some(position) { write_span(tx, span, resource, resource_json)? }
+                if last.get_cloned(span_key(span.trace_id, span.span_id)) == .Some(position) { write_span(tx, span, resource, resource_json)? }
                 position += 1
             }
         }

@@ -321,3 +321,29 @@ test "a span whose parent is missing says so" {
         }
     }
 }
+
+test "spans of one trace share the lookups that place them" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // A root that is open isn't stored, so its children have no parent and the trace has no root.
+            let _ = ingest("open", [span_json("open", "s$i", "root", "op", i.to_i64(), i.to_i64() + 1, "") for i in 0..300])?
+            let _ = ingest("nested", [span_json("nested", "s$i", if i == 0 { "" } else { "s${i - 1}" }, "level $i", i.to_i64(), i.to_i64() + 1, "") for i in 0..300])?
+            let _ = ingest("circle", [span_json("circle", "a", "b", "a", 1, 2, ""), span_json("circle", "b", "a", "b", 0, 1, "")])?
+            // The number of statements must not grow with the page.
+            provide { sql.QueryBudget(3) } {
+                let open = search_spans(SpanFilter { since_ms: 0, service: .Some("open") }, 300, NOW)?
+                assert open.len() == 300 && open[299].span.depth == 1 && open[299].root_operation_name == "op"
+            }
+            provide { sql.QueryBudget(3) } {
+                let nested = search_spans(SpanFilter { since_ms: 0, service: .Some("nested") }, 300, NOW)?
+                for i in 0..300 { assert nested[i].span.depth == 299 - i && nested[i].root_operation_name == "level 0" }
+                assert nested[0].parent_operation_name == .Some("level 298")
+            }
+            assert [item.span.depth for item in search_spans(SpanFilter { since_ms: 0, service: .Some("circle") }, 10, NOW)?] == [2, 1]
+        }
+    }
+}

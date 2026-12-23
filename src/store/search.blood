@@ -127,6 +127,105 @@ pub fn search_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.
     summaries
 }
 
+@derive(sql.Row)
+priv struct Ancestor {
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_span_id: Option<str>,
+    pub operation_name: str,
+}
+
+@derive(sql.Row)
+priv struct Root {
+    pub trace_id: str,
+    pub operation_name: str,
+}
+
+/// The number of spans above the one with this key. A parent that isn't stored counts, and has nothing above it.
+/// `depths` keeps what is known, so spans that share ancestors don't walk them again.
+priv fn depth_of(move key: str, move parent: Option<str>, ancestors: std.SecureMap<str, Ancestor>, mut depths: std.SecureMap<str, u64>) -> u64 {
+    let path: Vec<str> = []
+    let depth: u64 = 0
+    loop {
+        if depths.get_cloned(key) is .Some(known) {
+            depth = known + 1
+            break
+        }
+        // Also ends the walk if the parents form a circle.
+        depths.insert(key.clone(), 0)
+        path.push(key)
+        let .Some(above) = parent else { break }
+        key = above
+        parent = match ancestors.get_view(key) {
+            .Some(span) => match span.parent_span_id {
+                .Some(id) => .Some(span_key(span.trace_id, id)),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    }
+    while (try path.pop()).ok() is .Some(at) {
+        depths.insert(at, depth)
+        depth += 1
+    }
+    depth - 1
+}
+
+/// The spans with the names and depths that place them in their traces. It asks once for all of them, because spans of
+/// one trace share their root and most ancestors.
+priv fn place_spans(rows: [SpanRow], now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if rows.is_empty() { return [] }
+    let ancestors: std.SecureMap<str, Ancestor> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
+    let roots: std.SecureMap<str, str> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
+    let depths: std.SecureMap<str, u64> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
+    let parents: Vec<sql.Query> = []
+    for row in rows { parents.push(sql"(${row.trace_id}, ${row.parent_span_id})") }
+    let given = sql"WITH RECURSIVE given(trace_id, span_id) AS (VALUES ${sql.join_queries(parents, ", ")})"
+    // `UNION` drops repeated rows, so each ancestor is read once and parents that form a circle end the recursion.
+    let found = sql"
+        $given, wanted(trace_id, span_id) AS (
+            SELECT trace_id, span_id FROM given
+            UNION
+            SELECT s.trace_id, s.parent_span_id FROM wanted w JOIN spans s ON s.trace_id = w.trace_id AND s.span_id = w.span_id
+        )
+        SELECT s.trace_id, s.span_id, s.parent_span_id, s.operation_name
+        FROM wanted w JOIN spans s ON s.trace_id = w.trace_id AND s.span_id = w.span_id
+    ".query_as<Ancestor>()?
+    for span in move found { ancestors.insert(span_key(span.trace_id, span.span_id), span) }
+    // Without a root this reads a whole trace, so it must run once for each trace.
+    let found_roots = sql"
+        $given SELECT trace_id, operation_name FROM (
+            SELECT trace_id, (
+                SELECT operation_name FROM spans s WHERE s.trace_id = t.trace_id AND parent_span_id IS NULL ORDER BY start_time_ms LIMIT 1
+            ) AS operation_name FROM (SELECT DISTINCT trace_id FROM given) t
+        ) WHERE operation_name IS NOT NULL
+    ".query_as<Root>()?
+    for root in move found_roots { roots.insert(root.trace_id, root.operation_name) }
+
+    let items: Vec<botel.SpanItem> = []
+    for row in rows {
+        let span = to_span(row, now_ms)?
+        let parent_operation_name: Option<str> = .None
+        let parent_key: Option<str> = .None
+        if row.parent_span_id is .Some(parent) {
+            let key = span_key(row.trace_id, parent)
+            match ancestors.get_view(key) {
+                .Some(found) => { parent_operation_name = .Some(found.operation_name.clone()) },
+                .None => span.warnings.push("missing span $parent (1 child)"),
+            }
+            parent_key = .Some(key)
+        }
+        span.depth = depth_of(span_key(row.trace_id, row.span_id), parent_key, ancestors, mut depths)
+        items.push(botel.SpanItem {
+            trace_id: row.trace_id.clone(),
+            root_operation_name: roots.get_cloned(row.trace_id) ?? row.operation_name.clone(),
+            parent_operation_name,
+            span,
+        })
+    }
+    items
+}
+
 /// How many of the newest spans to look at one by one for each span wanted.
 priv const NEWEST_PER_SPAN: u64 = 20
 
@@ -164,15 +263,7 @@ pub fn search_spans(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.Sp
     if rows.len() < limit {
         rows = query_spans([in_columns, in_names, if attributes.is_empty() { attributes } else { sql"(trace_id, span_id) IN ($attributes)" }], limit)?
     }
-    let items: Vec<botel.SpanItem> = []
-    for row in rows {
-        let item = with_context(row, true, now_ms)?
-        if item.parent_operation_name is .None && row.parent_span_id is .Some(parent) {
-            item.span.warnings.push("missing span $parent (1 child)")
-        }
-        items.push(item)
-    }
-    items
+    place_spans(rows, now_ms)?
 }
 
 @derive(Copy, Eq)
