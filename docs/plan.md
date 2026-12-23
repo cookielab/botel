@@ -30,6 +30,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks i
 | 1.8b | A new database survives being created: by two servers at once, and by one that is killed. Repair of those that did not | 1.8 | 200 races of two servers and 500 kills leave no database that the next start cannot open. Other programs' files are refused and unchanged |
 | 1.9 | Query CLI, `instructions`, `endpoints`, MCP server with all 19 tools | 1.7, 1.8 | Every command runs while the server writes. A real MCP client calls every tool |
 | 1.10 | Web UI: shell, trace list, trace detail with waterfall, API reference at `/docs` | 1.5 | Playwright opens a real trace served by the Botel binary |
+| 1.10b | Blood 0.0.20, which fixes memory-safety bugs in the ownership checker | 1.10 | `mise run ci` passes from a fresh clone. The benchmarks lose nothing that matters. Databases of both versions open with the other one |
 | 1.11 | Web UI: logs and AI calls | 1.7b, 1.10 | Playwright follows a log and an AI call to their trace |
 | 1.12 | TUI: startup, trace list, services, sort, filter, themes, help, remembered state | 1.7, 1.8 | `filterParser`, `serviceSelection`, `cachedLoader` and `traceSortNav.repro` pass headless. One pseudo-terminal run starts, navigates and quits cleanly |
 | 1.13 | TUI: waterfall, span detail, service logs, attribute picker, copy and open | 1.12 | `waterfallNav`, `waterfallFilter` and the other repro suites pass |
