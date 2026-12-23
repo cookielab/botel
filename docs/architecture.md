@@ -78,9 +78,10 @@ Phase 1 keeps Motel's tables: `spans`, `span_attributes`, `logs`, `log_attribute
 | Add `logs(timestamp_ms DESC, id DESC)`, `spans(start_time_ms DESC)` and `trace_summaries(ended_at_ms)` for finished traces | Unfiltered lists and age retention scan the table today |
 | Drop `idx_span_attributes_trace_span`, `idx_log_attributes_log_id` and `idx_logs_severity_time` | The primary keys cover the first two. Every search by severity ignores case |
 | The indexes on attributes hold the first 64 characters of a value, and the one on span status only errors | Motel's hold whole values, so prompts are stored twice, and all spans |
+| Add indexes on `spans` for AI calls and for their children, and one with the first 201 characters of prompts and responses | Motel reads all spans of the time for a list of calls, and whole prompts for their previews |
 | `merge` passes its budget through `rank` | Motel sends `merge=100`, SQLite rejects it and Motel ignores the error, so its indexes are never merged |
 
-The plans are in the specs of [1.4](specs/1.4-retention-search-indexes.md#query-plans), [1.5](specs/1.5-search.md#query-plans) and [1.6](specs/1.6-logs-facets.md#query-plans).
+The plans are in the specs of [1.4](specs/1.4-retention-search-indexes.md#query-plans), [1.5](specs/1.5-search.md#query-plans), [1.6](specs/1.6-logs-facets.md#query-plans) and [1.7](specs/1.7-ai-docs.md#query-plans).
 
 Metrics, in 3.1:
 

@@ -23,9 +23,12 @@ curl http://127.0.0.1:27686/api/spans/<span-id>/logs
 curl 'http://127.0.0.1:27686/api/traces/search?operation=checkout&status=error&attr.tenant=acme'
 curl 'http://127.0.0.1:27686/api/spans/search?parentOperation=checkout&attrContains.db.statement=users'
 curl 'http://127.0.0.1:27686/api/traces/stats?groupBy=operation&agg=p95_duration'
+curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
 ```
 
-`/openapi.json` describes every route. The server reads it from the directory `web` beside its executable, so keep the two together.
+`/openapi.json` describes every route, and `/api/docs` lists the documents for agents. The server reads them from the directory `web` beside its executable, so keep the two together.
+
+`skills/botel-debug` is a skill for coding agents. It explains how to debug an application with Botel. Copy the directory to where your agent looks for skills.
 
 The first build compiles SQLite, which takes about a minute. Stop the server with Ctrl-C.
 

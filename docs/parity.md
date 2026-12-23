@@ -4,13 +4,13 @@ Motel 0.2.8 (`31186212`) has 192 test declarations in 14 files. Each one ends up
 
 | Motel file | Declarations | Ported | Adapted | Dropped | Open |
 |---|---|---|---|---|---|
-| `src/telemetry.test.ts` | 58 | 39 | 4 | 0 | 15 |
+| `src/telemetry.test.ts` | 58 | 52 | 6 | 0 | 0 |
 | `src/ui/waterfallNav.test.ts` | 41 | 0 | 0 | 0 | 41 |
 | `src/ui/aiChatModel.test.ts` | 28 | 0 | 0 | 0 | 28 |
 | `src/daemon.test.ts` | 14 | 0 | 5 | 0 | 9 |
 | `src/ui/waterfallFilter.test.ts` | 11 | 0 | 0 | 0 | 11 |
 | `src/ui/filterParser.test.ts` | 9 | 0 | 0 | 0 | 9 |
-| `src/domain.test.ts` | 8 | 0 | 0 | 0 | 8 |
+| `src/domain.test.ts` | 8 | 8 | 0 | 0 | 0 |
 | `src/ui/traceSortNav.repro.test.ts` | 7 | 0 | 0 | 0 | 7 |
 | `src/otlp.test.ts` | 5 | 5 | 0 | 0 | 0 |
 | `src/httpListPolicy.test.ts` | 4 | 4 | 0 | 0 | 0 |
@@ -18,13 +18,15 @@ Motel 0.2.8 (`31186212`) has 192 test declarations in 14 files. Each one ends up
 | `src/ui/cachedLoader.test.ts` | 2 | 0 | 0 | 0 | 2 |
 | `src/ui/serviceSelection.test.ts` | 1 | 0 | 0 | 0 | 1 |
 | `src/ui/traceDetailsWidth.repro.test.ts` | 1 | 0 | 0 | 0 | 1 |
-| **Total** | **192** | **48** | **9** | **0** | **135** |
+| **Total** | **192** | **69** | **11** | **0** | **112** |
 
 ## Ported so far
 
-From `telemetry.test.ts`, in `src/store/`: "creates fresh DBs with auto_vacuum=INCREMENTAL", "lists trace summaries without loading spans", "lists trace summaries filtered by service", "lists services with recent child-span activity even when the root started earlier", "returns trace details through the query worker when spans share empty event arrays", "looks up a span directly by spanId", "incremental_vacuum reclaims pages back to the OS after deletes", "retention prunes old correlated orphan logs and preserves recent logs", "does not rewrite legacy auto_vacuum databases on startup", "uses the canonical earliest root when directly looking up a later root span", "lists spans for a trace", "filters traces by attr.* fields", "searches spans by operation, parent operation, and attr filters", "aggregates trace stats by operation", "searches trace summaries with status filter", "searches trace summaries with attribute filters", "searches trace summaries with operation filter", "searches spans by traceId", "searches spans with attrContains substring filter", "searches spans with attrContains case-insensitively", "computes traceStats count via SQL", "computes traceStats error_rate via SQL", "filters logs by spanId", "aggregates log stats by severity", "filters logs by severity", "filters logs by severity case-insensitively", "filters ${severity} without changing returned severity text" with its three cases in one test, "groups severity variants in SQL stats", "groups severity variants in attribute-filtered stats", "indexes case-insensitive severity searches", "groups severity facets without changing persisted text", "searches log body case-insensitively", "searches logs with attrContains substring filter", "combines severity and body filters", "computes facet status without N+1 queries" and "computes logStats with SQL aggregation".
+From `telemetry.test.ts`, in `src/store/`: "creates fresh DBs with auto_vacuum=INCREMENTAL", "lists trace summaries without loading spans", "lists trace summaries filtered by service", "lists services with recent child-span activity even when the root started earlier", "returns trace details through the query worker when spans share empty event arrays", "looks up a span directly by spanId", "incremental_vacuum reclaims pages back to the OS after deletes", "retention prunes old correlated orphan logs and preserves recent logs", "does not rewrite legacy auto_vacuum databases on startup", "uses the canonical earliest root when directly looking up a later root span", "lists spans for a trace", "filters traces by attr.* fields", "searches spans by operation, parent operation, and attr filters", "aggregates trace stats by operation", "searches trace summaries with status filter", "searches trace summaries with attribute filters", "searches trace summaries with operation filter", "searches spans by traceId", "searches spans with attrContains substring filter", "searches spans with attrContains case-insensitively", "computes traceStats count via SQL", "computes traceStats error_rate via SQL", "filters logs by spanId", "aggregates log stats by severity", "filters logs by severity", "filters logs by severity case-insensitively", "filters ${severity} without changing returned severity text" with its three cases in one test, "groups severity variants in SQL stats", "groups severity variants in attribute-filtered stats", "indexes case-insensitive severity searches", "groups severity facets without changing persisted text", "searches log body case-insensitively", "searches logs with attrContains substring filter", "combines severity and body filters", "computes facet status without N+1 queries", "computes logStats with SQL aggregation", "searches AI calls and returns compact summaries", "dedupes nested doStream spans from AI summaries", "filters AI calls by model", "filters AI calls by sessionId", "searches AI calls by text content", "matches AI calls via words in the response text", "matches AI calls case-insensitively and with partial words", "ignores FTS special characters without syntax errors", "filters AI calls by operation type", "gets AI call detail with full payloads", "returns null for non-AI span in getAiCall", "aggregates AI call stats by model" and "aggregates AI call stats by status".
 
 From `telemetry.test.ts`, in `src/`: "parses attr filters consistently for CLI-style args", "parses attrContains filters for CLI-style args" and "attr filters exclude attrContains tokens".
+
+From `domain.test.ts`, in `src/`: all eight. Botel's function takes the keys of the tags, not the tags.
 
 From `httpListPolicy.test.ts`, in `src/server/`: all four.
 
@@ -35,7 +37,7 @@ Adapted from `telemetry.test.ts`, in `src/store/`:
 - "retention cleans orphan log indexes even when no logs are deleted". It only leaves attributes behind, because an index entry cannot outlive its log.
 - "incrementally backfills historical AI FTS content". The upgrade from version 2 fills the index in one go.
 
-- "documents the span lookup route in OpenAPI" and "documents the stats routes in OpenAPI", in `src/server/`. One test compares all routes and parameters with the contract. It will also cover the other tests with "in OpenAPI" once their routes exist.
+- "documents the span lookup route in OpenAPI", "documents the stats routes in OpenAPI", "documents the docs routes in OpenAPI" and "documents the AI routes in OpenAPI", in `src/server/`. One test compares all routes and parameters with the contract.
 
 Adapted from `daemon.test.ts`, in `web/test/health.test.ts`, `logs.test.ts` and `maintenance.test.ts`. They start the server directly until 1.8 adds the daemon:
 
