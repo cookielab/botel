@@ -33,11 +33,7 @@ priv fn run(args: Vec<str>) -> u8
             .Start => print_status(daemon.start(load_config()?)?)?,
             .Status => print_status(daemon.status(load_config()?)?)?,
             .Stop => print_status(daemon.stop(load_config()?)?)?,
-            .Restart => {
-                let config = load_config()?
-                let _ = daemon.stop(config)?
-                print_status(daemon.start(config)?)?
-            },
+            .Restart => print_status(daemon.restart(load_config()?)?)?,
         }
         0
     } catch {
