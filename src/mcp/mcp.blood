@@ -87,8 +87,12 @@ priv fn call_tool(config: botel.Config, params: str) -> str
     for tool in tools() {
         if tool.name != call.name { continue }
         if tool.name == STATUS {
-            return try { tool_result(std.json.encode(find_server(config)?), false) } catch {
+            return try {
+                let _ = route(tool, call.arguments)?
+                tool_result(std.json.encode(find_server(config)?), false)
+            } catch {
                 NotFound { message } => tool_result(std.json.encode(Offline { connected: false, error: message }), false),
+                BadArgument { message } => tool_result(std.json.encode(Failure { error: message }), true),
             }
         }
         return try { tool_result(ask(config, tool, call.arguments)?, false) } catch {

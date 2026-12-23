@@ -93,6 +93,7 @@ test("a tool says what is wrong with its arguments", async () => {
 		["get_trace", { traceId: "" }, "traceId is required"],
 		["get_trace", { traceId: 1 }, "traceId must be a string"],
 		["get_trace", { traceId: "none" }, "Botel returned HTTP 404: {\"error\":\"Trace not found\"}"],
+		["status", { traceId: "t1" }, "botel_status has no argument \"traceId\""],
 		["search_traces", { limit: "10" }, "limit must be a number"],
 		["search_traces", { status: "bad" }, "status must be one of ok, error"],
 		["search_traces", { attributes: { a: 1 } }, "attributes must be an object of strings"],
