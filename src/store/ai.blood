@@ -191,8 +191,8 @@ priv fn to_number(value: Option<str>) -> Option<f64> {
     (try std.num.parse_f64(text)).ok()
 }
 
-/// The first 200 characters of a text.
-priv fn preview(start: Option<str>) -> Option<str> {
+/// The first 200 characters of a text, with `...` if there are more or `goes_on` says so.
+priv fn preview(start: Option<str>, goes_on: bool) -> Option<str> {
     let .Some(text) = start else { return .None }
     if text.is_empty() { return .None }
     let count: u64 = 0
@@ -200,12 +200,12 @@ priv fn preview(start: Option<str>) -> Option<str> {
         if count == 200 { return .Some("${text[..at]}...") }
         count += 1
     }
-    .Some(text.clone())
+    .Some(if goes_on { "$text..." } else { text.clone() })
 }
 
-/// The text at the beginning of an `ANSWER_START`, or `.None` if the model wrote none. It ends with `...` unless nothing
-/// follows it.
-priv fn answer_text(start: Option<str>) -> Option<str> {
+/// The preview of the text at the beginning of an `ANSWER_START`, or `.None` if there is none. It ends with `...` unless
+/// nothing follows the text.
+priv fn answer_preview(start: Option<str>) -> Option<str> {
     let .Some(json) = start else { return .None }
     let text = ""
     let from: u64 = 0
@@ -226,7 +226,7 @@ priv fn answer_text(start: Option<str>) -> Option<str> {
         if !json[end..].starts_with("\"},") { break }
         from = end + "\"},".len()
     }
-    if text.is_empty() { .None } else if is_whole { .Some(text) } else { .Some("$text...") }
+    preview(.Some(text), !is_whole)
 }
 
 /// All texts in the messages of a model, or the messages themselves if they have another form.
@@ -292,8 +292,8 @@ priv fn query_ai_calls(wanted: sql.Query) -> Vec<botel.AiCallSummary> needs { sq
             duration_ms: row.duration_ms,
             session_id: row.session_id,
             user_id: row.user_id,
-            prompt_preview: preview(row.prompt_start),
-            response_preview: preview(if row.response_start is .None { answer_text(row.answer_start) } else { row.response_start }),
+            prompt_preview: preview(row.prompt_start, false),
+            response_preview: if row.response_start is .None { answer_preview(row.answer_start) } else { preview(row.response_start, false) },
             finish_reason: row.finish_reason,
             tool_call_count: row.tool_call_count,
             usage: botel.AiUsage {

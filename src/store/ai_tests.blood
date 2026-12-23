@@ -470,22 +470,32 @@ test "gen_ai spans are parts only of an agent or of the same operation" {
 test "previews of gen_ai answers begin at the first text and survive a cut anywhere" {
     let long = std.text.join([ "\"\u{1f600}\n" for _ in 0..200 ], "")
     let whole = "${text_part("a")},${text_part(long)}"
-    assert preview(answer_text(.Some(whole[..whole.floor_char_boundary(700)].clone()))) == .Some("a${std.text.join([ "\"\u{1f600}\n" for _ in 0..66 ], "")}\"...")
+    assert answer_preview(.Some(whole[..whole.floor_char_boundary(700)].clone())) == .Some("a${std.text.join([ "\"\u{1f600}\n" for _ in 0..66 ], "")}\"...")
     let escapes = text_part("a\"\\\u{1}b")
     for end in TEXT_PART.len()..=escapes.len() {
-        let text = answer_text(.Some(escapes[..end].clone())) ?? ""
+        let text = answer_preview(.Some(escapes[..end].clone())) ?? ""
         assert "a\"\\\u{1}b...".starts_with(text) || "a\"\\\u{1}b".starts_with(text[..text.len() - "...".len()])
     }
-    assert answer_text(.Some(messages("{\"type\":\"tool_call\"}"))) is .None
+    assert answer_preview(.Some(messages("{\"type\":\"tool_call\"}"))) is .None
     assert whole_answer(.Some("not JSON")) == .Some("not JSON")
+}
+
+test "a preview of a gen_ai answer is marked as cut once" {
+    for count in 197..=201 {
+        let text = "x".repeat(count)
+        let start = "x".repeat(std.num.min(count, 200))
+        let whole = if count > 200 { "$start..." } else { text.clone() }
+        assert answer_preview(.Some("${text_part(text)}]}]")) == .Some(whole)
+        assert answer_preview(.Some("${text_part(text)},{\"type\":\"reasoning\"}]}]")) == .Some("$start...")
+    }
 }
 
 test "a preview of a gen_ai answer shows that more may follow" {
     let after = messages("${text_part("before")},{\"type\":\"reasoning\",\"content\":\"hm\"},${text_part(" after")}")
     assert whole_answer(.Some(after.clone())) == .Some("before after")
-    assert answer_text(.Some(after[after.find(TEXT_PART)?..].clone())) == .Some("before...")
+    assert answer_preview(.Some(after[after.find(TEXT_PART)?..].clone())) == .Some("before...")
     let whole = messages("${text_part("one")},${text_part(" two")}")
-    assert answer_text(.Some(whole[whole.find(TEXT_PART)?..].clone())) == .Some("one two")
+    assert answer_preview(.Some(whole[whole.find(TEXT_PART)?..].clone())) == .Some("one two")
 }
 
 /// Letters that JSON writes in different ways.
@@ -504,7 +514,7 @@ test "previews of gen_ai answers are true beginnings, wherever they are cut" (se
         let whole = std.text.join(texts, "")
         let json = "${std.text.join([ text_part(text) for text in texts ], ",")}]}]"
         let cut = json[..json.floor_char_boundary(t.pick(json.len() + 1))].clone()
-        let text = answer_text(.Some(cut)) ?? "..."
+        let text = answer_preview(.Some(cut)) ?? "..."
         let is_true = text == whole || text.ends_with("...") && whole.starts_with(text[..text.len() - "...".len()])
         assert is_true
     }
@@ -519,7 +529,7 @@ test "no messages of a gen_ai span stop the server" (seed: u64, mut t: std.Tape)
             text.push(if at < 12 { pieces[at].clone() } else { std.text.from_utf8_lossy(t.bytes(8)) })
         }
         let cut = text[..text.floor_char_boundary(t.pick(text.len() + 1))].clone()
-        let _ = preview(answer_text(.Some(cut.clone())))
+        let _ = answer_preview(.Some(cut.clone()))
         let _ = whole_answer(.Some(cut.clone()))
         let prompt = prompt_messages(.Some(cut.clone()), .Some(text.clone()))
         assert (try std.json.Value.parse(prompt)).is_ok()
