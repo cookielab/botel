@@ -12,6 +12,8 @@ has no partner, or a line only resembles one, no file is changed.`
 /** A line comment, a block comment, or a block comment in braces, as in JSX. */
 const marker = /^\s*(?:\/\/\s*#(?:end)?region botel debug|\/\*+\s*#(?:end)?region botel debug\s*\*+\/|\{\s*\/\*+\s*#(?:end)?region botel debug\s*\*+\/\s*\})\s*$/
 const lookalike = /#\s*(?:end)?region\s+botel\s+debug/i
+/** After an LF, CRLF or single CR, so that every line keeps its own end. */
+const lineEnd = /(?<=\n)|(?<=\r)(?!\n)/
 const extensions = new Set([".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"])
 const ignored = new Set([".git", "node_modules", "dist", "build", "coverage", ".next", ".turbo"])
 
@@ -27,7 +29,7 @@ const withoutBlocks = (text: string) => {
 	const kept: Array<string> = []
 	const open: Array<number> = []
 	const problems: Array<string> = []
-	for (const [index, line] of text.split("\n").entries()) {
+	for (const [index, line] of text.split(lineEnd).entries()) {
 		if (marker.test(line)) {
 			if (!line.includes("#end")) open.push(index + 1)
 			else if (open.pop() === undefined) problems.push(`${index + 1}: this marker has no partner`)
@@ -37,7 +39,7 @@ const withoutBlocks = (text: string) => {
 			kept.push(line)
 		}
 	}
-	return { text: kept.join("\n"), problems: [...problems, ...open.map((line) => `${line}: this marker has no partner`)] }
+	return { text: kept.join(""), problems: [...problems, ...open.map((line) => `${line}: this marker has no partner`)] }
 }
 
 const argument = process.argv[2]

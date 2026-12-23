@@ -20,6 +20,7 @@ const project = (files: Record<string, string | Buffer>) => {
 test("the clean-up script removes marked blocks and nothing else", () => {
 	const { root, read } = project({
 		"a.ts": "one\r\n\t// #region botel debug\r\n\tlog()\r\n\t// #region botel debug\r\n\t// #endregion botel debug\r\n\t// #endregion botel debug\r\ntwo\r\n",
+		"end.ts": "keep()\r\n// #region botel debug\r\nlog()\r\n// #endregion botel debug",
 		"src/b.jsx": "<a>\n{/* #region botel debug */}\n<b/>\n{/* #endregion botel debug */}\n</a>",
 		"latin.js": Buffer.from([0xe9, 0x0a, ...Buffer.from("// #region botel debug\nx\n// #endregion botel debug\n"), 0xff]),
 		// A project can hold a copy of the skill.
@@ -30,6 +31,7 @@ test("the clean-up script removes marked blocks and nothing else", () => {
 	})
 	execFileSync(process.execPath, [script, root])
 	expect(read("a.ts").toString()).toBe("one\r\ntwo\r\n")
+	expect(read("end.ts").toString()).toBe("keep()\r\n")
 	expect(read("src/b.jsx").toString()).toBe("<a>\n</a>")
 	expect([...read("latin.js")]).toEqual([0xe9, 0x0a, 0xff])
 	expect(read("skills/clear.mts")).toEqual(readFileSync(script))
@@ -54,6 +56,8 @@ test("the clean-up script changes nothing if a marker has no partner or a line o
 		// One brace
 		["function f() { /* #region botel debug */\nIMPORTANT()\n/* #endregion botel debug */ }\n", 1],
 		["{ /* #region botel debug */\nIMPORTANT()\n/* #endregion botel debug */ }\n", 1],
+		// Braces on lines of their own, which end with a single CR
+		["function f()\n{\r/* #region botel debug */\r}\n", 3],
 		// Spelled differently
 		[`${start}log(1)\nIMPORTANT()\n// # Region  botel debug\nlog(2)\n${end}`, 4],
 		[`const text = "#region botel debug"\n`, 1],
