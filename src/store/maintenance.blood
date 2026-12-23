@@ -29,9 +29,10 @@ priv const MAX_UNCOMPACTED: i64 = 128 * 1024 * 1024
 priv const UNCOMPACTED_PART: i64 = 20
 /// Rows that one step of a check reads.
 priv const CHECK_ROWS: i64 = 5000
-/// Pages that one step merges in a full-text index, or gives back to the file system.
+/// Pages that one step merges in a full-text index, or gives back to the file system. SQLite looks through all free
+/// pages for each that it gives back, which takes long if there are many.
 priv const MERGE_PAGES: i64 = 100
-priv const VACUUM_PAGES: i64 = 2000
+priv const VACUUM_PAGES: i64 = 200
 /// Free pages are left for new data up to one in this many.
 priv const FREE_PAGES_KEPT: i64 = 20
 
