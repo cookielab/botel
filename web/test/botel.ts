@@ -19,7 +19,8 @@ export const temporaryDatabase = () => {
 	return join(root, "state", "telemetry.sqlite")
 }
 
-const spawnServer = (databasePath: string, settings: Record<string, string> = {}) => {
+/** Starts the built server without waiting for it. It is killed after the test. */
+export const spawnServer = (databasePath: string, settings: Record<string, string> = {}) => {
 	const { BOTEL_OTEL_HOST: _host, BOTEL_OTEL_PORT: _port, ...env } = process.env
 	const child = spawn(binary, ["server"], {
 		env: { ...env, BOTEL_OTEL_BASE_URL: "http://127.0.0.1:0", BOTEL_RUNTIME_DIR: dirname(databasePath), BOTEL_OTEL_DB_PATH: databasePath, ...settings },

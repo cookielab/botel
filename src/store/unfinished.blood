@@ -1,0 +1,36 @@
+namespace botel.store
+
+// SQLite's defaults, which `File.Open` keeps for a new database: https://sqlite.org/fileformat2.html
+priv const PAGE_BYTES: u64 = 4096
+priv const JOURNAL_HEADER_BYTES: u64 = 512
+/// The header, and one page between its number and its checksum.
+priv const JOURNAL_BYTES: u64 = JOURNAL_HEADER_BYTES + 4 + PAGE_BYTES + 4
+
+/// Whether `page` is a database without tables that carries no program's version or ID.
+priv fn is_blank(page: [u8]) -> bool {
+    page.len() == PAGE_BYTES && std.bytes.eq(page[0..16], "SQLite format 3\0")
+        && std.bytes.load_u32_be(page, 60) == 0 && std.bytes.load_u32_be(page, 68) == 0
+        // The list of tables is a leaf with no cells.
+        && page[100] == 13 && std.bytes.load_u16_be(page, 103) == 0
+}
+
+/// The bytes of the file, or `.None` if it is missing or has another length.
+priv fn read_exactly(path: str, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok()?.len != len { return .None }
+    let bytes = (try std.sys.Fs.read(path)).ok()?
+    if bytes.len() == len { .Some(bytes) } else { .None }
+}
+
+/// Whether the file at `path` is a new database whose creator was killed before it held anything. SQLite then undoes the
+/// last write when it opens the file, but not when it opens it read-only. Both the file and what that write replaced must
+/// be blank, so nobody's data is lost. Don't call it while this process has the database open: that would drop its locks.
+pub fn is_unfinished(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(page) = read_exactly(path, PAGE_BYTES) else { return false }
+    if !is_blank(page) { return false }
+    let journal = "$path-journal"
+    // The first write replaces nothing, and the second one the page of the first.
+    if read_exactly(journal, JOURNAL_HEADER_BYTES) is .Some(header) { return std.bytes.load_u32_be(header, 16) == 0 }
+    let .Some(bytes) = read_exactly(journal, JOURNAL_BYTES) else { return false }
+    let start = JOURNAL_HEADER_BYTES + 4
+    std.bytes.load_u32_be(bytes, 16) == 1 && is_blank(bytes[start..start + PAGE_BYTES])
+}
