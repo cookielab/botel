@@ -61,3 +61,19 @@ test "every attribute key of a service has values, also if another service sent 
         }
     }
 }
+
+test "facets leave out long values, also behind a NUL" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let widest = "\u{1f389}".repeat(511)
+            let _ = ingest("api", [span_json("t", "s", "", "op", 0, 1, with_attributes([("hidden", "hello\\u0000${"x".repeat(10_000)}"), ("wide", widest.clone())]))])?
+            assert facets(.Traces, "attribute_keys", .None, .None)? == ["env 1", "service.name 1", "wide 1"]
+            assert facets(.Traces, "attribute_values", .Some("hidden"), .None)?.is_empty()
+            assert facets(.Traces, "attribute_values", .Some("wide"), .None)? == ["$widest 1"]
+        }
+    }
+}

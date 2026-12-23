@@ -3,9 +3,10 @@ namespace botel.store
 @derive(Copy, Eq)
 pub enum FacetType { Traces, Logs }
 
-/// Attributes of `traces` whose values are at most 511 characters long. Nobody picks a prompt from a list.
+/// Attributes of `traces` whose values are at most 511 characters long. Nobody picks a prompt from a list. `length` stops
+/// at a NUL, so the bytes have a limit too.
 priv fn short_attributes(traces: sql.Query) -> sql.Query {
-    sql"span_attributes WHERE trace_id IN (SELECT trace_id FROM trace_summaries $traces) AND length(value) <= 511"
+    sql"span_attributes WHERE trace_id IN (SELECT trace_id FROM trace_summaries $traces) AND length(value) <= 511 AND octet_length(value) <= 4 * 511"
 }
 
 /// The keys of the attributes of `traces`, each with the number of traces that have it. Those that tell traces apart
