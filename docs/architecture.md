@@ -58,11 +58,12 @@ src/        package botel
   sentry/     envelope parsing and mapping (4.1)
   telemetry/  self-observation (2.1)
 sqlite/     package sqlite: FFI, pool, sql.Db layer
+bench/      package bench: ingest and retention benchmarks
 web/        pnpm package: API contract, app, end-to-end tests
 ```
 
 - `server`, `cli` and `tui` use `store`, which uses `domain` and `sql`. `otlp` and `sentry` both produce the same ingest records. `store` never sees HTTP, and decoders never build SQL.
-- `sqlite` is its own package because the `ffi` grant covers a whole package. `web` is its own because it uses another toolchain. Nothing else earns a boundary.
+- `sqlite` is its own package because the `ffi` grant covers a whole package. `web` is its own because it uses another toolchain, and `bench` because a Blood package has one program. Nothing else earns a boundary.
 - Directories appear when their first chunk needs them.
 
 Blood limits: outside `main` and tests, only a package with an `ffi` field can provide layers that reach C, so `botel` has an empty one. Layer steps must call plain functions, layer arguments must be variables, and `if` cannot choose between two linear values.
@@ -73,12 +74,12 @@ Phase 1 keeps Motel's tables: `spans`, `span_attributes`, `logs`, `log_attribute
 
 | Change | Reason |
 |---|---|
-| All three full-text indexes use external content and triggers | Motel's layout scans the index for each batch. A 250-span request over 20,000 spans took 916 ms, against 10 ms |
+| All three full-text indexes use external content. Ingest adds a batch with one statement, and triggers remove deleted rows | Motel's layout scans the index for each batch. A 250-span request over 20,000 spans took 916 ms, against 10 ms. Triggers that add rows made ingest up to four times slower, because FTS5 writes to disk after every statement |
 | Add `logs(timestamp_ms DESC, id DESC)`, `spans(start_time_ms DESC)` and `trace_summaries(ended_at_ms)` for finished traces | Unfiltered lists and age retention scan the table today |
 | Drop `idx_span_attributes_trace_span` and `idx_log_attributes_log_id` | The primary keys cover them |
 | `merge` passes its budget through `rank` | Motel sends `merge=100`, SQLite rejects it and Motel ignores the error, so its indexes are never merged |
 
-The plans after adding the three new indexes still need checking, in 1.4 and 1.5.
+No query uses `spans(start_time_ms DESC)` yet, so it comes with the span list in 1.5. The plans are in the [spec of 1.4](specs/1.4-retention-search-indexes.md#query-plans).
 
 Metrics, in 3.1:
 
@@ -100,7 +101,7 @@ Rules for all tables:
 - `PRAGMA user_version` tracks the schema. Each version adds to the one before, and the server upgrades an older file when it opens it. `application_id` marks a Botel file, and Botel refuses any other non-empty database.
 - `auto_vacuum = INCREMENTAL` is set before the first table is created.
 
-Maintenance runs every 10 s in short transactions: expired rows, the size cap, orphans, then `merge`, `incremental_vacuum` and a checkpoint. Active traces are never evicted. Pages in use are `page_count - freelist_count`.
+Maintenance runs every 10 s in short transactions until nothing is left to do: expired rows, the size cap, `merge`, orphans, then `incremental_vacuum` and a checkpoint. It borrows the writer without the 8 s deadline, and so do schema upgrades. Active traces are never evicted. Pages in use are `page_count - freelist_count`.
 
 Rejected: one generic table for all signals. It would rewrite phase 1 and lose the useful indexes.
 
