@@ -145,14 +145,15 @@ pub fn ingest_logs(resources: [ResourceLogs]) -> u64 needs { sql.Db } fails { sq
             let resource_json = std.json.encode_secure_map(resource.attributes)
             for log in resource.logs {
                 let attributes_json = std.json.encode_secure_map(log.attributes)
-                let log_id = tx.scalar<i64>(sql"
+                let _ = tx.exec(sql"
                     INSERT INTO logs (trace_id, span_id, service_name, scope_name, severity_text, timestamp_ms, body, attributes_json, resource_json)
                     VALUES (
                         ${log.trace_id}, ${log.span_id}, ${resource.service_name}, ${log.scope_name}, ${log.severity},
                         ${log.time_ms}, ${log.body}, $attributes_json, $resource_json
                     )
-                    RETURNING id
                 ")?
+                // Faster than `RETURNING id`. Read before the attributes, whose inserts change it.
+                let log_id = tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
                 write_log_attributes(tx, log_id, log.attributes)?
                 write_log_attributes(tx, log_id, resource.attributes)?
             }
