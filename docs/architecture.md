@@ -35,7 +35,7 @@ Rejected: `bsqlite`, for the reasons above. The system library, because versions
 ## 2. Database access from HTTP
 
 - The reactor thread answers health, OpenAPI, docs and static files. It never touches the database.
-- `http.WorkerPool` runs every database route. `sqlite.File` is a `shareable` service that owns the connections. A `sql.Db` layer borrows one for the length of a request and rolls back anything left open, so query functions only declare `needs { sql.Db }`.
+- `http.WorkerPool` runs every database route. `sqlite.File` is a `shareable` service that owns the connections. A `sql.Db` layer borrows one for the length of a request and rolls back anything left open, so query functions only declare `needs { sql.Db }`. A query function whose statements must agree with each other runs them in one read transaction, because telemetry arrives in between.
 - Workers: `min(5, WorkerPool.max_workers())`. Readers: one fewer but at least one, so slow reads cannot take every worker. The writer is one connection.
 - A request waits up to 5 s for the writer and 250 ms for a reader, then gets `503`. Queries have an 8 s deadline, enforced by SQLite's progress handler.
 - Ingest decodes and validates before it takes the writer, and serialises the response after it lets go.
