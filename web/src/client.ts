@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Option, Schedule, Schema, Semaphore } from "effect"
+import { Context, Effect, Fiber, Layer, Option, Schedule, Schema, Semaphore } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import { AsyncResult } from "effect/reactivity"
@@ -9,13 +9,25 @@ import { OpenApiDocument } from "./openapiDocument.ts"
 /** The server has four readers for everyone, so a third request waits here and not there. */
 const turns = Semaphore.makeUnsafe(2)
 
+/**
+ * Waits for a turn and keeps it until the server answers, also if nobody wants the answer any more. The server finishes
+ * each query that it began, so choosing one slow filter after the other would start them all at once.
+ */
+const inTurn = <A, E, R>(request: Effect.Effect<A, E, R>) =>
+	Effect.uninterruptibleMask((restore) =>
+		restore(turns.take(1)).pipe(
+			Effect.andThen(Effect.forkDetach(Effect.ensuring(request, turns.release(1)))),
+			Effect.flatMap((fiber) => restore(Fiber.join(fiber))),
+		)
+	)
+
 /** After 250 ms, 500 ms, 1 s and 2 s. It gives up sooner if the server needed seconds for each answer. */
 const whenBusy = Schedule.exponential("250 millis").pipe(Schedule.while(({ attempt, elapsed }) => attempt <= 4 && elapsed < 8000))
 
 /** Waits for its turn, and tries again if the server is busy. */
 const patient = (client: HttpClient.HttpClient) =>
 	client.pipe(
-		HttpClient.transformResponse(turns.withPermit),
+		HttpClient.transformResponse(inTurn),
 		HttpClient.retryTransient({ retryOn: "response-only", schedule: whenBusy }),
 	)
 
