@@ -25,7 +25,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 23 chunks i
 | 1.5 | Trace and span search, trace stats, attribute filters, cursors, `openapi.json` generated from the contract, search benchmark | 1.4 | `httpListPolicy.test.ts` and the matching store tests pass. Paging returns every trace once |
 | 1.6 | Log search and stats, logs per trace and span, facets | 1.5 | The log, severity, stats and facet tests pass |
 | 1.7 | AI calls, AI text search, docs endpoints, `botel-debug` skill | 1.6 | `domain.test.ts` and the AI tests pass. A real AI SDK call with a mock model appears in `/api/ai/calls` |
-| 1.7b | AI SDK 7's default `gen_ai` spans are listed as AI calls | 1.7 | An app on version 7 with default settings shows its calls with model, tokens, prompt, response and tool calls, and none twice |
+| 1.7b | AI SDK 7's default `gen_ai` spans are listed as AI calls | 1.7 | An app on version 7 with the `OpenTelemetry` integration shows its calls with model, tokens, prompt, response and tool calls, and none twice |
 | 1.8 | Managed daemon: `start`, `status`, `stop`, `restart`, lock, registry, identity check | 1.3 | `daemon.test.ts` passes. Two simultaneous starts leave one daemon. Unrelated processes are never signalled |
 | 1.9 | Query CLI, `instructions`, `endpoints`, MCP server with all 19 tools | 1.7, 1.8 | Every command runs while the server writes. A real MCP client calls every tool |
 | 1.10 | Web UI: shell, trace list, trace detail with waterfall, API reference at `/docs` | 1.5 | Playwright opens a real trace served by the Botel binary |
