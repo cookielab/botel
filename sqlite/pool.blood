@@ -51,6 +51,8 @@ priv fn set_up_writer(mut conn: Conn) -> bool needs { Sys, std.sys.Clock } fails
     let is_wal = setting(mut conn, "PRAGMA journal_mode = WAL")? == .Text("wal")
     // The checkpoint does no work and takes no write lock. It fails if a `-wal` or `-shm` file is read-only.
     run_script(conn, "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(NOOP)")?
+    // Fewer checkpoints make ingest faster. The limit, 128 MiB, shrinks the log again after a very large transaction.
+    run_script(conn, "PRAGMA wal_autocheckpoint = 4000; PRAGMA journal_size_limit = 134217728")?
     is_wal
 }
 

@@ -27,6 +27,8 @@ test "a new database gets its settings before the first table" {
                 assert sql"PRAGMA synchronous".scalar<i64>()? == 1
                 assert sql"PRAGMA foreign_keys".scalar<i64>()? == 1
                 assert sql"PRAGMA busy_timeout".scalar<i64>()? == 5000
+                assert sql"PRAGMA wal_autocheckpoint".scalar<i64>()? == 4000
+                assert sql"PRAGMA journal_size_limit".scalar<i64>()? == 134_217_728
             }
         }
     }
