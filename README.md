@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP, shows traces in the browser, and answers queries over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
+A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP, shows traces, logs and calls to language models in the browser, and answers queries over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
 
 ## Build and run
 
@@ -14,7 +14,7 @@ build/botel start
 
 `botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. If it runs at another address than the settings want, `start` fails, and `botel restart` moves it. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON. `botel server` runs in the foreground instead, until Ctrl-C. The other commands don't start a second server beside it and don't stop it.
 
-Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see.
+Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Logs** searches the logs of all services, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
 
 Programs read the same data over HTTP:
 
