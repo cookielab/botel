@@ -12,6 +12,9 @@ pub struct Config {
     pub instance_id: Option<str>,
 }
 
+/// A hundred years. Far larger values would overflow the time arithmetic.
+priv const MAX_LOOKBACK_MINUTES: u64 = 52_560_000
+
 pub struct InvalidConfig {
     pub message: str,
 }
@@ -75,7 +78,7 @@ pub fn Config.load() -> Config needs { std.sys.Env } fails { InvalidConfig } {
         host: parse_host(setting("BOTEL_OTEL_HOST") ?? url.host)?,
         port: port.to_u16(),
         database_path,
-        trace_lookback_minutes: parse_positive_int(setting("BOTEL_OTEL_TRACE_LOOKBACK_MINUTES") ?? "", 1440),
+        trace_lookback_minutes: std.num.min(parse_positive_int(setting("BOTEL_OTEL_TRACE_LOOKBACK_MINUTES") ?? "", 1440), MAX_LOOKBACK_MINUTES),
         instance_id: setting("BOTEL_DAEMON_INSTANCE_ID"),
     }
 }

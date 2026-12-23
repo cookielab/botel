@@ -45,6 +45,14 @@ test "the database path prefers the explicit path, then the runtime and state di
     }
 }
 
+test "the lookback is capped" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Env.Test.set("BOTEL_OTEL_TRACE_LOOKBACK_MINUTES", "999999999999999")
+        assert Config.load()?.trace_lookback_minutes == 52_560_000
+    }
+}
+
 test "settings that cannot work are refused by name" {
     provide { std.sys.Env.Test } {
         assert refusal() == "set HOME, XDG_STATE_HOME or BOTEL_RUNTIME_DIR"
