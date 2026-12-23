@@ -1,10 +1,10 @@
-import { Layer, Schema } from "effect"
+import { Clock, Effect, Layer, Option, Schema, Stream } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Command, Component, Head, Router, UiSchema } from "effect/ui"
+import { Command, Component, Head, Query, Router, Subscription, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, ListLogs, ListServices } from "../client.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
-import { Attributes, Chevron, clip, explain, Loaded, LongText, Notice, Refresh, Severity, TextButton } from "../components/shared.ts"
+import { Attributes, Chevron, clip, explain, Loaded, LongText, Notice, Refresh, RefreshLogs, Severity, TextButton } from "../components/shared.ts"
 import type { LogItem } from "../domain.ts"
 import { formatDay, formatTimestamp, plural } from "../format.ts"
 import { AppRoute } from "../routes.ts"
@@ -16,8 +16,25 @@ const LogsPageMessage = UiSchema.TaggedEnum({
 	ChangedText: { text: Schema.String },
 	ClickedLog: { id: Schema.String },
 	ClickedMore: {},
+	/** It is time for newer logs. */
+	Waited: {},
 	ClickedRefresh: {},
 })
+
+/** Until somebody sees the page. */
+const seen = Effect.flatMap(Query.Visibility, (visibility) =>
+	Effect.callback<void>((resume) => {
+		if (visibility.get()) return resume(Effect.void)
+		return Effect.sync(visibility.subscribe((isVisible) => isVisible && resume(Effect.void)))
+	}))
+
+/** Waits until the answer from the time `at` is `pause` old, or for a `pause` if there is none, and then as long between two rounds. */
+const rounds = ([at, pause]: readonly [at: number | null, pause: number]) =>
+	Stream.fromEffect(Effect.flatMap(Clock.currentTimeMillis, (now) => Effect.sleep(at === null ? pause : Math.max(0, at + pause - now)))).pipe(
+		Stream.concat(Stream.tick(pause).pipe(Stream.drop(1))),
+		Stream.mapEffect(() => seen),
+		Stream.map(() => LogsPageMessage.Waited()),
+	)
 
 const SEVERITIES = ["FATAL", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
 
@@ -55,8 +72,16 @@ export const LogsPageNoDeps = Html.component({
 			ChangedText: ({ text }) => $.evolve({ text }),
 			ClickedLog: ({ id }) => $.evolve({ open: (all) => (all.has(id) ? new Set([...all].filter((other) => other !== id)) : new Set([...all, id])) }),
 			ClickedMore: () => $.loadMore("logs"),
+			Waited: () => $.run(RefreshLogs.make($.props.route.search)),
 			ClickedRefresh: () => $.reset("logs").run(Refresh.make()),
 		})
+	},
+	subscriptions: ({ props, queries: { logs } }) => {
+		const isLoading = logs.waiting || Option.exists(AsyncResult.value(logs), ({ more }) => more._tag === "Loading")
+		const hasOlder = Option.exists(AsyncResult.value(logs), ({ pages }) => pages.length > 1)
+		// Older logs stay in place while someone reads them. A text can take the server a second or more to find.
+		const pause = props.route.search.body === undefined ? 5000 : 15_000
+		return [!isLoading && !hasOlder && Subscription.make("rounds", [AsyncResult.isSuccess(logs) ? logs.timestamp : null, pause], rounds)]
 	},
 	head: ({ props }) => [Head.title(props.route.search.service === undefined ? "Logs" : `Logs of ${clip(props.route.search.service)}`)],
 	view: (h, { text, open }) => {
@@ -178,5 +203,5 @@ export const LogsPageNoDeps = Html.component({
 })
 
 export const LogsPage = LogsPageNoDeps.pipe(
-	Component.provide(Layer.mergeAll(ListServices.layer, ListLogs.layer).pipe(Layer.provide(BotelClient.layer), Layer.merge(Refresh.layer))),
+	Component.provide(Layer.mergeAll(ListServices.layer, ListLogs.layer).pipe(Layer.provide(BotelClient.layer), Layer.merge(Layer.merge(Refresh.layer, RefreshLogs.layer)))),
 )

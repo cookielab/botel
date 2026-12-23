@@ -8,6 +8,11 @@ import { GetAiCall, GetOpenApi, GetTrace, ListAiCalls, ListAiGroups, ListLogs, L
 import type { LogItem } from "../domain.ts"
 import { formatTimestamp } from "../format.ts"
 
+/** Asks again for the logs with these filters. */
+export class RefreshLogs extends Command.Service<RefreshLogs>()("RefreshLogs", { args: ListLogs.args, invalidates: (filters) => [ListLogs.entry(filters)] }) {
+	static readonly layer = this.toLayer(() => Effect.void)
+}
+
 /** Asks again for everything that is on the page. */
 export class Refresh extends Command.Service<Refresh>()("Refresh", {
 	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, ListLogs, ListAiCalls, ListAiGroups, GetAiCall, GetOpenApi],

@@ -93,10 +93,8 @@ export class ListLogs extends Query.InfiniteService<ListLogs>()("ListLogs", {
 	error: Logs.error,
 	cursor: Schema.String,
 	next: ({ meta }) => (meta.truncated ? Option.fromNullOr(meta.nextCursor) : Option.none()),
-	staleTime: "2 seconds",
-	// Older logs stay in place while someone reads them. A text can take the server a second or more to find.
-	refetchInterval: (result, { body }) =>
-		Option.exists(AsyncResult.value(result), (pages) => pages.length > 1) ? undefined : body === undefined ? "5 seconds" : "15 seconds",
+	// Older logs stay in place while someone reads them, so only the page knows when to ask again.
+	staleTime: "Infinity",
 }) {
 	static readonly layer = this.toLayer(
 		Effect.map(BotelClient, ({ telemetry }) => (filters, cursor) =>

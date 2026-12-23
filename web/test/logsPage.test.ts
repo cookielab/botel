@@ -1,7 +1,7 @@
 import { Deferred, Effect } from "effect"
 import { TestClock } from "effect/testing"
 import { HtmlLocator } from "effect/ui/html/testing"
-import { Locator } from "effect/ui/testing"
+import { Locator, TestHost } from "effect/ui/testing"
 import { expect, test } from "vitest"
 import { fakeServer, filtersOf, follow, heading, list, open, text } from "./fakeServer.ts"
 import { namesOf } from "./play.ts"
@@ -48,38 +48,67 @@ test("the address alone brings back the filters, also a level that has no link o
 		}))
 })
 
-test("older logs come with the cursor and stay in place until Refresh", () => {
+test("older logs come with the cursor and stay in place until Refresh, also after the tab was hidden", () => {
 	let fails = false
+	let first = 1
 	const server = fakeServer({
-		"/api/logs": ({ searchParams }) => (fails ? new Response("", { status: 400 }) : Response.json(searchParams.get("cursor") === null ? list([log(1), log(2)], "after-2") : list([log(3)]))),
+		// Each time the first page is asked for, a newer log has come.
+		"/api/logs": ({ searchParams }) => (fails ? new Response("", { status: 400 }) : Response.json(searchParams.get("cursor") === null ? list([log(first++)], "older") : list([log(90)]))),
 	})
 	return open("/logs?service=shop", server, (play) =>
 		Effect.gen(function* () {
 			const more = HtmlLocator.role("button", text("Load more"))
 			yield* TestClock.adjust("5 seconds")
-			expect(logsOnly(server)).toHaveLength(2)
+			yield* play.expect(row(2)).toExist()
 
+			yield* TestClock.adjust("3 seconds")
 			fails = true
 			yield* play.click(more)
 			yield* play.expect(HtmlLocator.role("alert")).toHaveText(/Can't load more logs/)
 			yield* play.expect(row(2)).toExist()
 			fails = false
 			yield* play.click(more)
-			expect(logsOnly(server).at(-1)).toBe("shop after-2")
-			yield* play.expect(row(3)).toExist()
-			yield* play.expect(row(1)).toExist()
+			expect(logsOnly(server).at(-1)).toBe("shop older")
+			yield* play.expect(row(90)).toExist()
 			yield* play.expect(more).toBeAbsent()
 
-			// The pause that had begun before ends with one more round.
-			yield* TestClock.adjust("5 seconds")
-			yield* play.expect(row(3)).toExist()
 			const asked = logsOnly(server).length
 			yield* TestClock.adjust("1 minute")
+			yield* TestHost.setVisible(false)
+			yield* TestClock.adjust("1 minute")
+			yield* TestHost.setVisible(true)
+			yield* play.expect(row(2)).toExist()
 			expect(logsOnly(server)).toHaveLength(asked)
 			yield* play.click(HtmlLocator.role("button", text("Refresh")))
-			yield* play.expect(row(3)).toBeAbsent()
+			yield* play.expect(row(3)).toExist()
+			yield* play.expect(row(90)).toBeAbsent()
 			yield* TestClock.adjust("5 seconds")
-			expect(logsOnly(server)).toHaveLength(asked + 2)
+			yield* play.expect(row(4)).toExist()
+		}))
+})
+
+test("nothing is asked for in a hidden tab, and at once when it is seen again", () => {
+	const server = fakeServer({ "/api/logs": () => Response.json(list([log(1)])) })
+	return open("/logs", server, (play) =>
+		Effect.gen(function* () {
+			yield* TestHost.setVisible(false)
+			yield* TestClock.adjust("1 minute")
+			expect(logsOnly(server)).toHaveLength(1)
+			yield* TestHost.setVisible(true)
+			yield* play.expect(row(1)).toExist()
+			expect(logsOnly(server)).toHaveLength(2)
+		}))
+})
+
+test("a search that takes longer than the pause between two rounds is not started again", () => {
+	const gate = Deferred.makeUnsafe<void>()
+	const server = fakeServer({ "/api/logs": () => Effect.as(Deferred.await(gate), Response.json(list([log(1)]))) })
+	return open("/logs", server, (play) =>
+		Effect.gen(function* () {
+			yield* TestClock.adjust("1 minute")
+			expect(logsOnly(server)).toHaveLength(1)
+			yield* Deferred.succeed(gate, undefined)
+			yield* play.expect(row(1)).toExist()
 		}))
 })
 
