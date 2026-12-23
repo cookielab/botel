@@ -86,14 +86,15 @@ priv fn trace_bytes(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
 
 priv const LOG_BYTES: str = "$ROW_BYTES + octet_length(body) + 2 * (octet_length(attributes_json) + octet_length(resource_json))"
 
-/// Deletes the first `batch` finished traces that match `doomed`, with everything that belongs to them, but stops
-/// after about `max_bytes`. The first one always goes. Returns how many bytes went.
+/// Deletes the first `batch` finished traces that match `doomed`, with everything that belongs to them, up to
+/// about `max_bytes`. The first one always goes. Returns how many bytes went.
 priv fn delete_traces(doomed: sql.Query, batch: u64, max_bytes: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let ids: Vec<str> = []
     let bytes: i64 = 0
     for id in sql.column<str>(sql"SELECT trace_id FROM trace_summaries WHERE active_span_count = 0 AND $doomed LIMIT $batch")? {
-        if bytes >= max_bytes { break }
-        bytes += trace_bytes(id)?
+        let size = trace_bytes(id)?
+        if !ids.is_empty() && bytes + size > max_bytes { break }
+        bytes += size
         ids.push(id.clone())
     }
     if ids.is_empty() { return 0 }
@@ -119,9 +120,9 @@ priv struct Chosen {
 priv fn delete_logs(doomed: sql.Query, batch: u64, max_bytes: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let chosen = sql"
         SELECT json_group_array(id) AS ids, coalesce(sum(bytes), 0) AS bytes FROM (
-            SELECT id, bytes, sum(bytes) OVER (ROWS UNBOUNDED PRECEDING) - bytes AS bytes_before
+            SELECT id, bytes, sum(bytes) OVER (ROWS UNBOUNDED PRECEDING) AS total
             FROM (SELECT id, ${sql.frag(LOG_BYTES)} AS bytes FROM logs WHERE $doomed ORDER BY timestamp_ms, id LIMIT $batch)
-        ) WHERE bytes_before < $max_bytes
+        ) WHERE total <= $max_bytes OR total = bytes
     ".query_one<Chosen>()?
     if chosen.bytes == 0 { return 0 }
     let ids = sql"(SELECT value FROM json_each(${chosen.ids}))"

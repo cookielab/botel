@@ -226,6 +226,22 @@ test "a database with a few very large traces loses only as many as needed" {
     }
 }
 
+test "a step stops before a trace that would be too much, unless it is the first" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = ingest("api", [ai_span("small", "a", 0), ai_span("large", "x".repeat(500_000), 1), ai_span("last", "b", 2)])?
+            for left in ["large last", "last", ""] {
+                assert delete_traces(sql"1 ORDER BY started_at_ms", 100, 100_000)? > 0
+                assert std.text.join(sql.column<str>(sql"SELECT DISTINCT trace_id FROM spans ORDER BY start_time_ms")?, " ") == left
+            }
+        }
+    }
+}
+
 test "older logs go before newer traces, and older traces before newer logs" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
