@@ -81,7 +81,7 @@ Phase 1 keeps Motel's tables: `spans`, `span_attributes`, `logs`, `log_attribute
 | Add indexes on `spans` for AI calls and for their children, and one with the first 201 characters of prompts and responses | Motel reads all spans of the time for a list of calls, and whole prompts for their previews |
 | `merge` passes its budget through `rank` | Motel sends `merge=100`, SQLite rejects it and Motel ignores the error, so its indexes are never merged |
 
-The plans are in the specs of [1.4](specs/1.4-retention-search-indexes.md#query-plans), [1.5](specs/1.5-search.md#query-plans), [1.6](specs/1.6-logs-facets.md#query-plans) and [1.7](specs/1.7-ai-docs.md#query-plans).
+The plans are in the specs of [1.4](specs/1.4-retention-search-indexes.md#query-plans), [1.5](specs/1.5-search.md#query-plans), [1.6](specs/1.6-logs-facets.md#query-plans), [1.7](specs/1.7-ai-docs.md#query-plans) and [1.7b](specs/1.7b-gen-ai.md#query-plans).
 
 Metrics, in 3.1:
 
