@@ -188,6 +188,17 @@ test.for([320, 360])("a long span name fits a phone that is %d px wide, and can 
 	}
 })
 
+test("closing the details gives the focus to the view, also if it has no logs", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const address = await send(url, [{ id: 1, name: "GET /cart" }])
+	const { page } = await openPage()
+	await page.goto(`${address}?span=${"1".padStart(16, "0")}&view=logs`)
+	await page.getByRole("heading", { name: "No logs in this trace" }).waitFor()
+	await page.getByRole("button", { name: "Close the details" }).press("Enter")
+	await page.getByRole("complementary").waitFor({ state: "detached" })
+	expect(await page.evaluate(() => document.activeElement?.id)).toBe("waterfall")
+})
+
 test("the first link skips to the content", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const address = await send(url, [{ id: 1, name: "GET /cart" }])

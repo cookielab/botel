@@ -107,7 +107,10 @@ export const TraceDetailPageNoDeps = Html.component({
 						.children(clip(trace.spans[index]!.operationName))
 			}
 			return list.length === 0
-				? Notice(h, { title: "No logs in this trace", children: [h.p("Logs appear here if they are sent to ", h.code("/v1/logs"), " with the ID of this trace.")] })
+				// It takes the focus when the details close.
+				? h.div.id(WATERFALL_ID).attr("tabindex", "-1").class("focus-visible:-outline-offset-2").children(
+					Notice(h, { title: "No logs in this trace", children: [h.p("Logs appear here if they are sent to ", h.code("/v1/logs"), " with the ID of this trace.")] }),
+				)
 				: h.div.id(WATERFALL_ID).attrs({ tabindex: "0", role: "region", "aria-label": "Logs of the trace" }).class("min-h-0 flex-1 overflow-y-auto focus-visible:-outline-offset-2").children(
 					truncated && h.p.class("px-4 py-2 text-ink-2 md:px-6").children(`Only the newest ${list.length} logs are shown.`),
 					h.table.class("w-full border-separate border-spacing-0").children(
