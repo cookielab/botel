@@ -75,6 +75,15 @@ test("a span hidden by a collapsed one is left through that one", () =>
 		expect(play.root.emitted).toEqual([selected("respond")])
 	})))
 
+test("the active row for screen readers is one that is drawn", () =>
+	runPlay(Effect.gen(function* () {
+		const play = yield* mount(nested, "template")
+		yield* play.expect(grid).toHaveAttribute("aria-activedescendant", "span-3")
+		yield* play.click(HtmlLocator.role("button", { name: "Collapse 1 span below" }))
+		yield* play.expect(row("render")).toHaveAttribute("id", "span-2")
+		yield* play.expect(grid).toHaveAttribute("aria-activedescendant", "span-2")
+	})))
+
 test("zoom keeps its anchor, clips the bars and can be moved and reset", () =>
 	runPlay(Effect.gen(function* () {
 		const play = yield* mount(nested)

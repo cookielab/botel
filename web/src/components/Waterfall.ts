@@ -197,6 +197,8 @@ export const Waterfall = Html.component({
 		const rows = Tree.visibleRows(spans, ends, model.collapsed)
 		const marks = Tree.ticks(view, Math.max(2, Math.min(8, Math.floor(model.width / 100))))
 		const selectedIndex = selected === null ? undefined : indexes.get(selected)
+		// Where the keys go on from: the selected row, or the collapsed one that hides it.
+		const activeRow = selectedIndex === undefined ? -1 : rows.findLastIndex((index) => index <= selectedIndex)
 
 		const bar = (span: TraceSpanItem) => {
 			const start = span.startTime.getTime() - startedAt
@@ -325,7 +327,8 @@ export const Waterfall = Html.component({
 							role: "treegrid",
 							tabindex: "0",
 							"aria-label": "Spans. Up and down move, left and right collapse and expand, plus and minus zoom",
-							"aria-activedescendant": selectedIndex === undefined ? undefined : `span-${selectedIndex}`,
+							// Only the rows in view are drawn.
+							"aria-activedescendant": virtualList.items.includes(activeRow) ? `span-${rows[activeRow]}` : undefined,
 						})
 						.class("min-h-0 flex-1 overflow-y-scroll [scrollbar-gutter:stable] focus-visible:-outline-offset-2")
 						.on("keydown", ({ key, ctrl, meta, alt }) => (!ctrl && !meta && !alt && KEYS.has(key) ? WaterfallMessage.PressedKey({ key }) : undefined), { preventDefault: true })

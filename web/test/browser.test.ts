@@ -200,3 +200,16 @@ test.for(["light", "dark"] as const)("axe finds no problem on any page in %s", a
 	await page.getByRole("heading", { name: "Botel does not have this trace" }).waitFor()
 	expect(await violations(page)).toEqual([])
 })
+
+test("axe finds no problem after the selected row was scrolled out of view", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const address = await send(url, [{ id: 1, name: "root" }, ...Array.from({ length: 200 }, (_, index) => ({ id: index + 2, parent: 1, name: `child ${index}` }))])
+	const { page } = await openPage()
+	await page.goto(address)
+	const grid = page.getByRole("treegrid")
+	await grid.press("Home")
+	expect(await grid.getAttribute("aria-activedescendant")).toBe("span-0")
+	await grid.evaluate((element) => element.scrollTo(0, element.scrollHeight))
+	await page.getByRole("row", { name: "child 199" }).waitFor()
+	expect(await violations(page)).toEqual([])
+})
