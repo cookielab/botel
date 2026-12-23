@@ -78,6 +78,30 @@ test("a prompt in any other form is shown as it is", () => {
 	expect(messagesOf([{ role: "user", content: [{ type: "approval", approved: true }] }])[0]!.parts).toEqual([Part.Other({ type: "approval", text: `{\n  "approved": true\n}` })])
 })
 
+test("what is not understood is shown as it is, and nothing disappears", () => {
+	const answers = (output: unknown) => ({ role: "tool", content: [{ type: "tool-result", toolCallId: "1", toolName: "read", output }] })
+	const shown = (message: unknown) => JSON.stringify(messagesOf([message]))
+	for (const [message, ...words] of [
+		[answers({ type: "file", path: "src/a.ts", content: "export const a" }), "src/a.ts", "export const a"],
+		[answers([{ type: "file", path: "src/a.ts", size: 18 }, { type: "file", path: "src/b.ts", size: 19 }]), "src/a.ts", "18", "src/b.ts", "19"],
+		[answers({ title: "Bugs", total: 7, content: [{ type: "bug", id: 42 }] }), "Bugs", "7", "bug", "42"],
+		[answers({ content: [{ type: "text", text: "Sunny" }], structuredContent: { degrees: 21 } }), "Sunny", "degrees", "21"],
+		[answers({ type: "text", value: "found", line: 33 }), "found", "33"],
+		[answers([{ type: "text", text: "found", file: "a.ts" }]), "found", "a.ts"],
+		[answers({ type: "image", path: "cat.png", url: "/files/cat" }), "cat.png", "/files/cat"],
+		[{ role: "assistant", content: null, tool_calls: [{ id: "1", function: { name: "weather", arguments: "{}" } }] }, "tool_calls", "weather"],
+		[{ role: "assistant", content: "Hi", refusal: "No" }, "Hi", "No"],
+		[{ role: "user", content: [{ type: "file", mediaType: "text/plain", data: { type: "reference", reference: { openai: "file-7" } } }] }, "file-7"],
+		[{ role: "user", content: [{ type: "tool-call", toolName: "a", input: 1, title: "Look" }] }, "Look"],
+		[{ messages: [{ role: "user", content: "Hi" }], topic: "boats" }, "boats"],
+	] as const) for (const word of words) expect(shown(message), word).toContain(word)
+	expect(JSON.stringify(messagesOf({ prompt: "Hi", topic: "boats" }))).toMatch(/Hi.*boats/)
+	// Nor does a message without anything in it.
+	expect(messagesOf([{ role: "assistant", content: null }])).toEqual([{ role: "assistant", parts: [] }])
+	// What the SDK adds for a provider says nothing about the conversation.
+	expect(messagesOf([{ role: "user", content: [{ type: "text", text: "Hi", providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } }] }])).toEqual([{ role: "user", parts: [Part.Text({ text: "Hi" })] }])
+})
+
 test("a preview shows the words of a prompt, wherever it is cut", () => {
 	const words = `Say "hi" to\nJosé 👋 \\o/`
 	const prompt = JSON.stringify([{ role: "user", content: [{ type: "text", text: words }] }])

@@ -20,8 +20,21 @@ export interface Message {
 
 type Fields = { readonly [key: PropertyKey]: unknown }
 
-/** The first text among some fields, because versions of the AI SDK name them differently. */
+/** The first of some fields that has a text, because versions of the AI SDK name them differently. */
+const textKey = (fields: Fields, ...keys: ReadonlyArray<string>) => keys.find((key) => Predicate.isString(fields[key]))
 const textIn = (fields: Fields, ...keys: ReadonlyArray<string>) => keys.map((key) => fields[key]).find(Predicate.isString)
+
+/** The first of some fields that has any value. */
+const keyIn = (fields: Fields, ...keys: ReadonlyArray<string>) => keys.find((key) => Predicate.isNotNullish(fields[key]))
+
+/** The names of fields that say nothing about the conversation, only how a provider treats it. */
+const METADATA = ["type", "providerOptions", "providerMetadata", "experimental_providerMetadata"]
+
+/** The fields that were not read, as one more part, so that nothing disappears. */
+const unread = (fields: Fields, ...read: ReadonlyArray<string | undefined>): ReadonlyArray<Part> => {
+	const rest = Object.entries(fields).filter(([key, value]) => Predicate.isNotNullish(value) && !read.includes(key) && !METADATA.includes(key))
+	return rest.length === 0 ? [] : [Part.Other({ type: "Other fields", text: pretty(Object.fromEntries(rest)) })]
+}
 
 /** Files inside a text, such as an image in Markdown, would fill the page with base64. */
 const withoutFiles = (text: string) =>
@@ -52,71 +65,86 @@ const FILE_TYPES = new Set(["image", "file", "reasoning-file", "blob", "uri", "i
 const KINDS = new Map([["image", "Image"], ["audio", "Audio"], ["video", "Video"]])
 
 /** Where the data of a file is: an address, base64, or bytes that JavaScript wrote as an array or as `{"0":137,"1":80}`. */
-const sourceOf = (data: unknown): { readonly bytes: number | null; readonly url: string | null; readonly mediaType?: string } => {
+const sourceOf = (data: unknown, key: string | undefined): { readonly bytes: number | null; readonly url: string | null; readonly mediaType?: string } | undefined => {
 	if (Predicate.isString(data)) {
 		const embedded = /^data:([^;,]{1,100})[^,]{0,100},/.exec(data)
 		if (embedded) return { bytes: bytesOf(data.slice(embedded[0].length)), url: null, mediaType: embedded[1]! }
-		return /^[a-z][a-z0-9+.-]*:\/\//i.test(data) ? { bytes: null, url: data } : { bytes: bytesOf(data), url: null }
+		return key === "uri" || key === "url" || /^[a-z][a-z0-9+.-]*:\/\//i.test(data) ? { bytes: null, url: data } : /^[\w+/=\r\n-]*$/.test(data) ? { bytes: bytesOf(data), url: null } : undefined
 	}
 	if (Array.isArray(data)) return { bytes: data.length, url: null }
 	if (Predicate.isObject(data) && "0" in data) return { bytes: Object.keys(data).length, url: null }
-	return { bytes: null, url: null }
 }
 
-const fileOf = (part: Fields): Part => {
-	const data = [part.image, part.data, part.content, part.uri, part.url].find((value) => value !== undefined && value !== null)
+/** Nothing if the part doesn't say where the file is. A tool can call anything a file, such as a line of a directory. */
+const fileOf = (part: Fields): ReadonlyArray<Part> | undefined => {
+	const key = keyIn(part, "image", "data", ...(part.type === "blob" ? ["content"] : []), "uri", "url")
+	const data = key === undefined ? undefined : part[key]
 	// Version 7 also has `{ type: "data", data }` and `{ type: "url", url }`.
-	const source = sourceOf(Predicate.isObject(data) ? (data.data ?? data.url ?? data) : data)
+	const source = sourceOf(Predicate.isObject(data) ? (data.data ?? data.url ?? data) : data, key)
+	if (source === undefined) return undefined
 	const mediaType = textIn(part, "mediaType", "mimeType", "mime_type") ?? source.mediaType ?? null
 	// The SDK also calls a PDF an image, so its type comes first.
 	const kind = (mediaType ?? `${textIn(part, "modality") ?? part.type}/`).split(/[/-]/)[0]!.toLowerCase()
-	return Part.File({
+	const file = Part.File({
 		kind: KINDS.get(kind) ?? "File",
 		mediaType,
 		name: textIn(part, "filename", "name") ?? null,
 		bytes: source.bytes,
 		url: source.url,
 	})
+	return [file, ...unread(part, key, "mediaType", "mimeType", "mime_type", "modality", textKey(part, "filename", "name"))]
 }
 
 const isPart = (value: unknown): value is Fields => Predicate.isObject(value) && Predicate.isString(value.type)
 
+/** Whether an object has no fields but these. */
+const hasOnly = (value: Fields, ...keys: ReadonlyArray<string>) => Object.keys(value).every((key) => keys.includes(key))
+
 /** What a tool answered. Versions 5 and 6 say what kind of value it is, and MCP servers send a list of parts. */
 const resultOf = (output: unknown): { readonly isError: boolean; readonly parts: ReadonlyArray<Part> } => {
-	const { type } = Predicate.isObject(output) ? output : {}
-	const isTyped = Predicate.isObject(output) && "value" in output && Predicate.isString(type) && /^(error-)?(text|json)$|^content$/.test(type)
-	const value = isTyped ? output.value : output
-	const list = Predicate.isObject(value) ? value.content : value
-	const isError = (isTyped && `${type}`.startsWith("error")) || (Predicate.isObject(value) && value.isError === true)
-	if (Array.isArray(list) && list.length > 0 && list.every(isPart)) return { isError, parts: list.map((part) => partOf(part, new Map())) }
-	if (isPart(value) && FILE_TYPES.has(`${value.type}`)) return { isError, parts: [fileOf(value)] }
-	return { isError, parts: value === undefined || value === null || value === "" ? [] : [Part.Text({ text: pretty(value) })] }
+	const type = isPart(output) && "value" in output && hasOnly(output, "value", ...METADATA) ? `${output.type}` : ""
+	const isTyped = /^(error-)?(text|json)$|^content$/.test(type)
+	const value = isTyped && Predicate.isObject(output) ? output.value : output
+	const isError = type.startsWith("error-") || (Predicate.isObject(value) && value.isError === true)
+	const list = Predicate.isObject(value) && hasOnly(value, "content", "isError") ? value.content : value
+	if (Array.isArray(list) && list.length > 0 && list.every(isPart)) return { isError, parts: list.flatMap((part) => partsOf(part, new Map())) }
+	const file = isPart(value) && FILE_TYPES.has(`${value.type}`) ? fileOf(value) : undefined
+	if (file !== undefined) return { isError, parts: file }
+	return { isError, parts: Predicate.isNullish(value) || value === "" ? [] : [Part.Text({ text: pretty(value) })] }
 }
 
 /** The versions 4 to 6 of the AI SDK write `text`, `toolCallId` and `input` or `args`, version 7 `content`, `id` and `arguments`. */
-const partOf = (part: unknown, toolNames: ReadonlyMap<unknown, string>): Part => {
-	if (Predicate.isString(part)) return Part.Text({ text: withoutFiles(part) })
-	if (!isPart(part)) return Part.Other({ type: "unknown", text: pretty(part) })
-	const text = textIn(part, "text", "content")
+const partsOf = (part: unknown, toolNames: ReadonlyMap<unknown, string>): ReadonlyArray<Part> => {
+	if (Predicate.isString(part)) return part === "" ? [] : [Part.Text({ text: withoutFiles(part) })]
+	if (!isPart(part)) return [Part.Other({ type: "unknown", text: pretty(part) })]
+	const key = textKey(part, "text", "content")
+	const nameKey = textKey(part, "toolName", "name")
+	const ids = ["toolCallId", "id"]
 	switch (part.type) {
 		case "text":
-			if (text !== undefined) return Part.Text({ text: withoutFiles(text) })
-			break
-		case "reasoning":
-			if (text !== undefined) return Part.Reasoning({ text: withoutFiles(text) })
-			break
+		case "reasoning": {
+			if (key === undefined) break
+			const text = withoutFiles(`${part[key]}`)
+			return [...(text === "" ? [] : [part.type === "text" ? Part.Text({ text }) : Part.Reasoning({ text })]), ...unread(part, key)]
+		}
 		case "tool-call":
-		case "tool_call":
-			return Part.ToolCall({ name: nameOf(part) ?? "a tool", input: pretty(part.input ?? part.args ?? part.arguments ?? "") })
+		case "tool_call": {
+			const input = keyIn(part, "input", "args", "arguments")
+			return [Part.ToolCall({ name: nameOf(part) ?? "a tool", input: input === undefined ? "" : pretty(part[input]) }), ...unread(part, input, nameKey, ...ids)]
+		}
 		case "tool-result":
 		case "tool_call_response": {
-			const { isError, parts } = resultOf(part.output ?? part.result ?? part.response)
-			return Part.ToolResult({ name: nameOf(part) ?? toolNames.get(idOf(part)) ?? null, isError: isError || part.isError === true, parts })
+			const output = keyIn(part, "output", "result", "response")
+			const { isError, parts } = resultOf(output === undefined ? undefined : part[output])
+			return [
+				Part.ToolResult({ name: nameOf(part) ?? toolNames.get(idOf(part)) ?? null, isError: isError || part.isError === true, parts }),
+				...unread(part, output, nameKey, "isError", ...ids),
+			]
 		}
 	}
-	if (FILE_TYPES.has(`${part.type}`)) return fileOf(part)
+	const file = FILE_TYPES.has(`${part.type}`) ? fileOf(part) : undefined
 	const { type, ...rest } = part
-	return Part.Other({ type: `${type}`, text: pretty(rest) })
+	return file ?? [Part.Other({ type: `${type}`, text: pretty(rest) })]
 }
 const nameOf = (part: Fields) => textIn(part, "toolName", "name")
 const idOf = (part: Fields) => part.toolCallId ?? part.id
@@ -130,17 +158,22 @@ export const messagesOf = (prompt: unknown): ReadonlyArray<Message> => {
 	const isBundle = Predicate.isObject(prompt) && !("role" in prompt) && ["system", "prompt", "messages"].some((key) => key in prompt)
 	const list = isBundle ? [...spread("system", prompt.system), ...spread("user", prompt.prompt), ...spread("user", prompt.messages)] : spread("user", prompt)
 	const messages = list.map((message) => {
-		if (!Predicate.isObject(message)) return { role: "user", parts: [message] }
-		if (!Predicate.isString(message.role)) return { role: "unknown", parts: [message] }
-		const content = message.parts ?? message.content ?? []
-		return { role: message.role, parts: Array.isArray(content) ? content : [content] }
+		if (!Predicate.isObject(message)) return { role: "user", content: [message], rest: [] }
+		if (!Predicate.isString(message.role)) return { role: "unknown", content: [message], rest: [] }
+		const key = keyIn(message, "parts", "content")
+		const content = key === undefined ? [] : message[key]
+		return { role: message.role, content: Array.isArray(content) ? content : [content], rest: unread(message, "role", key) }
 	})
+	if (isBundle) {
+		const rest = unread(prompt, "system", "prompt", "messages")
+		if (rest.length > 0) messages.push({ role: "unknown", content: [], rest })
+	}
 	const toolNames = new Map<unknown, string>()
-	for (const part of messages.flatMap(({ parts }) => parts)) {
+	for (const part of messages.flatMap(({ content }) => content)) {
 		const name = isPart(part) ? nameOf(part) : undefined
 		if (name !== undefined && isPart(part)) toolNames.set(idOf(part), name)
 	}
-	return messages.map(({ role, parts }) => ({ role, parts: parts.map((part) => partOf(part, toolNames)) })).filter(({ parts }) => parts.some((part) => part._tag !== "Text" || part.text !== ""))
+	return messages.map(({ role, content, rest }) => ({ role, parts: [...content.flatMap((part) => partsOf(part, toolNames)), ...rest] }))
 }
 
 /** The words in the preview of a prompt, which is the beginning of its JSON and cut anywhere. */

@@ -70,6 +70,6 @@ const TURN = "py-3 md:grid md:grid-cols-[6rem_minmax(0,40rem)] md:gap-x-6 md:py-
 export const Conversation = <M>(h: Html.H<M>, messages: ReadonlyArray<Message>) =>
 	h.ol.children(
 		messages.map(({ role, parts }, index) =>
-			h.li.key(`${index}`).class(TURN).children(Turn(h, Object.hasOwn(ROLES, role) ? ROLES[role]! : role, role === "user", parts.map((part) => PartView(h, part, role))))
+			h.li.key(`${index}`).class(TURN).children(Turn(h, Object.hasOwn(ROLES, role) ? ROLES[role]! : role, role === "user", parts.length === 0 ? [h.p.class("text-ink-3").children("Empty")] : parts.map((part) => PartView(h, part, role))))
 		),
 	)
