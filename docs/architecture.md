@@ -50,11 +50,11 @@ Rejected: a database task fed by channels, as in Motel. It needs a message type 
 ```text
 package.blood  workspace.blood  mise.toml
 src/        package botel
-  main  config  domain
+  main  config  domain  filters  query (the query commands)
   otlp/       JSON and protobuf decoding, ID normalisation
   store/      schema, ingest, maintenance, queries
   server/     routes, reactor routes, worker
-  daemon/  cli/  mcp/  tui/
+  daemon/  mcp/  tui/
   sentry/     envelope parsing and mapping (4.1)
   telemetry/  self-observation (2.1)
 sqlite/     package sqlite: FFI, pool, sql.Db layer
@@ -62,7 +62,7 @@ bench/      package bench: ingest and retention benchmarks
 web/        pnpm package: API contract, app, end-to-end tests
 ```
 
-- `server`, `cli` and `tui` use `store`, which uses `domain` and `sql`. `otlp` and `sentry` both produce the same ingest records. `store` never sees HTTP, and decoders never build SQL.
+- `server`, `query` and `tui` use `store`, which uses `domain` and `sql`. `otlp` and `sentry` both produce the same ingest records. `store` never sees HTTP, and decoders never build SQL.
 - `sqlite` is its own package because the `ffi` grant covers a whole package. `web` is its own because it uses another toolchain, and `bench` because a Blood package has one program. Nothing else earns a boundary.
 - Directories appear when their first chunk needs them.
 
@@ -114,6 +114,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 - JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
 - A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON, except those that the HTTP server makes by itself, such as the 413 for a body that is too long and the 400 for a URL with a broken escape.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
+- A substring has at most 200 characters, because no deadline ends its comparison with one value. Words for the full-text index have no limit.
 - CORS is enabled on the Sentry envelope route only.
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
 - The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive of 2.2.
@@ -128,7 +129,7 @@ Rejected: an OpenAPI renderer in Blood, because the contract already exists in t
 | `botel start`, `status`, `stop` | None | Registry, then the identity in `/api/health` |
 | CLI queries | Read-only, direct | Not needed, except `span`, which uses HTTP as in Motel |
 | TUI | Read-only, direct | Starts the daemon first |
-| `botel mcp` | None | Registry, then the identity in `/api/health` |
+| `botel mcp` | None | `BOTEL_URL`, or the registry by work directory, then the identity in `/api/health`. Again for every call |
 
 - The daemon is `botel server` in a session of its own. Every server registers itself in `instances/<pid>.json` in the state directory, also one in the foreground, which the commands never signal.
 - `start` and `stop` take turns through a kernel lock on `daemon.lock`. It cannot be stale, because it goes with the process that holds it.
@@ -136,14 +137,14 @@ Rejected: an OpenAPI renderer in Blood, because the contract already exists in t
 - `start` returns once an empty request is stored. While the server upgrades a database, it waits and says so.
 - Read-only opens never create a file or change the schema.
 
-The details are in the [spec of 1.8](specs/1.8-daemon.md).
+The details are in the specs of [1.8](specs/1.8-daemon.md) and [1.9](specs/1.9-cli-mcp.md).
 
 Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is down. A lock file with a PID, as in Motel, because it can be stale.
 
 ## 7. Clients
 
 - CLI and TUI call `store` and share `domain` types. TUI queries run in forked tasks and drop results that arrive after the selection has changed.
-- MCP passes the server's JSON through as tool text.
+- MCP passes the server's JSON through, as tool text and as structured content.
 - The web app uses Effect UI queries over the contract in `api.ts`, and polls to refresh.
 
 ## 8. Tests and CI

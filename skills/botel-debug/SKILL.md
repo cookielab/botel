@@ -19,6 +19,18 @@ Default local server:
 
 Botel doesn't store metrics yet. If the user gives another URL, use it instead.
 
+If you have tools named `botel_*`, use them for the queries below: they answer the same routes. Call `botel_status` if one fails. Otherwise use `curl`, or the commands of `botel`, which print JSON and also work while the server is stopped:
+
+```bash
+botel services
+botel search-spans <service> [operation] [parent=<operation>] [attr.<key>=<value> attrContains.<key>=<text> ...]
+botel search-logs <service> [body] [attr.<key>=<value> ...]
+botel trace <trace-id>
+botel trace-logs <trace-id>
+```
+
+`botel help` lists all of them. To give an agent the tools, register the MCP server with `claude mcp add --scope user botel -- botel mcp` or `codex mcp add botel -- botel mcp`. Ask the user before you do that.
+
 ## Workflow
 
 ### 1. Check that Botel is running
@@ -136,7 +148,7 @@ Two prefixes filter by attribute:
 | Prefix | Match | Example |
 |--------|-----------|---------|
 | `attr.<key>=<value>` | The whole value | `attr.debug.hypothesis=cache-miss` |
-| `attrContains.<key>=<text>` | A part of the value, in any case | `attrContains.debug.label=before write` |
+| `attrContains.<key>=<text>` | A part of the value, in any case, of at most 200 characters | `attrContains.debug.label=before write` |
 
 `operation`, `body`, `text` and `aiText` search for words. Each word must be the start of a word in the text, in any order and case. Encode spaces and special characters: `curl -G --data-urlencode "body=rate limit" <url>`.
 

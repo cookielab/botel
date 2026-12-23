@@ -26,6 +26,8 @@ From `telemetry.test.ts`, in `src/store/`: "creates fresh DBs with auto_vacuum=I
 
 From `telemetry.test.ts`, in `src/`: "parses attr filters consistently for CLI-style args", "parses attrContains filters for CLI-style args" and "attr filters exclude attrContains tokens".
 
+Botel's commands use the function under test since 1.9.
+
 From `domain.test.ts`, in `src/`: all eight. Botel's function takes the keys of the tags, not the tags.
 
 From `httpListPolicy.test.ts`, in `src/server/`: all four.

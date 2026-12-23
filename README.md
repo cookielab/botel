@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP and answers queries about them over HTTP. The [plan](docs/plan.md) lists what comes next.
+A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP and answers queries about them over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
 
 ## Build and run
 
@@ -30,6 +30,31 @@ curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
 
 `/openapi.json` describes every route, and `/api/docs` lists the documents for agents. The server reads them from the directory `web` beside its executable, so keep the two together.
 
+The same data on the command line, as JSON:
+
+```sh
+botel services
+botel traces <service> 10
+botel trace <trace-id>
+botel search-spans <service> checkout parent=order attr.tenant=acme
+botel search-logs <service> "rate limit" attrContains.url=/api
+botel trace-stats operation p95_duration <service>
+botel facets traces attribute_keys
+```
+
+`botel help` lists all commands. They read the database file, so they also work while the server is stopped, except `span`. `""` as the service means all. `botel instructions` prints a text that tells an agent how to debug with Botel.
+
+### MCP
+
+`botel mcp` gives coding agents 19 tools for traces, logs and calls to language models. Register it once, with the full path if `botel` isn't in your `PATH`:
+
+```sh
+claude mcp add --scope user botel -- botel mcp
+codex mcp add botel -- botel mcp
+```
+
+It asks the server that `botel start` launched, also if that starts or moves later. If several servers run, it takes the one whose work directory contains that of the agent. `BOTEL_URL` in its environment names one instead: `claude mcp add --scope user botel -e BOTEL_URL=http://127.0.0.1:27700 -- botel mcp`.
+
 `skills/botel-debug` is a skill for coding agents. It explains how to debug an application with Botel. Copy the directory to where your agent looks for skills.
 
 The first build compiles SQLite, which takes about a minute.
@@ -46,12 +71,16 @@ The state directory, `~/.local/state/botel` by default, holds the database, the 
 | `BOTEL_OTEL_HOST` | The host in the base URL. Must be an IPv4 address or `localhost` |
 | `BOTEL_OTEL_PORT` | The port in the base URL |
 | `BOTEL_OTEL_DB_PATH` | `telemetry.sqlite` in the state directory |
-| `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services` looks |
+| `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services` and the query commands look |
+| `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui`. The service that query commands ask about if they get none |
+| `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints |
+| `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints |
 | `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs and finished traces are deleted |
 | `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs and finished traces are deleted |
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |
 | `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel`. Another one, with another port, gives a second, separate daemon |
+| `BOTEL_URL` | The server that `botel mcp` asks. By default it finds one that runs |
 
 The server creates the database and its directory. It upgrades a database from an older Botel, and refuses one that another program or a newer Botel made.
