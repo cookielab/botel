@@ -1,5 +1,46 @@
 namespace botel.server
 
+/// `METHOD path?parameter,parameter` with sorted parameters.
+priv fn describe(method: str, path: str, move params: Vec<str>) -> str {
+    params.sort()
+    "$method $path?${std.text.join(params, ",")}"
+}
+
+test "openapi.json has the server's routes and their parameters" {
+    provide { std.sys.Host } {
+        // The tests run in the root of the repository.
+        let text = std.sys.Fs.read_text("build/web/openapi.json")?
+        let documented: Vec<str> = []
+        let paths = std.json.Cursor.new(text).field("paths")?
+        while paths.next_field()? is .Some(path) {
+            let methods = path.value
+            while methods.next_field()? is .Some(method) {
+                let params: Vec<str> = []
+                let listed = method.value.field("parameters")?
+                while listed.next_elem()? is .Some(param) {
+                    params.push(param.field("name")?.as_str()?)
+                }
+                documented.push(describe(std.text.ascii_upper_str(std.text.from_utf8_slice(method.key_raw)?), std.text.from_utf8_slice(path.key_raw)?, params))
+            }
+        }
+        // These aren't in `Api`.
+        let served: Vec<str> = [describe("GET", "/api/health", []), describe("POST", "/v1/traces", []), describe("POST", "/v1/logs", [])]
+        for endpoint in Api.contract().endpoints {
+            // Parameters in a path go by the names that `Api` has for them.
+            let params = [param.wire_name.replace("_id", "Id") for param in endpoint.params]
+            served.push(describe("GET", endpoint.path.replace("_id", "Id"), params))
+        }
+        documented.sort()
+        served.sort()
+        assert documented == served
+
+        let b = http.RouterBuilder.new()
+        provide { Routes(Health { ok: true, service: "", database_path: "", pid: 0, url: "", workdir: "", started_at: "", version: "", instance_id: .None }, .None) } { http.Exchange.routes(mut b)? }
+        // And `/openapi.json` itself, which its contract leaves out.
+        assert b.len() == served.len() + 1
+    }
+}
+
 test "the database directory is created, and a bare file name needs none" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-server")?

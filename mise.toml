@@ -8,24 +8,35 @@ pnpm = "12.26.0"
 description = "Fetch the locked Blood packages"
 run = "blood pkg fetch"
 
+[tasks.web-packages]
+description = "Install the locked packages of web/"
+dir = "web"
+run = "pnpm install --frozen-lockfile"
+
+[tasks.openapi]
+description = "Write build/web/openapi.json from the contract in web/"
+depends = ["web-packages"]
+run = ["mkdir -p build/web", "node web/src/openapi.ts >build/web/openapi.json"]
+
 [tasks.build]
-description = "Build build/botel"
-depends = ["packages", "sqlite"]
+description = "Build build/botel and the files it serves"
+depends = ["packages", "sqlite", "openapi"]
 run = ["mkdir -p build", "blood build botel.main -o build/botel"]
 
 [tasks.web]
 description = "Typecheck web/ and run its tests against build/botel"
+depends = ["web-packages"]
 dir = "web"
-run = ["pnpm install --frozen-lockfile", "pnpm typecheck", "pnpm test"]
+run = ["pnpm typecheck", "pnpm test"]
 
 [tasks.bench]
-description = "Measure ingest, and check that a hundred rounds of retention leave nothing behind"
+description = "Measure ingest and search, and check that a hundred rounds of retention leave nothing behind"
 depends = ["packages", "sqlite"]
 run = ["mkdir -p build", "blood build bench.main -o build/bench", "build/bench"]
 
 [tasks.ci]
 description = "Run every gate"
-depends = ["packages", "sqlite"]
+depends = ["packages", "sqlite", "openapi"]
 run = [
   "uname -m",
   "blood check",

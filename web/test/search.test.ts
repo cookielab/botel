@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import { Effect } from "effect"
 import { expect, test } from "vitest"
 import { startBotel, temporaryDatabase } from "./botel.ts"
@@ -91,4 +93,11 @@ test("parameters that cannot be read are refused", async () => {
 		const response = await fetch(`${url}/api/${query}`)
 		expect([query, response.status, await response.json()]).toEqual([query, 400, { error: expect.any(String) }])
 	}
+})
+
+test("the contract is served as OpenAPI", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const response = await fetch(`${url}/openapi.json`)
+	expect(response.headers.get("content-type")).toContain("application/json")
+	expect(await response.text()).toBe(readFileSync(resolve(import.meta.dirname, "../../build/web/openapi.json"), "utf8"))
 })

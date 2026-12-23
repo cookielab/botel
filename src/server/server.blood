@@ -21,16 +21,18 @@ pub struct Health {
 /// Answers over this many bytes become an error. A trace of 50,000 spans without attributes is 12 MB.
 priv const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024
 
-// The IDs of the OTLP routes, far above those that `Api` counts up from 0.
+// The IDs of the routes that aren't in `Api`, far above those that it counts up from 0.
 priv const TRACES_ROUTE: u32 = 1000
 priv const LOGS_ROUTE: u32 = 1001
+priv const HEALTH_ROUTE: u32 = 1002
+priv const OPENAPI_ROUTE: u32 = 1003
 
-/// Registers every route, and answers health and unknown paths on the reactor thread. Nothing here touches the
-/// database.
-pub layer Routes(health: Health): http.Exchange {
+/// Registers every route, and answers those that need no database, and unknown paths, on the reactor thread.
+pub layer Routes(health: Health, openapi: Option<str>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let (_, next) = Api.Routes.register(mut b, 0)?
-        b.add_with_plan(http.Method.Get, "/api/health", next, http.BodyPlan.Discard)?
+        let _ = Api.Routes.register(mut b, 0)?
+        b.add_with_plan(.Get, "/api/health", HEALTH_ROUTE, .Discard)?
+        b.add_with_plan(.Get, "/openapi.json", OPENAPI_ROUTE, .Discard)?
         // Not in `Api`, because its worker routes cannot raise the limit of the whole server.
         let otlp = http.RoutePolicy { max_body: .Some(MAX_OTLP_BYTES), body_plan: .Worker {} }
         b.add(.Post, "/v1/traces", TRACES_ROUTE, otlp)?
@@ -38,12 +40,14 @@ pub layer Routes(health: Health): http.Exchange {
     }
 
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        // Health is the only matched route that isn't sent to a worker.
-        if meta.match_status == 200 {
-            http.Outcome.Reply(http.Response.json(200, health))
-        } else {
-            http.Outcome.Reply(http.Response.status(meta.match_status))
-        }
+        http.Outcome.Reply(match meta.route_id {
+            _ if meta.match_status != 200 => http.Response.status(meta.match_status),
+            OPENAPI_ROUTE => match openapi {
+                .Some(text) => http.Response.text(200, text.clone()).with_content_type("application/json"),
+                .None => failure(404, "openapi.json is missing from the directory web beside the server"),
+            },
+            _ => http.Response.json(200, health),
+        })
     }
 }
 
@@ -61,6 +65,11 @@ pub layer Worker(trace_lookback_minutes: u64): http.WorkerHandler needs { sqlite
 /// Why the server stopped or didn't start.
 pub struct ServerFailed {
     pub message: str,
+}
+
+/// The text of `name` in the directory `web` beside the executable, or `.None` if it cannot be read.
+priv fn read_asset(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    try { std.sys.Fs.read_text(std.path.join(std.path.parent(std.sys.Process.self_path()?)?, "web/$name"))? }.ok()
 }
 
 /// Fails unless the file at `path` is missing, empty or a Botel database. It never changes the file, which opening
@@ -130,12 +139,12 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
 }
 
 /// Serves HTTP until a signal or `ServerHandle.shutdown`, then closes `pool`.
-priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pool: http.WorkerPool, health: Health)
+priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pool: http.WorkerPool, health: Health, openapi: Option<str>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { ServerFailed }
 {
     defer pool.close()
-    provide { Routes(health), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+    provide { Routes(health, openapi), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
         server.run_on_signals(signals) catch {
             std.sys.IoError { kind, .. } => fail ServerFailed { message: kind.message() },
             conflict => fail ServerFailed { message: "$conflict" },
@@ -173,7 +182,7 @@ pub fn serve(move config: botel.Config)
     std.sys.Stdio.eprintln("botel: listening on ${config.host.text()}:${handle.port()}")
     scope {
         let database = fork { run_database(config, workers, pool, handle)? }
-        let served = try run_reactor(move server, signals, pool, health)
+        let served = try run_reactor(move server, signals, pool, health, read_asset("openapi.json"))
         database.join()?
         served?
     }
