@@ -421,7 +421,10 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 			if (Date.now() - startedAt < 32_000) response.writeHead(503, { "content-type": "text/plain" }).end("Service Unavailable")
 			else response.end("{}")
 		`)
+		const startedAt = performance.now()
 		const [refused, waited] = await Promise.all([busy.run("start"), full.run("start")])
+		// The refusing daemon runs, so there is no end of it to wait for.
+		expect(performance.now() - startedAt).toBeLessThan(38_000)
 		expect(refused).toMatchObject({ code: 1, status: null, stderr: expect.stringContaining("the database is busy") })
 		expect(refusing.exitCode ?? refusing.signalCode).toBe(null)
 		expect(waited).toMatchObject({ code: 0, status: { managed: true } })

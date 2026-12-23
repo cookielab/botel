@@ -402,13 +402,19 @@ priv fn find_or_launch(config: botel.Config) -> Entry
     launch(config)?
 }
 
+priv struct StoreFailed {
+    message: str,
+    /// The server closed the connection, probably because it ends.
+    is_lost: bool,
+}
+
 /// Sends empty requests until one is stored. The server lets them wait until the database is open, but only a limited
 /// number, which applications can use up.
-priv fn store_nothing(url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { DaemonFailed } {
+priv fn store_nothing(url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { StoreFailed } {
     let refused_at: Option<u64> = .None
     loop {
         let response = request(.Post, "$url/v1/traces", http.ClientTimeout { connect_ms: 10_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }) catch {
-            error => fail DaemonFailed { message: "cannot reach the daemon: $error" },
+            error => fail StoreFailed { message: "cannot reach the daemon: $error", is_lost: true },
         }
         if response.is_ok() { return }
         // A full queue gets a text from `http` and says nothing about the database.
@@ -419,7 +425,7 @@ priv fn store_nothing(url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll
         let now = std.sys.Clock.now()
         let since = refused_at ?? now
         if now - since >= REFUSAL_WAIT.ns.to_u64() {
-            fail DaemonFailed { message: "the daemon runs but cannot store anything. It answers ${response.status}: ${response.text() ?? ""}" }
+            fail StoreFailed { message: "the daemon runs but cannot store anything. It answers ${response.status}: ${response.text() ?? ""}", is_lost: false }
         }
         refused_at = .Some(since)
         std.sys.Clock.sleep(std.time.millis(250))
@@ -446,9 +452,9 @@ priv fn wait_for_ingest(config: botel.Config, entry: Entry)
             std.sys.Stdio.eprintln("botel: pid ${entry.pid} runs but isn't ready after $seconds s.$last")
         }
         storing.join() catch {
-            error => {
+            StoreFailed { message, is_lost } => {
                 // The connection ends before the process does.
-                if !wait_gone(entry, GRACE) { fail error }
+                if !is_lost || !wait_gone(entry, GRACE) { fail DaemonFailed { message } }
                 fail DaemonFailed { message: "the daemon stopped before it was ready. ${log_text(config, 0)}" }
             },
         }
