@@ -292,7 +292,7 @@ export const Waterfall = Html.component({
 			h.div.class("overflow-hidden border-b border-line bg-panel [scrollbar-gutter:stable]").children(
 				h.div.class("waterfall-row").children(
 					h.div.class("flex items-center gap-1 pl-2").children(
-						h.span.class("text-ink-3").children("Zoom"),
+						h.span.class("hidden text-ink-3 sm:inline").children("Zoom"),
 						zoomButton("Zoom out", "−", 1.5),
 						zoomButton("Zoom in", "+", 1 / 1.5),
 						model.view !== null &&
