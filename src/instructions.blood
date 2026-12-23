@@ -73,7 +73,7 @@ priv fn instructions(config: Config) -> str {
     - Use attr.<key>=<value> for an exact attribute match, attrContains.<key>=<substring> for a case-insensitive substring of at most 200 characters.
     - /api/logs supports severity=ERROR|WARN|INFO|DEBUG|TRACE and a case-insensitive search for words in the body.
     - /api/spans/search supports traceId to scope to one trace.
-    - Lists look back one hour by default. lookback=1d is the most.
+    - Lists look back one hour by default. lookback=1d is the most, except for the logs of one trace or span, which may be of any age.
     - Lists of traces and logs include meta.nextCursor. Pass it as cursor for the next page while meta.truncated is true.
     """
 }
