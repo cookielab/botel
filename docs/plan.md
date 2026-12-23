@@ -1,6 +1,6 @@
 # Delivery plan
 
-Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 23 chunks in merge order. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
+Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks in merge order. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
 
 ## Rules for every chunk
 
@@ -27,6 +27,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 23 chunks i
 | 1.7 | AI calls, AI text search, docs endpoints, `botel-debug` skill | 1.6 | `domain.test.ts` and the AI tests pass. A real AI SDK call with a mock model appears in `/api/ai/calls` |
 | 1.7b | AI SDK 7's default `gen_ai` spans are listed as AI calls | 1.7 | An app on version 7 with the `OpenTelemetry` integration shows its calls with model, tokens, prompt, response and tool calls, and none twice |
 | 1.8 | Managed daemon: `start`, `status`, `stop`, `restart`, lock, registry, identity check | 1.3 | `daemon.test.ts` passes. Two simultaneous starts leave one daemon. Unrelated processes are never signalled |
+| 1.8b | A new database survives being created: by two servers at once, and by one that is killed. Repair of those that did not | 1.8 | 200 races of two servers and 500 kills leave no database that the next start cannot open. Other programs' files are refused and unchanged |
 | 1.9 | Query CLI, `instructions`, `endpoints`, MCP server with all 19 tools | 1.7, 1.8 | Every command runs while the server writes. A real MCP client calls every tool |
 | 1.10 | Web UI: shell, trace list, trace detail with waterfall, API reference at `/docs` | 1.5 | Playwright opens a real trace served by the Botel binary |
 | 1.11 | Web UI: logs and AI calls | 1.7b, 1.10 | Playwright follows a log and an AI call to their trace |
