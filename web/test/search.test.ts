@@ -89,6 +89,9 @@ test("parameters that cannot be read are refused", async () => {
 		"traces/stats?agg=count",
 		"spans/search?status=",
 		"spans/search?limit=x",
+		"spans/search?limit=1&limit=2",
+		"traces/search?operation=%ff",
+		"traces/%ff",
 	]) {
 		const response = await fetch(`${url}/api/${query}`)
 		expect([query, response.status, await response.json()]).toEqual([query, 400, { error: expect.any(String) }])

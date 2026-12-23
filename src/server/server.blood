@@ -51,13 +51,28 @@ pub layer Routes(health: Health, openapi: Option<str>): http.Exchange {
     }
 }
 
+@derive(std.Json)
+priv struct Problem {
+    detail: str,
+}
+
+/// Gives the errors that `http` makes for broken parameters the shape of all others.
+priv fn reshape(move response: http.Response) -> http.Response {
+    if !response.content_type.starts_with("application/problem+json") { return response }
+    let status = response.status
+    match (try std.json.decode_bytes<Problem>(response.body.as_bytes())).ok() {
+        .Some(problem) => failure(status, problem.detail),
+        .None => response,
+    }
+}
+
 /// Runs the database routes on a worker thread.
 pub layer Worker(trace_lookback_minutes: u64): http.WorkerHandler needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(match meta.route_id {
             TRACES_ROUTE => post_otlp(.Traces, req),
             LOGS_ROUTE => post_otlp(.Logs, req),
-            _ => provide { Api.Live(trace_lookback_minutes), Api.App } { http.App.handle(mut req) },
+            _ => provide { Api.Live(trace_lookback_minutes), Api.App } { reshape(http.App.handle(mut req)) },
         })
     }
 }
