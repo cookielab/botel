@@ -1,0 +1,58 @@
+namespace botel.daemon
+
+/// What tells a process from every other one, also from a later one with the same PID.
+@derive(std.Json, std.Eq)
+pub struct Identity {
+    /// The user whose rights it has.
+    pub uid: u32,
+    /// On Linux the ID of the boot and the clock ticks from it to the start. On macOS the second of the start.
+    pub started: str,
+}
+
+priv fn words(text: str) -> Vec<str> { [part.clone() for part in text.split(" ") if !part.is_empty()] }
+
+/// The word at `index` of `text`, or `.None` if it has fewer.
+priv fn word(text: str, index: u64) -> Option<str> { words(text).get_cloned(index) }
+
+/// The start in clock ticks, from the text of `/proc/<pid>/stat`. `.None` for a process that has ended.
+priv fn start_ticks(stat: str) -> Option<str> {
+    // The name of the program comes second, in parentheses, and may hold spaces and parentheses itself.
+    let end = stat.len()
+    while end > 0 && stat.byte(end - 1) != ')' { end -= 1 }
+    let fields = words(stat[end..stat.len()].clone())
+    // A zombie has ended, but its parent hasn't asked for its exit status yet.
+    if fields.get_view(0)? == "Z" { return .None }
+    fields.get_cloned(19)
+}
+
+/// The effective user, from the text of `/proc/<pid>/status`.
+priv fn effective_uid(status: str) -> Option<u32> {
+    for line in status.lines() {
+        if line.starts_with("Uid:") { return (try std.num.parse_u32(word(line.replace("\t", " "), 2)?)).ok() }
+    }
+    .None
+}
+
+priv fn linux_identity(pid: u32) -> Option<Identity> needs { std.sys.Fs } {
+    let boot = (try std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id")).ok()?
+    let uid = effective_uid((try std.sys.Fs.read_text("/proc/$pid/status")).ok()?)?
+    // Last, so that it is what the process with this PID has now.
+    let ticks = start_ticks((try std.sys.Fs.read_text("/proc/$pid/stat")).ok()?)?
+    .Some(Identity { uid, started: "${boot.trim()}:$ticks" })
+}
+
+priv fn macos_identity(pid: u32) -> Option<Identity> needs { std.sys.Process } {
+    let ps = std.sys.command("/bin/ps")
+    for arg in ["-p", "$pid", "-o", "uid=", "-o", "stat=", "-o", "lstart="] { std.sys.arg(mut ps, arg) }
+    // The text must not depend on who asks.
+    ps.env = .Some(["LC_ALL=C", "TZ=UTC"])
+    let line = (try std.sys.Process.run(ps)).ok()?.stdout.trim()
+    if word(line, 1)?.starts_with("Z") { return .None }
+    let started = words(line)
+    .Some(Identity { uid: (try std.num.parse_u32(word(line, 0)?)).ok()?, started: std.text.join(started.slice(2, started.len()), " ") })
+}
+
+/// The identity of the process that has `pid` now, or `.None` if none runs or it cannot be read.
+pub fn identify(pid: u32) -> Option<Identity> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.linux() { linux_identity(pid) } else { macos_identity(pid) }
+}

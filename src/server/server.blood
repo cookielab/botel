@@ -226,10 +226,14 @@ priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatche
 /// requests that need the database wait for it.
 pub fn serve(move config: botel.Config)
     needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, http.WorkerLimitExceeded, ServerFailed }
+    fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded, ServerFailed }
 {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { signals.close() ?? () }
+    let instance_id = match config.instance_id { .Some(id) => id.clone(), .None => std.Uuid.v4()?.text() }
+    let .Some(process) = botel.daemon.identify(std.sys.Process.pid()) else {
+        fail ServerFailed { message: "cannot read the start time of this process" }
+    }
     let workers = std.num.min(5, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig { workers, max_response_bytes: MAX_RESPONSE_BYTES })?
     defer pool.release()
@@ -246,9 +250,27 @@ pub fn serve(move config: botel.Config)
         workdir: config.workdir.clone(),
         started_at: botel.iso_timestamp(now_ms()),
         version: VERSION,
-        instance_id: config.instance_id.clone(),
+        instance_id: .Some(instance_id.clone()),
     }
     let assets = Assets { openapi: read_asset("openapi.json"), debug: read_asset("debug.md"), effect: read_asset("effect.md") }
+    let entry = botel.daemon.Entry {
+        pid: health.pid,
+        url: health.url.clone(),
+        workdir: health.workdir.clone(),
+        started_at: health.started_at.clone(),
+        version: health.version.clone(),
+        database_path: health.database_path.clone(),
+        instance_id,
+        process,
+    }
+    // The port is open but nothing answers yet, so whoever gets an answer finds the entry too.
+    botel.daemon.register(config.state_dir, entry) catch {
+        error => {
+            server.close()
+            fail error
+        },
+    }
+    defer botel.daemon.unregister(config.state_dir, entry)
     std.sys.Stdio.eprintln("botel: listening on ${config.host.text()}:${handle.port()}")
     scope {
         let database = fork { run_database(config, workers, pool, handle)? }

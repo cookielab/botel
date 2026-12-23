@@ -1,0 +1,81 @@
+namespace botel.daemon
+
+/// A server that runs, as it describes itself in `instances/<pid>.json`.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Entry {
+    pub pid: u32,
+    pub url: str,
+    pub workdir: str,
+    pub started_at: str,
+    pub version: str,
+    pub database_path: str,
+    pub instance_id: str,
+    pub process: Identity,
+}
+
+priv fn registry_dir(state_dir: str) -> str { std.path.join(state_dir, "instances") }
+
+priv fn entry_path(state_dir: str, pid: u32) -> str { std.path.join(registry_dir(state_dir), "$pid.json") }
+
+/// Writes the entry in one step, so that nobody reads half of it.
+pub fn register(state_dir: str, entry: Entry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(registry_dir(state_dir))?
+    std.sys.Fs.write_atomic(entry_path(state_dir, entry.pid), std.json.encode(entry))?
+}
+
+/// Removes `entry`, unless another server has replaced it.
+pub fn unregister(state_dir: str, entry: Entry) needs { std.sys.Fs } {
+    if read_entry(state_dir, entry.pid) is .Some(current) && current == entry { std.sys.Fs.remove(entry_path(state_dir, entry.pid)) ?? () }
+}
+
+/// The entry for `pid`, or `.None` if there is none that can be read.
+priv fn read_entry(state_dir: str, pid: u32) -> Option<Entry> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(entry_path(state_dir, pid))).ok()?
+    let entry = (try std.json.decode<Entry>(text)).ok()?
+    if entry.pid == pid { .Some(entry) } else { .None }
+}
+
+/// The PIDs that have a file in the registry.
+priv fn registered_pids(state_dir: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = std.sys.Fs.list(registry_dir(state_dir)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        error => fail error,
+    }
+    let pids: Vec<u32> = []
+    for file in files {
+        if !file.name.ends_with(".json") { continue }
+        let pid = std.num.parse_u32(file.name[0..file.name.len() - 5]) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        pids.push(pid)
+    }
+    pids
+}
+
+/// Whether the process that wrote the entry still runs.
+priv fn is_running(entry: Entry) -> bool needs { std.sys.Fs, std.sys.Process } {
+    identify(entry.pid) is .Some(process) && process == entry.process
+}
+
+/// The running server of the database at `database_path`, first the one at `url` if there are several.
+priv fn find_entry(state_dir: str, database_path: str, url: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let found: Option<Entry> = .None
+    for pid in registered_pids(state_dir)? {
+        let .Some(entry) = read_entry(state_dir, pid) else { continue }
+        if entry.database_path != database_path || !is_running(entry) { continue }
+        if entry.url == url { return .Some(entry) }
+        found = .Some(entry)
+    }
+    found
+}
+
+/// Removes what processes left behind that are gone. Needs the startup lock.
+priv fn remove_stale(state_dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for pid in registered_pids(state_dir)? {
+        let is_stale = match read_entry(state_dir, pid) {
+            .Some(entry) => !is_running(entry),
+            // Broken, or of another program, which may still need it.
+            .None => identify(pid) is .None,
+        }
+        if is_stale { std.sys.Fs.remove(entry_path(state_dir, pid)) ?? () }
+    }
+}

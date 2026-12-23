@@ -3,14 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { once } from "node:events"
 import { Agent, get } from "node:http"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { Effect } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import { expect, onTestFinished } from "vitest"
 import { BotelHttpApi } from "../src/api.ts"
 
-const binary = resolve(import.meta.dirname, "../../build/botel")
+export const binary = resolve(import.meta.dirname, "../../build/botel")
 
 /** A new path for a database, removed after the test. Its directory does not exist yet. */
 export const temporaryDatabase = () => {
@@ -22,7 +22,7 @@ export const temporaryDatabase = () => {
 const spawnServer = (databasePath: string, settings: Record<string, string> = {}) => {
 	const { BOTEL_OTEL_HOST: _host, BOTEL_OTEL_PORT: _port, ...env } = process.env
 	const child = spawn(binary, ["server"], {
-		env: { ...env, BOTEL_OTEL_BASE_URL: "http://127.0.0.1:0", BOTEL_OTEL_DB_PATH: databasePath, ...settings },
+		env: { ...env, BOTEL_OTEL_BASE_URL: "http://127.0.0.1:0", BOTEL_RUNTIME_DIR: dirname(databasePath), BOTEL_OTEL_DB_PATH: databasePath, ...settings },
 		stdio: ["ignore", "ignore", "pipe"],
 	})
 	onTestFinished(() => {

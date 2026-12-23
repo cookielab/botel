@@ -7,6 +7,7 @@ unset BOTEL_OTEL_HOST BOTEL_OTEL_PORT
 dir="$(mktemp -d)"
 trap 'rm -rf "$dir"' EXIT
 export BOTEL_OTEL_BASE_URL=http://127.0.0.1:27699
+export BOTEL_RUNTIME_DIR="$dir"
 export BOTEL_OTEL_DB_PATH="$dir/telemetry.sqlite"
 export BOTEL_DAEMON_INSTANCE_ID=smoke
 build/botel server &

@@ -7,7 +7,7 @@ Motel 0.2.8 (`31186212`) has 192 test declarations in 14 files. Each one ends up
 | `src/telemetry.test.ts` | 58 | 52 | 6 | 0 | 0 |
 | `src/ui/waterfallNav.test.ts` | 41 | 0 | 0 | 0 | 41 |
 | `src/ui/aiChatModel.test.ts` | 28 | 0 | 0 | 0 | 28 |
-| `src/daemon.test.ts` | 14 | 0 | 5 | 0 | 9 |
+| `src/daemon.test.ts` | 14 | 7 | 6 | 1 | 0 |
 | `src/ui/waterfallFilter.test.ts` | 11 | 0 | 0 | 0 | 11 |
 | `src/ui/filterParser.test.ts` | 9 | 0 | 0 | 0 | 9 |
 | `src/domain.test.ts` | 8 | 8 | 0 | 0 | 0 |
@@ -18,7 +18,7 @@ Motel 0.2.8 (`31186212`) has 192 test declarations in 14 files. Each one ends up
 | `src/ui/cachedLoader.test.ts` | 2 | 0 | 0 | 0 | 2 |
 | `src/ui/serviceSelection.test.ts` | 1 | 0 | 0 | 0 | 1 |
 | `src/ui/traceDetailsWidth.repro.test.ts` | 1 | 0 | 0 | 0 | 1 |
-| **Total** | **192** | **69** | **11** | **0** | **112** |
+| **Total** | **192** | **76** | **12** | **1** | **103** |
 
 ## Ported so far
 
@@ -32,6 +32,8 @@ From `httpListPolicy.test.ts`, in `src/server/`: all four.
 
 From `otlp.test.ts`, in `src/otlp/`: all five.
 
+From `daemon.test.ts`, in `web/test/daemon.test.ts`: "does not report a registry-only daemon as healthy", "refuses to adopt a responsive but unmanaged motel server", "starts once, reuses the same daemon, and stops cleanly", "force-kills an identity-verified daemon that ignores graceful shutdown", "repeated ingest does not recursively create Motel telemetry", "cleans a stale registry pid identity without signaling it" and "uses the shared global state dir regardless of caller cwd".
+
 Adapted from `telemetry.test.ts`, in `src/store/`:
 
 - "retention cleans orphan log indexes even when no logs are deleted". It only leaves attributes behind, because an index entry cannot outlive its log.
@@ -39,10 +41,16 @@ Adapted from `telemetry.test.ts`, in `src/store/`:
 
 - "documents the span lookup route in OpenAPI", "documents the stats routes in OpenAPI", "documents the docs routes in OpenAPI" and "documents the AI routes in OpenAPI", in `src/server/`. One test compares all routes and parameters with the contract.
 
-Adapted from `daemon.test.ts`, in `web/test/health.test.ts`, `logs.test.ts` and `maintenance.test.ts`. They start the server directly until 1.8 adds the daemon:
+Adapted from `daemon.test.ts`, in `web/test/health.test.ts`, `logs.test.ts` and `maintenance.test.ts`. They came before the daemon, with 1.2b, 1.3 and 1.4, and start the server directly:
 
 - "accepts OTLP protobuf log payloads". It also checks that the answer is protobuf.
-- "health responds while ingest readiness waits for a write lock". A request to store a span is what waits, because opening an existing database needs no lock.
+- "health responds while ingest readiness waits for a write lock". A request to store a span is what waits, because opening an existing database needs no lock. `daemon.test.ts` has a second one, in which `botel start` waits.
 - "an expensive retained-database query cannot block health". The query is a trace of 100,000 spans, because statistics come in 1.5.
 - "large retained schema maintenance cannot block health". The start upgrades a version 2 database, because Botel builds indexes only then.
 - "configured size retention evicts oldest logs first".
+
+Adapted from `daemon.test.ts`, in `web/test/daemon.test.ts`:
+
+- "does not write response logs for ingest endpoints". Botel logs no requests at all, so the log holds only its first line.
+
+Dropped from `daemon.test.ts`: "validates legacy registry entries before adopting a shared daemon". There are no older versions of Botel whose entries lack the database path.

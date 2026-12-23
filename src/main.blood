@@ -5,16 +5,39 @@ namespace botel
 pub enum Command {
     @cli.Command(help: "Run the server in the foreground")
     Server,
+    @cli.Command(alias: "daemon", help: "Start the server in the background, or find the one that runs")
+    Start,
+    @cli.Command(help: "Say what runs")
+    Status,
+    @cli.Command(help: "Stop the server in the background")
+    Stop,
+    @cli.Command(help: "Stop the server in the background and start it again")
+    Restart,
+}
+
+priv fn print_status(status: daemon.Status) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(status, std.json.PrettyOptions {}, mut text)
+    text.push_str("\n")
+    std.sys.Stdio.write_out(text)?
 }
 
 priv fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, InvalidConfig } { Config.load(std.sys.Fs.resolve(".")?)? }
 
 priv fn run(args: Vec<str>) -> u8
-    needs { sqlite.Sys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    needs { sqlite.Sys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
 {
     try {
         match cli.parse_versioned<Command>("botel", server.VERSION, args)? {
             .Server => server.serve(load_config()?)?,
+            .Start => print_status(daemon.start(load_config()?)?)?,
+            .Status => print_status(daemon.status(load_config()?)?)?,
+            .Stop => print_status(daemon.stop(load_config()?)?)?,
+            .Restart => {
+                let config = load_config()?
+                let _ = daemon.stop(config)?
+                print_status(daemon.start(config)?)?
+            },
         }
         0
     } catch {
@@ -34,8 +57,16 @@ priv fn run(args: Vec<str>) -> u8
             std.sys.Stdio.eprintln("botel: $path: ${kind.message()}")
             1
         },
+        daemon.DaemonFailed { message } => {
+            std.sys.Stdio.eprintln("botel: $message")
+            1
+        },
         server.ServerFailed { message } => {
             std.sys.Stdio.eprintln("botel: $message")
+            1
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("botel: ${(std.os.Errno { code }).message()}")
             1
         },
         limit => {
@@ -46,5 +77,5 @@ priv fn run(args: Vec<str>) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, sqlite.Sys, std.tasks.PoolTasks } { run(std.os.args()) }
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, sqlite.Sys, std.tasks.PoolTasks } { run(std.os.args()) }
 }

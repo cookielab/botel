@@ -1,0 +1,442 @@
+/// One server in the background for every project on the machine: `start`, `status` and `stop`.
+namespace botel.daemon
+
+/// What the commands print, with Motel's fields.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    /// A Botel with the expected database answers at `url`.
+    pub running: bool,
+    /// It is also the one in the registry, so `stop` may stop it.
+    pub managed: bool,
+    pub service: Option<str>,
+    pub pid: Option<u32>,
+    pub url: str,
+    pub database_path: str,
+    pub workdir: Option<str>,
+    pub started_at: Option<str>,
+    pub version: Option<str>,
+    /// The command runs in the directory of the daemon or below it.
+    pub same_workdir: bool,
+    /// Why it isn't running or managed.
+    pub reason: Option<str>,
+    pub log_path: str,
+    pub lock_path: str,
+    pub registry_pid: Option<u32>,
+}
+
+pub struct DaemonFailed {
+    pub message: str,
+}
+
+priv const SIGTERM: i32 = 15
+priv const SIGKILL: i32 = 9
+priv const POLL: std.time.Duration = std.time.millis(25)
+/// How long the commands wait for each other. Longer than a `stop` that has to use force.
+priv const LOCK_WAIT: std.time.Duration = std.time.seconds(30)
+priv const QUICK_LOOK: std.time.Duration = std.time.millis(750)
+/// Before a daemon counts as hung.
+priv const PATIENT_LOOK: std.time.Duration = std.time.seconds(3)
+priv const REGISTRATION_WAIT: std.time.Duration = std.time.seconds(30)
+priv const GRACE: std.time.Duration = std.time.seconds(10)
+priv const FORCE_WAIT: std.time.Duration = std.time.seconds(2)
+priv const PROGRESS_INTERVAL: std.time.Duration = std.time.seconds(10)
+/// How long a daemon may refuse to store.
+priv const REFUSAL_WAIT: std.time.Duration = std.time.seconds(30)
+
+priv fn log_path(config: botel.Config) -> str { std.path.join(config.state_dir, "daemon.log") }
+
+priv fn lock_path(config: botel.Config) -> str { std.path.join(config.state_dir, "daemon.lock") }
+
+priv fn url_of(config: botel.Config) -> str { botel.address(config.host, config.port) }
+
+/// The monotonic time at which `wait` from now is over.
+priv fn deadline(wait: std.time.Duration) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + wait.ns.to_u64() }
+
+/// Waits for the lock that `start` and `stop` hold while they change something. The kernel releases it if this
+/// process dies.
+priv fn take_lock(config: botel.Config) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, DaemonFailed } {
+    std.sys.Fs.make_dir_all(config.state_dir)?
+    let path = lock_path(config)
+    let lock = std.sys.Fs.open(path, .ReadWriteCreate)?
+    errdefer { std.sys.Fs.close(move lock) ?? () }
+    let end = deadline(LOCK_WAIT)
+    loop {
+        match (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) {
+            .Ok(_) => break,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+            .Err(error) => fail error,
+        }
+        if std.sys.Clock.now() >= end { fail DaemonFailed { message: "another botel start or stop still holds $path" } }
+        std.sys.Clock.sleep(POLL)
+    }
+    move lock
+}
+
+/// What is at the address of the daemon.
+priv enum Listener {
+    Nothing,
+    /// Something accepts connections but doesn't answer like Botel or Motel, or not in time.
+    Unknown,
+    Server(botel.server.Health),
+}
+
+priv fn request(method: http.Method, url: str, timeout: http.ClientTimeout) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { http.ClientError }
+{
+    let request = http.ClientRequest.new(method, url).with_timeout(timeout).with_max_response_bytes(65_536)
+    if method is .Post { request = (move request).with_json_body("{}") }
+    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        http.Client.execute(request)?
+    }
+}
+
+priv fn listener(url: str, wait: std.time.Duration) -> Listener needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let ms = std.num.max(wait.ns.to_u64() / 1_000_000, 1)
+    let response = request(.Get, "$url/api/health", http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }) catch {
+        http.ClientError.Request { kind: .Connect { .. }, .. } => return .Nothing,
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Unknown,
+    }
+    match (try std.json.decode_bytes<botel.server.Health>(response.bytes())) {
+        .Ok(health) => .Server(health),
+        .Err(_) => .Unknown,
+    }
+}
+
+/// The address and the registry, read at about the same time.
+priv struct View {
+    listener: Listener,
+    entry: Option<Entry>,
+}
+
+/// Whether the server that answers is the registered one.
+priv fn View.is_managed(view: View) -> bool {
+    match (view.listener, view.entry) {
+        (.Server(health), .Some(entry)) => health.service == botel.server.SERVICE_ID && health.pid == entry.pid
+            && health.instance_id is .Some(id) && id == entry.instance_id && health.database_path == entry.database_path,
+        _ => false,
+    }
+}
+
+/// Looks until the registered server answers, `wait` is over, or there is none. A server that is just starting has an
+/// open port before it is registered, and is registered before it answers.
+priv fn look(config: botel.Config, wait: std.time.Duration) -> View
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError }
+{
+    let url = url_of(config)
+    let end = deadline(wait)
+    loop {
+        let now = std.sys.Clock.now()
+        let left = if end > now { end - now } else { 0 }
+        let listener = listener(url, std.time.Duration { ns: left.to_i64() })
+        let view = View { listener, entry: find_entry(config.state_dir, config.database_path, url)? }
+        // Only a registered server at this address that doesn't answer may still change that.
+        let is_silent = !(view.listener is .Server(_)) && view.entry is .Some(entry) && entry.url == url
+        if !is_silent || std.sys.Clock.now() >= end { return view }
+        std.sys.Clock.sleep(POLL)
+    }
+}
+
+/// Why the server that answers isn't the expected one. Its texts come from another program, so they are quoted.
+priv fn mismatch(config: botel.Config, listener: Listener) -> Option<str> {
+    match listener {
+        .Nothing => .None,
+        .Unknown => .Some("Port ${config.port} is in use by something that doesn't answer as Botel."),
+        .Server(health) if health.service != botel.server.SERVICE_ID =>
+            .Some("Port ${config.port} is in use by ${std.json.encode(health.service)}, not ${botel.server.SERVICE_ID}."),
+        .Server(health) if health.database_path != config.database_path =>
+            .Some("Port ${config.port} is serving Botel with ${std.json.encode(health.database_path)}, expected ${config.database_path}."),
+        .Server(_) => .None,
+    }
+}
+
+priv fn elsewhere(entry: Entry) -> str {
+    "Botel with pid ${entry.pid} serves ${entry.database_path} at ${entry.url}. Set BOTEL_OTEL_BASE_URL to that address."
+}
+
+priv fn is_within(dir: str, parent: str) -> bool { dir == parent || dir.starts_with(if parent.ends_with("/") { parent.clone() } else { "$parent/" }) }
+
+priv fn describe(config: botel.Config, view: View) -> Status {
+    let url = url_of(config)
+    let registry_pid: Option<u32> = match view.entry { .Some(entry) => .Some(entry.pid), .None => .None }
+    let problem = mismatch(config, view.listener)
+    if view.listener is .Server(health) {
+        let managed = view.is_managed()
+        return Status {
+            running: problem is .None,
+            managed,
+            service: .Some(health.service.clone()),
+            pid: .Some(health.pid),
+            url,
+            database_path: health.database_path.clone(),
+            workdir: .Some(health.workdir.clone()),
+            started_at: .Some(health.started_at.clone()),
+            version: .Some(health.version.clone()),
+            same_workdir: is_within(config.workdir, health.workdir),
+            reason: if problem is .None && !managed { .Some("Responsive Botel server is not an identity-verified managed daemon.") } else { problem },
+            log_path: log_path(config),
+            lock_path: lock_path(config),
+            registry_pid,
+        }
+    }
+    let status = Status {
+        running: false,
+        managed: false,
+        service: .None,
+        pid: registry_pid,
+        url,
+        database_path: config.database_path.clone(),
+        workdir: .None,
+        started_at: .None,
+        version: .None,
+        same_workdir: false,
+        reason: problem,
+        log_path: log_path(config),
+        lock_path: lock_path(config),
+        registry_pid,
+    }
+    if view.entry is .Some(entry) {
+        status.workdir = .Some(entry.workdir.clone())
+        status.started_at = .Some(entry.started_at.clone())
+        status.version = .Some(entry.version.clone())
+        status.same_workdir = is_within(config.workdir, entry.workdir)
+        status.reason = .Some(if entry.url == status.url { "Registry entry exists but daemon is not healthy." } else { elsewhere(entry) })
+    }
+    status
+}
+
+pub fn status(config: botel.Config) -> Status
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError }
+{
+    describe(config, look(config, QUICK_LOOK)?)
+}
+
+/// Sends `signal` to the server that wrote `entry`, or fails if anything speaks against it. Returns whether it still ran.
+priv fn signal_server(state_dir: str, entry: Entry, signal: i32) -> bool needs { std.sys.Fs, std.sys.Process } fails { DaemonFailed } {
+    let refusal = "refusing to signal pid ${entry.pid}"
+    let own = identify(std.sys.Process.pid())
+    let registered = read_entry(state_dir, entry.pid)
+    // Last, directly before the signal.
+    let running = identify(entry.pid)
+    let .Some(process) = running else { return false }
+    if process != entry.process { fail DaemonFailed { message: "$refusal: it is another process than the registered one" } }
+    if !(registered is .Some(current) && current == entry) { fail DaemonFailed { message: "$refusal: its registry entry has changed" } }
+    let .Some(Identity { uid, .. }) = own else { fail DaemonFailed { message: "$refusal: cannot tell which user runs this command" } }
+    if uid != entry.process.uid { fail DaemonFailed { message: "$refusal: it belongs to another user" } }
+    std.sys.Process.kill(entry.pid.to_u64(), signal) catch {
+        std.os.Errno { code } if code == std.os.ESRCH => return false,
+        error => fail DaemonFailed { message: "cannot signal pid ${entry.pid}: ${error.message()}" },
+    }
+    true
+}
+
+/// Waits until the server that wrote `entry` is gone. Returns whether it is.
+priv fn wait_gone(entry: Entry, wait: std.time.Duration) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let end = deadline(wait)
+    while is_running(entry) {
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(POLL)
+    }
+    true
+}
+
+/// Ends the server that wrote `entry`, by force after the grace period. Needs the lock.
+priv fn stop_server(state_dir: str, entry: Entry) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { DaemonFailed } {
+    if signal_server(state_dir, entry, SIGTERM)? && !wait_gone(entry, GRACE) {
+        std.sys.Stdio.eprintln("botel: pid ${entry.pid} still runs after ${GRACE.ns / 1_000_000_000} s, so it is killed")
+        if signal_server(state_dir, entry, SIGKILL)? && !wait_gone(entry, FORCE_WAIT) {
+            fail DaemonFailed { message: "pid ${entry.pid} still runs after SIGKILL" }
+        }
+    }
+    // It removes its entry itself, unless it was killed.
+    unregister(state_dir, entry)
+}
+
+pub fn stop(config: botel.Config) -> Status
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    fails { std.sys.IoError, DaemonFailed }
+{
+    let lock = take_lock(config)?
+    defer { std.sys.Fs.close(move lock) ?? () }
+    remove_stale(config.state_dir)?
+    let view = look(config, QUICK_LOOK)?
+    if view.listener is .Server(health) && !view.is_managed() {
+        let why = mismatch(config, view.listener) ?? "No matching registry entry in ${config.state_dir}."
+        fail DaemonFailed { message: "refusing to stop pid ${health.pid}: $why" }
+    }
+    let .Some(entry) = view.entry else { return describe(config, view) }
+    if entry.url != url_of(config) { fail DaemonFailed { message: elsewhere(entry) } }
+    stop_server(config.state_dir, entry)?
+    describe(config, look(config, QUICK_LOOK)?)
+}
+
+/// The settings of this process, with those that the daemon must share with it spelled out.
+priv fn daemon_env(config: botel.Config, instance_id: str) -> Vec<str> needs { std.sys.ProcSys } {
+    let url = url_of(config)
+    let own = [
+        "BOTEL_RUNTIME_DIR=${config.state_dir}",
+        "BOTEL_DAEMON_INSTANCE_ID=$instance_id",
+        "BOTEL_OTEL_BASE_URL=$url",
+        "BOTEL_OTEL_HOST=${config.host.text()}",
+        "BOTEL_OTEL_PORT=${config.port}",
+        "BOTEL_OTEL_DB_PATH=${config.database_path}",
+    ]
+    let env: Vec<str> = []
+    for setting in std.sys.inherited_env() {
+        let is_replaced = false
+        for replacement in own { if setting.starts_with(replacement[0..(replacement.find("=") ?? 0) + 1]) { is_replaced = true } }
+        if !is_replaced && setting.contains("=") && !setting.starts_with("=") { env.push(setting.clone()) }
+    }
+    for replacement in own { env.push(replacement.clone()) }
+    env
+}
+
+/// Keeps the files that this command was started with away from the daemon, such as a pipe that somebody reads to its end.
+priv fn close_inherited_files_on_exec() needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    for file in std.sys.Fs.list("/dev/fd")? {
+        let fd = std.num.parse_i32(file.name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        // The one that read the directory is closed by now.
+        if fd > 2 { std.sys.close_on_exec(fd) ?? () }
+    }
+}
+
+/// What the log says from the byte `from` on, at most its last 2 KB.
+priv fn log_since(config: botel.Config, from: u64) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try {
+        let log = std.sys.Fs.open(log_path(config), .Read)?
+        defer { std.sys.Fs.close(move log) ?? () }
+        let size = std.sys.Fs.size(log)?
+        let start = std.num.max(from, if size > 2048 { size - 2048 } else { 0 })
+        let bytes = std.bytes.Bytes.new()
+        if size > start { let _ = std.sys.Fs.read_at(log, start, size - start, mut bytes)? }
+        bytes.to_str()?
+    }
+    (read ?? "").trim()
+}
+
+/// Starts `botel server` in a session of its own, and waits until it is registered. Needs the lock.
+priv fn launch(config: botel.Config) -> Entry
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.ProcSys, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, DaemonFailed }
+{
+    let instance_id = std.Uuid.v4()?.text()
+    let log = log_path(config)
+    let log_start = match (try std.sys.Fs.stat(log)) { .Ok(stat) => stat.len, .Err(_) => 0 }
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut command, "server")
+    std.sys.in_dir(mut command, config.workdir)
+    command.env = .Some(daemon_env(config, instance_id))
+    close_inherited_files_on_exec()?
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: true },
+        stderr: .File { path: log, append: true },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    })?
+    let pid = child.pid()
+    // It goes on without this command, however this ends.
+    defer {
+        match move child.detach() {
+            .Ok(_) => (),
+            // Only on Windows.
+            .Err(std.sys.IoDetachError { child, .. }) => child.abort(),
+        }
+    }
+    let end = deadline(REGISTRATION_WAIT)
+    loop {
+        if read_entry(config.state_dir, pid) is .Some(entry) && entry.instance_id == instance_id && is_running(entry) { return entry }
+        if child.try_wait()? is .Some(_) {
+            fail DaemonFailed { message: "the daemon stopped while it was starting. ${log_path(config)} says:\n${log_since(config, log_start)}" }
+        }
+        if std.sys.Clock.now() >= end {
+            fail DaemonFailed { message: "the daemon with pid $pid has not registered itself in ${config.state_dir}. See ${log_path(config)}" }
+        }
+        std.sys.Clock.sleep(POLL)
+    }
+}
+
+/// The registered server that answers at the address, started if there is none.
+priv fn find_or_launch(config: botel.Config) -> Entry
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.ProcSys, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, DaemonFailed }
+{
+    let lock = take_lock(config)?
+    defer { std.sys.Fs.close(move lock) ?? () }
+    remove_stale(config.state_dir)?
+    let view = look(config, PATIENT_LOOK)?
+    if view.entry is .Some(entry) {
+        if view.is_managed() { return entry.clone() }
+        if entry.url != url_of(config) { fail DaemonFailed { message: elsewhere(entry) } }
+        if !(view.listener is .Server(_)) {
+            std.sys.Stdio.eprintln("botel: the daemon with pid ${entry.pid} doesn't answer, so it is replaced")
+            stop_server(config.state_dir, entry)?
+            return launch(config)?
+        }
+    }
+    if mismatch(config, view.listener) is .Some(why) { fail DaemonFailed { message: why } }
+    if view.listener is .Server(health) {
+        fail DaemonFailed { message: "Port ${config.port} is in use by Botel with pid ${health.pid}, which is not registered in ${config.state_dir}." }
+    }
+    launch(config)?
+}
+
+/// Sends empty requests until one is stored. The server lets the first wait until the database is open.
+priv fn store_nothing(url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { DaemonFailed } {
+    let refused_at: Option<u64> = .None
+    loop {
+        let response = request(.Post, "$url/v1/traces", http.ClientTimeout { connect_ms: 10_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }) catch {
+            error => fail DaemonFailed { message: "cannot reach the daemon: $error" },
+        }
+        if response.is_ok() { return }
+        let now = std.sys.Clock.now()
+        let since = refused_at ?? now
+        if now - since >= REFUSAL_WAIT.ns.to_u64() {
+            fail DaemonFailed { message: "the daemon runs but cannot store anything. It answers ${response.status}: ${response.text() ?? ""}" }
+        }
+        refused_at = .Some(since)
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+/// Waits until the server stores requests, and says every 10 s what it waits for.
+priv fn wait_for_ingest(config: botel.Config, entry: Entry)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { DaemonFailed }
+{
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    let started = std.sys.Clock.now()
+    scope {
+        let storing = fork {
+            defer done.notify_all()
+            store_nothing(entry.url)?
+        }
+        while !done.wait_timeout(PROGRESS_INTERVAL.ns.to_u64()) {
+            let seconds = (std.sys.Clock.now() - started) / 1_000_000_000
+            let lines = log_since(config, 0).lines()
+            let last = if lines.is_empty() { "" } else { " Its log says: ${lines[lines.len() - 1]}" }
+            std.sys.Stdio.eprintln("botel: pid ${entry.pid} runs but isn't ready after $seconds s.$last")
+        }
+        storing.join() catch {
+            error => {
+                if is_running(entry) { fail error }
+                fail DaemonFailed { message: "the daemon stopped before it was ready. ${log_path(config)} says:\n${log_since(config, 0)}" }
+            },
+        }
+    }
+}
+
+/// Makes sure that the daemon runs and stores what it gets.
+pub fn start(config: botel.Config) -> Status
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno, DaemonFailed }
+{
+    let entry = find_or_launch(config)?
+    wait_for_ingest(config, entry)?
+    describe(config, look(config, PATIENT_LOOK)?)
+}

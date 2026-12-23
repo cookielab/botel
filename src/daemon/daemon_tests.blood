@@ -1,0 +1,89 @@
+namespace botel.daemon
+
+/// This process has PID 1, and any signal it sends arrives.
+priv layer Signalling: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io(.NotFound, cmd.program) }
+    fn self_path() -> str fails { std.sys.IoError } { "/botel" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// Describes a process in a `/proc` of its own.
+priv fn process(pid: u32, uid: u32, state: str, ticks: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/sys/kernel/random")?
+    std.sys.write_text("/proc/sys/kernel/random/boot_id", "boot\n")?
+    std.sys.Fs.make_dir_all("/proc/$pid")?
+    std.sys.write_text("/proc/$pid/status", "Name:\tx\nUid:\t7\t$uid\t7\t7\nGid:\t1\t1\t1\t1\n")?
+    std.sys.write_text("/proc/$pid/stat", "$pid (a) Z 1 (b) $state 1 1 1 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 9 0 $ticks 1 1\n")?
+}
+
+priv fn entry(started: str) -> Entry {
+    Entry {
+        pid: 42,
+        url: "http://127.0.0.1:1",
+        workdir: "/",
+        started_at: "",
+        version: "",
+        database_path: "/s/t.sqlite",
+        instance_id: "a",
+        process: Identity { uid: 1000, started: started.clone() },
+    }
+}
+
+test "a process is known by its user and start time, whatever its name, and a zombie is gone" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        process(42, 1000, "S", 900)?
+        assert linux_identity(42) == .Some(Identity { uid: 1000, started: "boot:900" })
+        process(42, 1000, "Z", 900)?
+        assert linux_identity(42) is .None
+        assert linux_identity(43) is .None
+        for broken in ["", "42", "42 (x", "42 (x)", "42 (x) S 1 2"] {
+            std.sys.write_text("/proc/42/stat", broken)?
+            assert linux_identity(42) is .None
+        }
+    }
+}
+
+/// What comes of a signal to the server that wrote `entry`: "sent", "gone" or why it was refused.
+priv fn outcome(entry: Entry) -> str needs { std.sys.Fs, std.sys.Process } {
+    try { if signal_server("/s", entry, SIGTERM)? { "sent" } else { "gone" } } catch { DaemonFailed { message } => message }
+}
+
+test "only the registered process of this user is signalled" {
+    // `identify` asks `ps` elsewhere.
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, Signalling } {
+        let registered = entry("boot:900")
+        process(1, 1000, "S", 1)?
+        process(42, 1000, "S", 900)?
+        register("/s", registered)?
+        assert outcome(registered) == "sent"
+
+        // Root may signal anyone, but doesn't.
+        process(1, 0, "S", 1)?
+        assert outcome(registered) == "refusing to signal pid 42: it belongs to another user"
+        process(1, 1000, "S", 1)?
+
+        // Another process has the PID now, or none.
+        process(42, 1000, "S", 901)?
+        assert outcome(registered) == "refusing to signal pid 42: it is another process than the registered one"
+        process(42, 1000, "Z", 900)?
+        assert outcome(registered) == "gone"
+        process(42, 1000, "S", 900)?
+
+        // The entry changed after it was read, or is broken or gone.
+        let changed = "refusing to signal pid 42: its registry entry has changed"
+        let replaced = entry("boot:900")
+        replaced.instance_id = "b"
+        register("/s", replaced)?
+        assert outcome(registered) == changed
+        for broken in ["", "{", "[]", "{\"pid\":42}", std.json.encode(registered).replace("42", "-1")] {
+            std.sys.write_text("/s/instances/42.json", broken)?
+            assert outcome(registered) == changed
+        }
+        std.sys.Fs.remove("/s/instances/42.json")?
+        assert outcome(registered) == changed
+    }
+}
