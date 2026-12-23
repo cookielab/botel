@@ -73,7 +73,11 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
     needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { ServerFailed }
 {
-    errdefer handle.shutdown()
+    errdefer {
+        // First drop the waiting requests, which nothing will answer. The shutdown would wait for them.
+        pool.close()
+        handle.shutdown()
+    }
     let path = config.database_path
     try {
         make_parent(path)?
