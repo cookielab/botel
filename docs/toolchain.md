@@ -23,6 +23,7 @@ Run it after a change to the FFI in `sqlite/`. On Ubuntu the runtime is in `libc
 clang -g -O1 -fsanitize=address -DSQLITE_DEBUG -DSQLITE_ENABLE_API_ARMOR -DSQLITE_OMIT_LOOKASIDE \
   -DSQLITE_THREADSAFE=2 -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION \
   -c "$(mise where http:sqlite)/sqlite3.c" -o sqlite3.o
+mkdir -p sqlite/lib
 ar rcs sqlite/lib/libbotel_sqlite3.a sqlite3.o
 blood test sqlite --asan
 ```
