@@ -103,6 +103,8 @@ export const LogsPageNoDeps = Html.component({
 			const cell = "border-b border-line/50 px-2 py-1.5 align-top"
 			const isOpen = open.has(log.id)
 			const day = formatDay(log.timestamp)
+			const fact = (name: string, value: string | null) =>
+				value !== null && h.div.key(name).class("flex min-w-0 gap-1.5").children(h.dt.class("shrink-0 text-ink-3").children(name), h.dd.class("min-w-0 wrap-anywhere").children(clip(value)))
 			const traceLink = log.traceId !== null &&
 				h.a.attr("href", AppRoute.Trace.href({ params: { traceId: log.traceId }, search: { span: log.spanId ?? undefined } })).class("text-teal hover:underline").children("Trace")
 			return h.tr.key(log.id).class(isOpen && "bg-raised/50").children(
@@ -119,12 +121,12 @@ export const LogsPageNoDeps = Html.component({
 					h.div(LongText(h, log.body)),
 					h.div.class("flex gap-4 sm:hidden").children(h.span.class("truncate text-ink-3").children(clip(log.serviceName)), traceLink),
 					isOpen && h.div.class("my-2 border-l-2 border-line pl-3").children(
-						Attributes(h, {
-							...(log.scopeName === null ? {} : { scope: log.scopeName }),
-							...(log.traceId === null ? {} : { "trace ID": log.traceId }),
-							...(log.spanId === null ? {} : { "span ID": log.spanId }),
-							...log.attributes,
-						}),
+						h.dl.class("mb-2 flex flex-wrap gap-x-5 gap-y-0.5").children(
+							fact("Scope", log.scopeName),
+							fact("Trace ID", log.traceId),
+							fact("Span ID", log.spanId),
+						),
+						Attributes(h, log.attributes),
 					),
 				),
 				h.td.class(cell, "hidden pr-4 text-right sm:table-cell md:pr-6").children(traceLink),

@@ -119,7 +119,7 @@ test("logs are found and followed with the keyboard alone", async () => {
 	await page.getByText("boat 0", { exact: true }).waitFor({ state: "detached" })
 	expect(new URL(page.url()).searchParams.get("body")).toBe("boat 149")
 	await page.getByRole("button", { name: /details/ }).press("Enter")
-	await page.getByText("trace ID").waitFor()
+	await page.getByText("Trace ID").waitFor()
 	await page.keyboard.press("Tab")
 	await page.keyboard.press("Enter")
 	await page.getByRole("complementary", { name: "Selected span" }).waitFor()
