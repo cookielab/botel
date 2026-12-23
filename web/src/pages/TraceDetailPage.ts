@@ -95,6 +95,13 @@ export const TraceDetailPageNoDeps = Html.component({
 		const logTable = (trace: TraceItem, list: ReadonlyArray<LogItem>, truncated: boolean) => {
 			const { indexes } = outlineOf(trace.spans)
 			const head = "sticky top-0 h-8 border-b border-line bg-panel px-2 text-left font-normal text-ink-3"
+			const spanButton = (log: LogItem) => {
+				const index = log.spanId === null ? undefined : indexes.get(log.spanId)
+				return index !== undefined &&
+					h.button.attr("type", "button").class("max-w-52 truncate text-left text-teal hover:underline")
+						.on("click", TraceDetailMessage.SelectedSpan({ spanId: trace.spans[index]!.spanId }))
+						.children(clip(trace.spans[index]!.operationName))
+			}
 			return list.length === 0
 				? Notice(h, { title: "No logs in this trace", children: [h.p("Logs appear here if they are sent to ", h.code("/v1/logs"), " with the ID of this trace.")] })
 				: h.div.id(WATERFALL_ID).attrs({ tabindex: "0", role: "region", "aria-label": "Logs of the trace" }).class("min-h-0 flex-1 overflow-y-auto focus-visible:-outline-offset-2").children(
@@ -107,18 +114,12 @@ export const TraceDetailPageNoDeps = Html.component({
 							h.th.attr("scope", "col").class(head, "hidden w-56 sm:table-cell").children("Span"),
 						)),
 						h.tbody(list.map((log) => {
-							const index = log.spanId === null ? undefined : indexes.get(log.spanId)
 							const cell = "border-b border-line/50 px-2 py-1.5 align-top"
 							return h.tr.key(log.id).class(log.spanId !== null && log.spanId === selected && "bg-raised").children(
 								h.td.class(cell, "pl-4 text-ink-3 tabular-nums md:pl-6").children(formatTimestamp(log.timestamp)),
 								h.td.class(cell).children(Severity(h, log.severityText)),
-								h.td.class(cell, "whitespace-pre-wrap wrap-anywhere").children(LongText(h, log.body)),
-								h.td.class(cell, "hidden sm:table-cell").children(
-									index !== undefined &&
-										h.button.attr("type", "button").class("max-w-52 truncate text-left text-teal hover:underline")
-											.on("click", TraceDetailMessage.SelectedSpan({ spanId: log.spanId }))
-											.children(trace.spans[index]!.operationName),
-								),
+								h.td.class(cell, "whitespace-pre-wrap wrap-anywhere").children(LongText(h, log.body), h.div.class("sm:hidden").children(spanButton(log))),
+								h.td.class(cell, "hidden sm:table-cell").children(spanButton(log)),
 							)
 						})),
 					),

@@ -3,7 +3,7 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { TestClock } from "effect/testing"
 import { Query, type Renderer, Router } from "effect/ui"
 import { HtmlLocator, HtmlPlay } from "effect/ui/html/testing"
-import { TestHost } from "effect/ui/testing"
+import { Locator, TestHost } from "effect/ui/testing"
 import { expect, test } from "vitest"
 import { App } from "../src/App.ts"
 import { BotelClient, ListTraces } from "../src/client.ts"
@@ -102,7 +102,8 @@ test("the selected span and the tab are in the address", () =>
 			expect(address()).toBe("/trace/t1?span=b&view=logs")
 			yield* play.click(HtmlLocator.role("button", text("Close the details")))
 			expect(address()).toBe("/trace/t1?view=logs")
-			yield* play.click(HtmlLocator.role("button", text("SELECT")))
+			// The other one is for narrow screens.
+			yield* play.click(Locator.inside(HtmlLocator.role("cell", text("SELECT")), HtmlLocator.role("button")))
 			expect(address()).toBe("/trace/t1?span=b&view=logs")
 		})))
 
