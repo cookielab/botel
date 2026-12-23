@@ -17,6 +17,7 @@ priv struct ListBounds {
 priv const TRACE_LIST: ListBounds = ListBounds { default_limit: 20, max_limit: 100 }
 priv const SPAN_LIST: ListBounds = ListBounds { default_limit: 100, max_limit: 500 }
 priv const LOG_LIST: ListBounds = ListBounds { default_limit: 100, max_limit: 500 }
+priv const AI_LIST: ListBounds = ListBounds { default_limit: 20, max_limit: 500 }
 priv const TRACE_STATS: ListBounds = ListBounds { default_limit: 20, max_limit: 100 }
 priv const LOG_STATS: ListBounds = ListBounds { default_limit: 20, max_limit: 500 }
 

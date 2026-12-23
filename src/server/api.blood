@@ -13,9 +13,9 @@ pub service Api {
 
     /// Reads `attr.<key>` and `attrContains.<key>` from the request, as every other route with `req` does.
     @http.get(path: "/api/traces/search", body_plan: .Worker)
-    @http.query_params(service, operation, status, min_duration: "minDurationMs", lookback, limit, cursor)
+    @http.query_params(service, operation, status, min_duration: "minDurationMs", ai_text: "aiText", lookback, limit, cursor)
     @http.request(req)
-    fn search_traces(service: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, lookback: Option<str>, limit: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response
+    fn search_traces(service: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, ai_text: Option<str>, lookback: Option<str>, limit: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response
 
     @http.get(path: "/api/traces/stats", body_plan: .Worker)
     @http.query_params(group_by: "groupBy", agg, service, operation, status, min_duration: "minDurationMs", lookback, limit)
@@ -65,6 +65,17 @@ pub service Api {
     @http.get(path: "/api/facets", body_plan: .Worker)
     @http.query_params(facet_type: "type", field, key, service, limit, lookback)
     fn facets(facet_type: Option<str>, field: Option<str>, key: Option<str>, service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
+
+    @http.get(path: "/api/ai/calls", body_plan: .Worker)
+    @http.query_params(service, trace_id: "traceId", session_id: "sessionId", function_id: "functionId", provider, model, operation, status, min_duration: "minDurationMs", text, lookback, limit)
+    fn ai_calls(service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, text: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response
+
+    @http.get(path: "/api/ai/calls/{span_id}", body_plan: .Worker)
+    fn ai_call(span_id: str) -> http.Response
+
+    @http.get(path: "/api/ai/stats", body_plan: .Worker)
+    @http.query_params(group_by: "groupBy", agg, service, trace_id: "traceId", session_id: "sessionId", function_id: "functionId", provider, model, operation, status, min_duration: "minDurationMs", lookback, limit)
+    fn ai_stats(group_by: Option<str>, agg: Option<str>, service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response
 }
 
 @derive(std.Json)
@@ -130,6 +141,28 @@ priv fn parse_facet_type(value: Option<str>) -> Option<botel.store.FacetType> {
     }
 }
 
+priv fn parse_ai_group(value: Option<str>) -> Option<botel.store.AiGroup> {
+    match value ?? "" {
+        "provider" => .Some(.Provider),
+        "model" => .Some(.Model),
+        "functionId" => .Some(.FunctionId),
+        "sessionId" => .Some(.SessionId),
+        "status" => .Some(.Status),
+        _ => .None,
+    }
+}
+
+priv fn parse_ai_aggregate(value: Option<str>) -> Option<botel.store.AiAggregate> {
+    match value ?? "" {
+        "count" => .Some(.Count),
+        "avg_duration" => .Some(.AverageDuration),
+        "p95_duration" => .Some(.P95Duration),
+        "total_input_tokens" => .Some(.InputTokens),
+        "total_output_tokens" => .Some(.OutputTokens),
+        _ => .None,
+    }
+}
+
 priv fn attribute_filters(req: http.Request) -> botel.AttributeFilters fails { BadParameter } {
     let query = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => fail BadParameter { message: "the query is not UTF-8" } }
     botel.AttributeFilters.from_params(http.parse_query_pairs(query) catch { e => fail BadParameter { message: "$e" } })
@@ -186,6 +219,17 @@ priv fn get_trace_spans(trace_id: str) -> http.Response needs { sqlite.File, sql
     }
 }
 
+priv fn get_ai_call(span_id: str) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+    try {
+        match provide { sqlite.Connection(.Reader) } { botel.store.find_ai_call(span_id)? } {
+            .Some(data) => http.Response.json(200, Data { data }),
+            .None => failure(404, "AI call not found"),
+        }
+    } catch {
+        error => database_failure(error),
+    }
+}
+
 priv fn get_span(span_id: str) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     try {
         match provide { sqlite.Connection(.Reader) } { botel.store.find_span(span_id, now_ms())? } {
@@ -211,12 +255,13 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
             error => database_failure(error),
         }
     }
-    fn search_traces(service: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, lookback: Option<str>, limit: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
+    fn search_traces(service: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, ai_text: Option<str>, lookback: Option<str>, limit: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
         try {
             let params = list_params(TRACE_LIST, limit, lookback, cursor)?
             let now = now_ms()
             let filter = trace_filter(params.since(now), service, operation, status, min_duration, req)?
             filter.after = params.after("trace")
+            filter.ai_text = wanted(ai_text)
             let found = provide { sqlite.Connection(.Reader) } { botel.store.search_traces(filter, params.limit + 1, now)? }
             http.Response.json(200, trace_page(found, params))
         } catch {
@@ -306,6 +351,57 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
             let data = provide { sqlite.Connection(.Reader) } {
                 botel.store.list_facets(counted, name, wanted(key), wanted(service), params.since(now), params.limit, now)?
             }
+            http.Response.json(200, Data { data })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn ai_calls(service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, text: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response {
+        try {
+            let params = list_params(AI_LIST, limit, lookback, .None)?
+            let filter = botel.store.AiFilter {
+                since_ms: params.since(now_ms()),
+                service: wanted(service),
+                trace_id: wanted(trace_id),
+                session_id: wanted(session_id),
+                function_id: wanted(function_id),
+                provider: wanted(provider),
+                model: wanted(model),
+                operation: wanted(operation),
+                status: parse_status(status)?,
+                min_duration_ms: parse_number("minDurationMs", min_duration)?,
+                text: wanted(text),
+            }
+            let found = provide { sqlite.Connection(.Reader) } { botel.store.search_ai_calls(filter, params.limit + 1)? }
+            http.Response.json(200, page(found, params) { _ => .None })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn ai_call(span_id: str) -> http.Response { get_ai_call(span_id) }
+    fn ai_stats(group_by: Option<str>, agg: Option<str>, service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response {
+        try {
+            let params = list_params(AI_LIST, limit, lookback, .None)?
+            let (.Some(group), .Some(aggregate)) = (parse_ai_group(group_by), parse_ai_aggregate(agg)) else {
+                fail BadParameter {
+                    message: "Expected groupBy=provider|model|functionId|sessionId|status and agg=count|avg_duration|p95_duration|total_input_tokens|total_output_tokens",
+                }
+            }
+            let filter = botel.store.AiFilter {
+                since_ms: params.since(now_ms()),
+                service: wanted(service),
+                trace_id: wanted(trace_id),
+                session_id: wanted(session_id),
+                function_id: wanted(function_id),
+                provider: wanted(provider),
+                model: wanted(model),
+                operation: wanted(operation),
+                status: parse_status(status)?,
+                min_duration_ms: parse_number("minDurationMs", min_duration)?,
+            }
+            let data = provide { sqlite.Connection(.Reader) } { botel.store.ai_stats(filter, group, aggregate, params.limit)? }
             http.Response.json(200, Data { data })
         } catch {
             BadParameter { message } => failure(400, message),

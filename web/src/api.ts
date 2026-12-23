@@ -1,6 +1,6 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
-import { FacetItem, LogItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
+import { AiCallDetail, AiCallSummary, FacetItem, LogItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
 
 const ErrorResponse = Schema.Struct({ error: Schema.String })
 const NotFound = ErrorResponse.pipe(HttpApiSchema.status(404))
@@ -35,6 +35,8 @@ const TraceResponse = Schema.Struct({ data: TraceItem })
 const LogList = Schema.Struct({ data: Schema.Array(LogItem), meta: Meta })
 const FacetList = Schema.Struct({ data: Schema.Array(FacetItem) })
 const StatList = Schema.Struct({ data: Schema.Array(StatsItem) })
+const AiCallList = Schema.Struct({ data: Schema.Array(AiCallSummary), meta: Meta })
+const AiCallDetailResponse = Schema.Struct({ data: AiCallDetail })
 
 // Shared query parameter schemas
 const LookbackParam = Schema.optionalKey(Schema.String).pipe(
@@ -70,6 +72,18 @@ const BodyParam = Schema.optionalKey(Schema.String).pipe(
 const ServiceParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter by service name" }),
 )
+/** What the list and the statistics of AI calls share. */
+const aiFilters = {
+	service: ServiceParam,
+	traceId: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Scope to a single trace" })),
+	sessionId: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Filter by ai.telemetry.metadata.sessionId" })),
+	functionId: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Filter by ai.telemetry.functionId" })),
+	provider: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Filter by ai.model.provider (e.g. openai.responses)" })),
+	model: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Filter by ai.model.id (e.g. gpt-5.4)" })),
+	operation: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Start of the AI operation: streamText, generateText, streamObject, toolCall, etc." })),
+	status: Schema.optionalKey(TraceSpanStatus),
+	minDurationMs: Schema.optionalKey(Schema.Number).pipe(Schema.annotateKey({ description: "Only calls that took at least this long (milliseconds)" })),
+}
 
 export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 	.annotate(OpenApi.Title, "Botel Telemetry API")
@@ -122,6 +136,9 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						operation: OperationParam,
 						status: TraceStatusParam,
 						minDurationMs: MinDurationParam,
+						aiText: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "Words that begin words in one prompt, response or tool text of the trace, in any order and case. Without a word of two or more ASCII letters, digits or _, it has no effect" }),
+						),
 						lookback: LookbackParam,
 						limit: LimitParam,
 						cursor: CursorParam,
@@ -130,7 +147,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Search traces with filters")
-					.annotate(OpenApi.Description, "Search compact trace summaries with filters. Use /api/traces/{traceId} for full details. Supports cursor pagination, and attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive) in the query string. One span of the trace has to match all attribute filters."),
+					.annotate(OpenApi.Description, "Search compact trace summaries with filters. Use /api/traces/{traceId} for full details. Supports cursor pagination, and attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive) in the query string. One span of the trace has to match all attribute filters. aiText searches what was said to language models and what they answered."),
 
 				HttpApiEndpoint.get("traceStats", "/api/traces/stats", {
 					query: {
@@ -302,5 +319,48 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				})
 					.annotate(OpenApi.Summary, "Get facet value counts")
 					.annotate(OpenApi.Description, "Returns distinct values and their counts for a given field, useful for discovering what data exists before querying. Examples: ?type=logs&field=severity returns log level distribution; ?type=traces&field=attribute_keys&service=opencode lists top span attribute keys; ?type=traces&field=attribute_values&key=ai.model.id lists values seen for that key."),
+
+				HttpApiEndpoint.get("aiCalls", "/api/ai/calls", {
+					query: {
+						...aiFilters,
+						text: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "Words that begin words in one prompt, response or tool text of the call, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring" }),
+						),
+						lookback: LookbackParam,
+						limit: LimitParam,
+					},
+					success: AiCallList,
+					error: BadRequest,
+				})
+					.annotate(OpenApi.Summary, "Search AI calls")
+					.annotate(OpenApi.Description, "Search AI SDK calls (streamText, generateText, etc.) and their tool calls, newest first. Returns compact summaries with previews. Use /api/ai/calls/{spanId} for full prompt/response payloads. Needs spans named ai.*, which AI SDK 7 sends through its LegacyOpenTelemetry integration."),
+
+				HttpApiEndpoint.get("aiCall", "/api/ai/calls/:spanId", {
+					params: {
+						spanId: Schema.String.pipe(Schema.annotateKey({ description: "The span ID of the AI call" })),
+					},
+					success: AiCallDetailResponse,
+					error: [BadRequest, NotFound],
+				})
+					.annotate(OpenApi.Summary, "Get AI call detail")
+					.annotate(OpenApi.Description, "Returns the full detail of a single AI call including complete prompt messages, response text, tool calls, token usage, timing, provider metadata, and correlated logs."),
+
+				HttpApiEndpoint.get("aiStats", "/api/ai/stats", {
+					query: {
+						groupBy: Schema.Literals(["provider", "model", "functionId", "sessionId", "status"]).pipe(
+							Schema.annotateKey({ description: "Group results by this field" }),
+						),
+						agg: Schema.Literals(["count", "avg_duration", "p95_duration", "total_input_tokens", "total_output_tokens"]).pipe(
+							Schema.annotateKey({ description: "Aggregation function" }),
+						),
+						...aiFilters,
+						lookback: LookbackParam,
+						limit: LimitParam,
+					},
+					success: StatList,
+					error: BadRequest,
+				})
+					.annotate(OpenApi.Summary, "Aggregate AI call statistics")
+					.annotate(OpenApi.Description, "Returns grouped statistics for AI calls, highest value first. Supports the same filters as the AI call search except text."),
 			)
 	)
