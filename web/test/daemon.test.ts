@@ -159,11 +159,11 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		await fakeDaemon(context, port, 1_500, health(database))
 		const { code, stderr } = await run("start")
 		expect(code).toBe(1)
-		expect(stderr).toContain(`Port ${port} is in use by Botel with pid ${process.pid}, which is not registered`)
+		expect(stderr).toContain(`http://127.0.0.1:${port} is in use by Botel with pid ${process.pid}, which is not registered`)
 		expect(servers()).toEqual([])
 		const quick = await setUp(context)
 		await fakeDaemon(context, quick.port, 0, health(quick.database))
-		expect((await quick.run("stop")).stderr).toContain(`refusing to stop pid ${process.pid}: No matching registry entry`)
+		expect((await quick.run("stop")).stderr).toContain(`refusing to stop pid ${process.pid}: ${quick.url} is in use by Botel`)
 	})
 
 	test("starts once, reuses the same daemon, and stops cleanly", async (context) => {
@@ -319,12 +319,12 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		const { expect } = context
 		const motel = await setUp(context)
 		await fakeDaemon(context, motel.port, 0, health(motel.database, "motel-local-server"))
-		expect((await motel.run("start")).stderr).toContain(`Port ${motel.port} is in use by "motel-local-server"`)
-		expect((await motel.run("stop")).stderr).toContain(`refusing to stop pid ${process.pid}: Port ${motel.port} is in use by "motel-local-server"`)
+		expect((await motel.run("start")).stderr).toContain(`${motel.url} is in use by "motel-local-server"`)
+		expect((await motel.run("stop")).stderr).toContain(`refusing to stop pid ${process.pid}: ${motel.url} is in use by "motel-local-server"`)
 
 		const other = await setUp(context)
 		await fakeDaemon(context, other.port, 0, { hello: "world" })
-		expect(await other.run("start")).toMatchObject({ code: 1, stderr: expect.stringContaining(`Port ${other.port} is in use`) })
+		expect(await other.run("start")).toMatchObject({ code: 1, stderr: expect.stringContaining(`${other.url} is in use`) })
 
 		const daemon = await setUp(context)
 		await daemon.succeed("start")
@@ -356,6 +356,13 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 			expect(stderr).toContain('in use by "motel-local-server"')
 			expect(sentinel.exitCode ?? sentinel.signalCode).toBe(null)
 		}
+	})
+
+	test("status prints the address that a server names, also if it isn't registered", async (context) => {
+		const { expect } = context
+		const { root, url, port, database, succeed } = await setUp(context)
+		await fakeDaemon(context, port, 0, { ...health(database), url })
+		expect(await succeed("status", root, { BOTEL_OTEL_HOST: "0.0.0.0" })).toMatchObject({ running: true, managed: false, url })
 	})
 
 	test("start shows why the daemon stopped", async (context) => {

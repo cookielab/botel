@@ -142,24 +142,29 @@ priv fn look(config: botel.Config, wait: std.time.Duration) -> View
     }
 }
 
-/// Why the server that answers isn't the expected one. Its texts come from another program, so they are quoted.
-priv fn mismatch(config: botel.Config, listener: Listener) -> Option<str> {
-    match listener {
+/// Why what is at `view.url` isn't the expected server. Its texts come from another program, so they are quoted.
+priv fn mismatch(config: botel.Config, view: View) -> Option<str> {
+    match view.listener {
         .Nothing => .None,
-        .Unknown => .Some("Port ${config.port} is in use by something that doesn't answer as Botel."),
+        .Unknown => .Some("${view.url} is in use by something that doesn't answer as Botel."),
         .Server(health) if health.service != botel.server.SERVICE_ID =>
-            .Some("Port ${config.port} is in use by ${std.json.encode(health.service)}, not ${botel.server.SERVICE_ID}."),
+            .Some("${view.url} is in use by ${std.json.encode(health.service)}, not ${botel.server.SERVICE_ID}."),
         .Server(health) if health.database_path != config.database_path =>
-            .Some("Port ${config.port} is serving Botel with ${std.json.encode(health.database_path)}, expected ${config.database_path}."),
+            .Some("${view.url} is serving Botel with ${std.json.encode(health.database_path)}, expected ${config.database_path}."),
         .Server(_) => .None,
     }
+}
+
+/// Why the server that answers isn't the registered one.
+priv fn stranger(config: botel.Config, view: View, health: botel.server.Health) -> str {
+    mismatch(config, view) ?? "${view.url} is in use by Botel with pid ${health.pid}, which is not registered in ${config.state_dir}."
 }
 
 priv fn is_within(dir: str, parent: str) -> bool { dir == parent || dir.starts_with(if parent.ends_with("/") { parent.clone() } else { "$parent/" }) }
 
 priv fn describe(config: botel.Config, view: View) -> Status {
     let registry_pid: Option<u32> = match view.entry { .Some(entry) => .Some(entry.pid), .None => .None }
-    let problem = mismatch(config, view.listener)
+    let problem = mismatch(config, view)
     if view.listener is .Server(health) {
         let managed = view.is_managed()
         return Status {
@@ -167,7 +172,8 @@ priv fn describe(config: botel.Config, view: View) -> Status {
             managed,
             service: .Some(health.service.clone()),
             pid: .Some(health.pid),
-            url: view.url.clone(),
+            // Botel knows its address better than the one who asked.
+            url: if health.service == botel.server.SERVICE_ID { health.url.clone() } else { view.url.clone() },
             database_path: health.database_path.clone(),
             workdir: .Some(health.workdir.clone()),
             started_at: .Some(health.started_at.clone()),
@@ -263,8 +269,8 @@ pub fn stop(config: botel.Config) -> Status
     remove_stale(config.state_dir)?
     let view = look(config, QUICK_LOOK)?
     if view.listener is .Server(health) && !view.is_managed() {
-        let why = mismatch(config, view.listener) ?? "No matching registry entry in ${config.state_dir}."
-        fail DaemonFailed { message: "refusing to stop pid ${health.pid}: $why" }
+        let pid = match view.entry { .Some(entry) => entry.pid, .None => health.pid }
+        fail DaemonFailed { message: "refusing to stop pid $pid: ${stranger(config, view, health)}" }
     }
     let .Some(entry) = view.entry else { return describe(config, view) }
     let entries = running_entries(config)?
@@ -395,10 +401,8 @@ priv fn find_or_launch(config: botel.Config) -> Entry
             return launch(config)?
         }
     }
-    if mismatch(config, view.listener) is .Some(why) { fail DaemonFailed { message: why } }
-    if view.listener is .Server(health) {
-        fail DaemonFailed { message: "Port ${config.port} is in use by Botel with pid ${health.pid}, which is not registered in ${config.state_dir}." }
-    }
+    if view.listener is .Server(health) { fail DaemonFailed { message: stranger(config, view, health) } }
+    if mismatch(config, view) is .Some(why) { fail DaemonFailed { message: why } }
     launch(config)?
 }
 
