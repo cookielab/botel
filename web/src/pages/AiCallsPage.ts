@@ -99,7 +99,7 @@ export const AiCallsPageNoDeps = Html.component({
 								// The link covers the whole row.
 								h.a.attr("href", isToolCall(call) ? AppRoute.Trace.href({ params: { traceId: call.traceId }, search: { span: call.spanId } }) : AppRoute.AiCall.href({ params: { spanId: call.spanId } })).attr("title", name)
 									.class("truncate font-medium after:absolute after:inset-0").children(name),
-								call.functionId !== null && h.span.class("shrink-0 text-ink-3").children(clip(call.operation)),
+								call.functionId !== null && h.span.class("max-w-1/2 shrink-0 truncate text-ink-3").children(clip(call.operation)),
 								call.toolCallCount > 0 && h.span.class("shrink-0 text-ink-3").children(plural(call.toolCallCount, "tool call")),
 							),
 							call.promptPreview !== null && h.p.class("truncate text-ink-2").children(previewOf(call.promptPreview)),

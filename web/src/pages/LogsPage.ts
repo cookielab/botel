@@ -119,7 +119,7 @@ export const LogsPageNoDeps = Html.component({
 				h.td.class(cell, "hidden truncate text-ink-2 md:table-cell").attr("title", clip(log.serviceName)).children(clip(log.serviceName)),
 				h.td.class(cell, "whitespace-pre-wrap wrap-anywhere").children(
 					h.div(LongText(h, log.body)),
-					h.div.class("flex gap-4 sm:hidden").children(h.span.class("truncate text-ink-3").children(clip(log.serviceName)), traceLink),
+					h.div.class("flex gap-4 md:hidden").children(h.span.class("truncate text-ink-3").children(clip(log.serviceName)), h.span.class("sm:hidden").children(traceLink)),
 					isOpen && h.div.class("my-2 border-l-2 border-line pl-3").children(
 						h.dl.class("mb-2 flex flex-wrap gap-x-5 gap-y-0.5").children(
 							fact("Scope", log.scopeName),

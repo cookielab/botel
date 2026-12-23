@@ -128,7 +128,7 @@ export const SpanLogs = <M>(h: Html.H<M>, logs: ReadonlyArray<LogItem>) =>
 	h.ol.class("space-y-2").children(
 		logs.map((log) =>
 			h.li.key(log.id).children(
-				h.div.class("flex gap-3").children(h.span.class("text-ink-3 tabular-nums").children(formatTimestamp(log.timestamp)), Severity(h, log.severityText)),
+				h.div.class("flex gap-3").children(h.span.class("text-ink-3 tabular-nums").children(formatTimestamp(log.timestamp)), h.span.class("min-w-0 wrap-anywhere").children(Severity(h, clip(log.severityText)))),
 				h.div.class("whitespace-pre-wrap wrap-anywhere").children(LongText(h, log.body)),
 			)
 		),

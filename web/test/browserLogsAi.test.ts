@@ -170,6 +170,32 @@ test("a link to a part of a page takes the focus along", async () => {
 	expect(await focused()).toBe("TraceSpan")
 })
 
+test("odd names fit at every width, each log names its service, and attributes do not pass for its IDs", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const long = "operation".repeat(27)
+	const post = (signal: string, body: unknown) => fetch(`${url}/v1/${signal}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
+	await send(url, [{ id: 1, name: "chat", attributes: [attribute("gen_ai.operation.name", long), attribute("gen_ai.agent.name", "look")] }])
+	await post("logs", { resourceLogs: [{ resource: { attributes: [attribute("service.name", "harbor")] }, scopeLogs: [{ logRecords: [{ traceId: "1".padStart(32, "0"), spanId: "1".padStart(16, "0"), timeUnixNano: `${BigInt(Date.now()) * 1_000_000n}`, severityText: "L".repeat(240), body: { stringValue: "moored" }, attributes: [attribute("trace ID", "not the trace")] }] }] }] })
+	const { page } = await openPage()
+	for (const width of [320, 640, 700, 768, 1440]) {
+		await page.setViewportSize({ width, height: 800 })
+		const isTooWide = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+		await page.goto(`${url}/ai`)
+		expect((await page.getByRole("link", { name: "look" }).boundingBox())!.width, `${width}`).toBeGreaterThan(20)
+		expect(await isTooWide(), `${width}`).toBe(0)
+		await page.goto(`${url}/ai/${"1".padStart(16, "0")}`)
+		await page.getByText("moored").waitFor()
+		expect(await isTooWide(), `${width}`).toBe(0)
+		await page.goto(`${url}/logs`)
+		await page.getByRole("table").getByText("harbor", { exact: true }).filter({ visible: true }).waitFor()
+		expect(await page.getByRole("link", { name: "Trace", exact: true }).count(), `${width}`).toBe(1)
+		expect(await isTooWide(), `${width}`).toBe(0)
+	}
+	await page.getByRole("button", { name: /details/ }).click()
+	await page.getByText("1".padStart(32, "0")).waitFor()
+	await page.getByText("not the trace").waitFor()
+})
+
 test("one call does not pass on what was unfolded or how far it was read", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const prompt = attribute("ai.prompt", "a line of text\n".repeat(2000))
