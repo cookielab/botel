@@ -4,7 +4,7 @@ Motel 0.2.8 (`31186212`) has 192 test declarations in 14 files. Each one ends up
 
 | Motel file | Declarations | Ported | Adapted | Dropped | Open |
 |---|---|---|---|---|---|
-| `src/telemetry.test.ts` | 58 | 13 | 0 | 0 | 45 |
+| `src/telemetry.test.ts` | 58 | 11 | 2 | 0 | 45 |
 | `src/ui/waterfallNav.test.ts` | 41 | 0 | 0 | 0 | 41 |
 | `src/ui/aiChatModel.test.ts` | 28 | 0 | 0 | 0 | 28 |
 | `src/daemon.test.ts` | 14 | 0 | 5 | 0 | 9 |
@@ -18,13 +18,18 @@ Motel 0.2.8 (`31186212`) has 192 test declarations in 14 files. Each one ends up
 | `src/ui/cachedLoader.test.ts` | 2 | 0 | 0 | 0 | 2 |
 | `src/ui/serviceSelection.test.ts` | 1 | 0 | 0 | 0 | 1 |
 | `src/ui/traceDetailsWidth.repro.test.ts` | 1 | 0 | 0 | 0 | 1 |
-| **Total** | **192** | **18** | **5** | **0** | **169** |
+| **Total** | **192** | **16** | **7** | **0** | **169** |
 
 ## Ported so far
 
-From `telemetry.test.ts`, in `src/store/`: "creates fresh DBs with auto_vacuum=INCREMENTAL", "lists trace summaries without loading spans", "lists trace summaries filtered by service", "lists services with recent child-span activity even when the root started earlier", "returns trace details through the query worker when spans share empty event arrays", "looks up a span directly by spanId", "incremental_vacuum reclaims pages back to the OS after deletes", "retention prunes old correlated orphan logs and preserves recent logs", "retention cleans orphan log indexes even when no logs are deleted", "does not rewrite legacy auto_vacuum databases on startup", "incrementally backfills historical AI FTS content", "uses the canonical earliest root when directly looking up a later root span" and "lists spans for a trace".
+From `telemetry.test.ts`, in `src/store/`: "creates fresh DBs with auto_vacuum=INCREMENTAL", "lists trace summaries without loading spans", "lists trace summaries filtered by service", "lists services with recent child-span activity even when the root started earlier", "returns trace details through the query worker when spans share empty event arrays", "looks up a span directly by spanId", "incremental_vacuum reclaims pages back to the OS after deletes", "retention prunes old correlated orphan logs and preserves recent logs", "does not rewrite legacy auto_vacuum databases on startup", "uses the canonical earliest root when directly looking up a later root span" and "lists spans for a trace".
 
 From `otlp.test.ts`, in `src/otlp/`: all five.
+
+Adapted from `telemetry.test.ts`, in `src/store/`:
+
+- "retention cleans orphan log indexes even when no logs are deleted". It only leaves attributes behind, because an index entry cannot outlive its log.
+- "incrementally backfills historical AI FTS content". The upgrade from version 2 fills the index in one go.
 
 Adapted from `daemon.test.ts`, in `web/test/health.test.ts`, `logs.test.ts` and `maintenance.test.ts`. They start the server directly until 1.8 adds the daemon:
 

@@ -101,7 +101,7 @@ Rules for all tables:
 - `PRAGMA user_version` tracks the schema. Each version adds to the one before, and the server upgrades an older file when it opens it. `application_id` marks a Botel file, and Botel refuses any other non-empty database.
 - `auto_vacuum = INCREMENTAL` is set before the first table is created.
 
-Maintenance runs every 10 s in short transactions until nothing is left to do: expired rows, the size cap, `merge`, orphans, then `incremental_vacuum` and a checkpoint. It borrows the writer without the 8 s deadline, and so do schema upgrades. Active traces are never evicted. Pages in use are `page_count - freelist_count`.
+Maintenance runs every 10 s in short transactions until nothing is left to do: expired rows, the size cap, `merge`, orphans, then `incremental_vacuum` and a checkpoint. It borrows the writer without the 8 s deadline, and so do schema upgrades. Active traces are never evicted. Before live rows go for size, the full-text indexes are compacted if enough was deleted since the last time. Pages in use are `page_count - freelist_count`.
 
 Rejected: one generic table for all signals. It would rewrite phase 1 and lose the useful indexes.
 
