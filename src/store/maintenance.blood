@@ -204,8 +204,9 @@ priv fn merge_indexes(budget: i64) -> bool needs { sql.Db } fails { sql.Error } 
 priv fn needs_compacting(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let deleted = sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'uncompacted_bytes'".scalar_opt<i64>()? ?? 0
     let excess = excess(retention)?
-    // Compacting frees less than was deleted. While that isn't enough, rows have to go anyway.
-    let worth = std.num.max(excess, retention.max_size_mb.to_i64() * 1024 * 1024 / UNCOMPACTED_PART)
+    // A deleted row leaves its old entries and a mark for each, together up to about twice what was counted. Below a
+    // third of the excess, compacting would not free enough, and rows have to go anyway.
+    let worth = std.num.max(excess / 3, retention.max_size_mb.to_i64() * 1024 * 1024 / UNCOMPACTED_PART)
     deleted >= if excess == 0 { MAX_UNCOMPACTED } else { std.num.min(worth, MAX_UNCOMPACTED) }
 }
 

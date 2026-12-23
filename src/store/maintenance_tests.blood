@@ -205,6 +205,30 @@ test "live rows survive when only entries of deleted rows exceed the size limit"
     }
 }
 
+test "live traces that fit survive beside expired logs, whose entries take more than was counted" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        let used = sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size"
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                // Not an AI attribute, so no index entries of live rows hide the effect.
+                let more = ",\"attributes\":[{\"key\":\"a\",\"value\":{\"stringValue\":\"${"x".repeat(3500)}\"}}]"
+                let _ = ingest("api", [ span_json("t$i", "s", "", "op", i.to_i64(), i.to_i64() + 1, more) for i in 0..570 ])?
+            }
+            let live = number(used)?
+            assert live > 4_800_000 && live < 5 * 1024 * 1024
+            provide { sqlite.Connection(.Writer) } {
+                let _ = store_logs("api", [ log(NOW - 2 * DAY_MS, prose(i * 2, 1100), .None, .None)? for i in 0..200 ])?
+            }
+            maintain_now(Retention { max_size_mb: 5, ..default_retention() })?
+            assert number(sql"SELECT count(*) FROM spans")? == 570
+        }
+    }
+}
+
 test "a database with a few very large traces loses only as many as needed" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
