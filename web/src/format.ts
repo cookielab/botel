@@ -18,6 +18,9 @@ const time = new Intl.DateTimeFormat("en-US", {
 })
 export const formatTimestamp = (date: Date): string => time.format(date)
 
+const day = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" })
+export const formatDay = (date: Date): string => day.format(date)
+
 export const formatRelativeTime = (date: Date, now: number): string => {
 	const ago = now - date.getTime()
 	if (ago < 1000) return "just now"

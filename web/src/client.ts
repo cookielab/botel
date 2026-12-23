@@ -1,6 +1,6 @@
 import { Context, Effect, Fiber, Layer, Option, Schedule, Schema, Semaphore } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
-import { HttpApiClient } from "effect/http-api"
+import { HttpApiClient, HttpApiClientError } from "effect/http-api"
 import { AsyncResult } from "effect/reactivity"
 import { Query, UiHttpApi } from "effect/ui"
 import { BotelHttpApi } from "./api.ts"
@@ -35,6 +35,10 @@ const patient = (client: HttpClient.HttpClient) =>
 export class BotelClient extends Context.Service<BotelClient, HttpApiClient.ForApi<typeof BotelHttpApi>>()("BotelClient") {
 	static readonly layer = Layer.effect(BotelClient, HttpApiClient.make(BotelHttpApi, { transformClient: patient }))
 }
+
+/** Without the filters that are not set, which the client would refuse. */
+const defined = <K extends string>(filters: Readonly<Partial<Record<K, string | undefined>>>) =>
+	Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== undefined)) as { readonly [_ in K]?: string }
 
 const telemetry = { api: BotelHttpApi, client: BotelClient, group: "telemetry", staleTime: "2 seconds" } as const
 
@@ -72,6 +76,30 @@ export class ListTraceLogs extends UiHttpApi.QueryService<ListTraceLogs>()("List
 	request: ({ traceId }) => ({ params: { traceId }, query: { limit: 200, lookback: EVER } }),
 	refetchInterval: (_result, { running }) => (running ? "5 seconds" : undefined),
 }) {}
+
+const Logs = UiHttpApi.schemas({ api: BotelHttpApi, group: "telemetry", endpoint: "logs" })
+
+/** The newest logs that match, a hundred at a time. */
+export class ListLogs extends Query.InfiniteService<ListLogs>()("ListLogs", {
+	args: { service: Schema.optional(Schema.String), severity: Schema.optional(Schema.String), body: Schema.optional(Schema.String) },
+	page: Logs.success,
+	items: ({ data }) => data,
+	key: ({ id }) => id,
+	error: Logs.error,
+	cursor: Schema.String,
+	next: ({ meta }) => (meta.truncated ? Option.fromNullOr(meta.nextCursor) : Option.none()),
+	staleTime: "2 seconds",
+	// Older logs stay in place while someone reads them. A text can take the server a second or more to find.
+	refetchInterval: (result, { body }) =>
+		Option.exists(AsyncResult.value(result), (pages) => pages.length > 1) ? undefined : body === undefined ? "5 seconds" : "15 seconds",
+}) {
+	static readonly layer = this.toLayer(
+		Effect.map(BotelClient, ({ telemetry }) => (filters, cursor) =>
+			HttpApiClientError.wrap(
+				telemetry.logs({ query: { ...defined(filters), ...(Option.isSome(cursor) ? { cursor: cursor.value } : {}), limit: 100, lookback: "1d" } }),
+			)),
+	)
+}
 
 export class GetOpenApi extends Query.Service<GetOpenApi>()("GetOpenApi", {
 	success: OpenApiDocument,

@@ -8,6 +8,9 @@ export const AppRoute = Route.union(
 			params: { traceId: Schema.String },
 			search: { span: Schema.optional(Schema.String), view: Schema.optional(Schema.Literal("logs")) },
 		}),
+		Logs: Route.make("/logs", {
+			search: { service: Schema.optional(Schema.String), severity: Schema.optional(Schema.String), body: Schema.optional(Schema.String) },
+		}),
 		Docs: Route.make("/docs"),
 		NotFound: Route.make("/*"),
 	},

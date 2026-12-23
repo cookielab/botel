@@ -4,13 +4,13 @@ import type { AsyncResult } from "effect/reactivity"
 import { AsyncResult as Result } from "effect/reactivity"
 import { Command, type View } from "effect/ui"
 import type { Html } from "effect/ui/html"
-import { GetOpenApi, GetTrace, ListServices, ListTraceLogs, ListTraces } from "../client.ts"
+import { GetOpenApi, GetTrace, ListLogs, ListServices, ListTraceLogs, ListTraces } from "../client.ts"
 import type { LogItem } from "../domain.ts"
 import { formatTimestamp } from "../format.ts"
 
 /** Asks again for everything that is on the page. */
 export class Refresh extends Command.Service<Refresh>()("Refresh", {
-	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, GetOpenApi],
+	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, ListLogs, GetOpenApi],
 }) {
 	static readonly layer = this.toLayer(() => Effect.void)
 }
@@ -52,7 +52,7 @@ type Failure = HttpApiClientError.HttpApiClientError | { readonly error: string 
 export const explain = (error: Failure | undefined): string => {
 	if (error instanceof HttpApiClientError.HttpApiClientError) {
 		if (error.kind === "TransportError") return "Botel does not answer. The command botel status says whether it runs."
-		if (error.status === 503) return "The database is busy with other requests. Try again in a moment."
+		if (error.status === 503) return "The database is busy, or this took it too long. Try again in a moment."
 		if (error.status === 500) return "Botel failed to answer. The file daemon.log in its state directory may say why."
 		return `Botel sent an answer that this page cannot use: ${error.message}. After an update of Botel, reload the page.`
 	}

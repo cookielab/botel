@@ -5,6 +5,7 @@ import { NavigationLinks } from "effect/ui/kit"
 import { BotelClient } from "./client.ts"
 import { Notice } from "./components/shared.ts"
 import { DocsPage } from "./pages/DocsPage.ts"
+import { LogsPage } from "./pages/LogsPage.ts"
 import { TraceDetailPage } from "./pages/TraceDetailPage.ts"
 import { TracesPage } from "./pages/TracesPage.ts"
 import { AppRoute } from "./routes.ts"
@@ -24,7 +25,9 @@ export const App = Html.component({
 	view: (h, { route }) => {
 		const links = [
 			{ label: "Traces", href: AppRoute.Traces.href(), active: route._tag === "Traces" || route._tag === "Trace" },
-			{ label: "API reference", href: AppRoute.Docs.href(), active: route._tag === "Docs" },
+			{ label: "Logs", href: AppRoute.Logs.href(), active: route._tag === "Logs" },
+			// A phone has no room for the second word.
+			{ label: ["API", h.span.class("max-sm:sr-only").children("\u00a0reference")], href: AppRoute.Docs.href(), active: route._tag === "Docs" },
 		]
 		return h.div.class("flex min-h-dvh flex-col").children(
 			// External, or the router would scroll there without moving the focus.
@@ -54,6 +57,7 @@ export const App = Html.component({
 				AppRoute.match(route, {
 					Traces: (route) => TracesPage(h, { key: AppRoute.printPath(route), props: { route } }),
 					Trace: (route) => TraceDetailPage(h, { key: AppRoute.printPath(route), props: { route } }),
+					Logs: (route) => LogsPage(h, { key: AppRoute.printPath(route), props: { route } }),
 					Docs: (route) => DocsPage(h, { key: AppRoute.printPath(route) }),
 					NotFound: () => Notice(h, { title: "There is no such page", isPage: true, children: [h.a.attr("href", AppRoute.Traces.href()).class("text-teal underline").children("Go to the traces")] }),
 				}),
