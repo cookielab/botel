@@ -16,6 +16,8 @@ pub struct Progress {
     pub log_id: i64 = 0,
     /// About how much was deleted since the full-text indexes were last compacted. Unknown at the start, so a lot.
     pub deleted_bytes: i64 = std.i64.MAX,
+    /// The file has yet to shrink, because a reader was in the way.
+    pub needs_checkpoint: bool = false,
 }
 
 /// About the most that one step deletes. All other writes wait for it.
@@ -201,14 +203,22 @@ priv fn free_pages() -> bool needs { sql.Db } fails { sql.Error } {
     pages()?.free < before.free
 }
 
-/// Moves the write-ahead log into the database, which shrinks the file, and lets the log start over.
-priv fn checkpoint() needs { sql.Db } fails { sql.Error } {
-    // It waits for readers and holds the writer meanwhile. The next one can do what this one leaves.
+@derive(sql.Row, Copy)
+priv struct Checkpoint {
+    pub busy: i64,
+    pub log: i64,
+    pub checkpointed: i64,
+}
+
+/// Moves the write-ahead log into the database, which shrinks the file, and lets the log start over. Returns whether
+/// it got to the end.
+priv fn checkpoint() -> bool needs { sql.Db } fails { sql.Error } {
+    // It waits for readers and holds the writer meanwhile. The next pass can do what this one leaves.
     let wait = sql"PRAGMA busy_timeout".scalar<i64>()?
     sql.exec_script("PRAGMA busy_timeout = 100")?
-    let done = try sql.exec_script("PRAGMA wal_checkpoint(RESTART)")
+    let done = try sql"PRAGMA wal_checkpoint(RESTART)".query_one<Checkpoint>()
     sql.exec_script("PRAGMA busy_timeout = $wait")?
-    done?
+    done?.busy == 0
 }
 
 /// How long the writer is free for others between two steps.
@@ -232,7 +242,6 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
 {
     let cutoff_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS - retention.max_age_hours.to_i64() * 3_600_000
     provide { sqlite.Connection(.Upkeep) } { reconcile_summaries(mut progress)? }
-    let changed = false
     loop {
         if stop.wait_timeout(PAUSE_NS) { return }
         let deleted = provide { sqlite.Connection(.Upkeep) } { expire_traces(retention, cutoff_ms)? }
@@ -243,7 +252,7 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
             if provide { sqlite.Connection(.Upkeep) } { needs_compacting(retention, progress)? } {
                 if !merge_all(-MERGE_PAGES, stop)? { return }
                 progress.deleted_bytes = 0
-                changed = true
+                progress.needs_checkpoint = true
             }
             deleted = provide { sqlite.Connection(.Upkeep) } { evict_traces(retention)? }
             if stop.wait_timeout(PAUSE_NS) { return }
@@ -251,14 +260,14 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
         }
         if deleted == 0 { break }
         progress.deleted_bytes = progress.deleted_bytes.saturating_add(deleted)
-        changed = true
+        progress.needs_checkpoint = true
         if !merge_all(MERGE_PAGES, stop)? { return }
     }
     provide { sqlite.Connection(.Upkeep) } { delete_orphans(mut progress)? }
     loop {
         if stop.wait_timeout(PAUSE_NS) { return }
         if !provide { sqlite.Connection(.Upkeep) } { free_pages()? } { break }
-        changed = true
+        progress.needs_checkpoint = true
     }
-    if changed { provide { sqlite.Connection(.Upkeep) } { checkpoint()? } }
+    if progress.needs_checkpoint { progress.needs_checkpoint = !provide { sqlite.Connection(.Upkeep) } { checkpoint()? } }
 }
