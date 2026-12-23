@@ -408,6 +408,27 @@ test "the parts of a gen_ai agent count until it arrives, and give it their toke
     }
 }
 
+test "each token count of a gen_ai agent is its own or the sum of its parts" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // The model didn't say how many tokens it read.
+            let usage: Vec<(str, str)> = [("gen_ai.usage.output_tokens", "3"), ("gen_ai.usage.cache_read.input_tokens", "1")]
+            let _ = ingest("api", [
+                span_json("t", "agent", "", "invoke_agent m", 0, 9, doing("invoke_agent", usage.clone())),
+                span_json("t", "chat", "agent", "chat m", 1, 8, doing("chat", usage)),
+            ])?
+            let calls = search_ai_calls(AiFilter { since_ms: 0 }, 20)?
+            assert calls.len() == 1 && calls[0].usage.input_tokens is .None
+            assert calls[0].usage.output_tokens == .Some(3.0) && calls[0].usage.cached_input_tokens == .Some(1.0)
+            assert call_groups(.Model, .OutputTokens)? == ["unknown 3.0 1"]
+        }
+    }
+}
+
 test "gen_ai spans are parts only of an agent or of the same operation" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

@@ -84,12 +84,13 @@ priv fn with_inside() -> sql.Query {
     "
 }
 
-/// The tokens of a call. An embedding and a failed agent have none of their own, but their parts do.
+/// The tokens of a call. An embedding and a failed agent have none of their own, but their parts do. Each count is looked
+/// at by itself, because a model can leave out any of them.
 priv fn tokens(keys: [str; 2]) -> sql.Query {
-    sql"CASE WHEN op.value IS NULL OR ${attribute(INPUT_TOKENS[1])} IS NOT NULL THEN ${either(keys)} ELSE (
+    sql"coalesce(${either(keys)}, CASE WHEN op.value <> 'execute_tool' THEN (
         ${with_inside()} SELECT CAST(sum(CAST(a.value AS REAL)) AS TEXT) FROM inside CROSS JOIN span_attributes a
         ON a.trace_id = spans.trace_id AND a.span_id = inside.span_id AND a.key = '${sql.frag(keys[1])}'
-    ) END"
+    ) END)"
 }
 
 /// How a text begins in the messages of the `gen_ai` conventions.
