@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { Client } from "@modelcontextprotocol/client"
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio"
 import { expect, onTestFinished, test } from "vitest"
@@ -115,6 +116,7 @@ test("stdout has one message for each request and nothing else, whatever comes i
 	onTestFinished(() => {
 		child.kill("SIGKILL")
 	})
+	const closed = once(child, "close")
 	const output = child.stdout.setEncoding("utf8").toArray() as Promise<Array<string>>
 	const request = (id: unknown, method: string, params?: unknown) => JSON.stringify({ jsonrpc: "2.0", id, method, params })
 	child.stdin.write([
@@ -143,5 +145,5 @@ test("stdout has one message for each request and nothing else, whatever comes i
 	])
 	expect(answers.filter((answer) => answer.result?.protocolVersion).map((answer) => answer.result.protocolVersion)).toEqual(["2025-11-25", "2025-03-26"])
 	expect(answers.filter((answer) => answer.result?.isError)).toHaveLength(2)
-	expect(child.exitCode).toBe(0)
+	expect(await closed).toEqual([0, null])
 })
