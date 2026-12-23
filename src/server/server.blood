@@ -204,6 +204,8 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
         std.sys.IoError { kind, path } => fail ServerFailed { message: "$path: ${kind.message()}" },
         sqlite.OpenFailed { message } => fail ServerFailed { message: "cannot open $path: $message" },
         botel.store.WrongDatabase { message } => fail ServerFailed { message: "cannot use $path: $message" },
+        // SQLite's error for a full disk is one of these.
+        sql.Error.Internal => fail ServerFailed { message: "cannot set up $path: SQLite failed. Check that the disk has free space" },
         error => fail ServerFailed { message: "cannot set up $path: $error" },
     }
 }

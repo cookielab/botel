@@ -323,6 +323,12 @@ priv fn log_since(config: botel.Config, from: u64) -> str needs { std.sys.Fs } {
     (read ?? "").trim()
 }
 
+/// The same for a message.
+priv fn log_text(config: botel.Config, from: u64) -> str needs { std.sys.Fs } {
+    let text = log_since(config, from)
+    if text.is_empty() { "${log_path(config)} says nothing. Check that the disk has free space." } else { "${log_path(config)} says:\n$text" }
+}
+
 /// Starts `botel server` in a session of its own, and waits until it is registered. Needs the lock.
 priv fn launch(config: botel.Config) -> Entry
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.ProcSys, std.os.Libc }
@@ -357,7 +363,7 @@ priv fn launch(config: botel.Config) -> Entry
     loop {
         if read_entry(config.state_dir, pid) is .Some(entry) && entry.instance_id == instance_id && is_running(entry) { return entry }
         if child.try_wait()? is .Some(_) {
-            fail DaemonFailed { message: "the daemon stopped while it was starting. ${log_path(config)} says:\n${log_since(config, log_start)}" }
+            fail DaemonFailed { message: "the daemon stopped while it was starting. ${log_text(config, log_start)}" }
         }
         if std.sys.Clock.now() >= end {
             fail DaemonFailed { message: "the daemon with pid $pid has not registered itself in ${config.state_dir}. See ${log_path(config)}" }
@@ -442,7 +448,7 @@ priv fn wait_for_ingest(config: botel.Config, entry: Entry)
             error => {
                 // The connection ends before the process does.
                 if !wait_gone(entry, GRACE) { fail error }
-                fail DaemonFailed { message: "the daemon stopped before it was ready. ${log_path(config)} says:\n${log_since(config, 0)}" }
+                fail DaemonFailed { message: "the daemon stopped before it was ready. ${log_text(config, 0)}" }
             },
         }
     }
