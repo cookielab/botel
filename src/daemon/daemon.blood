@@ -438,8 +438,9 @@ priv fn find_or_launch(config: botel.Config) -> Entry
 {
     let lock = take_lock(config)?
     defer { std.sys.Fs.close(move lock) ?? () }
-    remove_stale(config.state_dir)?
     let view = look(config, PATIENT_LOOK)?
+    // Not before, because a killed server counts as running until its last thread is gone. The look waits for that.
+    remove_stale(config.state_dir)?
     if launched(view)? is .Some(entry) {
         if entry.url != url_of(config) {
             fail DaemonFailed {
