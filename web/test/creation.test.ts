@@ -88,6 +88,8 @@ test("a server waits for another one that is creating the database", async () =>
 const journal = (pages: number) => {
 	const header = Buffer.alloc(512)
 	header.set([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+	// As many records follow, one for each page.
+	header.writeUInt32BE(pages, 8)
 	header.writeUInt32BE(pages, 16)
 	header.writeUInt32BE(512, 20)
 	header.writeUInt32BE(4096, 24)
