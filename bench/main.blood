@@ -118,7 +118,7 @@ priv fn run_rounds(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.T
 {
     let stop = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move stop)
-    let cursors = botel.store.Cursors {}
+    let progress = botel.store.Progress {}
     let retention = botel.store.Retention { max_age_hours: 1, max_size_mb: 10, trace_batch: 100, log_batch: 5000 }
     let first_pages: i64 = 0
     let live = (ROUND_LOGS.to_i64(), (ROUND_TRACES * SPANS_PER_TRACE).to_i64())
@@ -135,7 +135,7 @@ priv fn run_rounds(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.T
                 let _ = botel.store.ingest_logs(new_logs)?
                 let _ = botel.store.ingest_spans(new_traces)?
             }
-            botel.store.maintain(retention, mut cursors, stop)?
+            botel.store.maintain(retention, mut progress, stop)?
             if found("round$round")? != live { fail Broken { what: "round $round lost new rows" } }
             if found("round${round - 1}")? != (0, 0) { fail Broken { what: "round $round finds deleted text" } }
             let pages = number(sql"SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count")?

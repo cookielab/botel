@@ -84,9 +84,9 @@ priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 priv fn run_maintenance(retention: botel.store.Retention, interval_seconds: u64, stop: std.sync.WaitFlag)
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Stdio }
 {
-    let cursors = botel.store.Cursors {}
+    let progress = botel.store.Progress {}
     loop {
-        try { botel.store.maintain(retention, mut cursors, stop)? } catch {
+        try { botel.store.maintain(retention, mut progress, stop)? } catch {
             error => std.sys.Stdio.eprintln("botel: maintenance failed and will be tried again: $error"),
         }
         if stop.wait_timeout(interval_seconds * 1_000_000_000) { return }

@@ -10,10 +10,10 @@ priv fn default_retention() -> Retention { Retention { max_age_hours: 24, max_si
 priv fn maintain_now(retention: Retention) needs { sqlite.File, sqlite.Sys } fails { sql.Error } {
     let stop = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move stop)
-    let cursors = Cursors {}
+    let progress = Progress {}
     provide { std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: NOW * botel.NS_PER_MS })
-        maintain(retention, mut cursors, stop)?
+        maintain(retention, mut progress, stop)?
     }
 }
 
@@ -185,6 +185,27 @@ test "a database that is too large loses its oldest rows, whether logs or traces
 /// `count` words that hardly repeat, as in real text. `seed` keeps two texts apart.
 priv fn prose(seed: u64, count: u64) -> str {
     std.text.join([ "w${(seed * 1_000 + i) * 7_919 % 1_000_003}" for i in 0..count ], " ")
+}
+
+test "live rows survive when only entries of deleted rows exceed the size limit" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = store_logs("api", [ log(NOW, "live ${prose(i, 20)}", .None, .None)? for i in 0..500 ])?
+                for batch in 1..=3 {
+                    let _ = store_logs("api", [ log(NOW - 2 * DAY_MS, prose(batch * 5000 + i, 20), .None, .None)? for i in 0..5000 ])?
+                }
+            }
+            maintain_now(Retention { max_size_mb: 2, ..default_retention() })?
+            assert number(sql"SELECT count(*) FROM logs")? == 500
+            assert found("live")? == [0, 500, 0]
+            check_integrity()?
+        }
+    }
 }
 
 test "a database with a few very large traces loses only as many as needed" {

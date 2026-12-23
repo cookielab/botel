@@ -9,16 +9,21 @@ pub struct Retention {
     pub log_batch: u64,
 }
 
-/// How far the checks that go through the whole database have come. They start over at the end.
-pub struct Cursors {
+/// What maintenance remembers from one pass to the next.
+pub struct Progress {
+    /// How far the checks that go through the whole database have come. They start over at the end.
     pub trace_id: str = "",
     pub log_id: i64 = 0,
+    /// About how much was deleted since the full-text indexes were last compacted. Unknown at the start, so a lot.
+    pub deleted_bytes: i64 = std.i64.MAX,
 }
 
 /// About the most that one step deletes. All other writes wait for it.
 priv const STEP_BYTES: i64 = 2 * 1024 * 1024
 /// What a span or log takes besides its text, roughly.
 priv const ROW_BYTES: i64 = 1024
+/// The full-text indexes are compacted once deleted rows took one part in this many of the size limit.
+priv const DELETED_PART: i64 = 20
 /// Rows that one step of a check reads.
 priv const CHECK_ROWS: i64 = 5000
 /// Pages that one step merges in a full-text index, or gives back to the file system.
@@ -50,16 +55,16 @@ priv fn excess(retention: Retention) -> i64 needs { sql.Db } fails { sql.Error }
 
 /// Writes the summaries that don't match their spans. Eviction goes by the summaries, so a trace without one would
 /// stay forever.
-priv fn reconcile_summaries(mut cursors: Cursors) needs { sql.Db } fails { sql.Error } {
-    let after = cursors.trace_id.clone()
+priv fn reconcile_summaries(mut progress: Progress) needs { sql.Db } fails { sql.Error } {
+    let after = progress.trace_id.clone()
     let last = sql"SELECT max(trace_id) FROM (SELECT trace_id FROM spans WHERE trace_id > $after ORDER BY trace_id LIMIT $CHECK_ROWS)".scalar<Option<str>>()?
-    cursors.trace_id = (last ?? "").clone()
+    progress.trace_id = (last ?? "").clone()
     if last is .None { return }
     let wrong = sql.column<str>(sql"
         SELECT trace_id FROM (
-            ${sql.frag(SUMMARIES)} WHERE trace_id > $after AND trace_id <= ${cursors.trace_id} GROUP BY trace_id
+            ${sql.frag(SUMMARIES)} WHERE trace_id > $after AND trace_id <= ${progress.trace_id} GROUP BY trace_id
             EXCEPT
-            SELECT ${sql.frag(SUMMARY_COLUMNS)} FROM trace_summaries WHERE trace_id > $after AND trace_id <= ${cursors.trace_id}
+            SELECT ${sql.frag(SUMMARY_COLUMNS)} FROM trace_summaries WHERE trace_id > $after AND trace_id <= ${progress.trace_id}
         )
     ")?
     if wrong.is_empty() { return }
@@ -158,25 +163,33 @@ priv fn evict_logs(retention: Retention) -> i64 needs { sql.Db } fails { sql.Err
 }
 
 /// Deletes attributes whose log is gone.
-priv fn delete_orphans(mut cursors: Cursors) needs { sql.Db } fails { sql.Error } {
-    let after = cursors.log_id
+priv fn delete_orphans(mut progress: Progress) needs { sql.Db } fails { sql.Error } {
+    let after = progress.log_id
     let last = sql"SELECT max(log_id) FROM (SELECT log_id FROM log_attributes WHERE log_id > $after ORDER BY log_id LIMIT $CHECK_ROWS)".scalar<Option<i64>>()?
-    cursors.log_id = last ?? 0
+    progress.log_id = last ?? 0
     let _ = sql"
-        DELETE FROM log_attributes WHERE log_id > $after AND log_id <= ${cursors.log_id}
+        DELETE FROM log_attributes WHERE log_id > $after AND log_id <= ${progress.log_id}
         AND NOT EXISTS (SELECT 1 FROM logs WHERE id = log_id)
     ".exec()?
 }
 
-/// Merges parts of the full-text indexes, which drops entries of deleted rows. Returns whether there is more.
-priv fn merge_indexes() -> bool needs { sql.Db } fails { sql.Error } {
+/// Merges parts of the full-text indexes, which drops entries of deleted rows. A positive `budget` of pages only goes
+/// on with a merge that has begun, or merges parts of like size. A negative one begins to merge everything. Returns
+/// whether there is more.
+priv fn merge_indexes(budget: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let before = sql"SELECT total_changes()".scalar<i64>()?
     let names: [str; 3] = ["span_operation_fts", "log_body_fts", "span_attr_fts"]
     for name in names {
-        let _ = sql"INSERT INTO ${sql.frag(name)}(${sql.frag(name)}, rank) VALUES ('merge', $MERGE_PAGES)".exec()?
+        let _ = sql"INSERT INTO ${sql.frag(name)}(${sql.frag(name)}, rank) VALUES ('merge', $budget)".exec()?
     }
     // Each command counts as one change. Merging makes more.
     sql"SELECT total_changes()".scalar<i64>()? - before > 3
+}
+
+/// Whether the full-text indexes may hold enough entries of deleted rows to make the database too large. Compacting
+/// writes them anew, so it has to be worth it.
+priv fn needs_compacting(retention: Retention, progress: Progress) -> bool needs { sql.Db } fails { sql.Error } {
+    progress.deleted_bytes >= retention.max_size_mb.to_i64() * 1024 * 1024 / DELETED_PART && excess(retention)? > 0
 }
 
 /// Gives free pages back to the file system if there are many. Returns whether there are more.
@@ -202,38 +215,46 @@ priv fn checkpoint() needs { sql.Db } fails { sql.Error } {
 priv const PAUSE_NS: u64 = 10_000_000
 
 /// Merges until nothing is left to do. Returns false if `stop` came first.
-priv fn merge_all(stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+priv fn merge_all(first_budget: i64, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    let budget = first_budget
     loop {
         if stop.wait_timeout(PAUSE_NS) { return false }
-        if !provide { sqlite.Connection(.Upkeep) } { merge_indexes()? } { return true }
+        if !provide { sqlite.Connection(.Upkeep) } { merge_indexes(budget)? } { return true }
+        budget = MERGE_PAGES
     }
 }
 
 /// Deletes what is too old or too much, and tidies up after it. It borrows the writer for one short step at a time
 /// and returns early once `stop` is set.
-pub fn maintain(retention: Retention, mut cursors: Cursors, stop: std.sync.WaitFlag)
+pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.WaitFlag)
     needs { sqlite.File, sqlite.Sys, std.sys.Clock }
     fails { sql.Error }
 {
     let cutoff_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS - retention.max_age_hours.to_i64() * 3_600_000
-    provide { sqlite.Connection(.Upkeep) } { reconcile_summaries(mut cursors)? }
+    provide { sqlite.Connection(.Upkeep) } { reconcile_summaries(mut progress)? }
     let changed = false
     loop {
         if stop.wait_timeout(PAUSE_NS) { return }
         let deleted = provide { sqlite.Connection(.Upkeep) } { expire_traces(retention, cutoff_ms)? }
         if stop.wait_timeout(PAUSE_NS) { return }
         deleted += provide { sqlite.Connection(.Upkeep) } { expire_logs(retention, cutoff_ms)? }
-        // Live data goes only once nothing old is left.
+        // Live data goes only once nothing old is left, neither rows nor their entries in the indexes.
         if deleted == 0 {
+            if provide { sqlite.Connection(.Upkeep) } { needs_compacting(retention, progress)? } {
+                if !merge_all(-MERGE_PAGES, stop)? { return }
+                progress.deleted_bytes = 0
+                changed = true
+            }
             deleted = provide { sqlite.Connection(.Upkeep) } { evict_traces(retention)? }
             if stop.wait_timeout(PAUSE_NS) { return }
             deleted += provide { sqlite.Connection(.Upkeep) } { evict_logs(retention)? }
         }
         if deleted == 0 { break }
+        progress.deleted_bytes = progress.deleted_bytes.saturating_add(deleted)
         changed = true
-        if !merge_all(stop)? { return }
+        if !merge_all(MERGE_PAGES, stop)? { return }
     }
-    provide { sqlite.Connection(.Upkeep) } { delete_orphans(mut cursors)? }
+    provide { sqlite.Connection(.Upkeep) } { delete_orphans(mut progress)? }
     loop {
         if stop.wait_timeout(PAUSE_NS) { return }
         if !provide { sqlite.Connection(.Upkeep) } { free_pages()? } { break }
