@@ -36,11 +36,15 @@ Change the version in `mise.toml`, then run:
 ```sh
 mise lock
 mise install
+mise exec -- blood pkg lock
 blood="$(mise where github:anomalyco/blood)"
 rsync -a --delete --exclude='*.sig' "$blood/share/skill/" "$blood/LICENSE" .agents/skills/blood/
+perl -pi -e '$_ .= "metadata:\n  source: https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md\n" if /^description:/' .agents/skills/blood/SKILL.md
 ```
 
-The last command refreshes the `blood` agent skill, which ships with the compiler. Commit it with the version change and don't edit it by hand. The `.sig` files are left out because they add 2 MB and `blood map --sig` prints the same signatures.
+`mise lock` pins the compiler and `blood pkg lock` the first-party packages, which must have its version. Compare the checksums in `mise.lock` with the ones in the release notes.
+
+The last two commands refresh the `blood` agent skill, which ships with the compiler, and add the two lines that name its source. Commit it with the version change and don't edit it by hand. The `.sig` files are left out because they add 2 MB and `blood map --sig` prints the same signatures.
 
 For SQLite, change the URL too, and compare the archive's SHA3-256 with the one on [sqlite.org](https://sqlite.org/download.html) before you commit the lock. The test in `sqlite/` also names the version.
 
