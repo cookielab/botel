@@ -68,6 +68,22 @@ describe.each([["new", newDatabase], ["old", databaseSetBack]])("%s database", (
 	}, 60_000)
 })
 
+test("a server waits for another one that is creating the database", async () => {
+	const database = temporaryDatabase()
+	mkdirSync(dirname(database))
+	const other = new DatabaseSync(database)
+	// Not in write-ahead mode yet, and about to write.
+	other.exec("PRAGMA user_version = 1; PRAGMA user_version = 0; BEGIN IMMEDIATE")
+	const server = await startBotel(database)
+	const storing = store(server, "waited")
+	await sleep(300)
+	other.exec("ROLLBACK")
+	other.close()
+	await storing
+	expect(await server.stop()).toBe(0)
+	expect(await tracesAfterNextStart(database)).toEqual(["next", "waited"])
+}, 20_000)
+
 /** The start of a journal that a killed program left, whose database had `pages` before. */
 const journal = (pages: number) => {
 	const header = Buffer.alloc(512)

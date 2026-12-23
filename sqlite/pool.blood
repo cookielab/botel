@@ -56,12 +56,23 @@ priv fn set_up_writer(mut conn: Conn) -> bool needs { Sys, std.sys.Clock } fails
     is_wal
 }
 
+/// `set_up_writer`, repeated while another connection writes. SQLite doesn't wait when it turns on write-ahead logging in a
+/// file that somebody else is creating.
+priv fn set_up_writer_waiting(mut conn: Conn, wait: std.time.Duration) -> bool needs { Sys, std.sys.Clock } fails { sql.Error } {
+    let end = std.sys.Clock.now() + wait.ns.to_u64()
+    loop {
+        let result = try set_up_writer(mut conn)
+        if !(result is .Err(sql.Error.Busy)) || std.sys.Clock.now() >= end { return result? }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 priv fn open_writer(path: str, options: Options) -> Conn needs { Sys, std.sys.Clock } fails { OpenFailed } {
     let conn = open_conn(path, OPEN_READWRITE | OPEN_CREATE, options.writer_wait, options.deadline)?
     errdefer close_conn(move conn)
     // SQLite opens a file it may not write as read-only, without an error.
     if Sys.db_readonly(conn.db, c"main") != 0 { fail OpenFailed { message: "the database file is not writable" } }
-    let is_wal = set_up_writer(mut conn) catch { _ => fail last_failure(conn) }
+    let is_wal = set_up_writer_waiting(mut conn, options.writer_wait) catch { _ => fail last_failure(conn) }
     if !is_wal { fail OpenFailed { message: "the database cannot use write-ahead logging" } }
     move conn
 }
