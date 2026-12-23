@@ -1,0 +1,12 @@
+namespace botel.server
+
+test "the database directory is created, and a bare file name needs none" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-server")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_parent("rel.sqlite")?
+        let parent = dir.join("a/b")?
+        make_parent(std.path.join(parent, "t.sqlite"))?
+        assert std.sys.Fs.exists(parent)?
+    }
+}
