@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import { Client } from "@modelcontextprotocol/client"
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio"
@@ -83,6 +83,53 @@ test("a prompt that was cut inside an emoji or is nested very deep can be read",
 	expect(JSON.stringify(JSON.parse((content[0] as { text: string }).text).data.promptMessages)).toBe(deep)
 	expect((await call("search_logs", { body: "cut \ud83d" })).answer.data).toEqual([])
 })
+
+test("a result never gets so large that the official client closes the connection", async () => {
+	const database = temporaryDatabase()
+	const { url } = await startBotel(database)
+	const store = async (spanId: string, body: string) => {
+		const logRecords = [{ traceId: "t1", spanId, timeUnixNano: `${Date.now() - 1000}000000`, body: { stringValue: body } }]
+		expect((await fetch(`${url}/v1/logs`, { method: "POST", body: JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords }] }] }) })).status).toBe(200)
+	}
+	const { client } = await connect(database)
+	// The limit is 9,437,184 bytes. In the answer of the server a quote takes two, and in the text four.
+	for (const [body, expected] of [
+		["x".repeat(4_717_500), "text and data"],
+		["x".repeat(4_719_000), "text"],
+		["x".repeat(9_435_500), "text"],
+		["x".repeat(9_437_000), "error"],
+		["x".repeat(20_000_000), "error"],
+		["\"".repeat(1_572_000), "text and data"],
+		["\"".repeat(2_358_500), "text"],
+		["\"".repeat(2_359_500), "error"],
+	] as const) {
+		const spanId = `${body[0]}-${body.length}`
+		await store(spanId, body)
+		const { content, structuredContent, isError } = await client.callTool({ name: "botel_get_span_logs", arguments: { spanId } })
+		const answer = JSON.parse((content[0] as { text: string }).text)
+		// Not in `expect`, which would print megabytes.
+		const isComplete = answer.data?.[0].body === body
+		const form = isError ? "error" : structuredContent === undefined ? "text" : "text and data"
+		expect({ spanId, form, isComplete }).toEqual({ spanId, form: expected, isComplete: expected !== "error" })
+		if (isError) {
+			expect(answer.error).toMatch(/^the result has \d+\.\d MB, and only 9\.4 MB fit into the message\. Use a smaller limit, and cursor for the rest\. /)
+			expect((await fetch(answer.error.match(/'(http.*)'$/)[1])).status).toBe(200)
+		}
+		expect(await client.callTool({ name: "botel_services", arguments: {} })).toMatchObject({ structuredContent: { data: ["unknown"] } })
+	}
+
+	// The requests of a batch share the limit, so the first result fits twice but not three times.
+	const batch = (count: number) => {
+		const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "botel_get_span_logs", arguments: { spanId: "x-4717500" } } }
+		const { stdout } = spawnSync(binary, ["mcp"], { env: environment(database), input: `${JSON.stringify(Array(count).fill(request))}\n`, encoding: "utf8", maxBuffer: 2 ** 26 })
+		return { answers: JSON.parse(stdout), size: Buffer.byteLength(stdout) }
+	}
+	const two = batch(2)
+	expect(two.answers.map((answer: { result: { isError: boolean } }) => answer.result.isError)).toEqual([false, false])
+	expect(two.size).toBeLessThan(9.5 * 1024 * 1024)
+	expect(batch(3).answers.map((answer: { result: { isError: boolean } }) => answer.result.isError)).toEqual([true, true, true])
+	expect(batch(101).answers.error.code).toBe(-32600)
+}, 60_000)
 
 test("a tool says what is wrong with its arguments", async () => {
 	const database = temporaryDatabase()

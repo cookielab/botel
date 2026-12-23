@@ -7,8 +7,12 @@ priv const REVISIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "202
 /// Longer than the server lets a query run.
 priv const PATIENCE_MS: u64 = 10_000
 
-/// The longest answer of the server to pass on. A trace of 50,000 spans is 12 MB.
-priv const MAX_ANSWER: u64 = 16 * 1024 * 1024
+/// The most bytes of results in one message. The official TypeScript client closes the connection at 10 MiB, and counts
+/// what surrounds them and the beginning of the next message too.
+priv const MAX_RESULTS: u64 = 9 * 1024 * 1024
+
+/// The most requests in one message. They share `MAX_RESULTS`, and an error or a list of tools must fit into each part.
+priv const MAX_BATCH: u64 = 100
 
 @derive(std.Json)
 priv struct Failure {
@@ -42,46 +46,75 @@ priv struct CallFailed {
     message: str,
 }
 
-/// The result of a tool: `json`, an object, as text and as data. Only as text if `jsonrpc` would refuse the data, for
-/// example because a prompt in it is nested too deep.
-priv fn tool_result(json: str, is_error: bool) -> str {
-    // Each message is one line. In valid JSON a line break is only space between two tokens.
-    let line = json.replace("\r", " ").replace("\n", " ")
-    let text = std.json.encode(line)
-    let start = "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":$is_error"
-    let result = "$start,\"structuredContent\":$line}"
-    if (try jsonrpc.validate_json_value_bytes(result)).is_ok() { result } else { "$start}" }
+/// The result needs more bytes than its message may have.
+@derive(Copy)
+priv struct TooLarge {
+    size: u64,
 }
 
-/// The server's JSON for a tool.
-priv fn ask(config: botel.Config, tool: Tool, arguments: str) -> str
+/// The result of a tool: `json`, an object, as text and as data. Only as text if both need more than `limit` bytes, or if
+/// `jsonrpc` would refuse the data, for example because a prompt in it is nested too deep.
+priv fn tool_result(json: str, is_error: bool, limit: u64) -> str fails { TooLarge } {
+    // Each message is one line. In valid JSON a line break is only space between two tokens.
+    let line = json.replace("\r", " ").replace("\n", " ")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    // Quotes and backslashes take twice as many bytes in the text.
+    std.json.push_str(mut out, line)
+    out.push_str("}],\"isError\":$is_error")
+    let end = out.len()
+    if end + 1 > limit { fail TooLarge { size: end + 1 } }
+    let data = ",\"structuredContent\":"
+    if end + data.len() + line.len() + 1 <= limit {
+        out.push_str(data)
+        out.push_str(line)
+        out.push_str("}")
+        if (try jsonrpc.validate_json_value_bytes(out.view_of())).is_ok() { return std.bytes.Bytes.into_str(move out) ?? "" }
+        out.truncate(end)
+    }
+    out.push_str("}")
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn megabytes(size: u64) -> str { "${size / 1_000_000}.${size / 100_000 % 10} MB" }
+
+/// What an agent can do about an answer of `size` bytes from `address`.
+priv fn too_large(tool: Tool, size: u64, limit: u64, address: str) -> CallFailed {
+    CallFailed {
+        message: "the result has ${megabytes(size)}, and only ${megabytes(limit)} fit into the message. ${advice(tool)} To get all of it, save it to a file: curl -o answer.json '$address'",
+    }
+}
+
+/// The result of a tool that the server answers.
+priv fn ask(config: botel.Config, tool: Tool, arguments: str, limit: u64) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { CallFailed }
 {
     try {
         let path = route(tool, arguments)?
-        let url = find_server(config)?.url
-        let response = botel.get("$url$path", PATIENCE_MS, MAX_ANSWER)?
-        let body = response.text()?
+        let address = "${find_server(config)?.url}$path"
+        // The text of the result is never shorter than the answer.
+        let response = botel.get(address, PATIENCE_MS, limit) catch {
+            http.ClientError.Response { kind: .BodyTooLarge { seen, .. }, .. } => fail too_large(tool, seen, limit, address),
+            error => fail CallFailed { message: "asking Botel failed: ${botel.why(error)}" },
+        }
+        let body = response.text() ?? ""
         if !response.is_ok() { fail CallFailed { message: "Botel returned HTTP ${response.status}: ${body.trim()}" } }
-        if tool.name == GET_DOC { return std.json.encode(Document { data: body }) }
+        if tool.name == GET_DOC { body = std.json.encode(Document { data: body }) }
         if !((std.json.Cursor.new(body).kind()?) is .Object) { fail CallFailed { message: "Botel's answer is not an object" } }
-        body
+        tool_result(body, false, limit) catch { TooLarge { size } => fail too_large(tool, size, limit, address) }
     } catch {
         CallFailed { message } => fail CallFailed { message },
         BadArgument { message } => fail CallFailed { message },
         NotFound { message } => fail CallFailed { message },
         std.json.Bad { .. } => fail CallFailed { message: "Botel's answer is not JSON" },
-        http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } =>
-            fail CallFailed { message: "the answer is larger than 16 MB. Search for a part of it instead" },
-        error => fail CallFailed { message: "asking Botel failed: ${botel.why(error)}" },
     }
 }
 
-/// Runs a tool. What goes wrong is a result too, so that the agent reads it.
-priv fn call_tool(config: botel.Config, params: str) -> str
+/// Runs a tool, whose result has at most `limit` bytes. What goes wrong is a result too, so that the agent reads it.
+priv fn call_tool(config: botel.Config, params: str, limit: u64) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
-    fails { jsonrpc.RpcError }
+    fails { jsonrpc.RpcError, TooLarge }
 {
     let call = std.json.decode<Call>(params) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("expected the name of a tool") }
     for tool in tools() {
@@ -89,14 +122,15 @@ priv fn call_tool(config: botel.Config, params: str) -> str
         if tool.name == STATUS {
             return try {
                 let _ = route(tool, call.arguments)?
-                tool_result(std.json.encode(find_server(config)?), false)
+                tool_result(std.json.encode(find_server(config)?), false, limit)?
             } catch {
-                NotFound { message } => tool_result(std.json.encode(Offline { connected: false, error: message }), false),
-                BadArgument { message } => tool_result(std.json.encode(Failure { error: message }), true),
+                NotFound { message } => tool_result(std.json.encode(Offline { connected: false, error: message }), false, limit)?,
+                BadArgument { message } => tool_result(std.json.encode(Failure { error: message }), true, limit)?,
+                TooLarge { size } => fail TooLarge { size },
             }
         }
-        return try { tool_result(ask(config, tool, call.arguments)?, false) } catch {
-            CallFailed { message } => tool_result(std.json.encode(Failure { error: message }), true),
+        return ask(config, tool, call.arguments, limit) catch {
+            CallFailed { message } => tool_result(std.json.encode(Failure { error: message }), true, limit)?,
         }
     }
     fail jsonrpc.RpcError.invalid_params("unknown tool ${std.json.encode(call.name)}")
@@ -109,8 +143,8 @@ priv fn initialize(params: str) -> str {
     "{\"protocolVersion\":\"$revision\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"botel\",\"version\":\"${botel.server.VERSION}\"}}"
 }
 
-/// The response to a request, or `.None` for a notification. None of those changes anything here.
-priv fn respond(config: botel.Config, item: jsonrpc.IncomingItem) -> Option<jsonrpc.Response>
+/// The response to a request, with a result of a tool of at most `limit` bytes, or `.None` for a notification. None of those changes anything here.
+priv fn respond(config: botel.Config, item: jsonrpc.IncomingItem, limit: u64) -> Option<jsonrpc.Response>
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     match item {
@@ -124,12 +158,13 @@ priv fn respond(config: botel.Config, item: jsonrpc.IncomingItem) -> Option<json
                         "initialize" => initialize(params),
                         "ping" => "{}",
                         "tools/list" => list_tools(),
-                        "tools/call" => call_tool(config, params)?,
+                        "tools/call" => call_tool(config, params, limit)?,
                         method => fail jsonrpc.RpcError.method_not_found_name(method),
                     },
                 }
             } catch {
-                error => .Error { error },
+                TooLarge { .. } => .Error { error: jsonrpc.RpcError.internal_error("the error is too large for the message") },
+                jsonrpc.RpcError { code, message, data } => .Error { error: jsonrpc.RpcError { code, message, data } },
             }
             .Some(jsonrpc.Response { id: request.id.clone(), outcome })
         },
@@ -143,12 +178,12 @@ priv fn answer(config: botel.Config, line: str, mut out: std.bytes.Bytes)
     // `jsonrpc` refuses half of an emoji. This replaces it, and leaves what isn't JSON to `jsonrpc`.
     let message = try { std.json.encode(std.json.decode_bytes<std.json.Value>(line)?) }.ok() ?? line
     try {
-        match jsonrpc.parse_incoming_bytes(message)? {
-            .Single { item } => if respond(config, item) is .Some(response) { jsonrpc.encode_response_into(response, mut out)? },
+        match jsonrpc.parse_incoming_bytes_with(message, jsonrpc.Options { max_batch_len: MAX_BATCH })? {
+            .Single { item } => if respond(config, item, MAX_RESULTS) is .Some(response) { jsonrpc.encode_response_into(response, mut out)? },
             // Only the revision 2025-03-26 has them.
             .Batch { items } => {
                 let responses: Vec<jsonrpc.Response> = []
-                for item in items { if respond(config, item) is .Some(response) { responses.push(response) } }
+                for item in items { if respond(config, item, MAX_RESULTS / items.len()) is .Some(response) { responses.push(response) } }
                 if !responses.is_empty() { jsonrpc.encode_response_batch_into(responses, mut out)? }
             },
         }

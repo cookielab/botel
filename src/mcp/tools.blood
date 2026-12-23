@@ -271,6 +271,18 @@ priv fn tools() -> Vec<Tool> {
     ]
 }
 
+/// How to get less from `tool`, for an agent whose answer was too large.
+priv fn advice(tool: Tool) -> str {
+    match tool.name {
+        "botel_get_trace" | "botel_get_trace_spans" => "Use botel_search_spans with this traceId, a filter and a limit, or botel_get_span for one span.",
+        "botel_get_ai_call" => "botel_search_ai_calls has the start of the prompt and of the response.",
+        "botel_get_span" => "It is a single span, so no tool returns less of it.",
+        "botel_search_spans" => "Use a smaller limit or more filters.",
+        "botel_search_traces" | "botel_search_logs" | "botel_get_trace_logs" | "botel_get_span_logs" => "Use a smaller limit, and cursor for the rest.",
+        _ => "Use a smaller limit.",
+    }
+}
+
 /// Writes what `tools/list` says about one parameter.
 priv fn write_param(mut w: std.json.Writer, param: Param) {
     w.field_object(param.name) { mut w =>
