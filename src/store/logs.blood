@@ -93,6 +93,11 @@ priv fn query_logs(wanted: [sql.Query], limit: u64) -> Vec<LogRow> needs { sql.D
 
 /// Logs, newest first.
 pub fn search_logs(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // The statements must see the same logs. Otherwise some that arrive in between could hide one that matches.
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { search_logs_in_tx(filter, limit)? } }?
+}
+
+priv fn search_logs_in_tx(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let in_columns = in_log_columns(filter, false)
     let in_text = in_log_text(filter)
     let rows: Vec<LogRow> = []

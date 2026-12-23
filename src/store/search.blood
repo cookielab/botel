@@ -244,6 +244,11 @@ priv fn query_spans(wanted: [sql.Query], limit: u64) -> Vec<SpanRow> needs { sql
 
 /// Spans, newest first.
 pub fn search_spans(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // The statements must see the same spans, as in `search_logs`.
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { search_spans_in_tx(filter, limit, now_ms)? } }?
+}
+
+priv fn search_spans_in_tx(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let in_columns = sql.and_all([
         sql"start_time_ms >= ${filter.since_ms}",
         sql.opt(filter.service) { name => sql"service_name = $name" },

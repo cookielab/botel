@@ -392,3 +392,29 @@ test "log statistics group by scope and attribute, and an own attribute wins" {
         }
     }
 }
+
+test "a stored log is found whatever is committed between two statements" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } { set_up()? }
+            for at in 1u64..=3 {
+                let trace = "t$at"
+                // With a limit of 2 the search looks at 40 logs first. Only the oldest of 39 matches.
+                provide { sqlite.Connection(.Writer) } {
+                    let _ = store_logs("api", [log(NOW + i.to_i64(), if i == 0 { "needle" } else { "hay" }, .Some(trace.clone()), .None)? for i in 0..39])?
+                }
+                let arrive = "
+                    INSERT INTO logs (trace_id, service_name, severity_text, timestamp_ms, body, attributes_json, resource_json)
+                    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+                    SELECT '$trace', 'api', 'INFO', ${NOW + 1000} + i, 'late', '{}', '{}' FROM n
+                "
+                provide { sqlite.Connection(.Reader), Meanwhile(at, arrive) } {
+                    assert bodies(LogFilter { since_ms: 0, trace_id: .Some(trace), body: .Some("needle") }, 2)? == ["needle"]
+                }
+            }
+        }
+    }
+}

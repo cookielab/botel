@@ -365,3 +365,40 @@ test "spans of one trace share the lookups that place them" {
         }
     }
 }
+
+/// Commits `script` on the writer right before statement number `at`, as a request does that arrives in between.
+priv layer Meanwhile(at: u64, script: str): sql.Db needs { sql.Db, sqlite.File, sqlite.Sys, std.sys.Clock } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if count.fetch_add(1, .Relaxed) + 1 == at { provide { sqlite.Connection(.Writer) } { sql.exec_script(script)? } }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+
+test "a stored span is found whatever is committed between two statements" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            // With a limit of 2 the search looks at 40 spans first. Only the oldest of 41 matches.
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = ingest("api", [span_json("t", "s$i", "", "op", i.to_i64(), 100, with_attributes([("i", "$i")])) for i in 0..=40])?
+            }
+            let filter = SpanFilter { since_ms: 0, trace_id: .Some("t"), status: .Some(.Ok), attributes: having([("i", "0")], []) }
+            for at in 1u64..=5 {
+                provide { sqlite.Connection(.Writer) } { sql.exec_script("UPDATE spans SET status = 'ok'")? }
+                provide { sqlite.Connection(.Reader), Meanwhile(at, "UPDATE spans SET status = 'error' WHERE span_id IN ('s39', 's40')") } {
+                    assert [item.span.span_id.clone() for item in search_spans(filter, 2, NOW)?] == ["s0"]
+                }
+            }
+        }
+    }
+}
