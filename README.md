@@ -12,7 +12,7 @@ mise run build
 build/botel start
 ```
 
-`botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON. `botel server` runs in the foreground instead, until Ctrl-C.
+`botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. If it runs at another address than the settings want, `start` fails, and `botel restart` moves it. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON. `botel server` runs in the foreground instead, until Ctrl-C.
 
 Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then read the data back:
 
@@ -34,7 +34,7 @@ curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
 
 The first build compiles SQLite, which takes about a minute.
 
-The state directory, `~/.local/state/botel` by default, holds the database, the log `daemon.log`, and the list of running servers in `instances`. After an update of Botel the server may have to upgrade a large database, which takes minutes. `botel start` waits for that and says so. If you interrupt it, the server goes on.
+The state directory, `~/.local/state/botel` by default, holds the database, the log `daemon.log`, and the list of running servers in `instances`. After an update of Botel run `botel restart`, because `botel start` keeps the old server if it still runs. The new one may have to upgrade a large database, which takes minutes. `start` and `restart` wait for that and say so. If you interrupt it, the server goes on.
 
 `mise run ci` runs every check, the same way CI does. `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
 

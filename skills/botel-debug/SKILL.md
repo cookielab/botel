@@ -29,7 +29,9 @@ botel start
 
 It starts the server in the background, or finds the one that already runs, and returns once it stores telemetry. It prints the status as JSON. In a checkout of Botel the program is `build/botel`. If you cannot find it, request `GET /api/health`: if the answer has `"service": "botel-local-server"`, Botel runs. Otherwise ask the user where the program is.
 
-If `botel start` fails, it says why. Show the user the error. The log is the file at `logPath` in the output of `botel status`. After an update, `start` can take minutes, because the server upgrades its database first. It says so on stderr. You may interrupt it, the server goes on.
+If `botel start` fails, it says why. Show the user the error. The log is the file at `logPath` in the output of `botel status`. `start` can take minutes if the server has to upgrade its database first. It says so on stderr. You may interrupt it, the server goes on.
+
+Send telemetry to the `url` in the output, which can differ from the default. After an update of Botel, `start` keeps the old server if it still runs. `botel restart` replaces it.
 
 One server serves all projects on the machine. Ask before you run `botel stop` or `botel restart`, because other projects may use it.
 
