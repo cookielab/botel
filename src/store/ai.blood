@@ -203,11 +203,13 @@ priv fn preview(start: Option<str>) -> Option<str> {
     .Some(text.clone())
 }
 
-/// The text at the beginning of an `ANSWER_START`, or `.None` if the model wrote none.
+/// The text at the beginning of an `ANSWER_START`, or `.None` if the model wrote none. It ends with `...` unless nothing
+/// follows it.
 priv fn answer_text(start: Option<str>) -> Option<str> {
     let .Some(json) = start else { return .None }
     let text = ""
     let from: u64 = 0
+    let is_whole = false
     // A model that cites sources sends one text in several parts.
     while json[from..].starts_with(TEXT_PART) {
         from += TEXT_PART.len()
@@ -220,11 +222,11 @@ priv fn answer_text(start: Option<str>) -> Option<str> {
             end += length
         }
         text.push(std.json.decode<str>("${json[from..end]}\"") catch { std.json.Bad { .. } => break })
-        if !json[end..].starts_with("\"") { text.push("...") }
+        is_whole = json[end..].starts_with("\"}]")
         if !json[end..].starts_with("\"},") { break }
         from = end + "\"},".len()
     }
-    if text.is_empty() { .None } else { .Some(text) }
+    if text.is_empty() { .None } else if is_whole { .Some(text) } else { .Some("$text...") }
 }
 
 /// All texts in the messages of a model, or the messages themselves if they have another form.

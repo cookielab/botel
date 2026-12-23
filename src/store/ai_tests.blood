@@ -468,6 +468,36 @@ test "previews of gen_ai answers begin at the first text and survive a cut anywh
     assert whole_answer(.Some("not JSON")) == .Some("not JSON")
 }
 
+test "a preview of a gen_ai answer shows that more may follow" {
+    let after = messages("${text_part("before")},{\"type\":\"reasoning\",\"content\":\"hm\"},${text_part(" after")}")
+    assert whole_answer(.Some(after.clone())) == .Some("before after")
+    assert answer_text(.Some(after[after.find(TEXT_PART)?..].clone())) == .Some("before...")
+    let whole = messages("${text_part("one")},${text_part(" two")}")
+    assert answer_text(.Some(whole[whole.find(TEXT_PART)?..].clone())) == .Some("one two")
+}
+
+/// Letters that JSON writes in different ways.
+priv const LETTERS: [str; 8] = ["a", " ", "\"", "\\", "\n", "\u{1}", "\u{e9}", "\u{1f600}"]
+
+priv fn letters(mut t: std.Tape) -> str {
+    let text = ""
+    for _ in 0..t.pick(12) { text.push(LETTERS[t.pick(8)]) }
+    text
+}
+
+test "previews of gen_ai answers are true beginnings, wherever they are cut" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let texts: Vec<str> = []
+        for _ in 0..1 + t.pick(4) { texts.push(letters(mut t)) }
+        let whole = std.text.join(texts, "")
+        let json = "${std.text.join([ text_part(text) for text in texts ], ",")}]}]"
+        let cut = json[..json.floor_char_boundary(t.pick(json.len() + 1))].clone()
+        let text = answer_text(.Some(cut)) ?? "..."
+        let is_true = text == whole || text.ends_with("...") && whole.starts_with(text[..text.len() - "...".len()])
+        assert is_true
+    }
+}
+
 test "no messages of a gen_ai span stop the server" (seed: u64, mut t: std.Tape) {
     let pieces: [str; 12] = [TEXT_PART, TEXT_PART, "\"", "\\", "\\u", "\\ud83d", "}", ",", "]", "[{\"parts\":[", "\u{e9}", "\u{1f600}"]
     for _ in 0..200 {
