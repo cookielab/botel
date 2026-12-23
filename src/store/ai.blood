@@ -210,6 +210,8 @@ priv fn answer_text(start: Option<str>) -> Option<str> {
     // A model that cites sources sends one text in several parts.
     while json[from..].starts_with(TEXT_PART) {
         from += TEXT_PART.len()
+        // The cut can be right here.
+        if from == json.len() { break }
         let end = from + 1
         while end < json.len() && json.byte(end) != '"' {
             let length: u64 = if json.byte(end) != '\\' { 1 } else if json[end..].starts_with("\\u") { 6 } else { 2 }

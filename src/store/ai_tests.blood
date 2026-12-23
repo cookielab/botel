@@ -439,12 +439,28 @@ test "previews of gen_ai answers begin at the first text and survive a cut anywh
     let whole = "${text_part("a")},${text_part(long)}"
     assert preview(answer_text(.Some(whole[..whole.floor_char_boundary(700)].clone()))) == .Some("a${std.text.join([ "\"\u{1f600}\n" for _ in 0..66 ], "")}\"...")
     let escapes = text_part("a\"\\\u{1}b")
-    for end in TEXT_PART.len() + 1..=escapes.len() {
+    for end in TEXT_PART.len()..=escapes.len() {
         let text = answer_text(.Some(escapes[..end].clone())) ?? ""
         assert "a\"\\\u{1}b...".starts_with(text) || "a\"\\\u{1}b".starts_with(text[..text.len() - "...".len()])
     }
     assert answer_text(.Some(messages("{\"type\":\"tool_call\"}"))) is .None
     assert whole_answer(.Some("not JSON")) == .Some("not JSON")
+}
+
+test "no messages of a gen_ai span stop the server" (seed: u64, mut t: std.Tape) {
+    let pieces: [str; 12] = [TEXT_PART, TEXT_PART, "\"", "\\", "\\u", "\\ud83d", "}", ",", "]", "[{\"parts\":[", "\u{e9}", "\u{1f600}"]
+    for _ in 0..200 {
+        let text = ""
+        for _ in 0..t.pick(10) {
+            let at = t.pick(13)
+            text.push(if at < 12 { pieces[at].clone() } else { std.text.from_utf8_lossy(t.bytes(8)) })
+        }
+        let cut = text[..text.floor_char_boundary(t.pick(text.len() + 1))].clone()
+        let _ = preview(answer_text(.Some(cut.clone())))
+        let _ = whole_answer(.Some(cut.clone()))
+        let prompt = prompt_messages(.Some(cut.clone()), .Some(text.clone()))
+        assert (try std.json.Value.parse(prompt)).is_ok()
+    }
 }
 
 test "traces are found by the texts of their AI calls" {
