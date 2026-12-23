@@ -72,7 +72,8 @@ priv fn open_reader(path: str, options: Options) -> Conn needs { Sys, std.sys.Cl
     // SQLite reads the file on first use. Do it now, so a file that is no database fails here.
     let _ = setting(mut conn, "PRAGMA schema_version") catch { _ => fail last_failure(conn) }
     // A read-only file still allows temporary tables and `VACUUM INTO`.
-    run_script(conn, "PRAGMA query_only = ON") catch { _ => fail last_failure(conn) }
+    // Searches read many pages and sort many rows. Mapping up to 2 GiB of the file takes no memory of its own.
+    run_script(conn, "PRAGMA query_only = ON; PRAGMA mmap_size = 2147418112; PRAGMA temp_store = MEMORY") catch { _ => fail last_failure(conn) }
     move conn
 }
 
