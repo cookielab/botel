@@ -67,10 +67,11 @@ priv fn running_entries(config: botel.Config) -> Vec<Entry> needs { std.sys.Fs, 
     entries
 }
 
-/// The running server of the database. If there are several, one that `start` launched comes first, then the one at the
-/// address in the settings.
+/// The running server of the database. If there are several, those that `start` launched come first, and among equals the
+/// one at the address in the settings.
 priv fn find_entry(config: botel.Config) -> Option<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let entries = running_entries(config)?
+    for entry in entries { if entry.instance_id is .Some(_) && entry.url == url_of(config) { return .Some(entry.clone()) } }
     for entry in entries { if entry.instance_id is .Some(_) { return .Some(entry.clone()) } }
     for entry in entries { if entry.url == url_of(config) { return .Some(entry.clone()) } }
     entries.get_cloned(0)

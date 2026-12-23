@@ -442,6 +442,22 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		expect(servers()).toEqual([])
 	})
 
+	test("of two daemons of the database, the commands mean the one at the address in the settings", async (context) => {
+		const { expect } = context
+		const daemon = await setUp(context)
+		const first = await fakeRegistered(daemon, `response.end("{}")`)
+		const port = await freePort()
+		const url = `http://127.0.0.1:${port}`
+		const second = await fakeRegistered({ ...daemon, port, register: (pid) => daemon.register(pid, { url }) }, `response.end("{}")`)
+		const settings = { BOTEL_OTEL_PORT: `${port}` }
+		expect(await daemon.succeed("status")).toMatchObject({ managed: true, pid: first.pid })
+		expect(await daemon.succeed("status", daemon.root, settings)).toMatchObject({ managed: true, pid: second.pid })
+		// What is left is the other one, which still runs.
+		expect(await daemon.succeed("stop", daemon.root, settings)).toMatchObject({ managed: true, pid: first.pid })
+		expect(second.signalCode).toBe("SIGTERM")
+		expect(first.exitCode ?? first.signalCode).toBe(null)
+	})
+
 	test("stop takes the daemon and leaves a server in the foreground beside it", async (context) => {
 		const { expect } = context
 		const { root, run, succeed, servers } = await setUp(context)
