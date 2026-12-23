@@ -107,7 +107,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 ## 5. HTTP surface
 
 - The routes that read the database are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
-- The two OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 2 million messages, because tiny ones take hundreds of times their size in memory.
+- The two OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take hundreds of times their size in memory.
 - JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
 - A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.

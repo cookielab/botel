@@ -158,8 +158,8 @@ test("a body that cannot be decoded or is too large changes nothing", async () =
 	}
 	// Tiny messages take far more memory than their bytes, so their number has a limit too.
 	const emptyLogs = field(1, field(2, Buffer.alloc(16_000, Uint8Array.of(0x12, 0))))
-	expect((await post(botel, "/v1/logs", "application/x-protobuf", Buffer.concat(Array(260).fill(emptyLogs)))).status).toBe(413)
-	expect((await post(botel, "/v1/logs", "application/json", `{"resourceLogs":[${"{},".repeat(2_000_000)}{}]}`)).status).toBe(413)
+	expect((await post(botel, "/v1/logs", "application/x-protobuf", Buffer.concat(Array(130).fill(emptyLogs)))).status).toBe(413)
+	expect((await post(botel, "/v1/logs", "application/json", `{"resourceLogs":[${"{},".repeat(1_000_000)}{}]}`)).status).toBe(413)
 	const deep = `${'{"arrayValue":{"values":['.repeat(1000)}${"]}}".repeat(1000)}`
 	expect((await post(botel, "/v1/logs", "application/json", `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":${deep}}]}]}]}`)).status).toBe(400)
 	expect((await run(botel.api.logs({ query: {} }))).data).toEqual([])
