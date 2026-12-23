@@ -231,7 +231,7 @@ priv fn find_ai_call_in_tx(span_id: str) -> Option<botel.AiCallDetail> needs { s
             t.span_id AS span_id, t.status AS status, CAST(t.duration_ms AS INTEGER) AS duration_ms
         FROM spans JOIN ${sql.frag(TOOL_CALLS)} WHERE $this ORDER BY t.start_time_ms, t.rowid
     ".query_as<botel.AiToolCall>()?
-    let logs = search_logs_in_tx(LogFilter { since_ms: std.i64.MIN, span_id: .Some(span_id.clone()) }, AI_CALL_LOGS)?
+    let logs = search_logs_in_tx(LogFilter { since_ms: std.i64.MIN, trace_id: .Some(call.trace_id.clone()), span_id: .Some(span_id.clone()) }, AI_CALL_LOGS)?
     logs.reverse()
     .Some(botel.AiCallDetail {
         trace_id: call.trace_id,

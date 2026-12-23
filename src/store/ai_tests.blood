@@ -204,7 +204,12 @@ test "gets AI call detail with full payloads" {
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             seed_calls()?
-            let _ = store_logs("test-api", [log(NOW + 2, "second", .None, .Some("ai-stream-1"))?, log(NOW + 1, "first", .None, .Some("ai-stream-1"))?])?
+            let _ = store_logs("test-api", [
+                log(NOW + 2, "second", .Some("trace-ai"), .Some("ai-stream-1"))?,
+                log(NOW + 1, "first", .Some("trace-ai"), .Some("ai-stream-1"))?,
+                // Another trace can have a span with the same ID.
+                log(NOW + 3, "other", .Some("trace-other"), .Some("ai-stream-1"))?,
+            ])?
             let call = find_ai_call("ai-stream-1")? ?? fail sql.Error.NotFound
             assert call.model == .Some("gpt-5.4") && call.prompt_messages == JOKE
             assert (call.response_text ?? "").contains("dark mode")
