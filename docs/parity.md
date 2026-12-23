@@ -7,24 +7,27 @@ Motel 0.2.8 (`31186212`) has 192 test declarations in 14 files. Each one ends up
 | `src/telemetry.test.ts` | 58 | 8 | 0 | 0 | 50 |
 | `src/ui/waterfallNav.test.ts` | 41 | 0 | 0 | 0 | 41 |
 | `src/ui/aiChatModel.test.ts` | 28 | 0 | 0 | 0 | 28 |
-| `src/daemon.test.ts` | 14 | 0 | 2 | 0 | 12 |
+| `src/daemon.test.ts` | 14 | 0 | 3 | 0 | 11 |
 | `src/ui/waterfallFilter.test.ts` | 11 | 0 | 0 | 0 | 11 |
 | `src/ui/filterParser.test.ts` | 9 | 0 | 0 | 0 | 9 |
 | `src/domain.test.ts` | 8 | 0 | 0 | 0 | 8 |
 | `src/ui/traceSortNav.repro.test.ts` | 7 | 0 | 0 | 0 | 7 |
-| `src/otlp.test.ts` | 5 | 0 | 0 | 0 | 5 |
+| `src/otlp.test.ts` | 5 | 5 | 0 | 0 | 0 |
 | `src/httpListPolicy.test.ts` | 4 | 0 | 0 | 0 | 4 |
 | `src/ui/waterfallNav.repro.test.ts` | 3 | 0 | 0 | 0 | 3 |
 | `src/ui/cachedLoader.test.ts` | 2 | 0 | 0 | 0 | 2 |
 | `src/ui/serviceSelection.test.ts` | 1 | 0 | 0 | 0 | 1 |
 | `src/ui/traceDetailsWidth.repro.test.ts` | 1 | 0 | 0 | 0 | 1 |
-| **Total** | **192** | **8** | **2** | **0** | **182** |
+| **Total** | **192** | **13** | **3** | **0** | **176** |
 
 ## Ported so far
 
 From `telemetry.test.ts`, in `src/store/`: "creates fresh DBs with auto_vacuum=INCREMENTAL", "lists trace summaries without loading spans", "lists trace summaries filtered by service", "lists services with recent child-span activity even when the root started earlier", "returns trace details through the query worker when spans share empty event arrays", "looks up a span directly by spanId", "uses the canonical earliest root when directly looking up a later root span" and "lists spans for a trace".
 
-Adapted from `daemon.test.ts`, in `web/test/health.test.ts`. Both start the server directly until 1.8 adds the daemon:
+From `otlp.test.ts`, in `src/otlp/`: all five.
 
+Adapted from `daemon.test.ts`, in `web/test/health.test.ts` and `logs.test.ts`. They start the server directly until 1.8 adds the daemon:
+
+- "accepts OTLP protobuf log payloads". It also checks that the answer is protobuf.
 - "health responds while ingest readiness waits for a write lock". A request to store a span is what waits, because opening an existing database needs no lock.
 - "an expensive retained-database query cannot block health". The query is a trace of 100,000 spans, because statistics come in 1.5.

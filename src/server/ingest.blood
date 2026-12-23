@@ -1,0 +1,62 @@
+namespace botel.server
+
+priv const MAX_OTLP_BYTES: u64 = 32 * 1024 * 1024
+
+@derive(Copy)
+priv enum Signal { Traces, Logs }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct IngestedSpans {
+    inserted_spans: u64,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct IngestedLogs {
+    inserted_logs: u64,
+}
+
+priv fn ingest_traces(body: [u8], is_protobuf: bool) -> u64
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
+    fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error }
+{
+    let export = if is_protobuf { botel.otlp.TraceExport.from_protobuf(body)? } else { std.json.decode_bytes<botel.otlp.TraceExport>(body)? }
+    let resources = export.records()?
+    if resources.is_empty() { return 0 }
+    provide { sqlite.Connection(.Writer) } { botel.store.ingest_spans(resources)? }
+}
+
+priv fn ingest_logs(body: [u8], is_protobuf: bool) -> u64
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
+    fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error }
+{
+    let export = if is_protobuf { botel.otlp.LogExport.from_protobuf(body)? } else { std.json.decode_bytes<botel.otlp.LogExport>(body)? }
+    let resources = export.records()?
+    if resources.is_empty() { return 0 }
+    provide { sqlite.Connection(.Writer) } { botel.store.ingest_logs(resources)? }
+}
+
+priv fn too_many_messages() -> http.Response { failure(413, "the request holds over ${botel.otlp.MAX_MESSAGES} messages") }
+
+/// Stores an OTLP request. The content type tells protobuf from JSON.
+priv fn post_otlp(signal: Signal, req: http.Request) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+    let content_type = std.text.ascii_lower_str(req.header("content-type") ?? "")
+    let is_protobuf = content_type.contains("application/x-protobuf") || content_type.contains("application/protobuf")
+    let body = req.body_bytes()
+    if !is_protobuf && std.bytes.count_byte(body, '{') > botel.otlp.MAX_MESSAGES { return too_many_messages() }
+    try {
+        let answer = match signal {
+            .Traces => http.Response.json(200, IngestedSpans { inserted_spans: ingest_traces(body, is_protobuf)? }),
+            .Logs => http.Response.json(200, IngestedLogs { inserted_logs: ingest_logs(body, is_protobuf)? }),
+        }
+        // An empty message says that everything was accepted. Some exporters fail on anything they cannot decode.
+        if is_protobuf { http.Response.bytes(200, []).with_content_type("application/x-protobuf") } else { answer }
+    } catch {
+        std.json.Bad { at, expected, .. } => failure(400, "invalid OTLP JSON at byte $at: expected $expected"),
+        proto.Error { fault: .FieldLimit { .. }, .. } => too_many_messages(),
+        proto.Error { at, fault } => failure(400, "invalid OTLP protobuf at byte $at: $fault"),
+        std.sys.IoError { kind, .. } => failure(500, kind.message()),
+        error => database_failure(error),
+    }
+}

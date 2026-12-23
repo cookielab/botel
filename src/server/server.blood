@@ -21,12 +21,20 @@ pub struct Health {
 /// Answers over this many bytes become an error. A trace of 50,000 spans without attributes is 12 MB.
 priv const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024
 
+// The IDs of the OTLP routes, far above those that `Api` counts up from 0.
+priv const TRACES_ROUTE: u32 = 1000
+priv const LOGS_ROUTE: u32 = 1001
+
 /// Registers every route, and answers health and unknown paths on the reactor thread. Nothing here touches the
 /// database.
 pub layer Routes(health: Health): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let (_, next) = Api.Routes.register(mut b, 0)?
         b.add_with_plan(http.Method.Get, "/api/health", next, http.BodyPlan.Discard)?
+        // Not in `Api`, because its worker routes cannot raise the limit of the whole server.
+        let otlp = http.RoutePolicy { max_body: .Some(MAX_OTLP_BYTES), body_plan: .Worker {} }
+        b.add(.Post, "/v1/traces", TRACES_ROUTE, otlp)?
+        b.add(.Post, "/v1/logs", LOGS_ROUTE, otlp)?
     }
 
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -41,8 +49,12 @@ pub layer Routes(health: Health): http.Exchange {
 
 /// Runs the database routes on a worker thread.
 pub layer Worker(trace_lookback_minutes: u64): http.WorkerHandler needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        provide { Api.Live(trace_lookback_minutes), Api.App } { http.Outcome.Reply(http.App.handle(mut req)) }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(match meta.route_id {
+            TRACES_ROUTE => post_otlp(.Traces, req),
+            LOGS_ROUTE => post_otlp(.Logs, req),
+            _ => provide { Api.Live(trace_lookback_minutes), Api.App } { http.App.handle(mut req) },
+        })
     }
 }
 

@@ -71,3 +71,17 @@ export const SpanItem = Schema.Struct({
 }).annotate({ identifier: "SpanWithContext" })
 
 export type SpanItem = typeof SpanItem.Type
+
+export const LogItem = Schema.Struct({
+	id: Schema.String,
+	timestamp: DateFromString.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp" })),
+	serviceName: Schema.String,
+	severityText: Schema.String.pipe(Schema.annotateKey({ description: "Log level: TRACE, DEBUG, INFO, WARN, ERROR, FATAL" })),
+	body: Schema.String.pipe(Schema.annotateKey({ description: "Log message body" })),
+	traceId: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "Associated trace ID, if the log was emitted inside a span" })),
+	spanId: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "Associated span ID, if the log was emitted inside a span" })),
+	scopeName: Schema.NullOr(Schema.String),
+	attributes: StringRecord.pipe(Schema.annotateKey({ description: "Merged resource + log attributes as key-value pairs" })),
+}).annotate({ identifier: "Log" })
+
+export type LogItem = typeof LogItem.Type

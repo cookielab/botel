@@ -97,7 +97,7 @@ Rules for all tables:
 
 - Bind every value. Only names chosen by the program may enter SQL text. Bind the time from `std.sys.Clock`.
 - `std.SecureMap` for maps keyed by telemetry.
-- `PRAGMA user_version` tracks the schema. `application_id` marks a Botel file, and Botel refuses any other non-empty database.
+- `PRAGMA user_version` tracks the schema. Each version adds to the one before, and the server upgrades an older file when it opens it. `application_id` marks a Botel file, and Botel refuses any other non-empty database.
 - `auto_vacuum = INCREMENTAL` is set before the first table is created.
 
 Maintenance runs every 10 s in short transactions: expired rows, the size cap, orphans, then `merge`, `incremental_vacuum` and a checkpoint. Active traces are never evicted. Pages in use are `page_count - freelist_count`.
@@ -106,8 +106,10 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 
 ## 5. HTTP surface
 
-- Database routes are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
-- OTLP bodies are raw, up to 1 MiB, and 32 MB from 1.3. JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
+- The routes that read the database are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
+- The two OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 2 million messages, because tiny ones take hundreds of times their size in memory.
+- JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
+- A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
 - CORS is enabled on the Sentry envelope route only.
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.

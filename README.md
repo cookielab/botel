@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far its server stores traces sent as OTLP JSON and answers queries about them. The [plan](docs/plan.md) lists what comes next.
+A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far its server stores traces and logs sent over OTLP and answers queries about them. The [plan](docs/plan.md) lists what comes next.
 
 ## Build and run
 
@@ -12,12 +12,14 @@ mise run build
 build/botel server
 ```
 
-Point an OpenTelemetry exporter for OTLP over HTTP with JSON at `http://127.0.0.1:27686/v1/traces`, then read the traces back:
+Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then read the data back:
 
 ```sh
 curl http://127.0.0.1:27686/api/services
 curl http://127.0.0.1:27686/api/traces
 curl http://127.0.0.1:27686/api/traces/<trace-id>
+curl http://127.0.0.1:27686/api/logs
+curl http://127.0.0.1:27686/api/spans/<span-id>/logs
 ```
 
 The first build compiles SQLite, which takes about a minute. Stop the server with Ctrl-C.
@@ -35,4 +37,4 @@ The first build compiles SQLite, which takes about a minute. Stop the server wit
 | `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services` looks |
 | `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel` |
 
-The server creates the database and its directory. It refuses a database that another program made.
+The server creates the database and its directory. It upgrades a database from an older Botel, and refuses one that another program or a newer Botel made.

@@ -102,10 +102,9 @@ test("requests that hold nothing useful change nothing", async () => {
 	}
 
 	const truncated = await post(oneSpan({ traceId: "t", spanId: "s" }).slice(0, -1))
-	expect(truncated.status).toBe(500)
+	expect(truncated.status).toBe(400)
 	expect(await truncated.json()).toEqual({ error: expect.stringContaining("invalid OTLP JSON at byte") })
-	expect((await post("")).status).toBe(500)
-	expect((await post(oneSpan({ traceId: "t", spanId: "s", name: "x".repeat(1024 * 1024) }))).status).toBe(413)
+	expect((await post("")).status).toBe(400)
 
 	expect((await run(api.services())).data).toEqual([])
 	expect(await run(Effect.flip(api.trace({ params: { traceId: "t" } })))).toEqual({ error: "Trace not found" })

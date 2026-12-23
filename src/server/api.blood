@@ -1,13 +1,9 @@
 namespace botel.server
 
-/// The routes that use the database. They run on worker threads.
+/// The routes that read the database. They run on worker threads.
 @derive(http.Api)
 @http.api(prefix: "/")
 pub service Api {
-    @http.post(path: "/v1/traces", body_plan: .Worker)
-    @http.raw_body(body)
-    fn ingest_traces(body: [u8]) -> http.Response
-
     @http.get(path: "/api/services", body_plan: .Worker)
     fn services() -> http.Response
 
@@ -21,8 +17,20 @@ pub service Api {
     @http.get(path: "/api/traces/{trace_id}/spans", body_plan: .Worker)
     fn trace_spans(trace_id: str) -> http.Response
 
+    @http.get(path: "/api/traces/{trace_id}/logs", body_plan: .Worker)
+    @http.query_params(limit, lookback)
+    fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>) -> http.Response
+
     @http.get(path: "/api/spans/{span_id}", body_plan: .Worker)
     fn span(span_id: str) -> http.Response
+
+    @http.get(path: "/api/spans/{span_id}/logs", body_plan: .Worker)
+    @http.query_params(limit, lookback)
+    fn span_logs(span_id: str, limit: Option<str>, lookback: Option<str>) -> http.Response
+
+    @http.get(path: "/api/logs", body_plan: .Worker)
+    @http.query_params(service, limit, lookback)
+    fn logs(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
 }
 
 @derive(std.Json)
@@ -51,16 +59,12 @@ priv struct Failure {
     error: str,
 }
 
-@derive(Copy, std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct Ingested {
-    inserted_spans: u64,
-}
-
 priv const MINUTE_MS: i64 = 60_000
 priv const DAY_MINUTES: u64 = 1440
 priv const DEFAULT_TRACES: u64 = 20
 priv const MAX_TRACES: u64 = 100
+priv const DEFAULT_LOGS: u64 = 100
+priv const MAX_LOGS: u64 = 500
 
 priv fn failure(status: u16, move error: str) -> http.Response { http.Response.json(status, Failure { error }) }
 
@@ -102,21 +106,43 @@ priv fn format_lookback(minutes: u64) -> str {
     }
 }
 
-priv fn post_traces(body: [u8]) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
-    try {
-        let resources = std.json.decode_bytes<botel.otlp.TraceExport>(body)?.records()?
-        let inserted_spans: u64 = if resources.is_empty() {
-            0
-        } else {
-            provide { sqlite.Connection(.Writer) } { botel.store.ingest_spans(resources)? }
-        }
-        http.Response.json(200, Ingested { inserted_spans })
-    } catch {
-        std.json.Bad { at, expected, .. } => failure(500, "invalid OTLP JSON at byte $at: expected $expected"),
-        std.sys.IoError { kind, .. } => failure(500, kind.message()),
-        error => database_failure(error),
-    }
+/// The bounds of a list.
+@derive(Copy)
+priv struct ListParams {
+    limit: u64,
+    lookback_minutes: u64,
 }
+
+/// `.None` for a `limit` that isn't a number.
+priv fn list_params(limit: Option<str>, lookback: Option<str>, default_limit: u64, max_limit: u64) -> Option<ListParams> {
+    if limit is .Some(text) && (try std.num.parse_f64(text)).is_err() { return .None }
+    .Some(ListParams {
+        limit: std.num.min(botel.parse_positive_int(limit ?? "", default_limit), max_limit),
+        lookback_minutes: parse_lookback(lookback),
+    })
+}
+
+priv fn ListParams.since(params: ListParams, now: i64) -> i64 { now - params.lookback_minutes.to_i64() * MINUTE_MS }
+
+/// Answers with `items`, which hold one more than the limit if there are others.
+priv fn page<T: std.Json>(move items: Vec<T>, params: ListParams) -> http.Response {
+    let data = items
+    let truncated = data.len() > params.limit
+    data.truncate(params.limit)
+    let meta = ListMeta {
+        limit: params.limit,
+        lookback: format_lookback(params.lookback_minutes),
+        returned: data.len(),
+        truncated,
+        next_cursor: .None,
+    }
+    http.Response.json(200, Page { data, meta })
+}
+
+priv fn bad_limit() -> http.Response { failure(400, "limit must be a number") }
+
+/// `value` unless it is empty.
+priv fn wanted(value: Option<str>) -> Option<str> { if value is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None } }
 
 priv fn get_services(lookback_minutes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock } {
     try {
@@ -131,20 +157,25 @@ priv fn get_services(lookback_minutes: u64) -> http.Response needs { sqlite.File
 priv fn get_traces(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
     needs { sqlite.File, sqlite.Sys, std.sys.Clock }
 {
-    if limit is .Some(text) && (try std.num.parse_f64(text)).is_err() { return failure(400, "limit must be a number") }
-    let count = std.num.min(botel.parse_positive_int(limit ?? "", DEFAULT_TRACES), MAX_TRACES)
-    let minutes = parse_lookback(lookback)
-    let wanted: Option<str> = if service is .Some(name) && !name.is_empty() { .Some(name.clone()) } else { .None }
+    let .Some(params) = list_params(limit, lookback, DEFAULT_TRACES, MAX_TRACES) else { return bad_limit() }
     try {
         let now = now_ms()
-        // One more than asked for shows whether there are others.
-        let data = provide { sqlite.Connection(.Reader) } {
-            botel.store.list_trace_summaries(wanted, now - minutes.to_i64() * MINUTE_MS, count + 1, now)?
+        let traces = provide { sqlite.Connection(.Reader) } {
+            botel.store.list_trace_summaries(wanted(service), params.since(now), params.limit + 1, now)?
         }
-        let truncated = data.len() > count
-        data.truncate(count)
-        let meta = ListMeta { limit: count, lookback: format_lookback(minutes), returned: data.len(), truncated, next_cursor: .None }
-        http.Response.json(200, Page { data, meta })
+        page(traces, params)
+    } catch {
+        error => database_failure(error),
+    }
+}
+
+priv fn get_logs(filter: botel.store.LogFilter, limit: Option<str>, lookback: Option<str>) -> http.Response
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
+{
+    let .Some(params) = list_params(limit, lookback, DEFAULT_LOGS, MAX_LOGS) else { return bad_limit() }
+    try {
+        let logs = provide { sqlite.Connection(.Reader) } { botel.store.list_logs(filter, params.since(now_ms()), params.limit + 1)? }
+        page(logs, params)
     } catch {
         error => database_failure(error),
     }
@@ -182,10 +213,14 @@ priv fn get_span(span_id: str) -> http.Response needs { sqlite.File, sqlite.Sys,
 }
 
 pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
-    fn ingest_traces(body: [u8]) -> http.Response { post_traces(body) }
     fn services() -> http.Response { get_services(trace_lookback_minutes) }
     fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response { get_traces(service, limit, lookback) }
     fn trace(trace_id: str) -> http.Response { get_trace(trace_id) }
     fn trace_spans(trace_id: str) -> http.Response { get_trace_spans(trace_id) }
+    fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>) -> http.Response { get_logs(.Trace(trace_id.clone()), limit, lookback) }
     fn span(span_id: str) -> http.Response { get_span(span_id) }
+    fn span_logs(span_id: str, limit: Option<str>, lookback: Option<str>) -> http.Response { get_logs(.Span(span_id.clone()), limit, lookback) }
+    fn logs(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response {
+        get_logs(if wanted(service) is .Some(name) { .Service(name) } else { .All }, limit, lookback)
+    }
 }
