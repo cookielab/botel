@@ -31,9 +31,8 @@ priv fn pair(key: str, value: Vec<u8>) -> Vec<u8> {
     w.finish()
 }
 
-priv fn trace_request(span: Vec<u8>) -> Vec<u8> { wrap(1, [wrap(2, [wrap(2, [span.clone()])])]) }
-
-priv fn log_request(log: Vec<u8>) -> Vec<u8> { trace_request(log) }
+/// A request with one log or span, whose field numbers are the same.
+priv fn request(item: Vec<u8>) -> Vec<u8> { wrap(1, [wrap(2, [wrap(2, [item.clone()])])]) }
 
 priv fn value_text(value: Vec<u8>) -> str fails { proto.Error } {
     let left = MAX_MESSAGES
@@ -76,7 +75,7 @@ test "decodes logs into the JSON ingest shape" {
         log.fixed64(1, 5_000_000)
         log.string(3, "WARN")
         log.message(5, string_value("hello"))
-        let found = LogExport.from_protobuf(log_request(log.finish()))?.records()?[0].logs[0].clone()
+        let found = LogExport.from_protobuf(request(log.finish()))?.records()?[0].logs[0].clone()
         assert found.time_ms == 5 && found.severity == "WARN" && found.body == "hello"
         assert found.trace_id is .None && found.span_id is .None
     }
@@ -130,7 +129,7 @@ test "text that isn't UTF-8 doesn't lose the request" {
 test "broken protobuf is refused" {
     let severity = proto.Writer.new()
     severity.present_uint64(3, 1)
-    assert fault_of(log_request(severity.finish())) is .Some(.UnexpectedWire { .. })
+    assert fault_of(request(severity.finish())) is .Some(.UnexpectedWire { .. })
     assert fault_of([0x0a]) is .Some(_)
     assert fault_of([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]) is .Some(_)
 
@@ -138,11 +137,11 @@ test "broken protobuf is refused" {
     let log = proto.Writer.new()
     log.fixed64(1, 5)
     log.message(5, string_value("hello"))
-    let whole = log_request(log.finish())
+    let whole = request(log.finish())
     assert fault_of(whole) is .None
     for end in 1..whole.len() { assert fault_of(whole.slice(0, end)) is .Some(_) }
 
     let value = string_value("deep")
     for _ in 0..100 { value = wrap(5, [wrap(1, [value])]) }
-    assert fault_of(log_request(wrap(5, [value]))) is .Some(.DepthLimit { .. })
+    assert fault_of(request(wrap(5, [value]))) is .Some(.DepthLimit { .. })
 }

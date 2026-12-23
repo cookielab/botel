@@ -79,7 +79,7 @@ priv fn read_resource(move r: proto.Reader, data: [u8], mut left: u64) -> Resour
     Resource { attributes: .Some(attributes) }
 }
 
-priv fn read_scope(move r: proto.Reader, data: [u8], mut left: u64) -> Scope fails { proto.Error } {
+priv fn read_scope(move r: proto.Reader, data: [u8]) -> Scope fails { proto.Error } {
     let scope = Scope {}
     while r.next(data)? is .Some(f) {
         if f.number() == 1 { scope.name = text(r, data, f)? }
@@ -87,7 +87,7 @@ priv fn read_scope(move r: proto.Reader, data: [u8], mut left: u64) -> Scope fai
     scope
 }
 
-priv fn read_status(move r: proto.Reader, data: [u8], mut left: u64) -> Status fails { proto.Error } {
+priv fn read_status(move r: proto.Reader, data: [u8]) -> Status fails { proto.Error } {
     let status = Status {}
     while r.next(data)? is .Some(f) {
         if f.number() == 3 { status.code = .Int(r.int64(data, f)?) }
@@ -125,7 +125,7 @@ priv fn read_span(move r: proto.Reader, data: [u8], mut left: u64) -> Span fails
             8 => span.end_time_unix_nano = time(r, data, f)?,
             9 => attributes.push(read_pair(child(r, data, f, mut left)?, data, mut left)?),
             11 => events.push(read_event(child(r, data, f, mut left)?, data, mut left)?),
-            15 => span.status = .Some(read_status(child(r, data, f, mut left)?, data, mut left)?),
+            15 => span.status = .Some(read_status(child(r, data, f, mut left)?, data)?),
             _ => (),
         }
     }
@@ -139,7 +139,7 @@ priv fn read_scope_spans(move r: proto.Reader, data: [u8], mut left: u64) -> Sco
     let spans: Vec<Span> = []
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data, mut left)?),
+            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data)?),
             2 => spans.push(read_span(child(r, data, f, mut left)?, data, mut left)?),
             _ => (),
         }
@@ -184,7 +184,7 @@ priv fn read_scope_logs(move r: proto.Reader, data: [u8], mut left: u64) -> Scop
     let logs: Vec<LogRecord> = []
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data, mut left)?),
+            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data)?),
             2 => logs.push(read_log(child(r, data, f, mut left)?, data, mut left)?),
             _ => (),
         }
