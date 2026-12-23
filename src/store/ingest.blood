@@ -1,0 +1,96 @@
+namespace botel.store
+
+/// A span as decoders hand it over.
+pub struct SpanRecord {
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_span_id: Option<str>,
+    pub service_name: str,
+    pub scope_name: Option<str>,
+    pub operation_name: str,
+    pub kind: Option<str>,
+    pub start_ms: i64,
+    /// 0 while the span is running.
+    pub end_ms: i64,
+    pub failed: bool,
+    pub attributes_json: str,
+    pub resource_json: str,
+    pub events: Vec<EventRecord>,
+    /// Resource and span attributes together. The span's win.
+    pub tags: std.SecureMap<str, str>,
+}
+
+@derive(std.Json)
+pub struct EventRecord {
+    pub name: str,
+    /// Milliseconds since 1970.
+    pub timestamp: i64,
+    @std.Json(raw: true) pub attributes: str,
+}
+
+priv fn write_span(tx: sql.Tx, span: SpanRecord) needs { sql.Db } fails { sql.Error } {
+    let duration_ms = std.num.max(0, span.end_ms - span.start_ms)
+    let status = if span.failed { "error" } else { "ok" }
+    let events_json = std.json.encode(span.events)
+    let _ = tx.exec(sql"
+        INSERT INTO spans (
+            trace_id, span_id, parent_span_id, service_name, scope_name, operation_name, kind,
+            start_time_ms, end_time_ms, duration_ms, status, attributes_json, resource_json, events_json
+        ) VALUES (
+            ${span.trace_id}, ${span.span_id}, ${span.parent_span_id}, ${span.service_name}, ${span.scope_name}, ${span.operation_name}, ${span.kind},
+            ${span.start_ms}, ${span.end_ms}, $duration_ms, $status, ${span.attributes_json}, ${span.resource_json}, $events_json
+        )
+        ON CONFLICT(trace_id, span_id) DO UPDATE SET
+            parent_span_id = excluded.parent_span_id,
+            service_name = excluded.service_name,
+            scope_name = excluded.scope_name,
+            operation_name = excluded.operation_name,
+            kind = excluded.kind,
+            start_time_ms = excluded.start_time_ms,
+            end_time_ms = excluded.end_time_ms,
+            duration_ms = excluded.duration_ms,
+            status = excluded.status,
+            attributes_json = excluded.attributes_json,
+            resource_json = excluded.resource_json,
+            events_json = excluded.events_json
+    ")?
+    let _ = tx.exec(sql"DELETE FROM span_attributes WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id}")?
+    let keys = span.tags.keys_view()
+    let values = span.tags.values_view()
+    for i in 0..keys.len() {
+        let _ = tx.exec(sql"INSERT INTO span_attributes (trace_id, span_id, key, value) VALUES (${span.trace_id}, ${span.span_id}, ${keys[i]}, ${values[i]})")?
+    }
+}
+
+priv fn write_summary(tx: sql.Tx, trace_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"
+        INSERT OR REPLACE INTO trace_summaries (
+            trace_id, service_name, root_operation_name, started_at_ms, ended_at_ms, active_span_count, duration_ms, span_count, error_count
+        )
+        SELECT
+            trace_id,
+            COALESCE(MIN(CASE WHEN parent_span_id IS NULL THEN service_name END), MIN(service_name)),
+            COALESCE(MIN(CASE WHEN parent_span_id IS NULL THEN operation_name END), MIN(operation_name)),
+            MIN(start_time_ms),
+            MAX(end_time_ms),
+            SUM(CASE WHEN end_time_ms <= 0 OR end_time_ms < start_time_ms THEN 1 ELSE 0 END),
+            MAX(end_time_ms) - MIN(start_time_ms),
+            COUNT(*),
+            SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END)
+        FROM spans
+        WHERE trace_id = $trace_id
+        GROUP BY trace_id
+    ")?
+}
+
+/// Stores `spans` and brings the summaries of their traces up to date, all or nothing.
+pub fn ingest_spans(spans: [SpanRecord]) needs { sql.Db } fails { sql.Error } {
+    let trace_ids: Vec<str> = [span.trace_id.clone() for span in spans]
+    trace_ids.sort_unstable()
+    sql.tx_write { mut tx =>
+        for span in spans { write_span(tx, span)? }
+        for i in 0..trace_ids.len() {
+            if i == 0 || trace_ids[i] != trace_ids[i - 1] { write_summary(tx, trace_ids[i])? }
+        }
+    }?
+}

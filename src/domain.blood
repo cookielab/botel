@@ -1,0 +1,79 @@
+namespace botel
+
+// The JSON shapes of the HTTP API, the same as Motel's. `web/src/domain.ts` describes them for clients.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TraceSummary {
+    pub trace_id: str,
+    pub service_name: str,
+    pub root_operation_name: str,
+    pub started_at: str,
+    pub is_running: bool,
+    pub duration_ms: i64,
+    pub span_count: i64,
+    pub error_count: i64,
+    pub warnings: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Trace {
+    pub trace_id: str,
+    pub service_name: str,
+    pub root_operation_name: str,
+    pub started_at: str,
+    pub is_running: bool,
+    pub duration_ms: i64,
+    pub span_count: u64,
+    pub error_count: u64,
+    pub warnings: Vec<str>,
+    /// Depth first, so every span follows its parent.
+    pub spans: Vec<Span>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Span {
+    pub span_id: str,
+    pub parent_span_id: Option<str>,
+    pub service_name: str,
+    pub scope_name: Option<str>,
+    pub kind: Option<str>,
+    pub operation_name: str,
+    pub start_time: str,
+    pub is_running: bool,
+    pub duration_ms: i64,
+    pub status: str,
+    pub depth: u64,
+    /// Resource and span attributes as one JSON object.
+    @std.Json(raw: true) pub tags: str,
+    pub warnings: Vec<str>,
+    pub events: Vec<SpanEvent>,
+}
+
+@derive(std.Json)
+pub struct SpanEvent {
+    pub name: str,
+    pub timestamp: str,
+    @std.Json(raw: true) pub attributes: str,
+}
+
+/// A span with the names that place it in its trace.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SpanItem {
+    pub trace_id: str,
+    pub root_operation_name: str,
+    pub parent_operation_name: Option<str>,
+    pub span: Span,
+}
+
+pub const NS_PER_MS: i64 = 1_000_000
+
+/// `ms` since 1970 as JavaScript's `Date.toISOString` writes it, always with three decimals.
+pub fn iso_timestamp(ms: i64) -> str {
+    let text = ""
+    std.time.push_civil(mut text, std.time.utc(std.time.Timestamp { ns: ms * NS_PER_MS }), "%FT%T.%N")
+    "${text[0..23]}Z"
+}

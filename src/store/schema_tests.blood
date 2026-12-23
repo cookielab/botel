@@ -1,0 +1,48 @@
+namespace botel.store
+
+/// Runs `script` on a new file, sets Botel up in it, and returns why that failed, or an empty text.
+priv fn refusal(script: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(script)?
+    try {
+        set_up()?
+        ""
+    } catch {
+        WrongDatabase { message } => message,
+        _ => ?,
+    }
+}
+
+test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
+            // Setting up again finds the tables and changes nothing.
+            set_up()?
+            assert has_schema()?
+        }
+    }
+}
+
+test "a database with other content is refused" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cases: Vec<(str, str)> = [
+            ("CREATE TABLE notes(x)", "it is not a Botel database"),
+            ("PRAGMA user_version = 3", "it is not a Botel database"),
+            ("PRAGMA application_id = 5", "it is not a Botel database"),
+            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 2", "it has schema version 2, but this Botel needs 1"),
+        ]
+        for i in 0..cases.len() {
+            let path = dir.join("$i.sqlite")?
+            provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+                assert refusal(cases[i].0)? == cases[i].1
+                assert sql"SELECT count(*) FROM sqlite_schema WHERE name = 'spans'".scalar<i64>()? == 0
+            }
+        }
+    }
+}

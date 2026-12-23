@@ -18,13 +18,6 @@ pub struct Health {
     @std.Json(omit_empty: true) pub instance_id: Option<str>,
 }
 
-/// `t` as JavaScript's `Date.toISOString` writes it, always with three decimals.
-pub fn iso_timestamp(t: std.time.Timestamp) -> str {
-    let text = ""
-    std.time.push_civil(mut text, std.time.utc(t), "%FT%T.%N")
-    "${text[0..23]}Z"
-}
-
 priv const ROUTE_HEALTH: u32 = 1
 
 /// Routes answered on the reactor thread. They never touch the database.
@@ -61,7 +54,7 @@ pub fn serve(move config: Config)
         pid: std.sys.Process.pid(),
         url: config.base_url,
         workdir,
-        started_at: iso_timestamp(std.sys.Clock.wall()),
+        started_at: iso_timestamp(std.sys.Clock.wall().ns / NS_PER_MS),
         version: VERSION,
         instance_id: config.instance_id,
     }

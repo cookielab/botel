@@ -1,0 +1,292 @@
+namespace botel.store
+
+@derive(sql.Row)
+priv struct SummaryRow {
+    pub trace_id: str,
+    pub service_name: str,
+    pub root_operation_name: str,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub active_span_count: i64,
+    pub span_count: i64,
+    pub error_count: i64,
+}
+
+@derive(sql.Row)
+priv struct SpanRow {
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_span_id: Option<str>,
+    pub service_name: str,
+    pub scope_name: Option<str>,
+    pub operation_name: str,
+    pub kind: Option<str>,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub status: str,
+    pub attributes_json: str,
+    pub resource_json: str,
+    pub events_json: str,
+}
+
+priv const SPAN_COLUMNS: str = "trace_id, span_id, parent_span_id, service_name, scope_name, operation_name, kind, start_time_ms, end_time_ms, status, attributes_json, resource_json, events_json"
+
+/// Names of the services with a span that started at `since_ms` or later. It looks at spans, not traces, because
+/// a long trace can still get new spans after its root is too old.
+pub fn list_services(since_ms: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT DISTINCT service_name FROM spans WHERE start_time_ms >= $since_ms ORDER BY service_name")?
+}
+
+/// Traces that started at `since_ms` or later, newest first.
+pub fn list_trace_summaries(service: Option<str>, since_ms: i64, limit: u64, now_ms: i64) -> Vec<botel.TraceSummary>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let filter = sql.where_all([
+        sql"started_at_ms >= $since_ms",
+        sql.opt(service) { name => sql"service_name = $name" },
+    ])
+    let rows = sql"
+        SELECT trace_id, service_name, root_operation_name, started_at_ms, ended_at_ms, active_span_count, span_count, error_count
+        FROM trace_summaries $filter ORDER BY started_at_ms DESC, trace_id DESC LIMIT $limit
+    ".query_as<SummaryRow>()?
+    let summaries: Vec<botel.TraceSummary> = []
+    for row in move rows {
+        let is_running = row.active_span_count > 0
+        summaries.push(botel.TraceSummary {
+            trace_id: row.trace_id,
+            service_name: row.service_name,
+            root_operation_name: row.root_operation_name,
+            started_at: botel.iso_timestamp(row.started_at_ms),
+            is_running,
+            duration_ms: duration(row.started_at_ms, if is_running { now_ms } else { row.ended_at_ms }),
+            span_count: row.span_count,
+            error_count: row.error_count,
+            warnings: [],
+        })
+    }
+    summaries
+}
+
+priv fn duration(start_ms: i64, end_ms: i64) -> i64 { std.num.max(0, end_ms - start_ms) }
+
+/// Resource and span attributes as one JSON object. The span's win.
+priv fn merge_tags(resource_json: str, attributes_json: str) -> str needs { std.sys.Random } fails { sql.Error } {
+    try {
+        let tags = std.json.decode_secure_map<str>(resource_json)?
+        let attributes = std.json.decode_secure_map<str>(attributes_json)?
+        attributes.for_each { key, value => tags.insert(key.clone(), value.clone()) }
+        std.json.encode_secure_map(tags)
+    } catch {
+        std.json.Bad { .. } => fail .Decode,
+        std.sys.IoError { .. } => fail .Internal,
+    }
+}
+
+priv fn SpanRow.is_running(row: SpanRow) -> bool { row.end_time_ms <= 0 || row.end_time_ms < row.start_time_ms }
+
+priv fn to_span(row: SpanRow, now_ms: i64) -> botel.Span needs { std.sys.Random } fails { sql.Error } {
+    let is_running = row.is_running()
+    let events = std.json.decode<Vec<EventRecord>>(row.events_json) catch { std.json.Bad { .. } => fail .Decode }
+    botel.Span {
+        span_id: row.span_id.clone(),
+        parent_span_id: row.parent_span_id.clone(),
+        service_name: row.service_name.clone(),
+        scope_name: row.scope_name.clone(),
+        kind: row.kind.clone(),
+        operation_name: row.operation_name.clone(),
+        start_time: botel.iso_timestamp(row.start_time_ms),
+        is_running,
+        duration_ms: duration(row.start_time_ms, if is_running { now_ms } else { row.end_time_ms }),
+        status: row.status.clone(),
+        depth: 0,
+        tags: merge_tags(row.resource_json, row.attributes_json)?,
+        warnings: [],
+        events: [botel.SpanEvent { name: e.name.clone(), timestamp: botel.iso_timestamp(e.timestamp), attributes: e.attributes.clone() } for e in events],
+    }
+}
+
+/// A span's place in its trace. `spans` holds the span itself at the same index.
+priv struct Node {
+    start_ms: i64,
+    end_ms: i64,
+    /// Stands in for a parent that isn't stored.
+    missing: bool,
+    children: Vec<u64>,
+}
+
+/// The `missing` node for the parent `span_id`, once all its children are known.
+priv fn missing_parent(span_id: str, node: Node, spans: [Option<botel.Span>]) -> botel.Span {
+    let count = node.children.len()
+    let is_running = false
+    let service_name = ""
+    for i in 0..count {
+        if spans[node.children[i]] is .Some(child) {
+            if i == 0 { service_name = child.service_name.clone() }
+            is_running = is_running || child.is_running
+        }
+    }
+    let shown: view str = span_id[..std.text.floor_char_boundary(span_id, 8)]
+    botel.Span {
+        span_id: span_id.clone(),
+        parent_span_id: .None,
+        service_name,
+        scope_name: .None,
+        kind: .None,
+        operation_name: "[missing parent $shown]",
+        start_time: botel.iso_timestamp(node.start_ms),
+        is_running,
+        duration_ms: duration(node.start_ms, node.end_ms),
+        status: "error",
+        depth: 0,
+        tags: "{}",
+        warnings: ["missing span $span_id ($count child${if count == 1 { "" } else { "ren" }})"],
+        events: [],
+    }
+}
+
+/// Appends `root` and everything below it to `order`, depth first. It keeps its own stack, because a trace can be
+/// deeper than the thread's.
+priv fn walk(root: u64, nodes: [Node], mut seen: Vec<bool>, mut order: Vec<(u64, u64)>) {
+    let stack: Vec<(u64, u64)> = [(root, 0)]
+    while (try stack.pop()).ok() is .Some((at, depth)) {
+        if seen[at] { continue }
+        seen[at] = true
+        order.push((at, depth))
+        let children = nodes[at].children.view_of()
+        for i in 0..children.len() { stack.push((children[children.len() - 1 - i], depth + 1)) }
+    }
+}
+
+/// Builds the trace from all its spans, earliest first.
+priv fn build_trace(rows: [SpanRow], now_ms: i64) -> botel.Trace needs { std.sys.Random } fails { sql.Error } {
+    let spans: Vec<Option<botel.Span>> = []
+    let nodes: Vec<Node> = []
+    let index: std.SecureMap<str, u64> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
+    for i in 0..rows.len() {
+        let span = to_span(rows[i], now_ms)?
+        let start_ms = rows[i].start_time_ms
+        nodes.push(Node { start_ms, end_ms: start_ms + span.duration_ms, missing: false, children: [] })
+        spans.push(.Some(span))
+        index.insert(rows[i].span_id.clone(), i)
+    }
+
+    let roots: Vec<u64> = []
+    let missing_ids: Vec<str> = []
+    for i in 0..rows.len() {
+        let .Some(parent_id) = rows[i].parent_span_id else {
+            roots.push(i)
+            continue
+        }
+        let end_ms = nodes[i].end_ms
+        let parent = match index.get_cloned(parent_id) {
+            .Some(at) => at,
+            .None => {
+                // Children come in time order, so the first one has the earliest start.
+                let at = nodes.len()
+                nodes.push(Node { start_ms: nodes[i].start_ms, end_ms, missing: true, children: [] })
+                index.insert(parent_id.clone(), at)
+                missing_ids.push(parent_id.clone())
+                roots.push(at)
+                at
+            },
+        }
+        if nodes[parent].missing { nodes[parent].end_ms = std.num.max(nodes[parent].end_ms, end_ms) }
+        nodes[parent].children.push(i)
+    }
+    let warnings: Vec<str> = []
+    for i in 0..missing_ids.len() {
+        let span = missing_parent(missing_ids[i], nodes[rows.len() + i], spans)
+        warnings.push(span.warnings[0].clone())
+        spans.push(.Some(span))
+    }
+
+    roots.sort_by { a, b =>
+        if nodes[a].start_ms != nodes[b].start_ms {
+            nodes[a].start_ms.cmp(nodes[b].start_ms)
+        } else {
+            nodes[a].missing.cmp(nodes[b].missing)
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(nodes.len(), false)
+    let order: Vec<(u64, u64)> = []
+    for root in roots { walk(root, nodes, mut seen, mut order) }
+    // What is left has parents that form a circle.
+    for i in 0..nodes.len() { walk(i, nodes, mut seen, mut order) }
+
+    let ordered: Vec<botel.Span> = []
+    let root: Option<u64> = .None
+    let first: Option<u64> = .None
+    let ended_ms = nodes[0].end_ms
+    let (is_running, error_count): (bool, u64) = (false, 0)
+    for (at, depth) in order {
+        ended_ms = std.num.max(ended_ms, nodes[at].end_ms)
+        if std.mem.replace(mut spans[at], .None) is .Some(span) {
+            if !nodes[at].missing {
+                if first is .None { first = .Some(ordered.len()) }
+                if root is .None && span.parent_span_id is .None { root = .Some(ordered.len()) }
+            }
+            is_running = is_running || span.is_running
+            if span.status == "error" { error_count += 1 }
+            ordered.push(botel.Span { depth, ..span })
+        }
+    }
+    let shown = root ?? first ?? 0
+    botel.Trace {
+        trace_id: rows[0].trace_id.clone(),
+        service_name: ordered[shown].service_name.clone(),
+        root_operation_name: ordered[shown].operation_name.clone(),
+        started_at: botel.iso_timestamp(rows[0].start_time_ms),
+        is_running,
+        duration_ms: duration(rows[0].start_time_ms, ended_ms),
+        span_count: ordered.len(),
+        error_count,
+        warnings,
+        spans: ordered,
+    }
+}
+
+pub fn find_trace(trace_id: str, now_ms: i64) -> Option<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let rows = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE trace_id = $trace_id ORDER BY start_time_ms".query_as<SpanRow>()?
+    if rows.is_empty() { .None } else { .Some(build_trace(rows, now_ms)?) }
+}
+
+/// The spans of a trace in tree order, or none for an unknown trace.
+pub fn list_trace_spans(trace_id: str, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(trace) = find_trace(trace_id, now_ms)? else { return [] }
+    let names: std.SecureMap<str, str> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
+    for span in trace.spans { names.insert(span.span_id.clone(), span.operation_name.clone()) }
+    let items: Vec<botel.SpanItem> = []
+    for span in move trace.spans {
+        items.push(botel.SpanItem {
+            trace_id: trace.trace_id.clone(),
+            root_operation_name: trace.root_operation_name.clone(),
+            parent_operation_name: if span.parent_span_id is .Some(parent) { names.get_cloned(parent) } else { .None },
+            span,
+        })
+    }
+    items
+}
+
+/// One span, without loading the rest of its trace.
+pub fn find_span(span_id: str, now_ms: i64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(row) = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE span_id = $span_id LIMIT 1".query_opt<SpanRow>()? else { return .None }
+    let trace_id = row.trace_id.clone()
+    let parent_operation_name = sql"SELECT operation_name FROM spans WHERE trace_id = $trace_id AND span_id = ${row.parent_span_id}".scalar_opt<str>()?
+    // `UNION` drops repeated rows, so parents that form a circle end the recursion.
+    let depth = sql"
+        WITH RECURSIVE ancestors(span_id, parent_span_id) AS (
+            SELECT span_id, parent_span_id FROM spans WHERE trace_id = $trace_id AND span_id = ${row.parent_span_id}
+            UNION
+            SELECT s.span_id, s.parent_span_id FROM ancestors a JOIN spans s ON s.trace_id = $trace_id AND s.span_id = a.parent_span_id
+        )
+        SELECT count(*) FROM ancestors
+    ".scalar<u64>()?
+    let root = sql"SELECT operation_name FROM spans WHERE trace_id = $trace_id AND parent_span_id IS NULL ORDER BY start_time_ms LIMIT 1".scalar_opt<str>()?
+    .Some(botel.SpanItem {
+        trace_id,
+        root_operation_name: root ?? "unknown",
+        parent_operation_name,
+        span: botel.Span { depth, ..to_span(row, now_ms)? },
+    })
+}

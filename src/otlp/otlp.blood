@@ -1,0 +1,269 @@
+namespace botel.otlp
+
+// OTLP trace requests, and the span records made from them. Only `Int` and `Double` know about JSON's rules.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TraceExport {
+    pub resource_spans: Option<Vec<ResourceSpans>>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResourceSpans {
+    pub resource: Option<Resource>,
+    pub scope_spans: Option<Vec<ScopeSpans>>,
+}
+
+@derive(std.Json)
+pub struct Resource {
+    pub attributes: Option<Vec<KeyValue>>,
+}
+
+@derive(std.Json)
+pub struct ScopeSpans {
+    pub scope: Option<Scope>,
+    pub spans: Option<Vec<Span>>,
+}
+
+@derive(std.Json)
+pub struct Scope {
+    pub name: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Span {
+    pub trace_id: Option<str>,
+    pub span_id: Option<str>,
+    pub parent_span_id: Option<str>,
+    pub name: Option<str>,
+    pub kind: Option<i64>,
+    pub start_time_unix_nano: Option<Int>,
+    pub end_time_unix_nano: Option<Int>,
+    pub attributes: Option<Vec<KeyValue>>,
+    pub status: Option<Status>,
+    pub events: Option<Vec<Event>>,
+}
+
+@derive(Copy, std.Json)
+pub struct Status {
+    pub code: Option<i64>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Event {
+    pub time_unix_nano: Option<Int>,
+    pub name: Option<str>,
+    pub attributes: Option<Vec<KeyValue>>,
+}
+
+@derive(std.Json)
+pub struct KeyValue {
+    pub key: str,
+    pub value: Option<AnyValue>,
+}
+
+/// At most one field is set. Bytes are base64 text.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AnyValue {
+    pub string_value: Option<str>,
+    pub bool_value: Option<bool>,
+    pub int_value: Option<Int>,
+    pub double_value: Option<Double>,
+    pub bytes_value: Option<str>,
+    pub array_value: Option<ArrayValue>,
+    pub kvlist_value: Option<KeyValueList>,
+}
+
+@derive(std.Json)
+pub struct ArrayValue {
+    pub values: Option<Vec<AnyValue>>,
+}
+
+@derive(std.Json)
+pub struct KeyValueList {
+    pub values: Option<Vec<KeyValue>>,
+}
+
+/// A 64-bit integer, which JSON carries as a string or a number. One out of range becomes the nearest.
+@derive(Copy)
+pub struct Int {
+    pub value: i64,
+}
+
+/// A float, which JSON carries as a number or as `"NaN"`, `"Infinity"` or `"-Infinity"`.
+@derive(Copy)
+pub struct Double {
+    pub value: f64,
+}
+
+/// The text of a JSON number, or of a string that should hold one.
+priv fn number_text(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    if start < bytes.len() && bytes[start] == '"' {
+        std.Json.from_json_at<str>(bytes, mut at, depth)?
+    } else {
+        std.Json.from_json_at<std.json.Number>(bytes, mut at, depth)?.text
+    }
+}
+
+impl std.Json for Int {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.value, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Int fails { std.json.Bad } { std.Json.from_json_at<Int>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Int fails { std.json.Bad } {
+        let start = at
+        let text = number_text(bytes, mut at, depth)?
+        let value = std.num.parse_i64(text) catch {
+            std.Overflow { .. } => if text.starts_with("-") { std.i64.MIN } else { std.i64.MAX },
+            std.Malformed { .. } => fail std.json.Bad { at: start, expected: "an integer", found: .Str },
+        }
+        Int { value }
+    }
+    fn absent() -> Int fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "an integer", found: .Missing } }
+}
+
+impl std.Json for Double {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.value, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Double fails { std.json.Bad } { std.Json.from_json_at<Double>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Double fails { std.json.Bad } {
+        let start = at
+        let text = number_text(bytes, mut at, depth)?
+        let value = std.num.parse_f64(text) catch {
+            std.Malformed { .. } => fail std.json.Bad { at: start, expected: "a number", found: .Str },
+        }
+        Double { value }
+    }
+    fn absent() -> Double fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a number", found: .Missing } }
+}
+
+/// `x` as JavaScript's `String(x)` writes it, except that long exponents start sooner.
+priv fn Double.text(x: Double) -> str {
+    let v = x.value
+    if v.is_nan() { return "NaN" }
+    if v > std.f64.MAX { return "Infinity" }
+    if v < -std.f64.MAX { return "-Infinity" }
+    // Every float this large is whole, and `to_i64` would clamp it.
+    if v.abs() < 9.2e18 && v.to_i64().to_f64() == v { return "${v.to_i64()}" }
+    std.json.encode(v)
+}
+
+/// The value as one line of text, the form Botel stores and searches.
+pub fn AnyValue.text(v: AnyValue) -> str {
+    if v.string_value is .Some(text) { return text.clone() }
+    if v.bytes_value is .Some(base64) { return base64.clone() }
+    if v.double_value is .Some(x) { return x.text() }
+    if v.array_value is .Some(ArrayValue { values: .Some(values) }) {
+        let parts: Vec<str> = []
+        for item in values {
+            let part = item.text()
+            if !part.is_empty() { parts.push(part) }
+        }
+        return std.text.join(parts, " ")
+    }
+    let json = v.json()
+    if json == "null" { "" } else { json }
+}
+
+/// The value as JSON, for use inside a key-value list.
+priv fn AnyValue.json(v: AnyValue) -> str {
+    if v.string_value is .Some(text) { return std.json.encode(text) }
+    if v.bool_value is .Some(flag) { return if flag { "true" } else { "false" } }
+    if v.int_value is .Some(n) { return "${n.value}" }
+    if v.double_value is .Some(x) { return if x.value.is_finite() { x.text() } else { "null" } }
+    if v.bytes_value is .Some(base64) { return std.json.encode(base64) }
+    if v.array_value is .Some(ArrayValue { values: .Some(values) }) {
+        let parts: Vec<str> = [item.json() for item in values]
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if v.kvlist_value is .Some(KeyValueList { values: .Some(values) }) {
+        let parts: Vec<str> = []
+        for pair in values {
+            let value = if pair.value is .Some(inner) { inner.json() } else { "null" }
+            parts.push("${std.json.encode(pair.key)}:$value")
+        }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    "null"
+}
+
+/// The last value wins for a key that appears twice.
+priv fn attribute_map(attributes: Option<Vec<KeyValue>>) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let map: std.SecureMap<str, str> = std.SecureMap.new()?
+    if attributes is .Some(pairs) {
+        for pair in pairs {
+            map.insert(pair.key.clone(), if pair.value is .Some(value) { value.text() } else { "" })
+        }
+    }
+    map
+}
+
+priv fn milliseconds(nanos: Option<Int>) -> i64 {
+    if nanos is .Some(ns) { ns.value / botel.NS_PER_MS } else { 0 }
+}
+
+priv fn kind_label(kind: Option<i64>) -> Option<str> {
+    match kind ?? 0 {
+        1 => .Some("internal"),
+        2 => .Some("server"),
+        3 => .Some("client"),
+        4 => .Some("producer"),
+        5 => .Some("consumer"),
+        _ => .None,
+    }
+}
+
+/// `text` unless it is missing or empty.
+priv fn filled(text: Option<str>) -> Option<str> {
+    if text is .Some(value) && !value.is_empty() { .Some(value.clone()) } else { .None }
+}
+
+/// The spans in `export`, ready to store. A span without a trace or span ID is left out.
+pub fn span_records(export: TraceExport) -> Vec<botel.store.SpanRecord> needs { std.sys.Random } fails { std.sys.IoError } {
+    let records: Vec<botel.store.SpanRecord> = []
+    let .Some(groups) = export.resource_spans else { return records }
+    for group in groups {
+        let resource = attribute_map(if group.resource is .Some(found) { found.attributes.clone() } else { .None })?
+        let resource_json = std.json.encode_secure_map(resource)
+        let service_name = filled(resource.get_cloned_str("service.name"))
+            ?? filled(resource.get_cloned_str("service_name"))
+            ?? "unknown"
+        for scope_spans in group.scope_spans ?? [] {
+            let scope_name: Option<str> = if scope_spans.scope is .Some(scope) { scope.name.clone() } else { .None }
+            for span in scope_spans.spans ?? [] {
+                let .Some(trace_id) = filled(span.trace_id) else { continue }
+                let .Some(span_id) = filled(span.span_id) else { continue }
+                let attributes = attribute_map(span.attributes)?
+                let tags = resource.clone()
+                attributes.for_each { key, value => tags.insert(key.clone(), value.clone()) }
+                let events: Vec<botel.store.EventRecord> = []
+                for event in span.events ?? [] {
+                    events.push(botel.store.EventRecord {
+                        name: event.name.clone() ?? "event",
+                        timestamp: milliseconds(event.time_unix_nano),
+                        attributes: std.json.encode_secure_map(attribute_map(event.attributes)?),
+                    })
+                }
+                records.push(botel.store.SpanRecord {
+                    trace_id,
+                    span_id,
+                    parent_span_id: filled(span.parent_span_id),
+                    service_name: service_name.clone(),
+                    scope_name: scope_name.clone(),
+                    operation_name: span.name.clone() ?? "unknown",
+                    kind: kind_label(span.kind),
+                    start_ms: milliseconds(span.start_time_unix_nano),
+                    end_ms: milliseconds(span.end_time_unix_nano),
+                    failed: span.status is .Some(Status { code: .Some(2) }),
+                    attributes_json: std.json.encode_secure_map(attributes),
+                    resource_json: resource_json.clone(),
+                    events,
+                    tags,
+                })
+            }
+        }
+    }
+    records
+}

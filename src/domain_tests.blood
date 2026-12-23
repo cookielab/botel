@@ -1,0 +1,7 @@
+namespace botel
+
+test "timestamps have the three decimals of toISOString" {
+    assert iso_timestamp(0) == "1970-01-01T00:00:00.000Z"
+    assert iso_timestamp(1_766_444_257_120) == "2025-12-22T22:57:37.120Z"
+    assert iso_timestamp(-1) == "1969-12-31T23:59:59.999Z"
+}

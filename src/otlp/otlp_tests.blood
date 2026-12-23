@@ -1,0 +1,32 @@
+namespace botel.otlp
+
+priv fn text_of(value: str) -> str fails { std.json.Bad } { std.json.decode<AnyValue>(value)?.text() }
+
+test "attribute values become text as in Motel" {
+    assert text_of("{\"stringValue\":\"a b\"}")? == "a b"
+    assert text_of("{\"boolValue\":false}")? == "false"
+    assert text_of("{\"intValue\":\"9007199254740993\"}")? == "9007199254740993"
+    assert text_of("{\"intValue\":-5}")? == "-5"
+    assert text_of("{\"doubleValue\":2}")? == "2"
+    assert text_of("{\"doubleValue\":0.25}")? == "0.25"
+    assert text_of("{\"doubleValue\":\"NaN\"}")? == "NaN"
+    assert text_of("{\"doubleValue\":\"-Infinity\"}")? == "-Infinity"
+    assert text_of("{\"doubleValue\":1e300}")? == "1e+300"
+    assert text_of("{\"bytesValue\":\"AQI=\"}")? == "AQI="
+    assert text_of("{}")? == ""
+    // Empty parts of an array are left out.
+    assert text_of("{\"arrayValue\":{\"values\":[{\"stringValue\":\"a\"},{},{\"intValue\":1},{\"arrayValue\":{\"values\":[{\"boolValue\":true}]}}]}}")? == "a 1 true"
+    assert text_of("{\"arrayValue\":{}}")? == ""
+}
+
+test "nested key-value lists become JSON" {
+    let nested = text_of("{\"kvlistValue\":{\"values\":[{\"key\":\"a \\\"b\\\"\",\"value\":{\"arrayValue\":{\"values\":[{\"intValue\":1},{\"stringValue\":\"x\"}]}}},{\"key\":\"n\"},{\"key\":\"k\",\"value\":{\"kvlistValue\":{\"values\":[]}}},{\"key\":\"i\",\"value\":{\"doubleValue\":\"NaN\"}}]}}")?
+    assert nested == "{\"a \\\"b\\\"\":[1,\"x\"],\"n\":null,\"k\":{},\"i\":null}"
+}
+
+test "values that are not what they claim are refused with their place" {
+    assert (try text_of("{\"intValue\":\"five\"}")) is .Err(std.json.Bad { at: 12, .. })
+    assert (try text_of("{\"stringValue\":5}")).is_err()
+    // Deeper than the decoder allows.
+    assert (try text_of("{\"arrayValue\":{\"values\":[".repeat(1000))).is_err()
+}
