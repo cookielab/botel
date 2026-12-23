@@ -2,9 +2,12 @@ namespace botel
 
 /// Settings read from the environment, with Motel's names, defaults and fallbacks.
 pub struct Config {
-    pub base_url: str,
     pub host: std.sys.Ipv4Addr,
     pub port: u16,
+    /// The directory of the command.
+    pub workdir: str,
+    /// Where the lock, the log and the registry of the daemon are.
+    pub state_dir: str,
     pub database_path: str,
     /// How far back `/api/services` looks.
     pub trace_lookback_minutes: u64,
@@ -47,7 +50,7 @@ priv fn amount(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     std.num.min(parse_positive_int(setting(name) ?? "", fallback), MAX_AMOUNT)
 }
 
-/// The directory for the database and, later, the daemon's files.
+/// The directory for the database and the daemon's files.
 priv fn state_dir() -> str needs { std.sys.Env } fails { InvalidConfig } {
     if setting("BOTEL_RUNTIME_DIR") is .Some(dir) { return dir }
     if setting("XDG_STATE_HOME") is .Some(state) { return std.path.join(state, "botel") }
@@ -64,7 +67,11 @@ priv fn parse_host(host: str) -> std.sys.Ipv4Addr fails { InvalidConfig } {
     }
 }
 
-pub fn Config.load() -> Config needs { std.sys.Env } fails { InvalidConfig } {
+/// The address that a server on `host` and `port` has everywhere: in its answers, in the registry and for the commands.
+pub fn address(host: std.sys.Ipv4Addr, port: u16) -> str { "http://${host.text()}:$port" }
+
+/// Reads the settings. Relative paths start at `workdir`.
+pub fn Config.load(workdir: str) -> Config needs { std.sys.Env } fails { InvalidConfig } {
     let base_url = setting("BOTEL_OTEL_BASE_URL")
         ?? setting("BOTEL_OTEL_QUERY_URL")
         ?? setting("BOTEL_OTEL_COLLECTOR_URL")
@@ -77,15 +84,14 @@ pub fn Config.load() -> Config needs { std.sys.Env } fails { InvalidConfig } {
     if port > std.u16.MAX.to_u64() {
         fail InvalidConfig { message: "BOTEL_OTEL_PORT must be at most 65535, got $port_setting" }
     }
-    let database_path = match setting("BOTEL_OTEL_DB_PATH") {
-        .Some(path) => path,
-        .None => std.path.join(state_dir()?, "telemetry.sqlite"),
-    }
+    let state = std.path.normalize(std.path.join(workdir, state_dir()?))
+    let database = setting("BOTEL_OTEL_DB_PATH") ?? std.path.join(state, "telemetry.sqlite")
     Config {
-        base_url,
         host: parse_host(setting("BOTEL_OTEL_HOST") ?? url.host)?,
         port: port.to_u16(),
-        database_path,
+        workdir: workdir.clone(),
+        database_path: std.path.normalize(std.path.join(workdir, database)),
+        state_dir: state,
         trace_lookback_minutes: amount("BOTEL_OTEL_TRACE_LOOKBACK_MINUTES", 1440),
         retention: store.Retention {
             max_age_hours: amount("BOTEL_OTEL_RETENTION_HOURS", 168),

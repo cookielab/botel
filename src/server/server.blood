@@ -227,7 +227,6 @@ pub fn serve(move config: botel.Config)
 {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { signals.close() ?? () }
-    let workdir = std.sys.Fs.resolve(".")?
     let workers = std.num.min(5, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig { workers, max_response_bytes: MAX_RESPONSE_BYTES })?
     defer pool.release()
@@ -240,8 +239,8 @@ pub fn serve(move config: botel.Config)
         service: SERVICE_ID,
         database_path: config.database_path.clone(),
         pid: std.sys.Process.pid(),
-        url: config.base_url.clone(),
-        workdir,
+        url: botel.address(config.host, handle.port()),
+        workdir: config.workdir.clone(),
         started_at: botel.iso_timestamp(now_ms()),
         version: VERSION,
         instance_id: config.instance_id.clone(),
