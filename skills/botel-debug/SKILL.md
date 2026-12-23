@@ -233,6 +233,6 @@ If the target repo uses Effect, read `references/effect.md` before you change it
 node <path-to-this-skill>/scripts/clear-botel-debug.mts <directory>
 ```
 
-It changes no file if a marker has no partner, or if a line contains the text of a marker but isn't exactly the comment above. It then prints the lines. Correct them and run it again. In files of other languages, delete the blocks by hand.
+It changes no file if a marker has no partner, or if a line contains the text of a marker but isn't exactly the comment above. It then prints the lines. Correct them and run it again. Code that only mentions a marker, such as a string, stops it too, so give a directory without that code. In files of other languages, delete the blocks by hand.
 
 Afterwards search for `#region botel debug` and check that nothing is left.
