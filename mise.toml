@@ -30,10 +30,10 @@ depends = ["packages", "sqlite", "assets"]
 run = ["mkdir -p build", "blood build botel.main -o build/botel"]
 
 [tasks.web]
-description = "Typecheck web/ and run its tests against build/botel"
+description = "Typecheck web/ and run its tests against build/botel, some of them in the browser that Playwright pins"
 depends = ["web-packages"]
 dir = "web"
-run = ["pnpm typecheck", "pnpm test"]
+run = ["pnpm typecheck", "pnpm exec playwright install chromium-headless-shell", "pnpm test"]
 
 [tasks.bench]
 description = "Measure ingest and search, and check that a hundred rounds of retention leave nothing behind"

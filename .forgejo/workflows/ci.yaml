@@ -28,6 +28,11 @@ jobs:
             ~/.local/share/mise
             sqlite/lib
           key: ci-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'mise.lock', 'mise-tasks/sqlite') }}
+      - name: Cache the browser for the web tests
+        uses: https://code.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/ms-playwright
+          key: ci-browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/pnpm-lock.yaml') }}
       - name: Install Clang and LLD
         run: |
           apt-get update
@@ -46,4 +51,7 @@ jobs:
           # The runner's token is for Forgejo. Mise would send it to GitHub.
           unset GITHUB_TOKEN GH_TOKEN FORGEJO_TOKEN
           mise trust
+          mise run web-packages
+          # The libraries that the browser needs. `mise run ci` installs the browser itself.
+          mise exec -- pnpm --dir web exec playwright install-deps chromium-headless-shell
           mise run ci

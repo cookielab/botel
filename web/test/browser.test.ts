@@ -1,0 +1,123 @@
+import { context, SpanStatusCode, trace } from "@opentelemetry/api"
+import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-proto"
+import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto"
+import { resourceFromAttributes } from "@opentelemetry/resources"
+import { LoggerProvider, SimpleLogRecordProcessor } from "@opentelemetry/sdk-logs"
+import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace"
+import axe from "axe-core"
+import { type Browser, chromium, type Page } from "playwright"
+import { afterAll, beforeAll, expect, test, vi } from "vitest"
+import { startBotel, temporaryDatabase } from "./botel.ts"
+
+// A browser on a busy CI runner is slow.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
+
+let browser: Browser
+beforeAll(async () => {
+	browser = await chromium.launch()
+})
+afterAll(() => browser?.close())
+
+/** What an attacker would send, also with characters that the server refuses in an address unless they are escaped. */
+const HOSTILE = `<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>{a|b}^`
+
+/** What a real app does: a request that fails in a call to the database, with a log. */
+const exportFailedRequest = async (url: string, serviceName: string, text: string) => {
+	const resource = resourceFromAttributes({ "service.name": serviceName })
+	const spans = new TracerProvider({ resource, spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter({ url: `${url}/v1/traces` }) })] })
+	const logs = new LoggerProvider({ resource, processors: [new SimpleLogRecordProcessor({ exporter: new OTLPLogExporter({ url: `${url}/v1/logs` }) })] })
+	const tracer = spans.getTracer("shop")
+	const root = tracer.startSpan(`GET ${text}`)
+	const child = tracer.startSpan(`SELECT ${text}`, { attributes: { [text]: text, "db.system": "postgresql" } }, trace.setSpan(context.active(), root))
+	child.addEvent(text, { [text]: text })
+	child.setStatus({ code: SpanStatusCode.ERROR })
+	logs.getLogger("shop").emit({ severityText: "ERROR", body: `failed ${text}`, context: trace.setSpan(context.active(), child) })
+	child.end()
+	root.end()
+	await Promise.all([spans.shutdown(), logs.shutdown()])
+}
+
+/** Opens a page, and collects its errors and every address that it asks for. */
+const openPage = async (options: Parameters<Browser["newPage"]>[0] = {}) => {
+	const page = await browser.newPage(options)
+	const errors: Array<string> = []
+	const asked: Array<string> = []
+	page.on("pageerror", (error) => errors.push(error.message))
+	page.on("console", (message) => message.type() === "error" && errors.push(message.text()))
+	page.on("request", (request) => asked.push(request.url()))
+	return { page, errors, asked }
+}
+
+test("a trace from an OpenTelemetry app opens in the app that the binary serves, and survives a reload", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	await exportFailedRequest(url, "shop", "/cart")
+	const { page, errors, asked } = await openPage()
+
+	await page.goto(url)
+	await page.getByRole("link", { name: "GET /cart" }).click()
+	await page.waitForURL(/\/trace\/[0-9a-f]{32}$/)
+	await page.getByRole("row", { name: /^GET \/cart, shop, / }).waitFor()
+	await page.getByRole("row", { name: /^error, SELECT \/cart, shop, .*, 1 log$/ }).waitFor()
+
+	await page.getByRole("treegrid").press("End")
+	const details = page.getByRole("complementary", { name: "Selected span" })
+	await details.getByText("postgresql").waitFor()
+	await details.getByText("failed /cart").waitFor()
+
+	await page.reload()
+	await details.getByText("postgresql").waitFor()
+	await details.getByRole("button", { name: "Close the details" }).press("Enter")
+	await details.waitFor({ state: "detached" })
+	// The keys work at once, without a click into the waterfall.
+	await page.keyboard.press("ArrowDown")
+	await page.getByRole("heading", { name: "GET /cart", level: 2 }).waitFor()
+
+	await page.getByRole("link", { name: "API reference" }).click()
+	await page.getByRole("heading", { name: "List recent traces" }).waitFor()
+	expect(errors).toEqual([])
+	expect(asked.filter((address) => !address.startsWith(url))).toEqual([])
+})
+
+test("telemetry with markup in it is shown as text", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	await exportFailedRequest(url, HOSTILE, HOSTILE)
+	const { page, errors } = await openPage()
+
+	await page.goto(`${url}/traces`)
+	await page.getByRole("link", { name: HOSTILE, exact: true }).click()
+	await page.reload()
+	await page.getByRole("heading", { name: HOSTILE, level: 1, exact: true }).waitFor()
+	await page.getByRole("link", { name: `GET ${HOSTILE}` }).click()
+	await page.getByRole("treegrid").press("End")
+	await page.getByRole("complementary").getByText(HOSTILE, { exact: true }).nth(5).waitFor()
+	await page.getByRole("tab", { name: "Logs (1)" }).click()
+	await page.getByRole("cell", { name: `failed ${HOSTILE}` }).waitFor()
+	expect(await page.evaluate(() => [document.querySelectorAll("#app img, #app script").length, "pwned" in window])).toEqual([0, false])
+	expect(errors).toEqual([])
+})
+
+const violations = (page: Page) =>
+	page.evaluate(`${axe.source}; axe.run().then(({ violations }) => violations.map(({ id, nodes }) => id + ": " + nodes.map((node) => node.html).join(" ")))`)
+
+test.for(["light", "dark"] as const)("axe finds no problem on any page in %s", async (colorScheme) => {
+	const { url } = await startBotel(temporaryDatabase())
+	await exportFailedRequest(url, "shop", "/cart")
+	const { page } = await openPage({ colorScheme })
+
+	await page.goto(url)
+	await page.getByRole("link", { name: "GET /cart" }).waitFor()
+	expect(await violations(page)).toEqual([])
+	await page.getByRole("link", { name: "GET /cart" }).click()
+	await page.getByRole("treegrid").press("End")
+	await page.getByRole("complementary").getByText("failed /cart").waitFor()
+	expect(await violations(page)).toEqual([])
+	await page.getByRole("tab", { name: "Logs (1)" }).click()
+	await page.getByRole("cell", { name: "failed /cart" }).waitFor()
+	expect(await violations(page)).toEqual([])
+	await page.goto(`${url}/docs`)
+	await page.getByRole("heading", { name: "List recent traces" }).waitFor()
+	expect(await violations(page)).toEqual([])
+	await page.goto(`${url}/trace/unknown`)
+	await page.getByRole("heading", { name: "Botel does not have this trace" }).waitFor()
+	expect(await violations(page)).toEqual([])
+})
