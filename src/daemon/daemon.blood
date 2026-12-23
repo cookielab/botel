@@ -438,5 +438,8 @@ pub fn start(config: botel.Config) -> Status
 {
     let entry = find_or_launch(config)?
     wait_for_ingest(config, entry)?
-    describe(config, look(config, PATIENT_LOOK)?)
+    let view = look(config, PATIENT_LOOK)?
+    // Another command may have stopped it meanwhile.
+    if !view.is_managed() { fail DaemonFailed { message: "the daemon with pid ${entry.pid} was ready, but it no longer runs. See ${log_path(config)}" } }
+    describe(config, view)
 }

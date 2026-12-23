@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { createServer as createTcpServer, type AddressInfo } from "node:net"
@@ -115,6 +116,21 @@ const logs = (service: string) =>
 	}] })
 
 const post = (url: string, body: string) => fetch(`${url}/v1/logs`, { method: "POST", headers: { "content-type": "application/json" }, body })
+
+/** A program of this test that is registered like the daemon. `onExport` is its code for an export. */
+const fakeRegistered = async ({ database, port, register, root }: Awaited<ReturnType<typeof setUp>>, onExport: string) => {
+	const answer = { ...health(database), instanceId: "test" }
+	const child = spawn(process.execPath, ["-e", `
+		const startedAt = Date.now()
+		require("node:http").createServer((request, response) => {
+			if (request.url === "/api/health") response.end(JSON.stringify({ ...${JSON.stringify(answer)}, pid: process.pid }))
+			else { ${onExport} }
+		}).listen(${port}, "127.0.0.1", () => console.log("ready"))
+	`], { env: { MARKER: root }, stdio: ["ignore", "pipe", "inherit"] })
+	await once(child.stdout, "data")
+	register(child.pid!)
+	return child
+}
 
 describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 	test("does not report a registry-only daemon as healthy", async (context) => {
@@ -333,6 +349,13 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		expect(code).toBe(1)
 		expect(stderr).toContain("file is not a database")
 		expect(servers()).toEqual([])
+	})
+
+	test("start fails if the daemon is gone again before it returns", async (context) => {
+		const { expect } = context
+		const daemon = await setUp(context)
+		await fakeRegistered(daemon, `response.end("{}", () => process.exit())`)
+		expect(await daemon.run("start")).toMatchObject({ code: 1, status: null, stderr: expect.stringContaining("was ready, but it no longer runs") })
 	})
 
 	test("stop lets a running request finish", async (context) => {
