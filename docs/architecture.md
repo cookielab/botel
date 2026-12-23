@@ -125,14 +125,20 @@ Rejected: an OpenAPI renderer in Blood, because the contract already exists in t
 | Process | Database | Finds the server by |
 |---|---|---|
 | `botel server` | Only writer | |
-| Daemon | The same server, detached | Lock file and `instances/<pid>.json` in the state directory |
+| `botel start`, `status`, `stop` | None | Registry, then the identity in `/api/health` |
 | CLI queries | Read-only, direct | Not needed, except `span`, which uses HTTP as in Motel |
 | TUI | Read-only, direct | Starts the daemon first |
 | `botel mcp` | None | Registry, then the identity in `/api/health` |
 
-Read-only opens never create a file or change the schema. A process is identified by its PID and start time, checked again before every signal.
+- The daemon is `botel server` in a session of its own. Every server registers itself in `instances/<pid>.json` in the state directory, also one in the foreground.
+- `start` and `stop` take turns through a kernel lock on `daemon.lock`. It cannot be stale, because it goes with the process that holds it.
+- A process is identified by its PID, user and start time, checked again before every signal. An instance ID ties the entry to the server that answers health.
+- `start` returns once an empty request is stored. While the server upgrades a database, it waits and says so.
+- Read-only opens never create a file or change the schema.
 
-Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is down.
+The details are in the [spec of 1.8](specs/1.8-daemon.md).
+
+Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is down. A lock file with a PID, as in Motel, because it can be stale.
 
 ## 7. Clients
 

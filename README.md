@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far its server stores traces and logs sent over OTLP and answers queries about them. The [plan](docs/plan.md) lists what comes next.
+A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP and answers queries about them over HTTP. The [plan](docs/plan.md) lists what comes next.
 
 ## Build and run
 
@@ -9,8 +9,10 @@ You need [Mise](https://mise.jdx.dev), Clang 16 or newer, and Linux (arm64 or x8
 ```sh
 mise trust
 mise run build
-build/botel server
+build/botel start
 ```
+
+`botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON. `botel server` runs in the foreground instead, until Ctrl-C.
 
 Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then read the data back:
 
@@ -30,7 +32,9 @@ curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
 
 `skills/botel-debug` is a skill for coding agents. It explains how to debug an application with Botel. Copy the directory to where your agent looks for skills.
 
-The first build compiles SQLite, which takes about a minute. Stop the server with Ctrl-C.
+The first build compiles SQLite, which takes about a minute.
+
+The state directory, `~/.local/state/botel` by default, holds the database, the log `daemon.log`, and the list of running servers in `instances`. After an update of Botel the server may have to upgrade a large database, which takes minutes. `botel start` waits for that and says so. If you interrupt it, the server goes on.
 
 `mise run ci` runs every check, the same way CI does. `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
 
@@ -48,6 +52,6 @@ The first build compiles SQLite, which takes about a minute. Stop the server wit
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |
-| `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel` |
+| `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel`. Another one, with another port, gives a second, separate daemon |
 
 The server creates the database and its directory. It upgrades a database from an older Botel, and refuses one that another program or a newer Botel made.

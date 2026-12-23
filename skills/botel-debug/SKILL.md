@@ -23,17 +23,15 @@ Botel doesn't store metrics yet. If the user gives another URL, use it instead.
 
 ### 1. Check that Botel is running
 
-Request `GET /api/health`. The answer has `"service": "botel-local-server"`. If another program answers, tell the user.
-
-If nothing answers, start the server in the background. `botel server` doesn't return until it is stopped, so don't run it in the foreground of your shell:
-
 ```bash
-nohup botel server >/tmp/botel.log 2>&1 &
+botel start
 ```
 
-In a checkout of Botel the program is `build/botel`. If you cannot find it, ask the user where it is.
+It starts the server in the background, or finds the one that already runs, and returns once it stores telemetry. It prints the status as JSON. In a checkout of Botel the program is `build/botel`. If you cannot find it, request `GET /api/health`: if the answer has `"service": "botel-local-server"`, Botel runs. Otherwise ask the user where the program is.
 
-Request `GET /api/health` again after a second. If it still fails, read the log file and show the user the error. The server stops with Ctrl-C or `SIGTERM`. Ask before you stop one that you didn't start, because other projects may use it.
+If `botel start` fails, it says why. Show the user the error. The log is the file at `logPath` in the output of `botel status`. After an update, `start` can take minutes, because the server upgrades its database first. It says so on stderr. You may interrupt it, the server goes on.
+
+One server serves all projects on the machine. Ask before you run `botel stop` or `botel restart`, because other projects may use it.
 
 `GET /api/services` lists the services that sent something in the last day.
 
