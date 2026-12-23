@@ -1,0 +1,167 @@
+namespace bench
+
+// Motel's `bench-ingest-logs.ts` and `bench-ingest-traces.ts` with the same data, and a hundred rounds of retention.
+// `mise run bench` runs it.
+
+priv const RUNS: u64 = 5
+priv const LOGS: u64 = 8000
+priv const TRACES: u64 = 100
+priv const SPANS_PER_TRACE: u64 = 64
+
+priv fn attributes(pairs: [(str, str)]) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let map: std.SecureMap<str, str> = std.SecureMap.new()?
+    for (key, value) in pairs { map.insert(key.clone(), value.clone()) }
+    map
+}
+
+priv fn resource() -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    attributes([("service.name", "bench-api"), ("deployment.environment.name", "bench"), ("host.name", "bench-host")])?
+}
+
+/// `count` logs, eight to a trace.
+priv fn logs(round: u64, count: u64, now_ms: i64) -> [botel.store.ResourceLogs; 1] needs { std.sys.Random } fails { std.sys.IoError } {
+    let logs: Vec<botel.store.LogRecord> = []
+    for i in 0..count {
+        let trace_id = "bench-trace-$round-${i / 8}"
+        let is_search = i % 9 == 0
+        logs.push(botel.store.LogRecord {
+            span_id: .Some("$trace_id-span-${i % 8}"),
+            trace_id: .Some(trace_id),
+            scope_name: .Some("bench"),
+            severity: if i % 11 == 0 { "ERROR" } else { "INFO" },
+            time_ms: now_ms + i.to_i64(),
+            body: if is_search { "log $i search target with payload text" } else { "log $i regular payload body" },
+            attributes: attributes([("tenant", "tenant-${i % 10}"), ("tool", if is_search { "search" } else { "none" }), ("sessionID", "session-${i / 8}")])?,
+        })
+    }
+    [botel.store.ResourceLogs { service_name: "bench-api", attributes: resource()?, logs }]
+}
+
+/// `count` traces, each a root and a chain of twelve spans with the rest beside it.
+priv fn traces(round: u64, count: u64, now_ms: i64) -> [botel.store.ResourceSpans; 1] needs { std.sys.Random } fails { std.sys.IoError } {
+    let spans: Vec<botel.store.SpanRecord> = []
+    for t in round * count..(round + 1) * count {
+        let trace_id = "bench-trace-$t"
+        let start_ms = now_ms + (t % count * SPANS_PER_TRACE).to_i64() * 1000
+        for i in 0..SPANS_PER_TRACE {
+            let offset = i.to_i64() * 1000
+            spans.push(botel.store.SpanRecord {
+                trace_id: trace_id.clone(),
+                span_id: if i == 0 { "$trace_id-root" } else { "$trace_id-span-$i" },
+                parent_span_id: if i == 0 { .None } else if i == 1 || i > 12 { .Some("$trace_id-root") } else { .Some("$trace_id-span-${i - 1}") },
+                scope_name: .Some("bench"),
+                operation_name: if i == 0 { "request.root" } else { "worker.step.${i % 7}" },
+                kind: .Some(if i == 0 { "server" } else { "internal" }),
+                start_ms: start_ms + offset,
+                end_ms: start_ms + if i == 0 { SPANS_PER_TRACE.to_i64() * 1000 } else { offset + 1000 },
+                failed: false,
+                attributes: if i == 0 {
+                    attributes([("sessionID", "session-$t"), ("workflow", "workflow-${t % 4}")])?
+                } else {
+                    attributes([("tenant", "tenant-${t % 10}"), ("modelID", "gpt-5.4"), ("tool", if i % 9 == 0 { "search" } else { "none" })])?
+                },
+                events: if i == 0 { [] } else { [botel.store.EventRecord { name: "step.done", timestamp: start_ms + offset + 1000, attributes: "{\"iteration\":\"$i\"}" }] },
+            })
+        }
+    }
+    [botel.store.ResourceSpans { service_name: "bench-api", attributes: resource()?, spans }]
+}
+
+/// Prints the median of the runs after the first, each on a new database, the way Motel's script does.
+priv fn bench_ingest(name: str, is_logs: bool) needs { sqlite.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase }
+{
+    let times: Vec<u64> = []
+    for run in 0..=RUNS {
+        let dir = std.test.TempDir.with_prefix("botel-bench")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
+        let new_logs = logs(run, LOGS, now_ms)?
+        let new_traces = traces(run, TRACES, now_ms)?
+        provide { sqlite.File.Open(path, readers: 1), sqlite.Connection(.Writer) } {
+            botel.store.set_up()?
+            let started = std.sys.Clock.now()
+            let _ = if is_logs { botel.store.ingest_logs(new_logs)? } else { botel.store.ingest_spans(new_traces)? }
+            if run > 0 { times.push((std.sys.Clock.now() - started) / 1000) }
+        }
+    }
+    times.sort()
+    std.sys.Stdio.write_out("METRIC ${name}_us=${times[RUNS / 2]} best=${times[0]} worst=${times[RUNS - 1]}\n")?
+}
+
+priv const ROUNDS: u64 = 100
+priv const ROUND_LOGS: u64 = 4000
+priv const ROUND_TRACES: u64 = 20
+
+priv fn number(query: sql.Query) -> i64 needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    provide { sqlite.Connection(.Reader) } { query.scalar<i64>()? }
+}
+
+/// Rows of the two indexes with long texts that contain `word`.
+priv fn found(word: str) -> (i64, i64) needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    (
+        number(sql"SELECT count(*) FROM log_body_fts WHERE log_body_fts MATCH $word")?,
+        number(sql"SELECT count(*) FROM span_attr_fts WHERE span_attr_fts MATCH $word")?,
+    )
+}
+
+/// Retention did not keep its promise.
+priv struct Broken {
+    what: str,
+}
+
+/// Stores new data and lets the old expire, again and again. The pages in use must not grow, all new rows must stay
+/// although the size limit is close, and no old text may be found.
+priv fn run_rounds(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken }
+{
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let cursors = botel.store.Cursors {}
+    let retention = botel.store.Retention { max_age_hours: 1, max_size_mb: 10, trace_batch: 100, log_batch: 5000 }
+    let first_pages: i64 = 0
+    let live = (ROUND_LOGS.to_i64(), (ROUND_TRACES * SPANS_PER_TRACE).to_i64())
+    provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.Connection(.Writer) } { botel.store.set_up()? }
+        for round in 1..=ROUNDS {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 86_400_000_000_000 })
+            let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
+            let new_logs = logs(round, ROUND_LOGS, now_ms)?
+            for log in mut new_logs[0].logs { log.body.push(" round$round") }
+            let new_traces = traces(round, ROUND_TRACES, now_ms)?
+            for span in mut new_traces[0].spans { span.attributes.insert("ai.response.text", "answer of round$round to ${span.span_id}") }
+            provide { sqlite.Connection(.Writer) } {
+                let _ = botel.store.ingest_logs(new_logs)?
+                let _ = botel.store.ingest_spans(new_traces)?
+            }
+            botel.store.maintain(retention, mut cursors, stop)?
+            if found("round$round")? != live { fail Broken { what: "round $round lost new rows" } }
+            if found("round${round - 1}")? != (0, 0) { fail Broken { what: "round $round finds deleted text" } }
+            let pages = number(sql"SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count")?
+            if round == 1 { first_pages = pages }
+            if pages > first_pages * 2 { fail Broken { what: "round $round uses $pages pages" } }
+            if round == 1 || round % 10 == 0 { std.sys.Stdio.write_out("round $round: $pages pages in use\n")? }
+        }
+        provide { sqlite.Connection(.Upkeep) } {
+            if sql"PRAGMA integrity_check".scalar<str>()? != "ok" { fail Broken { what: "the database is damaged" } }
+        }
+    }
+}
+
+priv fn bench_retention() needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken }
+{
+    let dir = std.test.TempDir.with_prefix("botel-bench")?
+    defer std.test.TempDir.close_quiet(move dir)
+    run_rounds(dir.join("t.sqlite")?)?
+}
+
+pub fn main() fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken } {
+    provide { std.sys.Host, sqlite.Sys } {
+        bench_ingest("ingest_logs", true)?
+        bench_ingest("ingest_traces", false)?
+        // Its days pass at once.
+        provide { std.sys.Clock.Test } { bench_retention()? }
+    }
+}

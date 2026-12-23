@@ -18,13 +18,18 @@ description = "Typecheck web/ and run its tests against build/botel"
 dir = "web"
 run = ["pnpm install --frozen-lockfile", "pnpm typecheck", "pnpm test"]
 
+[tasks.bench]
+description = "Measure ingest, and check that a hundred rounds of retention leave nothing behind"
+depends = ["packages", "sqlite"]
+run = ["mkdir -p build", "blood build bench.main -o build/bench", "build/bench"]
+
 [tasks.ci]
 description = "Run every gate"
 depends = ["packages", "sqlite"]
 run = [
   "uname -m",
   "blood check",
-  "blood lint src sqlite",
+  "blood lint src sqlite bench",
   "blood test",
   { task = "build" },
   { task = "smoke" },

@@ -24,7 +24,7 @@ curl http://127.0.0.1:27686/api/spans/<span-id>/logs
 
 The first build compiles SQLite, which takes about a minute. Stop the server with Ctrl-C.
 
-`mise run ci` runs every check, the same way CI does.
+`mise run ci` runs every check, the same way CI does. `mise run bench` measures ingest and tests retention over a hundred rounds.
 
 ## Settings
 
