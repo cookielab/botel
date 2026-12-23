@@ -164,6 +164,9 @@ priv fn read_database(command: Command, config: Config) -> str needs { sqlite.Sy
         QueryFailed { message } => fail QueryFailed { message },
         BadFilter { message } => fail BadFilter { message },
         std.sys.IoError { kind, .. } => fail QueryFailed { message: "cannot read $path: ${kind.message()}" },
+        sqlite.OpenFailed { message } if message.contains("readonly") => fail QueryFailed {
+            message: "cannot open $path: $message. SQLite has to create files such as -shm beside it, and this user may not write there",
+        },
         sqlite.OpenFailed { message } => fail QueryFailed { message: "cannot open $path: $message" },
         store.WrongDatabase { message } => fail QueryFailed { message: "cannot use $path: $message" },
         sql.Error.Busy => fail QueryFailed { message: "$path is locked by another program" },
