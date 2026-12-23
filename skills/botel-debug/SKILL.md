@@ -110,7 +110,7 @@ Do this only after the fix is verified **and** the user confirms that no issue r
 
 ## Instrumentation rules
 
-Put every temporary block between these markers, each on a line of its own:
+Put every temporary block between these markers, each on a line of its own and without further text:
 
 ```ts
 // #region botel debug
@@ -217,6 +217,6 @@ If the target repo uses Effect, read `references/effect.md` before you change it
 node <path-to-this-skill>/scripts/clear-botel-debug.ts <directory>
 ```
 
-If a marker has no partner, it changes no file and prints where the marker is. In files of other languages, delete the blocks by hand.
+It changes no file if a marker has no partner, or if a line contains the text of a marker but isn't exactly the comment above. It then prints the lines. Correct them and run it again. In files of other languages, delete the blocks by hand.
 
 Afterwards search for `#region botel debug` and check that nothing is left.

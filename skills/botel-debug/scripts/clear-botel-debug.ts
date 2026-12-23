@@ -1,14 +1,16 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { extname, join, resolve } from "node:path"
 
+// This file must not contain a marker itself, because projects hold copies of it.
 const usage = `Usage: node clear-botel-debug.ts [directory]
 
-Removes every block between the markers "#region botel debug" and "#endregion botel debug" from the JavaScript and
-TypeScript files below the directory, by default the current one. A marker is a comment on a line of its own. If one has
-no partner, no file is changed.`
+Removes every block that starts with a "#region" and ends with an "#endregion" named "botel debug" from the JavaScript and
+TypeScript files below the directory, by default the current one. A marker is a comment on a line of its own. If a marker
+has no partner, or a line only resembles one, no file is changed.`
 
-// Only whole lines, so code beside a marker or that mentions one stays. The second form is for JSX and CSS in JS.
-const marker = /^\s*(?:\/\/\s*#(end)?region botel debug|\{?\s*\/\*+\s*#(end)?region botel debug\s*\*+\/\s*\}?)\s*$/
+/** A line comment, a block comment, or a block comment in braces, as in JSX. */
+const marker = /^\s*(?:\/\/\s*#(?:end)?region botel debug|\/\*+\s*#(?:end)?region botel debug\s*\*+\/|\{\s*\/\*+\s*#(?:end)?region botel debug\s*\*+\/\s*\})\s*$/
+const lookalike = /#\s*(?:end)?region\s+botel\s+debug/i
 const extensions = new Set([".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"])
 const ignored = new Set([".git", "node_modules", "dist", "build", "coverage", ".next", ".turbo"])
 
@@ -19,22 +21,22 @@ const sourceFiles = (directory: string): Array<string> =>
 		return entry.isFile() && extensions.has(extname(entry.name)) ? [path] : []
 	})
 
-/** The text without its blocks, and the lines of markers that have no partner. */
+/** The text without its blocks, and why it isn't safe to remove them, by line. */
 const withoutBlocks = (text: string) => {
 	const kept: Array<string> = []
 	const open: Array<number> = []
-	const unmatched: Array<number> = []
+	const problems: Array<string> = []
 	for (const [index, line] of text.split("\n").entries()) {
-		const match = marker.exec(line)
-		if (match === null) {
-			if (open.length === 0) kept.push(line)
-		} else if ((match[1] ?? match[2]) === undefined) {
-			open.push(index + 1)
-		} else if (open.pop() === undefined) {
-			unmatched.push(index + 1)
+		if (marker.test(line)) {
+			if (!line.includes("#end")) open.push(index + 1)
+			else if (open.pop() === undefined) problems.push(`${index + 1}: this marker has no partner`)
+		} else if (lookalike.test(line)) {
+			problems.push(`${index + 1}: this is no marker, because it isn't exactly the comment on a line of its own`)
+		} else if (open.length === 0) {
+			kept.push(line)
 		}
 	}
-	return { text: kept.join("\n"), unmatched: [...unmatched, ...open] }
+	return { text: kept.join("\n"), problems: [...problems, ...open.map((line) => `${line}: this marker has no partner`)] }
 }
 
 const argument = process.argv[2]
@@ -47,10 +49,10 @@ if (argument === "--help" || argument === "-h") {
 		const before = readFileSync(path, "latin1")
 		return { path, before, ...withoutBlocks(before) }
 	})
-	const unmatched = files.flatMap((file) => file.unmatched.map((line) => `${file.path}:${line}`))
+	const problems = files.flatMap((file) => file.problems.map((problem) => `${file.path}:${problem}`))
 	const changed = files.filter((file) => file.text !== file.before)
-	if (unmatched.length > 0) {
-		console.error(`These markers have no partner, so nothing was changed:\n${unmatched.join("\n")}`)
+	if (problems.length > 0) {
+		console.error(`Nothing was changed:\n${problems.join("\n")}`)
 		process.exitCode = 1
 	} else if (changed.length === 0) {
 		console.log(`No debug blocks below ${root}`)

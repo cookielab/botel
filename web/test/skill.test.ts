@@ -18,14 +18,12 @@ const project = (files: Record<string, string | Buffer>) => {
 }
 
 test("the clean-up script removes marked blocks and nothing else", () => {
-	const mention = `const text = "// #region botel debug"\n`
-	const beside = "/* #region botel debug */ keep()\nkeep()\n/* #endregion botel debug */ keep()\n"
 	const { root, read } = project({
 		"a.ts": "one\r\n\t// #region botel debug\r\n\tlog()\r\n\t// #region botel debug\r\n\t// #endregion botel debug\r\n\t// #endregion botel debug\r\ntwo\r\n",
 		"src/b.jsx": "<a>\n{/* #region botel debug */}\n<b/>\n{/* #endregion botel debug */}\n</a>",
 		"latin.js": Buffer.from([0xe9, 0x0a, ...Buffer.from("// #region botel debug\nx\n// #endregion botel debug\n"), 0xff]),
-		"mention.ts": mention,
-		"beside.ts": beside,
+		// A project can hold a copy of the skill.
+		"skills/clear.ts": readFileSync(script),
 		"other.ts": "// #region other\nkeep()\n// #endregion other\n",
 		"notes.md": "// #region botel debug\n",
 		"node_modules/c.js": "// #region botel debug\n",
@@ -34,20 +32,37 @@ test("the clean-up script removes marked blocks and nothing else", () => {
 	expect(read("a.ts").toString()).toBe("one\r\ntwo\r\n")
 	expect(read("src/b.jsx").toString()).toBe("<a>\n</a>")
 	expect([...read("latin.js")]).toEqual([0xe9, 0x0a, 0xff])
-	expect(read("mention.ts").toString()).toBe(mention)
-	expect(read("beside.ts").toString()).toBe(beside)
+	expect(read("skills/clear.ts")).toEqual(readFileSync(script))
 	expect(read("other.ts").toString()).toContain("keep()")
 	expect(read("notes.md").toString()).toBe("// #region botel debug\n")
 	expect(read("node_modules/c.js").toString()).toBe("// #region botel debug\n")
 })
 
-test("the clean-up script changes nothing if a marker has no partner", () => {
-	const complete = "// #region botel debug\nlog()\n// #endregion botel debug\n"
-	for (const broken of ["a\n// #region botel debug\nb\n", "a\n// #endregion botel debug\nb\n", `${complete}// #endregion botel debug\n// #region botel debug\n`]) {
+test("the clean-up script changes nothing if a marker has no partner or a line only resembles one", () => {
+	const start = "// #region botel debug\n"
+	const end = "// #endregion botel debug\n"
+	const complete = `${start}log()\n${end}`
+	const cases: Array<[broken: string, line: number]> = [
+		[`a\n${start}b\n`, 2],
+		[`a\n${end}b\n`, 2],
+		[`${complete}${end}${start}`, 4],
+		// A label
+		[`${start}log(1)\nIMPORTANT()\n// #region botel debug: B\nlog(2)\n${end}`, 4],
+		// Beside code
+		[`${start}if (x) {\n} // #endregion botel debug\nIMPORTANT()\nlog(2) // #region botel debug\n${end}`, 3],
+		[`/* #region botel debug */ IMPORTANT()\n${complete}`, 1],
+		// One brace
+		["function f() { /* #region botel debug */\nIMPORTANT()\n/* #endregion botel debug */ }\n", 1],
+		["{ /* #region botel debug */\nIMPORTANT()\n/* #endregion botel debug */ }\n", 1],
+		// Spelled differently
+		[`${start}log(1)\nIMPORTANT()\n// # Region  botel debug\nlog(2)\n${end}`, 4],
+		[`const text = "#region botel debug"\n`, 1],
+	]
+	for (const [broken, line] of cases) {
 		const { root, read } = project({ "a.ts": complete, "b.ts": broken, "c.ts": complete })
 		const { status, stderr } = spawnSync(process.execPath, [script, root], { encoding: "utf8" })
-		expect(status).toBe(1)
-		expect(stderr).toContain("b.ts:")
+		expect([broken, status]).toEqual([broken, 1])
+		expect(stderr).toContain(`b.ts:${line}: `)
 		expect([read("a.ts"), read("b.ts"), read("c.ts")].map(String)).toEqual([complete, broken, complete])
 	}
 })
