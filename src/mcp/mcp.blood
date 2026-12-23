@@ -1,0 +1,170 @@
+/// The Model Context Protocol on stdin and stdout: https://modelcontextprotocol.io/specification/2025-11-25
+namespace botel.mcp
+
+/// The revisions that this server speaks. The newest is for clients that ask for another one.
+priv const REVISIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// Longer than the server lets a query run.
+priv const PATIENCE_MS: u64 = 10_000
+
+@derive(std.Json)
+priv struct Failure {
+    error: str,
+}
+
+@derive(std.Json)
+priv struct Document {
+    data: str,
+}
+
+@derive(std.Json)
+priv struct Offline {
+    connected: bool,
+    error: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Handshake {
+    protocol_version: str,
+}
+
+@derive(std.Json)
+priv struct Call {
+    name: str,
+    @std.Json(raw: true) arguments: str = "{}",
+}
+
+priv struct CallFailed {
+    message: str,
+}
+
+/// The result of a tool: `json`, an object, as text and as data.
+priv fn tool_result(json: str, is_error: bool) -> str {
+    // Each message is one line. In valid JSON a line break is only space between two tokens.
+    let line = json.replace("\r", " ").replace("\n", " ")
+    let text = std.json.encode(line)
+    "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$line,\"isError\":$is_error}"
+}
+
+/// The server's JSON for a tool.
+priv fn ask(config: botel.Config, tool: Tool, arguments: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { CallFailed }
+{
+    try {
+        let path = route(tool, arguments)?
+        let url = find_server(config)?.url
+        let response = botel.get("$url$path", PATIENCE_MS)?
+        let body = response.text()?
+        if !response.is_ok() { fail CallFailed { message: "Botel returned HTTP ${response.status}: ${body.trim()}" } }
+        if tool.name == GET_DOC { return std.json.encode(Document { data: body }) }
+        if !((std.json.Cursor.new(body).kind()?) is .Object) { fail CallFailed { message: "Botel's answer is not an object" } }
+        jsonrpc.validate_json_value_bytes(body)?
+        body
+    } catch {
+        CallFailed { message } => fail CallFailed { message },
+        BadArgument { message } => fail CallFailed { message },
+        NotFound { message } => fail CallFailed { message },
+        std.json.Bad { .. } => fail CallFailed { message: "Botel's answer is not JSON" },
+        jsonrpc.Error { .. } => fail CallFailed { message: "Botel's answer is not JSON" },
+        error => fail CallFailed { message: "asking Botel failed: ${botel.why(error)}" },
+    }
+}
+
+/// Runs a tool. What goes wrong is a result too, so that the agent reads it.
+priv fn call_tool(config: botel.Config, params: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { jsonrpc.RpcError }
+{
+    let call = std.json.decode<Call>(params) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("expected the name of a tool") }
+    for tool in tools() {
+        if tool.name != call.name { continue }
+        if tool.name == STATUS {
+            return try { tool_result(std.json.encode(find_server(config)?), false) } catch {
+                NotFound { message } => tool_result(std.json.encode(Offline { connected: false, error: message }), false),
+            }
+        }
+        return try { tool_result(ask(config, tool, call.arguments)?, false) } catch {
+            CallFailed { message } => tool_result(std.json.encode(Failure { error: message }), true),
+        }
+    }
+    fail jsonrpc.RpcError.invalid_params("unknown tool ${std.json.encode(call.name)}")
+}
+
+priv fn initialize(params: str) -> str {
+    let wanted = (try std.json.decode<Handshake>(params)).ok()
+    let revision = REVISIONS[0].clone()
+    for known in REVISIONS { if wanted is .Some(asked) && asked.protocol_version == known { revision = known.clone() } }
+    "{\"protocolVersion\":\"$revision\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"botel\",\"version\":\"${botel.server.VERSION}\"}}"
+}
+
+/// The response to a request, or `.None` for a notification. None of those changes anything here.
+priv fn respond(config: botel.Config, item: jsonrpc.IncomingItem) -> Option<jsonrpc.Response>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    match item {
+        .Notification { .. } => .None,
+        .Invalid { id, error } => .Some(jsonrpc.Response { id: id.clone(), outcome: .Error { error: error.clone() } }),
+        .Request { request } => {
+            let params = request.params ?? "{}"
+            let outcome: jsonrpc.Outcome = try {
+                .Result {
+                    raw: match request.method {
+                        "initialize" => initialize(params),
+                        "ping" => "{}",
+                        "tools/list" => list_tools(),
+                        "tools/call" => call_tool(config, params)?,
+                        method => fail jsonrpc.RpcError.method_not_found_name(method),
+                    },
+                }
+            } catch {
+                error => .Error { error },
+            }
+            .Some(jsonrpc.Response { id: request.id.clone(), outcome })
+        },
+    }
+}
+
+/// Appends the answer to one line of input to `out`, if it needs one.
+priv fn answer(config: botel.Config, line: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    try {
+        match jsonrpc.parse_incoming_bytes(line)? {
+            .Single { item } => if respond(config, item) is .Some(response) { jsonrpc.encode_response_into(response, mut out)? },
+            // Only the revision 2025-03-26 has them.
+            .Batch { items } => {
+                let responses: Vec<jsonrpc.Response> = []
+                for item in items { if respond(config, item) is .Some(response) { responses.push(response) } }
+                if !responses.is_empty() { jsonrpc.encode_response_batch_into(responses, mut out)? }
+            },
+        }
+    } catch {
+        jsonrpc.Error { code, message, .. } => jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(code, message), mut out),
+    }
+}
+
+/// Answers messages until stdin ends.
+pub fn serve(config: botel.Config)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {
+        let start: u64 = 0
+        while std.bytes.find_byte_opt(input.view_of()[start..], '\n') is .Some(length) {
+            let line = std.text.from_utf8_slice(input.view_of()[start..start + length]) ?? "?"
+            start += length + 1
+            if line.trim().is_empty() { continue }
+            let out = std.bytes.Bytes.new()
+            answer(config, line, mut out)
+            if out.is_empty() { continue }
+            out.push_str("\n")
+            std.sys.Stdio.write_out(out)?
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(input.view_of()[start..])
+        input = rest
+    }
+}

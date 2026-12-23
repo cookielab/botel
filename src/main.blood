@@ -14,6 +14,8 @@ pub enum Command {
     Stop,
     @cli.Command(help: "Stop the server in the background and start it again")
     Restart,
+    @cli.Command(help: "Serve the Model Context Protocol on stdin and stdout, for coding agents")
+    Mcp,
     @cli.Command(help: "List the services")
     Services,
     @cli.Command(help: "Print the newest traces of a service")
@@ -111,6 +113,7 @@ priv fn run(args: Vec<str>) -> u8
             .Status => print_json(std.json.encode(daemon.status(config)?))?,
             .Stop => print_json(std.json.encode(daemon.stop(config)?))?,
             .Restart => print_json(std.json.encode(daemon.restart(config)?))?,
+            .Mcp => mcp.serve(config)?,
             .Span { span_id } => print_json(span(span_id, config)?)?,
             .Instructions => std.sys.Stdio.write_out("${instructions(config)}\n")?,
             .Endpoints => print_json(endpoints(config))?,

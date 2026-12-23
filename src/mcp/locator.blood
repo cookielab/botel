@@ -1,0 +1,91 @@
+namespace botel.mcp
+
+/// The server that answers the tools, as `botel_status` describes it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Found {
+    connected: bool,
+    url: str,
+    version: str,
+    workdir: str,
+    /// This process runs in the directory of the server or below it.
+    cwd_match: bool,
+    instance_count: u64,
+    /// `env` or `registry`.
+    source: str,
+}
+
+/// Why no server can answer, and what to do about it.
+priv struct NotFound {
+    message: str,
+}
+
+/// What the server at `url` says about itself.
+priv fn ask_health(url: str) -> botel.server.Health
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { NotFound }
+{
+    let response = botel.get("$url/api/health", 1500) catch { error => fail NotFound { message: "cannot reach Botel at $url: ${botel.why(error)}" } }
+    let health = std.json.decode_bytes<botel.server.Health>(response.bytes()) catch {
+        std.json.Bad { .. } => fail NotFound { message: "$url is in use by something that doesn't answer as Botel" },
+    }
+    if health.service != botel.server.SERVICE_ID {
+        fail NotFound { message: "$url is in use by ${std.json.encode(health.service)}, not ${botel.server.SERVICE_ID}" }
+    }
+    health
+}
+
+/// The scheme, host and port of `text`, without anything behind them.
+priv fn origin(text: str) -> str fails { NotFound } {
+    let url = std.url.parse(text) catch { std.Malformed { .. } => fail NotFound { message: "BOTEL_URL is not a URL" } }
+    let port = match url.port { .Some(number) => ":$number", .None => "" }
+    "${url.scheme}://${url.host}$port"
+}
+
+/// The entry whose work directory contains `workdir`, the longest one if there are several, or else the only entry.
+priv fn pick(entries: [botel.daemon.Entry], workdir: str) -> Option<botel.daemon.Entry> {
+    let best: Vec<botel.daemon.Entry> = []
+    for entry in entries {
+        if !botel.daemon.is_within(workdir, entry.workdir) { continue }
+        if !best.is_empty() && entry.workdir.len() < best[0].workdir.len() { continue }
+        if !best.is_empty() && entry.workdir.len() > best[0].workdir.len() { best.clear() }
+        best.push(entry.clone())
+    }
+    if best.len() == 1 { return best.get_cloned(0) }
+    if best.is_empty() && entries.len() == 1 { .Some(entries[0].clone()) } else { .None }
+}
+
+/// Finds the server anew each time, because it can start, stop or move while this process runs.
+priv fn find_server(config: botel.Config) -> Found
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { NotFound }
+{
+    if config.server_url is .Some(text) {
+        let url = origin(text)?
+        let health = ask_health(url)?
+        let cwd_match = botel.daemon.is_within(config.workdir, health.workdir)
+        return Found { connected: true, url, version: health.version, workdir: health.workdir, cwd_match, instance_count: 1, source: "env" }
+    }
+    let entries = botel.daemon.running(config.state_dir) catch {
+        std.sys.IoError { kind, path } => fail NotFound { message: "cannot read $path: ${kind.message()}" },
+    }
+    if entries.is_empty() { fail NotFound { message: "no Botel server is running. Run botel start, then try again" } }
+    let .Some(entry) = pick(entries, config.workdir) else {
+        let lines: Vec<str> = ["several Botel servers are running, and the directory ${config.workdir} doesn't tell which one to ask. Set BOTEL_URL for this MCP server to one of them:"]
+        for other in entries { lines.push("- ${other.url} (workdir ${other.workdir}, pid ${other.pid}, database ${other.database_path})") }
+        fail NotFound { message: std.text.join(lines, "\n") }
+    }
+    let health = ask_health(entry.url)?
+    if health.pid != entry.pid {
+        fail NotFound { message: "${entry.url} is served by pid ${health.pid}, but the registry says ${entry.pid}. Run botel status" }
+    }
+    Found {
+        connected: true,
+        url: entry.url.clone(),
+        version: health.version,
+        cwd_match: botel.daemon.is_within(config.workdir, health.workdir),
+        workdir: health.workdir,
+        instance_count: entries.len(),
+        source: "registry",
+    }
+}

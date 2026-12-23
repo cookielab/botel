@@ -1,0 +1,32 @@
+namespace botel.mcp
+
+priv fn entry(pid: u32, workdir: str) -> botel.daemon.Entry {
+    botel.daemon.Entry {
+        pid,
+        url: "",
+        workdir: workdir.clone(),
+        started_at: "",
+        version: "",
+        database_path: "",
+        instance_id: .None,
+        process: botel.daemon.Identity { uid: 0, started: "" },
+    }
+}
+
+/// The PID of the server for `workdir`, or 0 if there is no best one.
+priv fn picked(entries: [botel.daemon.Entry], workdir: str) -> u32 {
+    match pick(entries, workdir) { .Some(found) => found.pid, .None => 0 }
+}
+
+test "the server with the longest matching directory answers, or else the only one" {
+    let entries = [entry(1, "/work"), entry(2, "/work/shop"), entry(3, "/work/shop-admin"), entry(4, "/")]
+    assert picked(entries, "/work/shop/src") == 2
+    assert picked(entries, "/work/shop") == 2
+    assert picked(entries, "/work/shop-admin") == 3
+    assert picked(entries, "/work/shopping") == 1
+    assert picked(entries, "/home") == 4
+    assert picked([entry(1, "/work")], "/home") == 1
+    assert picked([entry(1, "/work"), entry(2, "/other")], "/home") == 0
+    assert picked([entry(1, "/work"), entry(2, "/work")], "/work") == 0
+    assert picked([], "/work") == 0
+}

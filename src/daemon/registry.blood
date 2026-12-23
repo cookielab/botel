@@ -57,13 +57,19 @@ priv fn is_running(entry: Entry) -> bool needs { std.sys.Fs, std.sys.Process } {
     identify(entry.pid) is .Some(process) && process == entry.process
 }
 
-/// The running servers of the database.
-priv fn running_entries(config: botel.Config) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+/// The entries of all servers that run with this state directory.
+pub fn running(state_dir: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let entries: Vec<Entry> = []
-    for pid in registered_pids(config.state_dir)? {
-        let .Some(entry) = read_entry(config.state_dir, pid) else { continue }
-        if entry.database_path == config.database_path && is_running(entry) { entries.push(entry) }
+    for pid in registered_pids(state_dir)? {
+        if read_entry(state_dir, pid) is .Some(entry) && is_running(entry) { entries.push(entry) }
     }
+    entries
+}
+
+/// Those of the database.
+priv fn running_entries(config: botel.Config) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let entries = running(config.state_dir)?
+    entries.retain { entry => entry.database_path == config.database_path }
     entries
 }
 

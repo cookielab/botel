@@ -1,0 +1,381 @@
+namespace botel.mcp
+
+/// What an argument must be.
+priv enum Kind {
+    Text,
+    Number,
+    /// One of these texts.
+    Choice(Vec<str>),
+    /// An object of texts. Each becomes the parameter `<prefix>.<key>`.
+    Texts { prefix: str },
+}
+
+priv struct Param {
+    name: str,
+    about: str,
+    kind: Kind = .Text,
+    is_required: bool = false,
+}
+
+priv struct Tool {
+    name: str,
+    about: str,
+    /// The route that answers it. `{name}` stands for the argument with that name, and the others go into the query.
+    path: str,
+    params: Vec<Param> = [],
+}
+
+priv fn text(name: str, about: str) -> Param { Param { name: name.clone(), about: about.clone() } }
+
+priv fn number(name: str, about: str) -> Param { Param { name: name.clone(), about: about.clone(), kind: .Number } }
+
+priv fn required(name: str, about: str) -> Param { Param { name: name.clone(), about: about.clone(), is_required: true } }
+
+/// A required choice.
+priv fn choice(name: str, about: str, move options: Vec<str>) -> Param {
+    Param { name: name.clone(), about: about.clone(), kind: .Choice(options), is_required: true }
+}
+
+priv fn trace_id() -> Param { required("traceId", "Full 32-character hex trace ID.") }
+
+priv fn span_id() -> Param { required("spanId", "Full 16-character hex span ID.") }
+
+priv fn service() -> Param { text("service", "Filter by OTel service name (e.g. 'my-app').") }
+
+priv fn status() -> Param {
+    Param { name: "status", about: "Filter by health. 'error' = at least one span errored. 'ok' = no errors.", kind: .Choice(["ok", "error"]) }
+}
+
+priv fn attributes() -> Param {
+    Param {
+        name: "attributes",
+        about: "Arbitrary OTel attribute filters. Key is the attribute name WITHOUT the 'attr.' prefix (it is added for you). Values must be strings and match exactly.",
+        kind: .Texts { prefix: "attr" },
+    }
+}
+
+priv fn attribute_contains() -> Param {
+    Param {
+        name: "attributeContains",
+        about: "Case-insensitive substring attribute filters. Key is the attribute name WITHOUT the 'attrContains.' prefix (it is added for you). Values must be strings of at most 200 characters.",
+        kind: .Texts { prefix: "attrContains" },
+    }
+}
+
+priv fn lookback() -> Param { text("lookback", "Time window to look back, e.g. '15m', '1h', '6h', '1d'. Max 24h. Default 60m.") }
+
+priv fn limit() -> Param { number("limit", "Max items to return in this page. Tool defaults apply.") }
+
+priv fn cursor() -> Param { text("cursor", "Opaque pagination cursor from a previous response's meta.nextCursor. Pass it back to fetch the next page.") }
+
+/// The one that the server doesn't answer.
+priv const STATUS: str = "botel_status"
+/// The one whose route answers with a text instead of JSON.
+priv const GET_DOC: str = "botel_get_doc"
+
+/// Motel's tools, in its order.
+priv fn tools() -> Vec<Tool> {
+    [
+        Tool {
+            name: STATUS,
+            about: "Check which Botel instance this MCP server is connected to. Call this FIRST if any other tool errors, to confirm the connection. Returns url, version, workdir, whether the cwd matches, and how many Botel instances are running on this machine.",
+            path: "",
+        },
+        Tool {
+            name: "botel_services",
+            about: "List every OTel service name that has emitted traces or logs recently. Use this to discover what's being observed before narrowing down with botel_search_traces or botel_search_logs.",
+            path: "/api/services",
+        },
+        Tool {
+            name: "botel_facets",
+            about: "Return distinct values and counts for a given field, so the agent can see what data exists before filtering. For traces, valid fields are 'service', 'operation', 'status' and 'attribute_keys', which lists the attributes to filter by. For logs, 'service', 'severity', 'scope'.",
+            path: "/api/facets",
+            params: [
+                choice("type", "Which dataset to facet.", ["traces", "logs"]),
+                required("field", "The field to return distinct values for."),
+                service(),
+                text("lookback", "Time window to look back, e.g. '15m', '1h', '7d'. Default 24h."),
+                limit(),
+            ],
+        },
+        Tool {
+            name: "botel_search_traces",
+            about: "Search distributed traces by service, operation, error status, minimum duration, time window, and arbitrary OTel attributes. Returns compact trace summaries with traceId, duration, error count, span count, and a nextCursor. Drill into a specific trace with botel_get_trace. For 'what just broke' investigations, pass status='error' with a short lookback like '15m'.",
+            path: "/api/traces/search",
+            params: [
+                service(),
+                text("operation", "Words that begin words in the name of a span, in any order and case."),
+                status(),
+                number("minDurationMs", "Only return traces slower than this (ms)."),
+                attributes(),
+                lookback(),
+                limit(),
+                cursor(),
+            ],
+        },
+        Tool {
+            name: "botel_get_trace",
+            about: "Fetch a single trace by its 32-character hex traceId, including the full span tree ordered parent-first. Use this to drill into a trace found via botel_search_traces. For the logs emitted inside this trace, use botel_get_trace_logs instead.",
+            path: "/api/traces/{traceId}",
+            params: [trace_id()],
+        },
+        Tool {
+            name: "botel_get_trace_logs",
+            about: "Fetch log records correlated with a specific trace, across all spans. When investigating a failing trace, call this before botel_search_logs: it is the most scoped and usually the most informative log view.",
+            path: "/api/traces/{traceId}/logs",
+            params: [trace_id(), lookback(), limit(), cursor()],
+        },
+        Tool {
+            name: "botel_get_trace_spans",
+            about: "Fetch the flat span list for a specific trace. Use this when you already know the traceId and want to inspect span durations, status, parents, and raw attributes without the nested trace wrapper.",
+            path: "/api/traces/{traceId}/spans",
+            params: [trace_id()],
+        },
+        Tool {
+            name: "botel_search_spans",
+            about: "Search spans directly by service, traceId, operation, parentOperation, status, time window, and raw OTel attributes. Use this when traces are too coarse and you need to find the exact span or suspicious operation first.",
+            path: "/api/spans/search",
+            params: [
+                service(),
+                text("traceId", "Scope search to a single trace ID."),
+                text("operation", "Words that begin words in the span's name, in any order and case."),
+                text("parentOperation", "Case-insensitive substring of the parent's name."),
+                status(),
+                attributes(),
+                attribute_contains(),
+                lookback(),
+                limit(),
+            ],
+        },
+        Tool {
+            name: "botel_get_span",
+            about: "Fetch a single span by its 16-character hex spanId. Use this after botel_search_spans to inspect one span's full payload, parent trace, raw tags, and events.",
+            path: "/api/spans/{spanId}",
+            params: [span_id()],
+        },
+        Tool {
+            name: "botel_get_span_logs",
+            about: "Fetch log records correlated with a specific span. Use this after botel_get_span when you need the exact logs emitted from that one span, not the entire trace.",
+            path: "/api/spans/{spanId}/logs",
+            params: [span_id(), lookback(), limit(), cursor()],
+        },
+        Tool {
+            name: "botel_search_logs",
+            about: "Search logs by service, trace/span correlation, words in the body, time window, and arbitrary OTel attributes. Returns log entries with a nextCursor. For logs tied to a known traceId, prefer botel_get_trace_logs: it is more focused.",
+            path: "/api/logs/search",
+            params: [
+                service(),
+                text("severity", "Filter by log severity, e.g. TRACE, DEBUG, INFO, WARN, ERROR, FATAL."),
+                text("traceId", "Filter by trace ID."),
+                text("spanId", "Filter by span ID."),
+                text("body", "Words that begin words in the log body, in any order and case."),
+                attributes(),
+                attribute_contains(),
+                lookback(),
+                limit(),
+                cursor(),
+            ],
+        },
+        Tool {
+            name: "botel_search_ai_calls",
+            about: "Search normalized AI calls such as streamText and generateText by session, provider, model, functionId, operation, duration, status, or free-text prompt/response content. Use this for LLM-specific investigations rather than raw span search.",
+            path: "/api/ai/calls",
+            params: [
+                service(),
+                text("traceId", "Filter by trace ID."),
+                text("sessionId", "Filter by normalized AI sessionId."),
+                text("functionId", "Filter by AI functionId, e.g. session.llm."),
+                text("provider", "Filter by provider, e.g. openai.responses."),
+                text("model", "Filter by model ID."),
+                text("operation", "Filter by normalized AI operation, e.g. streamText."),
+                status(),
+                number("minDurationMs", "Only return AI calls slower than this (ms)."),
+                text("text", "Words that begin words in the prompt, response or tool content, in any order and case."),
+                lookback(),
+                limit(),
+            ],
+        },
+        Tool {
+            name: "botel_get_ai_call",
+            about: "Fetch the full detail for one AI call by spanId, including complete prompt messages, response payloads, tool calls, token usage, provider metadata, and correlated logs.",
+            path: "/api/ai/calls/{spanId}",
+            params: [required("spanId", "The span ID of the AI call.")],
+        },
+        Tool {
+            name: "botel_ai_stats",
+            about: "Aggregate AI call statistics grouped by provider, model, functionId, sessionId, or status. Use this before paging raw AI calls when you want to understand which models are slowest or which functions consume the most tokens.",
+            path: "/api/ai/stats",
+            params: [
+                choice("groupBy", "", ["provider", "model", "functionId", "sessionId", "status"]),
+                choice("agg", "", ["count", "avg_duration", "p95_duration", "total_input_tokens", "total_output_tokens"]),
+                service(),
+                text("traceId", ""),
+                text("sessionId", ""),
+                text("functionId", ""),
+                text("provider", ""),
+                text("model", ""),
+                text("operation", ""),
+                status(),
+                number("minDurationMs", ""),
+                lookback(),
+                limit(),
+            ],
+        },
+        Tool {
+            name: "botel_traces_stats",
+            about: "Aggregate statistics across traces: count, average duration, p95 duration, or error rate, grouped by a field like service, operation, status, or attr.<key>. Use this BEFORE paginating raw traces when you want to understand the shape of the data, for example 'what tools are the slowest' or 'which services are erroring'.",
+            path: "/api/traces/stats",
+            params: [
+                required("groupBy", "Grouping dimension. Examples: 'service', 'operation', 'status', 'attr.tool.name'."),
+                choice("agg", "", ["count", "avg_duration", "p95_duration", "error_rate"]),
+                service(),
+                text("operation", ""),
+                status(),
+                number("minDurationMs", ""),
+                attributes(),
+                lookback(),
+                limit(),
+            ],
+        },
+        Tool {
+            name: "botel_logs_stats",
+            about: "Group and count logs by a field like 'severity', 'service', 'scope', or 'attr.<key>'. Useful for quickly understanding log-level distribution (e.g. how many ERROR logs there are in the last hour) before drilling into individual entries.",
+            path: "/api/logs/stats?agg=count",
+            params: [
+                required("groupBy", "Grouping dimension. Examples: 'service', 'severity', 'scope', 'attr.session.id'."),
+                service(),
+                text("traceId", ""),
+                text("spanId", ""),
+                text("body", ""),
+                attributes(),
+                lookback(),
+                limit(),
+            ],
+        },
+        Tool {
+            name: "botel_docs_index",
+            about: "List the documentation pages bundled with Botel, such as the debug workflow and Effect guide. Use this before botel_get_doc if you are unsure which docs are available.",
+            path: "/api/docs",
+        },
+        Tool {
+            name: GET_DOC,
+            about: "Fetch a bundled Botel documentation page as markdown text. Useful for giving an agent the exact debug workflow or Effect instrumentation guidance without leaving MCP.",
+            path: "/api/docs/{name}",
+            params: [required("name", "Document name, e.g. 'debug' or 'effect'.")],
+        },
+        Tool {
+            name: "botel_openapi",
+            about: "Fetch Botel's OpenAPI JSON document. Use this when you need the authoritative HTTP API surface or want to compare MCP coverage against the server routes.",
+            path: "/openapi.json",
+        },
+    ]
+}
+
+/// Writes what `tools/list` says about one parameter.
+priv fn write_param(mut w: std.json.Writer, param: Param) {
+    w.field_object(param.name) { mut w =>
+        match param.kind {
+            .Text => w.field_str("type", "string"),
+            .Number => w.field_str("type", "number"),
+            .Choice(options) => {
+                w.field_str("type", "string")
+                w.field("enum", options)
+            },
+            .Texts { .. } => {
+                w.field_str("type", "object")
+                w.field_object("additionalProperties") { mut w => w.field_str("type", "string") }
+            },
+        }
+        if !param.about.is_empty() { w.field_str("description", param.about) }
+    }
+}
+
+/// The answer to `tools/list`.
+priv fn list_tools() -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_array("tools") { mut w =>
+            for tool in tools() {
+                w.object { mut w =>
+                    w.field_str("name", tool.name)
+                    w.field_str("description", tool.about)
+                    w.field_object("inputSchema") { mut w =>
+                        w.field_str("type", "object")
+                        w.field_object("properties") { mut w => for param in tool.params { write_param(mut w, param) } }
+                        w.field("required", [param.name.clone() for param in tool.params if param.is_required])
+                        w.field_bool("additionalProperties", false)
+                    }
+                    w.field_object("annotations") { mut w => w.field_bool("readOnlyHint", true) }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// An argument that a tool cannot use.
+priv struct BadArgument {
+    message: str,
+}
+
+/// The value of `argument` as texts for the parameters of the route.
+priv fn read_argument(param: Param, argument: std.json.Cursor) -> Vec<(str, str)> fails { BadArgument } {
+    let name = param.name
+    match param.kind {
+        .Text => [(name.clone(), argument.as_str() catch { std.json.Bad { .. } => fail BadArgument { message: "$name must be a string" } })],
+        .Number => {
+            let value = argument.as_f64() catch { std.json.Bad { .. } => fail BadArgument { message: "$name must be a number" } }
+            [(name.clone(), std.json.encode(value))]
+        },
+        .Choice(options) => {
+            let value = argument.as_str() ?? ""
+            if !options.contains(value) { fail BadArgument { message: "$name must be one of ${std.text.join(options, ", ")}" } }
+            [(name.clone(), value)]
+        },
+        .Texts { prefix } => {
+            try {
+                let texts: Vec<(str, str)> = []
+                let fields = argument
+                while fields.next_field()? is .Some(field) { texts.push(("$prefix.${field.key_str()?}", field.value.as_str()?)) }
+                texts
+            } catch {
+                std.json.Bad { .. } => fail BadArgument { message: "$name must be an object of strings" },
+            }
+        },
+    }
+}
+
+/// The path and the query that answer `tool` with `arguments`, a JSON object.
+priv fn route(tool: Tool, arguments: str) -> str fails { BadArgument } {
+    let given = std.json.Cursor.new(arguments)
+    let names = given
+    while (names.next_field() catch { std.json.Bad { .. } => fail BadArgument { message: "the arguments must be an object" } }) is .Some(field) {
+        let name = field.key_str() ?? ""
+        if tool.params.find_index({ param => param.name == name }) is .None { fail BadArgument { message: "${tool.name} has no argument ${std.json.encode(name)}" } }
+    }
+    let path = tool.path.clone()
+    let query: Vec<(str, str)> = []
+    for param in tool.params {
+        let argument = given.get_field(param.name) ?? .None
+        let texts: Vec<(str, str)> = []
+        // As some clients send `null` for what they leave out.
+        if argument is .Some(value) && !((value.kind() ?? .Null) is .Null) { texts = read_argument(param, value)? }
+        if param.is_required && (texts.is_empty() || texts[0].1.is_empty()) { fail BadArgument { message: "${param.name} is required" } }
+        let place = "{${param.name}}"
+        for (name, value) in texts {
+            if path.contains(place) {
+                let encoded = ""
+                std.url.encode_component(mut encoded, value)
+                path = path.replace(place, encoded)
+            } else if !value.is_empty() || param.kind is .Texts { .. } {
+                query.push((name.clone(), value.clone()))
+            }
+        }
+    }
+    for (name, value) in query {
+        let longer = ""
+        std.url.push_with_query(mut longer, path, name, value)
+        path = longer
+    }
+    path
+}

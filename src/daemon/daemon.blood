@@ -168,7 +168,8 @@ priv fn in_foreground(entry: Entry) -> str {
     "Botel with pid ${entry.pid} at ${entry.url} was started with botel server. It runs in a terminal and is stopped there."
 }
 
-priv fn is_within(dir: str, parent: str) -> bool { dir == parent || dir.starts_with(if parent.ends_with("/") { parent.clone() } else { "$parent/" }) }
+/// Whether `dir` is `parent` or below it.
+pub fn is_within(dir: str, parent: str) -> bool { dir == parent || dir.starts_with(if parent.ends_with("/") { parent.clone() } else { "$parent/" }) }
 
 priv fn describe(config: botel.Config, view: View) -> Status {
     let registry_pid: Option<u32> = match view.entry { .Some(entry) => .Some(entry.pid), .None => .None }

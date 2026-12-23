@@ -19,6 +19,8 @@ pub struct Config {
     pub log_limit: u64,
     pub retention: store.Retention,
     pub retention_interval_seconds: u64,
+    /// The server that `botel mcp` asks, instead of one from the registry.
+    pub server_url: Option<str>,
     /// Set by `botel start` for the daemon that it launches.
     pub instance_id: Option<str>,
 }
@@ -109,6 +111,7 @@ pub fn Config.load(workdir: str) -> Config needs { std.sys.Env } fails { Invalid
             log_batch: amount("BOTEL_OTEL_RETENTION_LOG_BATCH", 5000),
         },
         retention_interval_seconds: amount("BOTEL_OTEL_RETENTION_INTERVAL_SECONDS", 10),
+        server_url: setting("BOTEL_URL"),
         instance_id: setting("BOTEL_DAEMON_INSTANCE_ID"),
     }
 }
