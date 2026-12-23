@@ -1,0 +1,288 @@
+namespace botel.store
+
+// Calls to language models, as the AI SDK reports them.
+
+/// Condition for a call, which leaves out the steps inside it. The index on calls serves only this text.
+priv const IS_AI_CALL: str = "operation_name LIKE 'ai.%' AND operation_name NOT LIKE 'ai.%.do%'"
+
+/// Which calls to list or count. Conditions that are absent don't matter.
+pub struct AiFilter {
+    /// Calls that started at this time or later.
+    pub since_ms: i64,
+    pub service: Option<str> = .None,
+    pub trace_id: Option<str> = .None,
+    pub session_id: Option<str> = .None,
+    pub function_id: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+    /// The start of the name after `ai.`.
+    pub operation: Option<str> = .None,
+    pub status: Option<Status> = .None,
+    pub min_duration_ms: Option<f64> = .None,
+    /// Words that begin words in one of the texts of the call.
+    pub text: Option<str> = .None,
+}
+
+/// The value of an attribute of a span.
+priv fn attribute(key: str) -> sql.Query { sql"(SELECT a.value FROM span_attributes a WHERE ${sql.frag(OF_SPAN)} AND a.key = '${sql.frag(key)}')" }
+
+/// The first 201 characters of an attribute. They come from the index alone, because SQLite reads a whole prompt even for
+/// its first character.
+priv fn start_of(key: str) -> sql.Query {
+    sql"(SELECT substr(a.value, 1, 201) FROM span_attributes a INDEXED BY idx_span_attributes_ai_start WHERE ${sql.frag(OF_SPAN)} AND a.key = '${sql.frag(key)}')"
+}
+
+/// The calls that match, for a `FROM`. It goes through the calls by time, whatever the filters are.
+priv fn matching_calls(filter: AiFilter) -> sql.Query {
+    let exact: Vec<(str, str)> = []
+    let named: [(str, Option<str>); 4] = [
+        ("ai.telemetry.metadata.sessionId", filter.session_id.clone()),
+        ("ai.telemetry.functionId", filter.function_id.clone()),
+        ("ai.model.provider", filter.provider.clone()),
+        ("ai.model.id", filter.model.clone()),
+    ]
+    for (key, wanted) in named {
+        if wanted is .Some(value) { exact.push((key.clone(), value.clone())) }
+    }
+    let conditions = sql.where_all([
+        sql.frag(IS_AI_CALL),
+        sql"start_time_ms >= ${filter.since_ms}",
+        sql.opt(filter.service) { name => sql"service_name = $name" },
+        sql.opt(filter.trace_id) { id => sql"trace_id = $id" },
+        sql.opt(filter.operation) { start => sql"operation_name LIKE ${"ai.${escape_like(start)}%"} ESCAPE '\\'" },
+        sql.opt(filter.status) { status => if status == .Error { sql"status = 'error'" } else { sql"status = 'ok'" } },
+        sql.opt(filter.min_duration_ms) { least => sql"duration_ms >= $least" },
+        has_attributes(botel.AttributeFilters { exact }, sql"SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)}"),
+        sql.opt(filter.text) { text =>
+            match match_query(text) {
+                .Some(query) => sql"(trace_id, span_id) IN (${spans_saying("trace_id, span_id", query)})",
+                .None => sql"EXISTS (SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)} AND CASE a.key ${sql.frag(AI_KEYS)} END AND ${contains("a.value", text)})",
+            }
+        },
+    ])
+    sql"spans INDEXED BY idx_spans_ai_calls $conditions"
+}
+
+/// Joins the tool calls `t` below a span and below its steps, where newer versions of the AI SDK put them.
+priv const TOOL_CALLS: str = """
+    spans t INDEXED BY idx_spans_ai_parents ON t.trace_id = spans.trace_id AND t.operation_name LIKE 'ai.%' AND t.operation_name LIKE 'ai.toolCall%'
+    AND t.parent_span_id IN (
+        SELECT spans.span_id
+        UNION ALL
+        SELECT step.span_id FROM spans step INDEXED BY idx_spans_ai_parents
+        WHERE step.trace_id = spans.trace_id AND step.parent_span_id = spans.span_id AND step.operation_name LIKE 'ai.%' AND step.operation_name LIKE 'ai.%.do%'
+    )
+    """
+
+@derive(sql.Row)
+priv struct AiCallRow {
+    pub trace_id: str,
+    pub span_id: str,
+    pub operation_name: str,
+    pub service_name: str,
+    pub function_id: Option<str>,
+    pub provider: Option<str>,
+    pub model: Option<str>,
+    pub status: str,
+    pub start_time_ms: i64,
+    pub duration_ms: i64,
+    pub session_id: Option<str>,
+    pub user_id: Option<str>,
+    pub prompt_start: Option<str>,
+    pub response_start: Option<str>,
+    pub finish_reason: Option<str>,
+    pub tool_call_count: i64,
+    pub input_tokens: Option<str>,
+    pub output_tokens: Option<str>,
+    pub total_tokens: Option<str>,
+    pub cached_input_tokens: Option<str>,
+    pub reasoning_tokens: Option<str>,
+}
+
+/// `.None` for a value that isn't a number.
+priv fn to_number(value: Option<str>) -> Option<f64> {
+    let .Some(text) = value else { return .None }
+    (try std.num.parse_f64(text)).ok()
+}
+
+/// The first 200 characters of a text of which `start` has up to 201.
+priv fn preview(start: Option<str>) -> Option<str> {
+    let .Some(text) = start else { return .None }
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    if count == 0 { return .None }
+    if count <= 200 { return .Some(text.clone()) }
+    .Some("${text[..text.floor_char_boundary(text.len() - 1)]}...")
+}
+
+/// `streamText` for `ai.streamText` and `ai.streamText.doStream`.
+priv fn ai_operation(name: str) -> str {
+    let rest: view str = if name.starts_with("ai.") { name["ai.".len()..] } else { name }
+    let end = rest.find(".") catch { NotFound => rest.len() }
+    rest[..end].clone()
+}
+
+/// Reads the calls that `wanted` selects by `rowid`, newest first.
+priv fn query_ai_calls(wanted: sql.Query) -> Vec<botel.AiCallSummary> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"
+        SELECT
+            trace_id, span_id, operation_name, service_name,
+            ${attribute("ai.telemetry.functionId")} AS function_id,
+            ${attribute("ai.model.provider")} AS provider,
+            ${attribute("ai.model.id")} AS model,
+            status, start_time_ms, CAST(duration_ms AS INTEGER) AS duration_ms,
+            ${attribute("ai.telemetry.metadata.sessionId")} AS session_id,
+            ${attribute("ai.telemetry.metadata.userId")} AS user_id,
+            coalesce(${start_of("ai.prompt.messages")}, ${start_of("ai.prompt")}) AS prompt_start,
+            ${start_of("ai.response.text")} AS response_start,
+            ${attribute("ai.response.finishReason")} AS finish_reason,
+            (SELECT count(*) FROM (SELECT 1) JOIN ${sql.frag(TOOL_CALLS)}) AS tool_call_count,
+            ${attribute("ai.usage.inputTokens")} AS input_tokens,
+            ${attribute("ai.usage.outputTokens")} AS output_tokens,
+            ${attribute("ai.usage.totalTokens")} AS total_tokens,
+            ${attribute("ai.usage.cachedInputTokens")} AS cached_input_tokens,
+            ${attribute("ai.usage.reasoningTokens")} AS reasoning_tokens
+        FROM spans WHERE rowid IN ($wanted) ORDER BY start_time_ms DESC, rowid
+    ".query_as<AiCallRow>()?
+    let calls: Vec<botel.AiCallSummary> = []
+    for row in move rows {
+        calls.push(botel.AiCallSummary {
+            trace_id: row.trace_id,
+            span_id: row.span_id,
+            operation: ai_operation(row.operation_name),
+            service: row.service_name,
+            function_id: row.function_id,
+            provider: row.provider,
+            model: row.model,
+            status: row.status,
+            started_at: botel.iso_timestamp(row.start_time_ms),
+            duration_ms: row.duration_ms,
+            session_id: row.session_id,
+            user_id: row.user_id,
+            prompt_preview: preview(row.prompt_start),
+            response_preview: preview(row.response_start),
+            finish_reason: row.finish_reason,
+            tool_call_count: row.tool_call_count,
+            usage: botel.AiUsage {
+                input_tokens: to_number(row.input_tokens),
+                output_tokens: to_number(row.output_tokens),
+                total_tokens: to_number(row.total_tokens),
+                cached_input_tokens: to_number(row.cached_input_tokens),
+                reasoning_tokens: to_number(row.reasoning_tokens),
+            },
+        })
+    }
+    calls
+}
+
+/// Calls, newest first.
+pub fn search_ai_calls(filter: AiFilter, limit: u64) -> Vec<botel.AiCallSummary> needs { sql.Db } fails { sql.Error } {
+    query_ai_calls(sql"SELECT rowid FROM ${matching_calls(filter)} ORDER BY start_time_ms DESC, rowid LIMIT $limit")?
+}
+
+/// What only the detail of a call has.
+@derive(sql.Row)
+priv struct AiContentRow {
+    pub prompt: Option<str>,
+    pub response: Option<str>,
+    pub tools: Option<str>,
+    pub provider_metadata: Option<str>,
+    pub ms_to_first_chunk: Option<str>,
+    pub ms_to_finish: Option<str>,
+    pub tokens_per_second: Option<str>,
+}
+
+/// The text itself if it is JSON, otherwise the text as a JSON string.
+priv fn as_json(value: Option<str>) -> str {
+    let .Some(text) = value else { return "null" }
+    if text.is_empty() { return "null" }
+    let cursor = std.json.Cursor.new(text)
+    let is_json = (try cursor.skip_value()).is_ok() && cursor.at_end()
+    if is_json { text.clone() } else { std.json.encode(text) }
+}
+
+/// Logs in the detail of a call. The others are in the log list of its span.
+priv const AI_CALL_LOGS: u64 = 500
+
+/// One call, step or tool call with its whole texts, or `.None` if the span is something else.
+pub fn find_ai_call(span_id: str) -> Option<botel.AiCallDetail> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // Otherwise the call could go between the statements.
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { find_ai_call_in_tx(span_id)? } }?
+}
+
+priv fn find_ai_call_in_tx(span_id: str) -> Option<botel.AiCallDetail> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let calls = query_ai_calls(sql"SELECT rowid FROM spans WHERE span_id = $span_id AND operation_name LIKE 'ai.%' LIMIT 1")?
+    let .Some(call) = (try calls.pop()).ok() else { return .None }
+    let this = sql"spans.trace_id = ${call.trace_id} AND spans.span_id = $span_id"
+    let content = sql"
+        SELECT
+            coalesce(${attribute("ai.prompt.messages")}, ${attribute("ai.prompt")}) AS prompt,
+            ${attribute("ai.response.text")} AS response,
+            ${attribute("ai.prompt.tools")} AS tools,
+            ${attribute("ai.response.providerMetadata")} AS provider_metadata,
+            ${attribute("ai.response.msToFirstChunk")} AS ms_to_first_chunk,
+            ${attribute("ai.response.msToFinish")} AS ms_to_finish,
+            ${attribute("ai.response.avgOutputTokensPerSecond")} AS tokens_per_second
+        FROM spans WHERE $this
+    ".query_one<AiContentRow>()?
+    let tool_calls = sql"
+        SELECT
+            coalesce((SELECT value FROM span_attributes a WHERE a.trace_id = t.trace_id AND a.span_id = t.span_id AND a.key = 'ai.toolCall.name'), t.operation_name) AS name,
+            t.span_id AS span_id, t.status AS status, CAST(t.duration_ms AS INTEGER) AS duration_ms
+        FROM spans JOIN ${sql.frag(TOOL_CALLS)} WHERE $this ORDER BY t.start_time_ms, t.rowid
+    ".query_as<botel.AiToolCall>()?
+    let logs = search_logs_in_tx(LogFilter { since_ms: std.i64.MIN, span_id: .Some(span_id.clone()) }, AI_CALL_LOGS)?
+    logs.reverse()
+    .Some(botel.AiCallDetail {
+        trace_id: call.trace_id,
+        span_id: call.span_id,
+        operation: call.operation,
+        service: call.service,
+        function_id: call.function_id,
+        provider: call.provider,
+        model: call.model,
+        status: call.status,
+        started_at: call.started_at,
+        duration_ms: call.duration_ms,
+        session_id: call.session_id,
+        user_id: call.user_id,
+        finish_reason: call.finish_reason,
+        prompt_messages: as_json(content.prompt),
+        response_text: content.response,
+        tool_calls,
+        tools_available: as_json(content.tools),
+        provider_metadata: as_json(content.provider_metadata),
+        usage: call.usage,
+        timing: botel.AiTiming {
+            ms_to_first_chunk: to_number(content.ms_to_first_chunk),
+            ms_to_finish: to_number(content.ms_to_finish),
+            avg_output_tokens_per_second: to_number(content.tokens_per_second),
+        },
+        logs,
+    })
+}
+
+@derive(Copy, Eq)
+pub enum AiGroup { Provider, Model, FunctionId, SessionId, Status }
+
+@derive(Copy, Eq)
+pub enum AiAggregate { Count, AverageDuration, P95Duration, InputTokens, OutputTokens }
+
+/// The highest values of `aggregate` over groups of calls.
+pub fn ai_stats(filter: AiFilter, group_by: AiGroup, aggregate: AiAggregate, limit: u64) -> Vec<botel.Stat> needs { sql.Db } fails { sql.Error } {
+    let group = match group_by {
+        .Provider => attribute("ai.model.provider"),
+        .Model => attribute("ai.model.id"),
+        .FunctionId => attribute("ai.telemetry.functionId"),
+        .SessionId => attribute("ai.telemetry.metadata.sessionId"),
+        .Status => sql"status",
+    }
+    let (amount, reduction): (sql.Query, Reduction) = match aggregate {
+        .Count => (sql"1", .Sum),
+        .AverageDuration => (sql"duration_ms", .Average),
+        .P95Duration => (sql"duration_ms", .P95),
+        .InputTokens => (sql"CAST(${attribute("ai.usage.inputTokens")} AS REAL)", .Sum),
+        .OutputTokens => (sql"CAST(${attribute("ai.usage.outputTokens")} AS REAL)", .Sum),
+    }
+    reduce_groups(sql"SELECT coalesce($group, 'unknown') AS name, $amount AS amount FROM ${matching_calls(filter)}", reduction, limit)?
+}

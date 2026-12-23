@@ -5,3 +5,33 @@ test "timestamps have the three decimals of toISOString" {
     assert iso_timestamp(1_766_444_257_120) == "2025-12-22T22:57:37.120Z"
     assert iso_timestamp(-1) == "1969-12-31T23:59:59.999Z"
 }
+
+// Motel's tests on spans with texts for or from a language model.
+
+test "returns false for empty tags" { assert !is_ai_span([]) }
+
+test "returns false when no AI key is present" { assert !is_ai_span(["service.name", "http.method", "db.statement"]) }
+
+test "detects Vercel AI SDK keys" {
+    for key in ["ai.prompt.messages", "ai.response.text", "ai.toolCall.args"] { assert is_ai_span([key.clone()]) }
+}
+
+test "detects OpenTelemetry gen_ai semconv keys" {
+    for key in ["gen_ai.prompt", "gen_ai.input.messages", "gen_ai.tool.definitions"] { assert is_ai_span([key.clone()]) }
+}
+
+test "detects OpenInference keys" {
+    for key in ["input.value", "output.value"] { assert is_ai_span([key.clone()]) }
+}
+
+test "detects a single AI key among many non-AI keys" {
+    assert is_ai_span(["service.name", "http.method", "http.status_code", "ai.model.id", "ai.prompt"])
+}
+
+test "ignores AI-adjacent keys that are not in the FTS set" {
+    assert !is_ai_span(["ai.model.provider", "ai.model.id", "ai.settings.maxRetries"])
+}
+
+test "every documented key triggers detection" {
+    for key in AI_KEYS { assert is_ai_span([key.clone()]) }
+}

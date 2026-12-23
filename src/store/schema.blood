@@ -2,7 +2,7 @@ namespace botel.store
 
 /// "Botl", in the header of every Botel database.
 priv const APPLICATION_ID: i64 = 0x426f_746c
-priv const SCHEMA_VERSION: i64 = 5
+priv const SCHEMA_VERSION: i64 = 6
 
 /// Version 1: Motel's tables for traces. `duration_ms` is there for the queries that sort and aggregate by it.
 priv const TRACES_SCHEMA: str = """
@@ -93,29 +93,15 @@ priv const LOGS_SCHEMA: str = """
     COMMIT;
     """
 
-/// Motel's `AI_FTS_KEYS`, the attributes that hold what was said to a model and what it answered, for a `CASE` on the
-/// key. In a trigger `IN` takes three times as long, because SQLite builds the list again for every row.
-priv const AI_KEYS: str = """
-    WHEN 'ai.prompt' THEN 1
-    WHEN 'ai.prompt.messages' THEN 1
-    WHEN 'ai.prompt.tools' THEN 1
-    WHEN 'ai.prompt.toolChoice' THEN 1
-    WHEN 'ai.response.text' THEN 1
-    WHEN 'ai.response.toolCalls' THEN 1
-    WHEN 'ai.response.reasoning' THEN 1
-    WHEN 'ai.response.object' THEN 1
-    WHEN 'ai.toolCall.args' THEN 1
-    WHEN 'ai.toolCall.result' THEN 1
-    WHEN 'gen_ai.prompt' THEN 1
-    WHEN 'gen_ai.completion' THEN 1
-    WHEN 'gen_ai.input.messages' THEN 1
-    WHEN 'gen_ai.output.messages' THEN 1
-    WHEN 'gen_ai.system_instructions' THEN 1
-    WHEN 'gen_ai.tool.definitions' THEN 1
-    WHEN 'gen_ai.tool.message.content' THEN 1
-    WHEN 'input.value' THEN 1
-    WHEN 'output.value' THEN 1
-    """
+/// `botel.AI_KEYS` for a `CASE` on the key. In a trigger `IN` takes three times as long, because SQLite builds the list
+/// again for every row.
+priv const AI_KEYS: str = when_any(botel.AI_KEYS)
+
+priv fn when_any(keys: [str]) -> str {
+    let text = ""
+    for key in keys { text.push(" WHEN '$key' THEN 1") }
+    text
+}
 
 /// Version 3: full-text indexes, and an index to find old traces. The full-text tables hold no text of
 /// their own but read it from the table they index. Ingest adds its new rows to them. A row that goes takes its
@@ -174,6 +160,20 @@ priv const LOG_FILTER_SCHEMA: str = """
     COMMIT;
     """
 
+/// Version 6: indexes for calls to language models. Without them, the spans of a whole trace or day are read for a few calls,
+/// and whole prompts for their previews.
+priv const AI_SCHEMA: str = """
+    BEGIN IMMEDIATE;
+
+    CREATE INDEX idx_spans_ai_calls ON spans(start_time_ms DESC) WHERE $IS_AI_CALL;
+    CREATE INDEX idx_spans_ai_parents ON spans(trace_id, parent_span_id) WHERE operation_name LIKE 'ai.%';
+    CREATE INDEX idx_span_attributes_ai_start ON span_attributes(trace_id, span_id, key, substr(value, 1, 201))
+        WHERE key = 'ai.prompt.messages' OR key = 'ai.prompt' OR key = 'ai.response.text';
+
+    PRAGMA user_version = 6;
+    COMMIT;
+    """
+
 /// The database has content that this Botel cannot use.
 pub struct WrongDatabase {
     pub message: str,
@@ -202,4 +202,5 @@ pub fn set_up() needs { sql.Db } fails { sql.Error, WrongDatabase } {
     if version < 3 { sql.exec_script(SEARCH_SCHEMA)? }
     if version < 4 { sql.exec_script(FILTER_SCHEMA)? }
     if version < 5 { sql.exec_script(LOG_FILTER_SCHEMA)? }
+    if version < 6 { sql.exec_script(AI_SCHEMA)? }
 }

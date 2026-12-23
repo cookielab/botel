@@ -16,6 +16,8 @@ pub struct TraceFilter {
     pub min_duration_ms: Option<f64> = .None,
     /// One of the spans has them all.
     pub attributes: botel.AttributeFilters = botel.AttributeFilters {},
+    /// Words that begin words in one of the texts for or from a language model.
+    pub ai_text: Option<str> = .None,
 }
 
 /// Which spans to list. Conditions that are absent don't matter.
@@ -32,10 +34,12 @@ pub struct SpanFilter {
     pub attributes: botel.AttributeFilters = botel.AttributeFilters {},
 }
 
+/// `text` for a pattern of `LIKE` with `ESCAPE '\\'`, in which it matches only itself.
+priv fn escape_like(text: str) -> str { text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") }
+
 /// Whether `column` contains `part`. ASCII letters match in either case.
 priv fn contains(column: str, part: str) -> sql.Query {
-    let escaped = part.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    let pattern = "%$escaped%"
+    let pattern = "%${escape_like(part)}%"
     sql"${sql.frag(column)} LIKE $pattern ESCAPE '\\'"
 }
 
@@ -59,6 +63,14 @@ priv fn names_operation(text: str) -> sql.Query {
         .None => contains("spans.operation_name", text),
     }
 }
+
+/// Selects `ids` of the spans with a text for or from a language model that matches the full-text query.
+priv fn spans_saying(ids: str, query: str) -> sql.Query {
+    sql"SELECT ${sql.frag(ids)} FROM span_attributes WHERE rowid IN (SELECT rowid FROM span_attr_fts WHERE span_attr_fts MATCH $query)"
+}
+
+/// Condition for the attributes `a` of the span in `spans`.
+priv const OF_SPAN: str = "a.trace_id = spans.trace_id AND a.span_id = spans.span_id"
 
 /// Condition that looks up the attributes of one row after the other, or is empty if there are no filters. `attributes`
 /// selects those of the row from a table named `a`.
@@ -104,6 +116,8 @@ priv fn where_traces(filter: TraceFilter, now_ms: i64) -> sql.Query {
         // No span starts before its trace.
         sql.opt(filter.operation) { text => sql"trace_id IN (SELECT trace_id FROM spans WHERE start_time_ms >= $since_ms AND ${names_operation(text)})" },
         if attributes.is_empty() { attributes } else { sql"trace_id IN (SELECT trace_id FROM ($attributes))" },
+        // Without a word it has no effect, as in Motel. The TUI sends it letter by letter.
+        sql.opt(match_query(filter.ai_text ?? "")) { query => sql"trace_id IN (${spans_saying("trace_id", query)})" },
     ])
 }
 
@@ -269,7 +283,7 @@ priv fn search_spans_in_tx(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<b
     if !attributes.is_empty() && filter.operation is .None {
         let most = limit * NEWEST_PER_ROW
         let newest = sql"SELECT rowid FROM spans WHERE $in_columns ORDER BY start_time_ms DESC, rowid LIMIT $most"
-        let of_span = sql"SELECT 1 FROM span_attributes a WHERE a.trace_id = spans.trace_id AND a.span_id = spans.span_id"
+        let of_span = sql"SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)}"
         rows = query_spans([sql"rowid IN ($newest)", in_names.clone(), has_attributes(filter.attributes, of_span)], limit)?
         is_complete = rows.len() == limit || sql"SELECT count(*) FROM ($newest)".scalar<u64>()? < most
     }
@@ -277,6 +291,25 @@ priv fn search_spans_in_tx(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<b
         rows = query_spans([in_columns, in_names, if attributes.is_empty() { attributes } else { sql"(trace_id, span_id) IN ($attributes)" }], limit)?
     }
     place_spans(rows, now_ms)?
+}
+
+/// What becomes of the amounts of a group.
+@derive(Copy, Eq)
+priv enum Reduction { Sum, Average, P95 }
+
+/// The groups with the highest values. `rows` selects a `name` and an `amount`.
+priv fn reduce_groups(rows: sql.Query, reduction: Reduction, limit: u64) -> Vec<botel.Stat> needs { sql.Db } fails { sql.Error } {
+    let groups = match reduction {
+        .Sum => sql"SELECT name, total(amount) AS value, count(*) AS count FROM ($rows) GROUP BY name",
+        .Average => sql"SELECT name, avg(amount) AS value, count(*) AS count FROM ($rows) GROUP BY name",
+        .P95 => sql"
+            SELECT name, amount AS value, count FROM (
+                SELECT name, amount, row_number() OVER (PARTITION BY name ORDER BY amount) AS rank, count(*) OVER (PARTITION BY name) AS count
+                FROM ($rows)
+            ) WHERE rank = (count * 95 + 99) / 100
+        ",
+    }
+    sql"SELECT name AS \"group\", CAST(value AS REAL) AS value, count FROM ($groups) ORDER BY value DESC, name LIMIT $limit".query_as<botel.Stat>()?
 }
 
 @derive(Copy, Eq)
@@ -295,17 +328,11 @@ pub fn trace_stats(filter: TraceFilter, group_by: str, aggregate: TraceAggregate
         },
         _ => sql"'unknown'",
     }
-    let traces = sql"SELECT $group AS name, ${trace_duration(now_ms)} AS duration_ms, error_count > 0 AS failed FROM trace_summaries ${where_traces(filter, now_ms)}"
-    let groups = match aggregate {
-        .Count => sql"SELECT name, count(*) AS value, count(*) AS count FROM ($traces) GROUP BY name",
-        .AverageDuration => sql"SELECT name, avg(duration_ms) AS value, count(*) AS count FROM ($traces) GROUP BY name",
-        .ErrorRate => sql"SELECT name, avg(failed) AS value, count(*) AS count FROM ($traces) GROUP BY name",
-        .P95Duration => sql"
-            SELECT name, duration_ms AS value, count FROM (
-                SELECT name, duration_ms, row_number() OVER (PARTITION BY name ORDER BY duration_ms) AS rank, count(*) OVER (PARTITION BY name) AS count
-                FROM ($traces)
-            ) WHERE rank = (count * 95 + 99) / 100
-        ",
+    let (amount, reduction): (sql.Query, Reduction) = match aggregate {
+        .Count => (sql"1", .Sum),
+        .AverageDuration => (trace_duration(now_ms), .Average),
+        .P95Duration => (trace_duration(now_ms), .P95),
+        .ErrorRate => (sql"error_count > 0", .Average),
     }
-    sql"SELECT name AS \"group\", CAST(value AS REAL) AS value, count FROM ($groups) ORDER BY value DESC, name LIMIT $limit".query_as<botel.Stat>()?
+    reduce_groups(sql"SELECT $group AS name, $amount AS amount FROM trace_summaries ${where_traces(filter, now_ms)}", reduction, limit)?
 }

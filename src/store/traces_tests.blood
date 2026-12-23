@@ -18,7 +18,7 @@ priv fn ingest(service: str, spans: Vec<str>) -> u64 needs { sql.Db, std.sys.Ran
 
 /// The end of a span with these attributes.
 priv fn with_attributes(pairs: [(str, str)]) -> str {
-    let list = [ "{\"key\":\"${pair.0}\",\"value\":{\"stringValue\":\"${pair.1}\"}}" for pair in pairs ]
+    let list = [ "{\"key\":\"${pair.0}\",\"value\":{\"stringValue\":${std.json.encode(pair.1)}}}" for pair in pairs ]
     ",\"attributes\":[${std.text.join(list, ",")}]"
 }
 

@@ -99,6 +99,117 @@ pub struct Log {
     @std.Json(raw: true) pub attributes: str,
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AiUsage {
+    pub input_tokens: Option<f64>,
+    pub output_tokens: Option<f64>,
+    pub total_tokens: Option<f64>,
+    pub cached_input_tokens: Option<f64>,
+    pub reasoning_tokens: Option<f64>,
+}
+
+/// A call to a language model, with the start of its texts.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AiCallSummary {
+    pub trace_id: str,
+    pub span_id: str,
+    pub operation: str,
+    pub service: str,
+    pub function_id: Option<str>,
+    pub provider: Option<str>,
+    pub model: Option<str>,
+    pub status: str,
+    pub started_at: str,
+    pub duration_ms: i64,
+    pub session_id: Option<str>,
+    pub user_id: Option<str>,
+    pub prompt_preview: Option<str>,
+    pub response_preview: Option<str>,
+    pub finish_reason: Option<str>,
+    pub tool_call_count: i64,
+    pub usage: AiUsage,
+}
+
+@derive(std.Json, sql.Row)
+@std.Json(rename_all: "camelCase")
+pub struct AiToolCall {
+    pub name: str,
+    pub span_id: str,
+    pub status: str,
+    pub duration_ms: i64,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AiTiming {
+    pub ms_to_first_chunk: Option<f64>,
+    pub ms_to_finish: Option<f64>,
+    pub avg_output_tokens_per_second: Option<f64>,
+}
+
+/// A call to a language model with all its content.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AiCallDetail {
+    pub trace_id: str,
+    pub span_id: str,
+    pub operation: str,
+    pub service: str,
+    pub function_id: Option<str>,
+    pub provider: Option<str>,
+    pub model: Option<str>,
+    pub status: str,
+    pub started_at: str,
+    pub duration_ms: i64,
+    pub session_id: Option<str>,
+    pub user_id: Option<str>,
+    pub finish_reason: Option<str>,
+    @std.Json(raw: true) pub prompt_messages: str,
+    pub response_text: Option<str>,
+    pub tool_calls: Vec<AiToolCall>,
+    @std.Json(raw: true) pub tools_available: str,
+    @std.Json(raw: true) pub provider_metadata: str,
+    pub usage: AiUsage,
+    pub timing: AiTiming,
+    pub logs: Vec<Log>,
+}
+
+/// Motel's `AI_FTS_KEYS`, the attributes that hold what was said to a language model and what it answered. They come from the
+/// AI SDK, the `gen_ai` conventions of OpenTelemetry and OpenInference.
+pub const AI_KEYS: [str; 19] = [
+    "ai.prompt",
+    "ai.prompt.messages",
+    "ai.prompt.tools",
+    "ai.prompt.toolChoice",
+    "ai.response.text",
+    "ai.response.toolCalls",
+    "ai.response.reasoning",
+    "ai.response.object",
+    "ai.toolCall.args",
+    "ai.toolCall.result",
+    "gen_ai.prompt",
+    "gen_ai.completion",
+    "gen_ai.input.messages",
+    "gen_ai.output.messages",
+    "gen_ai.system_instructions",
+    "gen_ai.tool.definitions",
+    "gen_ai.tool.message.content",
+    "input.value",
+    "output.value",
+]
+
+/// Whether a span with these attributes holds texts for or from a language model. For the TUI in 1.12.
+priv fn is_ai_span(keys: [str]) -> bool {
+    for key in keys {
+        for known in AI_KEYS {
+            if key == known { return true }
+        }
+    }
+    false
+}
+
 pub const NS_PER_MS: i64 = 1_000_000
 
 /// `ms` since 1970 as JavaScript's `Date.toISOString` writes it, always with three decimals.

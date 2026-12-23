@@ -1,0 +1,352 @@
+namespace botel.store
+
+// Motel's tests on calls to language models, and what differs from Motel.
+
+priv const JOKE: str = "[{\"role\":\"user\",\"content\":\"Tell me a joke about programming\"}]"
+
+/// The traces of Motel's `telemetry.test.ts`, with the attributes of its AI spans.
+priv fn seed_calls() needs { sql.Db, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError, WrongDatabase } {
+    seed()?
+    let _ = ingest("test-api", [
+        span_json("trace-ai", "ai-stream-1", "", "ai.streamText", 20_000, 40_000, with_attributes([
+            ("ai.telemetry.functionId", "session.llm"),
+            ("ai.model.provider", "openai.responses"),
+            ("ai.model.id", "gpt-5.4"),
+            ("ai.telemetry.metadata.sessionId", "ses_test123"),
+            ("ai.telemetry.metadata.userId", "kit"),
+            ("ai.prompt.messages", JOKE),
+            ("ai.response.text", "Why do programmers prefer dark mode? Because light attracts bugs!"),
+            ("ai.response.finishReason", "stop"),
+            ("ai.usage.inputTokens", "150"),
+            ("ai.usage.outputTokens", "42"),
+            ("ai.usage.totalTokens", "192"),
+            ("ai.usage.cachedInputTokens", "100"),
+            ("ai.response.msToFirstChunk", "500.5"),
+            ("ai.response.msToFinish", "20000"),
+        ])),
+        span_json("trace-ai", "ai-stream-1-do", "ai-stream-1", "ai.streamText.doStream", 21_000, 39_000, with_attributes([
+            ("ai.model.id", "gpt-5.4"),
+            ("ai.telemetry.metadata.sessionId", "ses_test123"),
+            ("ai.prompt.messages", JOKE),
+        ])),
+        span_json("trace-ai", "ai-tool-1", "ai-stream-1", "ai.toolCall", 25_000, 26_000, with_attributes([("ai.toolCall.name", "bash")])),
+        span_json("trace-ai", "ai-stream-2", "", "ai.generateText", 50_000, 55_000, ",\"status\":{\"code\":2}${with_attributes([
+            ("ai.model.provider", "anthropic"),
+            ("ai.model.id", "claude-opus-4"),
+            ("ai.telemetry.metadata.sessionId", "ses_test456"),
+            ("ai.prompt.messages", "[{\"role\":\"user\",\"content\":\"Summarize this\"}]"),
+            ("ai.response.text", "Error: rate limited"),
+            ("ai.response.finishReason", "error"),
+            ("ai.usage.inputTokens", "80"),
+            ("ai.usage.outputTokens", "10"),
+            ("ai.usage.totalTokens", "90"),
+        ])}"),
+    ])?
+}
+
+priv fn call_ids(filter: AiFilter) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [call.span_id.clone() for call in search_ai_calls(filter, 100)?]
+}
+
+/// `group value count` of every group, highest value first.
+priv fn call_groups(group_by: AiGroup, aggregate: AiAggregate) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    ["${stat.group} ${stat.value} ${stat.count}" for stat in ai_stats(AiFilter { since_ms: 0 }, group_by, aggregate, 20)?]
+}
+
+test "searches AI calls and returns compact summaries" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            let calls = search_ai_calls(AiFilter { since_ms: 0 }, 20)?
+            assert [call.span_id.clone() for call in calls] == ["ai-stream-2", "ai-tool-1", "ai-stream-1"]
+            let call = calls[2].clone()
+            assert call.operation == "streamText" && call.status == "ok" && call.duration_ms == 20_000
+            assert call.model == .Some("gpt-5.4") && call.provider == .Some("openai.responses") && call.function_id == .Some("session.llm")
+            assert call.session_id == .Some("ses_test123") && call.user_id == .Some("kit") && call.finish_reason == .Some("stop")
+            assert call.prompt_preview == .Some(JOKE)
+            assert (call.response_preview ?? "").contains("dark mode")
+            assert call.tool_call_count == 1
+            assert call.usage.input_tokens == .Some(150.0) && call.usage.output_tokens == .Some(42.0) && call.usage.reasoning_tokens is .None
+            assert call_ids(AiFilter { since_ms: NOW + 25_000 })? == ["ai-stream-2", "ai-tool-1"]
+        }
+    }
+}
+
+test "dedupes nested doStream spans from AI summaries" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            assert call_ids(AiFilter { since_ms: 0, session_id: .Some("ses_test123") })? == ["ai-stream-1"]
+        }
+    }
+}
+
+test "filters AI calls by model" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            let calls = search_ai_calls(AiFilter { since_ms: 0, model: .Some("claude-opus-4") }, 20)?
+            assert calls.len() == 1 && calls[0].model == .Some("claude-opus-4") && calls[0].status == "error"
+        }
+    }
+}
+
+test "filters AI calls by sessionId" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            assert call_ids(AiFilter { since_ms: 0, session_id: .Some("ses_test456") })? == ["ai-stream-2"]
+            assert call_ids(AiFilter { since_ms: 0, session_id: .Some("ses_test") })?.is_empty()
+        }
+    }
+}
+
+test "searches AI calls by text content" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            assert call_ids(AiFilter { since_ms: 0, text: .Some("joke about programming") })? == ["ai-stream-1"]
+            // Without a word it is a substring.
+            assert call_ids(AiFilter { since_ms: 0, text: .Some("?") })? == ["ai-stream-1"]
+            assert call_ids(AiFilter { since_ms: 0, text: .Some("%") })?.is_empty()
+        }
+    }
+}
+
+test "matches AI calls via words in the response text" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            assert call_ids(AiFilter { since_ms: 0, text: .Some("rate limited") })? == ["ai-stream-2"]
+        }
+    }
+}
+
+test "matches AI calls case-insensitively and with partial words" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            assert call_ids(AiFilter { since_ms: 0, text: .Some("PROG") })? == ["ai-stream-1"]
+        }
+    }
+}
+
+test "ignores FTS special characters without syntax errors" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            assert call_ids(AiFilter { since_ms: 0, text: .Some("\"joke\" - about:programming*") })? == ["ai-stream-1"]
+        }
+    }
+}
+
+test "filters AI calls by operation type" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            let calls = search_ai_calls(AiFilter { since_ms: 0, operation: .Some("generateText") }, 20)?
+            assert calls.len() == 1 && calls[0].operation == "generateText"
+            assert call_ids(AiFilter { since_ms: 0, operation: .Some("%Text") })?.is_empty()
+        }
+    }
+}
+
+test "filters AI calls by service, trace, provider, function, status and duration" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            let _ = ingest("other", [span_json("trace-other", "o", "", "ai.embed", 0, 1, "")])?
+            assert call_ids(AiFilter { since_ms: 0, service: .Some("other") })? == ["o"]
+            assert call_ids(AiFilter { since_ms: 0, trace_id: .Some("trace-other") })? == ["o"]
+            assert call_ids(AiFilter { since_ms: 0, provider: .Some("anthropic") })? == ["ai-stream-2"]
+            assert call_ids(AiFilter { since_ms: 0, function_id: .Some("session.llm") })? == ["ai-stream-1"]
+            assert call_ids(AiFilter { since_ms: 0, status: .Some(.Error) })? == ["ai-stream-2"]
+            assert call_ids(AiFilter { since_ms: 0, min_duration_ms: .Some(5_000.0) })? == ["ai-stream-2", "ai-stream-1"]
+            assert call_ids(AiFilter { since_ms: 0, model: .Some("' OR 1=1 --") })?.is_empty()
+        }
+    }
+}
+
+test "gets AI call detail with full payloads" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            let _ = store_logs("test-api", [log(NOW + 2, "second", .None, .Some("ai-stream-1"))?, log(NOW + 1, "first", .None, .Some("ai-stream-1"))?])?
+            let call = find_ai_call("ai-stream-1")? ?? fail sql.Error.NotFound
+            assert call.model == .Some("gpt-5.4") && call.prompt_messages == JOKE
+            assert (call.response_text ?? "").contains("dark mode")
+            assert call.tool_calls.len() == 1 && call.tool_calls[0].name == "bash" && call.tool_calls[0].duration_ms == 1_000
+            assert call.usage.input_tokens == .Some(150.0)
+            assert call.timing.ms_to_first_chunk == .Some(500.5) && call.timing.ms_to_finish == .Some(20_000.0)
+            assert call.tools_available == "null" && call.provider_metadata == "null"
+            assert [entry.body.clone() for entry in call.logs] == ["first", "second"]
+        }
+    }
+}
+
+test "returns null for non-AI span in getAiCall" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            assert find_ai_call("root-1")? is .None
+        }
+    }
+}
+
+test "tool calls below a step belong to the call" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = ingest("api", [
+                span_json("t", "call", "", "ai.generateText", 0, 90, ""),
+                span_json("t", "step-1", "call", "ai.generateText.doGenerate", 1, 40, ""),
+                span_json("t", "tool-1", "step-1", "ai.toolCall", 2, 30, with_attributes([("ai.toolCall.name", "agent")])),
+                // A tool that asks a model itself. Its tools are its own.
+                span_json("t", "inner", "tool-1", "ai.generateText", 3, 20, ""),
+                span_json("t", "inner-step", "inner", "ai.generateText.doGenerate", 4, 20, ""),
+                span_json("t", "tool-2", "inner-step", "ai.toolCall", 5, 10, ""),
+                span_json("t", "tool-3", "call", "ai.toolCall", 50, 60, with_attributes([("ai.toolCall.name", "bash")])),
+                span_json("t", "other", "step-1", "fetch", 6, 10, ""),
+            ])?
+            let counts = ["${call.span_id} ${call.tool_call_count}" for call in search_ai_calls(AiFilter { since_ms: 0, operation: .Some("generate") }, 20)?]
+            assert counts == ["inner 1", "call 2"]
+            let call = find_ai_call("call")? ?? fail sql.Error.NotFound
+            assert [tool.name.clone() for tool in call.tool_calls] == ["agent", "bash"]
+            let step = find_ai_call("step-1")? ?? fail sql.Error.NotFound
+            assert step.operation == "generateText" && step.tool_calls.len() == 1
+        }
+    }
+}
+
+test "previews are cut after 200 characters, and content that isn't JSON stays text" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let exact = std.text.join([ "\u{1f600}" for _ in 0..200 ], "")
+            let _ = ingest("api", [
+                span_json("t", "a", "", "ai.generateText", 3, 4, with_attributes([
+                    ("ai.prompt", "${exact}x"),
+                    ("ai.response.text", exact.clone()),
+                    ("ai.prompt.tools", "{\"a\":1} {\"b\":2}"),
+                    ("ai.response.providerMetadata", "{\"a\":[1.50]}"),
+                    ("ai.usage.inputTokens", "many"),
+                ])),
+                span_json("t", "b", "", "ai.generateText", 2, 4, with_attributes([("ai.prompt.messages", ""), ("ai.prompt", "unused")])),
+            ])?
+            let calls = search_ai_calls(AiFilter { since_ms: 0 }, 20)?
+            assert calls[0].prompt_preview == .Some("${exact}...") && calls[0].response_preview == .Some(exact.clone())
+            assert calls[0].usage.input_tokens is .None
+            assert calls[1].prompt_preview is .None && calls[1].response_preview is .None
+            let call = find_ai_call("a")? ?? fail sql.Error.NotFound
+            assert call.prompt_messages == "\"${exact}x\"" && call.tools_available == "\"{\\\"a\\\":1} {\\\"b\\\":2}\""
+            assert call.provider_metadata == "{\"a\":[1.50]}"
+        }
+    }
+}
+
+test "aggregates AI call stats by model" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            // The tool call has no model.
+            assert call_groups(.Model, .Count)? == ["claude-opus-4 1.0 1", "gpt-5.4 1.0 1", "unknown 1.0 1"]
+            assert call_groups(.Model, .InputTokens)? == ["gpt-5.4 150.0 1", "claude-opus-4 80.0 1", "unknown 0.0 1"]
+            assert call_groups(.Provider, .OutputTokens)? == ["openai.responses 42.0 1", "anthropic 10.0 1", "unknown 0.0 1"]
+            assert call_groups(.SessionId, .P95Duration)? == ["ses_test123 20000.0 1", "ses_test456 5000.0 1", "unknown 1000.0 1"]
+            assert call_groups(.FunctionId, .Count)? == ["unknown 2.0 2", "session.llm 1.0 1"]
+        }
+    }
+}
+
+test "aggregates AI call stats by status" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            assert call_groups(.Status, .Count)? == ["ok 2.0 2", "error 1.0 1"]
+            assert call_groups(.Status, .AverageDuration)? == ["ok 10500.0 2", "error 5000.0 1"]
+            // Motel has no answer for these two.
+            assert call_groups(.Status, .P95Duration)? == ["ok 20000.0 2", "error 5000.0 1"]
+            assert call_groups(.Status, .OutputTokens)? == ["ok 42.0 2", "error 10.0 1"]
+        }
+    }
+}
+
+test "traces are found by the texts of their AI calls" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_calls()?
+            let _ = ingest("api", [span_json("gen-ai", "s", "", "chat", 60_000, 60_001, with_attributes([("gen_ai.input.messages", "a joke"), ("note", "limited")]))])?
+            assert trace_ids(TraceFilter { since_ms: 0, ai_text: .Some("JOK") })? == ["gen-ai", "trace-ai"]
+            assert trace_ids(TraceFilter { since_ms: 0, ai_text: .Some("limited rate"), service: .Some("test-api") })? == ["trace-ai"]
+            // The words are in two attributes.
+            assert trace_ids(TraceFilter { since_ms: 0, ai_text: .Some("joke limited") })?.is_empty()
+            assert trace_ids(TraceFilter { since_ms: 0, ai_text: .Some("j") })?.len() == 4
+        }
+    }
+}
+
+test "lists of AI calls read no other spans and no whole texts" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let calls = sql"EXPLAIN QUERY PLAN SELECT rowid FROM ${matching_calls(AiFilter { since_ms: 0, trace_id: .Some("t"), service: .Some("api") })} ORDER BY start_time_ms DESC, rowid".query_as<PlanStep>()?
+            assert calls.len() == 1 && calls[0].detail == "SEARCH spans USING INDEX idx_spans_ai_calls (start_time_ms>?)"
+            let start = sql"EXPLAIN QUERY PLAN SELECT ${start_of("ai.prompt")} FROM spans".query_as<PlanStep>()?
+            assert start[start.len() - 1].detail == "SEARCH a USING COVERING INDEX idx_span_attributes_ai_start (trace_id=? AND span_id=? AND key=?)"
+        }
+    }
+}
