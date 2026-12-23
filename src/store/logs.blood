@@ -66,6 +66,14 @@ priv fn in_log_text(filter: LogFilter) -> sql.Query {
     ])
 }
 
+/// The newest logs that a search looks at one by one.
+@derive(sql.Row, Copy)
+priv struct Newest {
+    pub count: u64,
+    pub first_id: Option<i64>,
+    pub last_id: Option<i64>,
+}
+
 /// Condition on `logs` for a body. `range` narrows the search in the full-text index.
 priv fn has_words(text: str, range: sql.Query) -> sql.Query {
     match match_query(text) {
@@ -88,16 +96,20 @@ pub fn search_logs(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs { sql.
     let in_columns = in_log_columns(filter, false)
     let in_text = in_log_text(filter)
     let rows: Vec<LogRow> = []
+    let is_complete = false
     // A filter that many logs match fills the page from the newest ones, as in `search_spans`.
     if !in_text.is_empty() {
-        let newest = sql"SELECT id FROM logs WHERE $in_columns ORDER BY timestamp_ms DESC, id DESC LIMIT ${limit * NEWEST_PER_ROW}"
+        let most = limit * NEWEST_PER_ROW
+        let newest = sql"SELECT id FROM logs WHERE $in_columns ORDER BY timestamp_ms DESC, id DESC LIMIT $most"
+        let found = sql"SELECT count(*) AS count, min(id) AS first_id, max(id) AS last_id FROM ($newest)".query_one<Newest>()?
         rows = query_logs([
             sql"id IN ($newest)",
             has_attributes(filter.attributes, sql"SELECT 1 FROM log_attributes a WHERE a.log_id = logs.id"),
-            sql.opt(filter.body) { text => has_words(text, sql"AND rowid >= (SELECT min(id) FROM ($newest))") },
+            sql.opt(filter.body) { text => has_words(text, sql"AND rowid BETWEEN ${found.first_id} AND ${found.last_id}") },
         ], limit)?
+        is_complete = rows.len() == limit || found.count < most
     }
-    if rows.len() < limit { rows = query_logs([in_columns, in_text], limit)? }
+    if !is_complete { rows = query_logs([in_columns, in_text], limit)? }
     let logs: Vec<botel.Log> = []
     for row in move rows {
         logs.push(botel.Log {
