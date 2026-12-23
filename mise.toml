@@ -1,6 +1,8 @@
 [tools]
 "github:anomalyco/blood" = "0.0.19"
 "http:sqlite" = { version = "3.55.0", url = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip" }
+node = "26.15.1"
+pnpm = "12.26.0"
 
 [tasks.packages]
 description = "Fetch the locked Blood packages"
@@ -10,6 +12,11 @@ run = "blood pkg fetch"
 description = "Build build/botel"
 depends = ["packages", "sqlite"]
 run = ["mkdir -p build", "blood build botel.main -o build/botel"]
+
+[tasks.web]
+description = "Typecheck web/ and run its tests against build/botel"
+dir = "web"
+run = ["pnpm install --frozen-lockfile", "pnpm typecheck", "pnpm test"]
 
 [tasks.ci]
 description = "Run every gate"
@@ -21,4 +28,5 @@ run = [
   "blood test",
   { task = "build" },
   { task = "smoke" },
+  { task = "web" },
 ]

@@ -1,6 +1,6 @@
 # Toolchain
 
-[mise](https://mise.jdx.dev) installs the Blood compiler from its GitHub releases. It also downloads the SQLite source, which `mise run sqlite` compiles into a static library. `mise.toml` pins the versions and `mise.lock` pins the checksums.
+[mise](https://mise.jdx.dev) installs the Blood compiler from its GitHub releases. It also downloads the SQLite source, which `mise run sqlite` compiles into a static library. It also installs Node LTS and pnpm for `web/`. `mise.toml` pins the versions and `mise.lock` pins the checksums.
 
 ```sh
 mise install

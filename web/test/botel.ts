@@ -1,0 +1,67 @@
+import { spawn } from "node:child_process"
+import { mkdtempSync, rmSync } from "node:fs"
+import { once } from "node:events"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { Effect } from "effect"
+import { FetchHttpClient } from "effect/http"
+import { HttpApiClient } from "effect/http-api"
+import { onTestFinished } from "vitest"
+import { BotelHttpApi } from "../src/api.ts"
+
+const binary = resolve(import.meta.dirname, "../../build/botel")
+
+/** A new path for a database, removed after the test. Its directory does not exist yet. */
+export const temporaryDatabase = () => {
+	const root = mkdtempSync(join(tmpdir(), "botel-web-"))
+	onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+	return join(root, "state", "telemetry.sqlite")
+}
+
+const spawnServer = (databasePath: string) => {
+	const { BOTEL_OTEL_HOST: _host, BOTEL_OTEL_PORT: _port, ...env } = process.env
+	const child = spawn(binary, ["server"], {
+		env: { ...env, BOTEL_OTEL_BASE_URL: "http://127.0.0.1:0", BOTEL_OTEL_DB_PATH: databasePath },
+		stdio: ["ignore", "ignore", "pipe"],
+	})
+	onTestFinished(() => {
+		child.kill("SIGKILL")
+	})
+	const output = { stderr: "" }
+	child.stderr.setEncoding("utf8").on("data", (text: string) => (output.stderr += text))
+	const exited = once(child, "close").then(([code]) => code as number | null)
+	return { child, output, exited }
+}
+
+/** Runs the server until it stops by itself. */
+export const runToExit = async (databasePath: string) => {
+	const { output, exited } = spawnServer(databasePath)
+	const code = await exited
+	return { code, stderr: output.stderr }
+}
+
+/** Starts the built server on a free port and returns once its socket is open. */
+export const startBotel = async (databasePath: string) => {
+	const { child, output, exited } = spawnServer(databasePath)
+	const port = await new Promise<string>((found, failed) => {
+		child.stderr.on("data", () => {
+			const match = output.stderr.match(/listening on 127\.0\.0\.1:(\d+)/)
+			if (match) found(match[1]!)
+		})
+		void exited.then((code) => failed(new Error(`botel exited with ${code}: ${output.stderr}`)))
+	})
+	const url = `http://127.0.0.1:${port}`
+	const client = await Effect.runPromise(
+		HttpApiClient.make(BotelHttpApi, { baseUrl: url }).pipe(Effect.provide(FetchHttpClient.layer)),
+	)
+	return {
+		url,
+		api: client.telemetry,
+		post: (body: string) => fetch(`${url}/v1/traces`, { method: "POST", headers: { "content-type": "application/json" }, body }),
+		/** Asks the server to stop and returns its exit status. */
+		stop: () => {
+			child.kill("SIGTERM")
+			return exited
+		},
+	}
+}
