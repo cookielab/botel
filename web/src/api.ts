@@ -73,6 +73,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				HttpApiEndpoint.post("ingestTraces", "/v1/traces", {
 					payload: Schema.Unknown,
 					success: IngestTraceResponse,
+					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Ingest OTLP traces")
 					.annotate(OpenApi.Description, "Accepts OTLP HTTP trace export requests and stores them in the local SQLite telemetry store. A protobuf request gets a protobuf answer."),
@@ -80,6 +81,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				HttpApiEndpoint.post("ingestLogs", "/v1/logs", {
 					payload: Schema.Unknown,
 					success: IngestLogResponse,
+					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Ingest OTLP logs")
 					.annotate(OpenApi.Description, "Accepts OTLP HTTP log export requests and stores them in the local SQLite telemetry store. A protobuf request gets a protobuf answer."),
@@ -96,6 +98,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: TraceSummaryList,
+					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "List recent traces")
 					.annotate(OpenApi.Description, "Returns compact trace summaries ordered by start time descending. Use /api/traces/{traceId} for the full span tree. Supports cursor pagination and applies default/max limit and lookback bounds."),
@@ -111,6 +114,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: TraceSummaryList,
+					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Search traces with filters")
 					.annotate(OpenApi.Description, "Search compact trace summaries with filters. Use /api/traces/{traceId} for full details. Supports cursor pagination, and attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive) in the query string. One span of the trace has to match all attribute filters."),
@@ -137,7 +141,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						traceId: Schema.String.pipe(Schema.annotateKey({ description: "Full 32-character hex trace ID" })),
 					},
 					success: TraceResponse,
-					error: NotFound,
+					error: [BadRequest, NotFound],
 				})
 					.annotate(OpenApi.Summary, "Get a single trace")
 					.annotate(OpenApi.Description, "Returns the full trace with all spans ordered by parent-child hierarchy. Returns 404 if the trace ID is not found or has expired."),
@@ -152,6 +156,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: LogList,
+					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Get logs for a trace")
 					.annotate(OpenApi.Description, "Returns log records correlated with the given trace, across all spans. Ordered by timestamp descending. Supports cursor pagination and bounded lookback/limit defaults."),
@@ -161,6 +166,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						traceId: Schema.String.pipe(Schema.annotateKey({ description: "Full 32-character hex trace ID" })),
 					},
 					success: SpanList,
+					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "List spans for a trace")
 					.annotate(OpenApi.Description, "Returns the flat list of spans for one trace, preserving trace context on each row. Useful for span-level filtering and sorting without traversing the full tree shape."),
@@ -170,7 +176,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						spanId: Schema.String.pipe(Schema.annotateKey({ description: "Full 16-character hex span ID" })),
 					},
 					success: SpanResponse,
-					error: NotFound,
+					error: [BadRequest, NotFound],
 				})
 					.annotate(OpenApi.Summary, "Get a single span")
 					.annotate(OpenApi.Description, "Returns a span by its ID, including the parent trace ID and root operation name for context. Returns 404 if the span is not found."),
@@ -185,6 +191,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: LogList,
+					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Get logs for a span")
 					.annotate(OpenApi.Description, "Returns log records correlated with the given span. Ordered by timestamp descending. Supports cursor pagination and bounded lookback/limit defaults."),
@@ -204,6 +211,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						limit: LimitParam,
 					},
 					success: PaginatedSpanList,
+					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "Search spans directly")
 					.annotate(OpenApi.Description, "Search spans directly instead of root traces. Supports service, traceId, operation, parentOperation, status, lookback, limit, attr.<key>=<value> (exact match), and attrContains.<key>=<substring> (case-insensitive substring search inside attribute values) in the query string."),
@@ -216,6 +224,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: LogList,
+					error: BadRequest,
 				})
 					.annotate(OpenApi.Summary, "List recent logs")
 					.annotate(OpenApi.Description, "Returns log records ordered by timestamp descending, optionally for one service. Supports cursor pagination and bounded lookback/limit defaults."),
