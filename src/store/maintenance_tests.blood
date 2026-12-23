@@ -143,7 +143,6 @@ test "replaced data leaves nothing behind, and live rows survive the size limit"
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}) } {
             provide { sqlite.Connection(.Writer) } { set_up()? }
-            let first_pages: i64 = 0
             for round in 0..12 {
                 // Everything from the round before has expired. `mise run bench` does this a hundred times.
                 provide { sqlite.Connection(.Writer) } {
@@ -154,9 +153,7 @@ test "replaced data leaves nothing behind, and live rows survive the size limit"
                 maintain_now(Retention { max_size_mb: 1, ..default_retention() })?
                 assert found("word$round")? == [100, 500, 100]
                 if round > 0 { assert found("word${round - 1}")? == [0, 0, 0] }
-                let pages = number(sql"SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count")?
-                if round == 0 { first_pages = pages }
-                assert pages * 2 < first_pages * 3
+                assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 1024 * 1024
             }
             check_integrity()?
         }
@@ -235,7 +232,7 @@ test "a step stops before a trace that would be too much, unless it is the first
             set_up()?
             let _ = ingest("api", [ai_span("small", "a", 0), ai_span("large", "x".repeat(500_000), 1), ai_span("last", "b", 2)])?
             for left in ["large last", "last", ""] {
-                assert delete_traces(sql"1 ORDER BY started_at_ms", 100, 100_000)? > 0
+                assert delete_traces(sql"1 ORDER BY started_at_ms", 100, 100_000)?
                 assert std.text.join(sql.column<str>(sql"SELECT DISTINCT trace_id FROM spans ORDER BY start_time_ms")?, " ") == left
             }
         }

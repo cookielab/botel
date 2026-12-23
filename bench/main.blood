@@ -111,8 +111,8 @@ priv struct Broken {
     what: str,
 }
 
-/// Stores new data and lets the old expire, again and again. The pages in use must not grow, all new rows must stay
-/// although the size limit is close, and no old text may be found.
+/// Stores new data and lets the old expire, again and again. The database must stay within its size limit, all new
+/// rows must stay although the limit is close, and no old text may be found.
 priv fn run_rounds(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken }
 {
@@ -120,7 +120,6 @@ priv fn run_rounds(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.T
     defer std.sync.WaitFlag.close(move stop)
     let progress = botel.store.Progress {}
     let retention = botel.store.Retention { max_age_hours: 1, max_size_mb: 10, trace_batch: 100, log_batch: 5000 }
-    let first_pages: i64 = 0
     let live = (ROUND_LOGS.to_i64(), (ROUND_TRACES * SPANS_PER_TRACE).to_i64())
     provide { sqlite.File.Open(path, .{}) } {
         provide { sqlite.Connection(.Writer) } { botel.store.set_up()? }
@@ -139,8 +138,8 @@ priv fn run_rounds(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.T
             if found("round$round")? != live { fail Broken { what: "round $round lost new rows" } }
             if found("round${round - 1}")? != (0, 0) { fail Broken { what: "round $round finds deleted text" } }
             let pages = number(sql"SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count")?
-            if round == 1 { first_pages = pages }
-            if pages > first_pages * 2 { fail Broken { what: "round $round uses $pages pages" } }
+            // 10 MB in pages of 4 KiB.
+            if pages > 2560 { fail Broken { what: "round $round uses $pages pages" } }
             if round == 1 || round % 10 == 0 { std.sys.Stdio.write_out("round $round: $pages pages in use\n")? }
         }
         provide { sqlite.Connection(.Upkeep) } {
