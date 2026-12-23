@@ -339,8 +339,13 @@ priv fn as_json(value: Option<str>) -> str {
 /// The messages as JSON, after the instructions that the `gen_ai` conventions keep apart from them.
 priv fn prompt_messages(prompt: Option<str>, instructions: Option<str>) -> str {
     let messages = as_json(prompt)
-    if instructions is .None || !messages.starts_with("[{") { return messages }
-    "[{\"role\":\"system\",\"parts\":${as_json(instructions)}},${messages[1..]}"
+    if instructions is .None { return messages }
+    let system = "{\"role\":\"system\",\"parts\":${as_json(instructions)}}"
+    if messages == "null" { return "[$system]" }
+    // What isn't a list becomes the second message.
+    if !messages.starts_with("[") { return "[$system,$messages]" }
+    let rest = messages[1..].trim()
+    if rest == "]" { "[$system]" } else { "[$system,$rest" }
 }
 
 /// Logs in the detail of a call. The others are in the log list of its span.

@@ -429,6 +429,18 @@ test "each token count of a gen_ai agent is its own or the sum of its parts" {
     }
 }
 
+test "the instructions of a gen_ai call are kept without a list of messages" {
+    let system = "{\"role\":\"system\",\"parts\":[1]}"
+    for (prompt, expected) in [
+        (Option<str>.None, "[$system]"),
+        (.Some("[]"), "[$system]"),
+        (.Some("[2]"), "[$system,2]"),
+        (.Some("[{\"role\":\"us"), "[$system,\"[{\\\"role\\\":\\\"us\"]"),
+    ] {
+        assert prompt_messages(prompt, .Some("[1]")) == expected
+    }
+}
+
 test "gen_ai spans are parts only of an agent or of the same operation" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
