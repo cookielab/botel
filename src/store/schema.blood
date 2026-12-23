@@ -166,6 +166,24 @@ pub struct WrongDatabase {
     pub message: str,
 }
 
+/// Everything that versions 3 to 7 add. A database of version 1 or 2 can have it too: before 1.8b, two servers that created
+/// one at once could set its version back. It holds nothing that isn't in the tables of versions 1 and 2, so it is built again.
+priv const LEFTOVERS: [str; 13] = [
+    "DROP INDEX IF EXISTS idx_trace_summaries_finished",
+    "DROP TRIGGER IF EXISTS span_operation_fts_delete",
+    "DROP TRIGGER IF EXISTS span_attr_fts_delete",
+    "DROP TRIGGER IF EXISTS log_body_fts_delete",
+    "DROP TABLE IF EXISTS span_operation_fts",
+    "DROP TABLE IF EXISTS span_attr_fts",
+    "DROP TABLE IF EXISTS log_body_fts",
+    "DROP INDEX IF EXISTS idx_spans_time",
+    "DROP INDEX IF EXISTS idx_spans_errors",
+    "DROP INDEX IF EXISTS idx_span_attributes_key_value",
+    "DROP INDEX IF EXISTS idx_logs_severity_nocase_time",
+    "DROP INDEX IF EXISTS idx_log_attributes_key_value",
+    "DROP INDEX IF EXISTS idx_span_attributes_ai_answer",
+]
+
 /// The version of the tables, or 0 for an empty database. Fails for a database that this Botel cannot use.
 pub fn schema_version() -> i64 needs { sql.Db } fails { sql.Error, WrongDatabase } {
     // One transaction, because another server may be creating the tables between two of the queries.
@@ -194,7 +212,10 @@ priv fn upgrade() needs { sql.Db } fails { sql.Error, WrongDatabase } {
     let version = read_version()?
     if version < 1 { run_all(TRACES_SCHEMA)? }
     if version < 2 { run_all(LOGS_SCHEMA)? }
-    if version < 3 { run_all(SEARCH_SCHEMA)? }
+    if version < 3 {
+        run_all(LEFTOVERS)?
+        run_all(SEARCH_SCHEMA)?
+    }
     if version < 4 { run_all(FILTER_SCHEMA)? }
     if version < 5 { run_all(LOG_FILTER_SCHEMA)? }
     if version < 7 { run_all(AI_SCHEMA)? }

@@ -88,6 +88,28 @@ test "incrementally backfills historical AI FTS content" {
     }
 }
 
+test "a database whose version was set back is repaired" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for version in 1..3 {
+            let path = dir.join("$version.sqlite")?
+            provide { sqlite.File.Open(path, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    // The server that went on with version 1 or 2 could also meet one that had only come to version 4.
+                    if version == 1 { set_up()? } else { create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA], 4)? }
+                    let _ = ingest("api", [ai_span("t", "kept", 1)])?
+                    sql.exec_script("PRAGMA user_version = $version")?
+                    set_up()?
+                    assert schema_version()? == 7
+                }
+                assert found("kept")? == [1, 0, 1]
+                check_integrity()?
+            }
+        }
+    }
+}
+
 test "gen_ai spans from before version 7 are listed" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
