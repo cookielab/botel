@@ -239,10 +239,16 @@ test "older logs go before newer traces, and older traces before newer logs" {
                     let _ = store_logs("api", [ log(NOW + logs_at + i.to_i64(), "x".repeat(50_000), .None, .None)? for i in 0..40 ])?
                     let more = ",\"attributes\":[{\"key\":\"a\",\"value\":{\"stringValue\":\"${"x".repeat(25_000)}\"}}]"
                     let _ = ingest("api", [ span_json("t$i", "s", "", "op", traces_at + i.to_i64(), traces_at + i.to_i64() + 1, more) for i in 0..40 ])?
+                    // One late row must not make all of the other kind look old.
+                    if logs_first {
+                        let _ = store_logs("api", [log(NOW + 1000, "late", .None, .None)?])?
+                    } else {
+                        let _ = ingest("api", [span_json("late", "s", "", "op", 1000, 1001, "")])?
+                    }
                 }
                 maintain_now(Retention { max_size_mb: 3, ..default_retention() })?
                 let (logs, traces) = (number(sql"SELECT count(*) FROM logs")?, number(sql"SELECT count(*) FROM trace_summaries")?)
-                assert if logs_first { traces == 40 && logs > 0 && logs < 40 } else { logs == 40 && traces > 0 && traces < 40 }
+                assert if logs_first { traces == 40 && logs > 1 && logs < 41 } else { logs == 40 && traces > 1 && traces < 41 }
             }
         }
     }
