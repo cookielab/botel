@@ -138,6 +138,11 @@ priv const SEARCH_SCHEMA: str = """
         INSERT INTO log_body_fts(log_body_fts, rowid, body) VALUES ('delete', old.id, old.body);
     END;
 
+    -- Lets a merge of two parts go on. With the default of 4 it stops as soon as new rows arrive.
+    INSERT INTO span_operation_fts(span_operation_fts, rank) VALUES ('usermerge', 2);
+    INSERT INTO span_attr_fts(span_attr_fts, rank) VALUES ('usermerge', 2);
+    INSERT INTO log_body_fts(log_body_fts, rank) VALUES ('usermerge', 2);
+
     $INDEX_OPERATIONS 0;
     $INDEX_ATTRIBUTES 0;
     $INDEX_BODIES 0;

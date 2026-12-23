@@ -177,17 +177,19 @@ priv fn delete_orphans(mut progress: Progress) needs { sql.Db } fails { sql.Erro
     ".exec()?
 }
 
-/// Merges parts of the full-text indexes, which drops entries of deleted rows. A positive `budget` of pages only goes
-/// on with a merge that has begun, or merges parts of like size. A negative one begins to merge everything. Returns
-/// whether there is more.
+/// Merges parts of the full-text indexes, which drops entries of deleted rows. A negative `budget` of pages begins to
+/// merge everything, and a positive one goes on with that. Returns whether there is more.
 priv fn merge_indexes(budget: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let before = sql"SELECT total_changes()".scalar<i64>()?
     let names: [str; 3] = ["span_operation_fts", "log_body_fts", "span_attr_fts"]
+    let more = false
     for name in names {
+        let before = sql"SELECT total_changes()".scalar<i64>()?
         let _ = sql"INSERT INTO ${sql.frag(name)}(${sql.frag(name)}, rank) VALUES ('merge', $budget)".exec()?
+        // Every page written is a change, so a merge with fewer changes than its budget has come to the end. Requests
+        // add small parts all the time. Waiting until none is left could take forever.
+        if sql"SELECT total_changes()".scalar<i64>()? - before >= MERGE_PAGES { more = true }
     }
-    // Each command counts as one change. Merging makes more.
-    sql"SELECT total_changes()".scalar<i64>()? - before > 3
+    more
 }
 
 /// Whether the full-text indexes may hold enough entries of deleted rows to make the database too large. Compacting

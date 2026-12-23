@@ -296,3 +296,33 @@ test "a checkpoint that a reader stops is tried again by an idle pass" {
         }
     }
 }
+
+test "compacting ends, and gets to the end, while requests write" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            for batch in 0..3 {
+                let _ = store_logs("api", [ log(NOW, prose(batch * 5000 + i, 20), .None, .None)? for i in 0..5000 ])?
+            }
+            // Two parts: all logs, and what was deleted.
+            sql.exec_script("INSERT INTO log_body_fts(log_body_fts) VALUES ('optimize')")?
+            sql.exec_script("DELETE FROM logs WHERE id % 4 = 0")?
+            let steps: u64 = 0
+            let budget = -MERGE_PAGES
+            while merge_indexes(budget)? {
+                budget = MERGE_PAGES
+                steps += 1
+                assert steps < 100
+                for _ in 0..3 { let _ = store_logs("api", [log(NOW, "new", .None, .None)?])? }
+            }
+            assert steps > 1
+            // As small as with no entry of a deleted log.
+            let compacted = sql"SELECT sum(length(block)) FROM log_body_fts_data".scalar<i64>()?
+            sql.exec_script("INSERT INTO log_body_fts(log_body_fts) VALUES ('optimize')")?
+            assert compacted * 10 < sql"SELECT sum(length(block)) FROM log_body_fts_data".scalar<i64>()? * 11
+        }
+    }
+}
