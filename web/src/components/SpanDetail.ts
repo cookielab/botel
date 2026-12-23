@@ -16,7 +16,9 @@ export const SpanDetail = <M>(
 	const fact = (name: string, value: string | null) =>
 		value !== null && h.div.key(name).class("grid grid-cols-[5rem_1fr] gap-3").children(h.dt.class("text-ink-3").children(name), h.dd.class("whitespace-pre-wrap wrap-anywhere tabular-nums").children(LongText(h, value)))
 
-	const isAiCall = span.operationName.startsWith("ai.") || Object.hasOwn(span.tags, "gen_ai.operation.name")
+	// Tool calls have no prompt or response, and their arguments and results are among the attributes here.
+	const genAi = Object.hasOwn(span.tags, "gen_ai.operation.name") ? span.tags["gen_ai.operation.name"] : undefined
+	const isAiCall = genAi === undefined ? /^ai\.(?!toolCall)/.test(span.operationName) : genAi !== "execute_tool"
 
 	return h.aside
 		// Another span starts folded and at the top.

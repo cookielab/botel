@@ -79,7 +79,7 @@ export const AiCallsPageNoDeps = Html.component({
 			const cell = "border-b border-line/50 px-2 py-2 align-top"
 			const tokens = (count: number | null) => (count === null ? h.span.attr("aria-label", "unknown").class("text-ink-3").children("–") : count.toLocaleString("en-US"))
 			return h.table.class("w-full table-fixed border-separate border-spacing-0").children(
-				h.caption.class("sr-only").children("The newest calls to language models. Each row links to its call"),
+				h.caption.class("sr-only").children("The newest calls to language models. Each row links to its call, or for a tool call to its span"),
 				h.thead(h.tr(
 					h.th.attr("scope", "col").class(head, "pl-4 md:pl-6").children("Call"),
 					h.th.attr("scope", "col").class(head, "hidden w-48 lg:table-cell").children("Model"),
@@ -97,7 +97,7 @@ export const AiCallsPageNoDeps = Html.component({
 							h.div.class("flex items-center gap-2").children(
 								call.status === "error" && ErrorSign(h),
 								// The link covers the whole row.
-								h.a.attr("href", AppRoute.AiCall.href({ params: { spanId: call.spanId } })).attr("title", name)
+								h.a.attr("href", isToolCall(call) ? AppRoute.Trace.href({ params: { traceId: call.traceId }, search: { span: call.spanId } }) : AppRoute.AiCall.href({ params: { spanId: call.spanId } })).attr("title", name)
 									.class("truncate font-medium after:absolute after:inset-0").children(name),
 								call.functionId !== null && h.span.class("shrink-0 text-ink-3").children(clip(call.operation)),
 								call.toolCallCount > 0 && h.span.class("shrink-0 text-ink-3").children(plural(call.toolCallCount, "tool call")),

@@ -1,11 +1,12 @@
-import { Deferred, Effect } from "effect"
+import { Deferred, Effect, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { HtmlLocator } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { expect, test } from "vitest"
+import { TraceItem } from "../src/domain.ts"
 import { fakeServer, filtersOf, follow, heading, list, open, text } from "./fakeServer.ts"
 import { namesOf } from "./play.ts"
-import { START } from "./spans.ts"
+import { span, START } from "./spans.ts"
 
 const usage = { inputTokens: 1200, outputTokens: 34, totalTokens: null, cachedInputTokens: null, reasoningTokens: null }
 const summary = (spanId: string, fields: Record<string, unknown> = {}) => ({
@@ -54,6 +55,9 @@ test("tool calls are counted and shown on request, or if there is nothing else",
 			yield* play.click(HtmlLocator.role("checkbox", text("Tool calls")))
 			expect(address()).toBe("/ai?tools=shown")
 			expect(namesOf(play, "row", /execute_tool/)).toHaveLength(1)
+			// Its span has the arguments and the result, which the page of a call doesn't.
+			yield* play.expect(HtmlLocator.role("link", text("execute_tool"))).toHaveAttribute("href", "/trace/t1?span=tool")
+			yield* play.expect(HtmlLocator.role("link", text("boat"))).toHaveAttribute("href", "/ai/boat")
 		}))
 	await open("/ai", fakeAi([tool]), (play) => Effect.sync(() => expect(namesOf(play, "row", /execute_tool/)).toHaveLength(1)))
 })
@@ -96,6 +100,18 @@ test.for([
 			yield* play.expect(HtmlLocator.role("link", text("Show in the trace"))).toHaveAttribute("href", "/trace/t1?span=boat")
 			yield* play.expect(HtmlLocator.role("link", text("look"))).toHaveAttribute("href", "/trace/t1?span=c")
 		}))
+})
+
+test.for([
+	["ai.generateText", {}, 1],
+	["ai.toolCall", {}, 0],
+	["chat claude", { "gen_ai.operation.name": "chat" }, 1],
+	["execute_tool look", { "gen_ai.operation.name": "execute_tool" }, 0],
+	["GET /cart", {}, 0],
+] as const)("the span %s links to its call only if that has more to show", ([operationName, tags, links]) => {
+	const trace = Schema.encodeSync(TraceItem)({ traceId: "t1", serviceName: "shop", rootOperationName: "root", startedAt: new Date(START), isRunning: false, durationMs: 1, spanCount: 1, errorCount: 0, warnings: [], spans: [span("a", 0, 0, { operationName, tags })] })
+	return open("/trace/t1?span=a", fakeServer({ "/api/traces/t1": () => Response.json({ data: trace }), "/api/traces/t1/logs": () => Response.json(list([])) }), (play) =>
+		Effect.sync(() => expect(namesOf(play, "link", /Read the AI call/)).toHaveLength(links)))
 })
 
 test("a call that runs is asked for until it ends, also after a failed read", () => {
