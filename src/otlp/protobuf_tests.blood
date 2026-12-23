@@ -99,6 +99,8 @@ test "values are the same text from protobuf as from JSON" {
         (bytes.finish(), "{\"bytesValue\":\"AQI=\"}"),
         (array, "{\"arrayValue\":{\"values\":[{\"stringValue\":\"a\"},{},{\"intValue\":\"9007199254740993\"},{\"boolValue\":false}]}}"),
         (nested.clone(), "{\"kvlistValue\":{\"values\":[{\"key\":\"k\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"list\",\"value\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"a\"},{},{\"intValue\":\"9007199254740993\"},{\"boolValue\":false}]}}}]}}},{\"key\":\"b\",\"value\":{\"bytesValue\":\"AQI=\"}}]}}"),
+        (wrap(6, [[]]), "{\"kvlistValue\":{}}"),
+        (wrap(6, [wrap(1, [pair("arr", wrap(5, [[]])), pair("map", wrap(6, [[]]))])]), "{\"kvlistValue\":{\"values\":[{\"key\":\"arr\",\"value\":{\"arrayValue\":{}}},{\"key\":\"map\",\"value\":{\"kvlistValue\":{}}}]}}"),
         ([], "{}"),
     ]
     for (wire, json) in cases { assert value_text(wire)? == text_of(json)? }

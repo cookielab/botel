@@ -217,9 +217,9 @@ pub fn AnyValue.text(v: AnyValue) -> str {
     if v.string_value.value is .Some(text) { return text.clone() }
     if v.bytes_value.value is .Some(base64) { return base64.clone() }
     if !(v.double_value is .Absent) { return v.double_value.text() }
-    if v.array_value is .Some(ArrayValue { values: .Some(values) }) {
+    if v.array_value is .Some(list) {
         let parts: Vec<str> = []
-        for item in values {
+        for item in list.values ?? [] {
             let part = item.text()
             if !part.is_empty() { parts.push(part) }
         }
@@ -229,7 +229,7 @@ pub fn AnyValue.text(v: AnyValue) -> str {
     if json == "null" { "" } else { json }
 }
 
-/// The value as JSON, for use inside a key-value list.
+/// The value as JSON, for use inside a key-value list. A list without `values` is an empty one.
 priv fn AnyValue.json(v: AnyValue) -> str {
     if v.string_value.value is .Some(text) { return std.json.encode(text) }
     if v.bool_value.value is .Some(flag) { return if flag { "true" } else { "false" } }
@@ -241,13 +241,13 @@ priv fn AnyValue.json(v: AnyValue) -> str {
         }
     }
     if v.bytes_value.value is .Some(base64) { return std.json.encode(base64) }
-    if v.array_value is .Some(ArrayValue { values: .Some(values) }) {
-        let parts: Vec<str> = [item.json() for item in values]
+    if v.array_value is .Some(list) {
+        let parts: Vec<str> = [item.json() for item in list.values ?? []]
         return "[${std.text.join(parts, ",")}]"
     }
-    if v.kvlist_value is .Some(KeyValueList { values: .Some(values) }) {
+    if v.kvlist_value is .Some(list) {
         let parts: Vec<str> = []
-        for pair in values {
+        for pair in list.values ?? [] {
             let value = if pair.value is .Some(inner) { inner.json() } else { "null" }
             parts.push("${std.json.encode(pair.key.value ?? "")}:$value")
         }
