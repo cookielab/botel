@@ -42,3 +42,22 @@ test "facets count traces, and attributes that tell them apart come first" {
         }
     }
 }
+
+test "every attribute key of a service has values, also if another service sent them" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = ingest("api", [span_json("t", "root", "", "GET /orders", 0, 9, "")])?
+            let _ = ingest("db", [span_json("t", "child", "root", "SELECT", 1, 2, with_attributes([("sql.db", "orders")]))])?
+            assert facets(.Traces, "attribute_keys", .None, .Some("api"))? == ["service.name 1", "env 1", "sql.db 1"]
+            assert facets(.Traces, "attribute_values", .Some("sql.db"), .Some("api"))? == ["orders 1"]
+            // The trace belongs to the service of its root, here as in the list of traces.
+            assert facets(.Traces, "attribute_values", .Some("sql.db"), .Some("db"))?.is_empty()
+            // Traces go by their start, not by that of each span.
+            assert list_facets(.Traces, "attribute_values", .Some("sql.db"), .None, NOW + 1, 20, NOW)?.is_empty()
+        }
+    }
+}

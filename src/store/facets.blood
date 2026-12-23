@@ -3,8 +3,10 @@ namespace botel.store
 @derive(Copy, Eq)
 pub enum FacetType { Traces, Logs }
 
-/// Longer attribute values are left out of facets. Nobody picks a prompt from a list.
-priv const MAX_FACET_CHARS: u64 = 511
+/// Attributes of `traces` whose values are at most 511 characters long. Nobody picks a prompt from a list.
+priv fn short_attributes(traces: sql.Query) -> sql.Query {
+    sql"span_attributes WHERE trace_id IN (SELECT trace_id FROM trace_summaries $traces) AND length(value) <= 511"
+}
 
 /// The keys of the attributes of `traces`, each with the number of traces that have it. Those that tell traces apart
 /// come first.
@@ -12,18 +14,17 @@ priv fn attribute_keys(traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs 
     sql"
         SELECT value, count FROM (
             SELECT key AS value, count(DISTINCT trace_id) AS count, count(DISTINCT value) AS variants
-            FROM span_attributes WHERE trace_id IN (SELECT trace_id FROM trace_summaries $traces) AND length(value) <= $MAX_FACET_CHARS
-            GROUP BY key
+            FROM ${short_attributes(traces)} GROUP BY key
         ) ORDER BY variants = 1, variants DESC, count DESC, value LIMIT $limit
     ".query_as<botel.Facet>()?
 }
 
-/// The values of one attribute, each with the number of traces that have it on one of `spans`.
-priv fn attribute_values(key: str, spans: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
+/// The values of one attribute of `traces`, each with the number of traces that have it.
+priv fn attribute_values(key: str, traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
+    // The `+` keeps SQLite from reading every span with this key.
     sql"
-        SELECT a.value, count(DISTINCT a.trace_id) AS count
-        FROM span_attributes a JOIN spans USING (trace_id, span_id) $spans AND a.key = $key AND length(a.value) <= $MAX_FACET_CHARS
-        GROUP BY a.value ORDER BY count DESC, a.value LIMIT $limit
+        SELECT value, count(DISTINCT trace_id) AS count FROM ${short_attributes(traces)} AND +key = $key
+        GROUP BY value ORDER BY count DESC, value LIMIT $limit
     ".query_as<botel.Facet>()?
 }
 
@@ -33,16 +34,17 @@ pub fn list_facets(facet_type: FacetType, field: str, key: Option<str>, service:
     needs { sql.Db }
     fails { sql.Error }
 {
-    let of_service = sql.opt(service) { name => sql"service_name = $name" }
+    // The same for keys and values, so that every key has some.
+    let traces = sql.where_all([sql"started_at_ms >= $since_ms", sql.opt(service) { name => sql"service_name = $name" }])
     // A list of services to choose from has them all.
     let wanted: Option<str> = if field == "service" { .None } else { service.clone() }
     let stats = match (facet_type, field) {
         (.Logs, "service" | "severity" | "scope") => log_stats(LogFilter { since_ms, service: wanted }, field, limit)?,
         (.Traces, "service" | "operation" | "status") => trace_stats(TraceFilter { since_ms, service: wanted }, field, .Count, limit, now_ms)?,
-        (.Traces, "attribute_keys") => return attribute_keys(sql.where_all([sql"started_at_ms >= $since_ms", of_service]), limit)?,
+        (.Traces, "attribute_keys") => return attribute_keys(traces, limit)?,
         (.Traces, "attribute_values") => {
             let .Some(name) = key else { return [] }
-            return attribute_values(name, sql.where_all([sql"start_time_ms >= $since_ms", of_service]), limit)?
+            return attribute_values(name, traces, limit)?
         },
         _ => return [],
     }
