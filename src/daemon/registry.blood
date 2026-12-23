@@ -10,7 +10,8 @@ pub struct Entry {
     pub started_at: str,
     pub version: str,
     pub database_path: str,
-    pub instance_id: str,
+    /// Only a server that `start` launched has one. The commands signal no other.
+    @std.Json(omit_empty: true) pub instance_id: Option<str>,
     pub process: Identity,
 }
 
@@ -66,9 +67,11 @@ priv fn running_entries(config: botel.Config) -> Vec<Entry> needs { std.sys.Fs, 
     entries
 }
 
-/// The running server of the database, the one at the address in the settings if there are several.
+/// The running server of the database. If there are several, one that `start` launched comes first, then the one at the
+/// address in the settings.
 priv fn find_entry(config: botel.Config) -> Option<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let entries = running_entries(config)?
+    for entry in entries { if entry.instance_id is .Some(_) { return .Some(entry.clone()) } }
     for entry in entries { if entry.url == url_of(config) { return .Some(entry.clone()) } }
     entries.get_cloned(0)
 }

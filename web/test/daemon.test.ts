@@ -333,14 +333,26 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		expect(daemon.servers()).toHaveLength(1)
 	})
 
-	test("a server in the foreground is found and stopped like the daemon", async (context) => {
+	test("a server in the foreground is neither adopted nor stopped", async (context) => {
 		const { expect } = context
-		const { run, succeed } = await setUp(context)
+		const { root, url, run, succeed, servers } = await setUp(context)
 		const serving = run("server")
-		await expect.poll(async () => (await succeed("status")).managed, { timeout: 5_000 }).toBe(true)
-		const { pid } = await succeed("start")
-		expect((await succeed("status")).pid).toBe(pid)
-		await succeed("stop")
+		await expect.poll(async () => (await succeed("status")).running, { timeout: 5_000 }).toBe(true)
+		const [pid] = servers()
+		const explanation = `Botel with pid ${pid} at ${url} was started with botel server. It runs in a terminal and is stopped there.`
+		const moved = { BOTEL_OTEL_PORT: `${await freePort()}` }
+		for (const settings of [{}, moved]) {
+			expect(await succeed("status", root, settings)).toMatchObject({ running: true, managed: false, pid, url, reason: explanation })
+			for (const command of ["start", "stop", "restart"]) {
+				expect(await run(command, root, settings)).toMatchObject({ code: 1, status: null, stderr: `botel: ${explanation}\n` })
+			}
+		}
+		// It hangs, which gets a daemon replaced.
+		process.kill(pid!, "SIGSTOP")
+		expect((await run("start")).stderr).toBe(`botel: ${explanation}\n`)
+		process.kill(pid!, "SIGCONT")
+		expect(servers()).toEqual([pid])
+		process.kill(pid!, "SIGINT")
 		expect((await serving).code).toBe(0)
 	})
 
@@ -404,20 +416,21 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		expect(servers()).toEqual([])
 	})
 
-	test("stop doesn't choose between several servers of the database", async (context) => {
+	test("stop takes the daemon and leaves a server in the foreground beside it", async (context) => {
 		const { expect } = context
-		const { root, url, run, succeed, servers } = await setUp(context)
+		const { root, run, succeed, servers } = await setUp(context)
 		const { pid } = await succeed("start")
 		const second = { BOTEL_OTEL_PORT: `${await freePort()}` }
 		const serving = run("server", root, second)
-		await expect.poll(async () => (await succeed("status", root, second)).url, { timeout: 5_000 }).toBe(`http://127.0.0.1:${second.BOTEL_OTEL_PORT}`)
-		const { code, stderr } = await run("stop", root, { BOTEL_OTEL_PORT: `${await freePort()}` })
-		expect(code).toBe(1)
-		expect(stderr).toContain(`pid ${pid} at ${url}`)
-		expect(servers()).toHaveLength(2)
-		await succeed("stop", root, second)
+		await expect.poll(() => fetch(`http://127.0.0.1:${second.BOTEL_OTEL_PORT}/api/health`).then(({ ok }) => ok, () => false), { timeout: 5_000 }).toBe(true)
+		const foreground = servers().find((server) => server !== pid)
+		expect(await succeed("status", root, second)).toMatchObject({ managed: true, pid })
+		await run("stop", root, second)
+		expect(servers()).toEqual([foreground])
+		expect((await run("stop", root, second)).stderr).toContain(`Botel with pid ${foreground}`)
+		expect(servers()).toEqual([foreground])
+		process.kill(foreground!, "SIGTERM")
 		expect((await serving).code).toBe(0)
-		expect(servers()).toEqual([pid])
 	})
 
 	test("start gives up when the database refuses for 30 s, but not when the queue is full", async (context) => {

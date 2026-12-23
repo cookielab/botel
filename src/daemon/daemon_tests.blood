@@ -27,7 +27,7 @@ priv fn entry(started: str) -> Entry {
         started_at: "",
         version: "",
         database_path: "/s/t.sqlite",
-        instance_id: "a",
+        instance_id: .Some("a"),
         process: Identity { uid: 1000, started: started.clone() },
     }
 }
@@ -61,6 +61,13 @@ test "only the registered process of this user is signalled" {
         register("/s", registered)?
         assert outcome(registered) == "sent"
 
+        // `start` didn't launch it.
+        let foreground = entry("boot:900")
+        foreground.instance_id = .None
+        register("/s", foreground)?
+        assert outcome(foreground) == in_foreground(foreground)
+        register("/s", registered)?
+
         // Root may signal anyone, but doesn't.
         process(1, 0, "S", 1)?
         assert outcome(registered) == "refusing to signal pid 42: it belongs to another user"
@@ -76,7 +83,7 @@ test "only the registered process of this user is signalled" {
         // The entry changed after it was read, or is broken or gone.
         let changed = "refusing to signal pid 42: its registry entry has changed"
         let replaced = entry("boot:900")
-        replaced.instance_id = "b"
+        replaced.instance_id = .Some("b")
         register("/s", replaced)?
         assert outcome(registered) == changed
         for broken in ["", "{", "[]", "{\"pid\":42}", std.json.encode(registered).replace("42", "-1")] {

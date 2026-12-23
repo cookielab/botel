@@ -13,7 +13,7 @@ pub struct Config {
     pub trace_lookback_minutes: u64,
     pub retention: store.Retention,
     pub retention_interval_seconds: u64,
-    /// Set by the process that starts the server as a managed daemon.
+    /// Set by `botel start` for the daemon that it launches.
     pub instance_id: Option<str>,
 }
 
