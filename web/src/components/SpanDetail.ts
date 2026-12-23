@@ -39,8 +39,8 @@ export const SpanDetail = <M>(
 					.on("click", options.onClose).children("×"),
 			),
 			h.dl.class("space-y-1 px-4 pb-3").children(
-				// The heading shows three lines at most.
-				span.operationName.length > 100 && fact("Name", span.operationName),
+				// The heading shows three lines at most. On a narrow phone that is enough for 40 characters of any script.
+				span.operationName.length > 40 && fact("Name", span.operationName),
 				h.div.class("grid grid-cols-[5rem_1fr] gap-3").children(
 					h.dt.class("text-ink-3").children("Service"),
 					h.dd.class("flex items-center gap-1.5").children(

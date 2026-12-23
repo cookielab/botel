@@ -174,6 +174,20 @@ test("the logs of a trace from days ago are shown, also on a narrow screen, wher
 	await page.getByRole("complementary", { name: "Selected span" }).waitFor({ state: "detached", timeout: 5000 })
 })
 
+test.for([320, 360])("a long span name fits a phone that is %d px wide, and can be read in full", async (width) => {
+	const { url } = await startBotel(temporaryDatabase())
+	const names = ["GET /api/v1/organizations/{organizationId}/projects/{projectId}/environments/{environmentId}/deploys", "W".repeat(60)]
+	const address = await send(url, names.map((name, index) => ({ id: index + 1, name })), names.map((_, index) => ({ span: index + 1, body: "a message that is long enough to need more than one line" })))
+	const { page } = await openPage({ viewport: { width, height: 740 } })
+	await page.goto(`${address}?view=logs`)
+	const logs = page.getByRole("region", { name: "Logs of the trace" })
+	for (const name of names) {
+		await logs.getByRole("button", { name }).click()
+		await page.getByRole("complementary").locator("dd").getByText(name, { exact: true }).waitFor({ timeout: 5000 })
+		expect(await logs.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0)
+	}
+})
+
 test("the first link skips to the content", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const address = await send(url, [{ id: 1, name: "GET /cart" }])
