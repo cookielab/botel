@@ -9,6 +9,9 @@ priv const DAY_MINUTES: u64 = 1440
 priv struct ListBounds {
     default_limit: u64,
     max_limit: u64,
+    /// In minutes, as is the next.
+    default_lookback: u64 = 60,
+    max_lookback: u64 = DAY_MINUTES,
 }
 
 priv const TRACE_LIST: ListBounds = ListBounds { default_limit: 20, max_limit: 100 }
@@ -54,21 +57,21 @@ priv struct ListMeta {
     next_cursor: Option<str>,
 }
 
-/// Minutes in a text like `30m`, `6h` or `1d`, at most a day. Anything else is an hour.
-priv fn parse_lookback(value: Option<str>) -> u64 {
+/// Minutes in a text like `30m`, `6h` or `1d`, within `bounds`. Anything else is the default.
+priv fn parse_lookback(value: Option<str>, bounds: ListBounds) -> u64 {
     let text = (value ?? "").trim()
-    if text.len() < 2 { return 60 }
+    if text.len() < 2 { return bounds.default_lookback }
     let unit: u64 = match text.byte(text.len() - 1) {
         'm' | 'M' => 1,
         'h' | 'H' => 60,
         'd' | 'D' => DAY_MINUTES,
-        _ => return 60,
+        _ => return bounds.default_lookback,
     }
     for i in 0..text.len() - 1 {
-        if text.byte(i) < '0' || text.byte(i) > '9' { return 60 }
+        if text.byte(i) < '0' || text.byte(i) > '9' { return bounds.default_lookback }
     }
     let amount = botel.parse_positive_int(text, 0)
-    if amount == 0 { 60 } else { std.num.min(std.num.min(amount, DAY_MINUTES) * unit, DAY_MINUTES) }
+    if amount == 0 { bounds.default_lookback } else { std.num.min(std.num.min(amount, bounds.max_lookback) * unit, bounds.max_lookback) }
 }
 
 priv fn format_lookback(minutes: u64) -> str {
@@ -110,7 +113,7 @@ priv fn list_params(bounds: ListBounds, limit: Option<str>, lookback: Option<str
     let _ = parse_number("limit", limit)?
     ListParams {
         limit: std.num.min(botel.parse_positive_int(limit ?? "", bounds.default_limit), bounds.max_limit),
-        lookback_minutes: parse_lookback(lookback),
+        lookback_minutes: parse_lookback(lookback, bounds),
         cursor: Cursor.decode(cursor ?? ""),
     }
 }

@@ -1,0 +1,50 @@
+namespace botel.store
+
+@derive(Copy, Eq)
+pub enum FacetType { Traces, Logs }
+
+/// Longer attribute values are left out of facets. Nobody picks a prompt from a list.
+priv const MAX_FACET_CHARS: u64 = 511
+
+/// The keys of the attributes of `traces`, each with the number of traces that have it. Those that tell traces apart
+/// come first.
+priv fn attribute_keys(traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
+    sql"
+        SELECT value, count FROM (
+            SELECT key AS value, count(DISTINCT trace_id) AS count, count(DISTINCT value) AS variants
+            FROM span_attributes WHERE trace_id IN (SELECT trace_id FROM trace_summaries $traces) AND length(value) <= $MAX_FACET_CHARS
+            GROUP BY key
+        ) ORDER BY variants = 1, variants DESC, count DESC, value LIMIT $limit
+    ".query_as<botel.Facet>()?
+}
+
+/// The values of one attribute, each with the number of traces that have it on one of `spans`.
+priv fn attribute_values(key: str, spans: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
+    sql"
+        SELECT a.value, count(DISTINCT a.trace_id) AS count
+        FROM span_attributes a JOIN spans USING (trace_id, span_id) $spans AND a.key = $key AND length(a.value) <= $MAX_FACET_CHARS
+        GROUP BY a.value ORDER BY count DESC, a.value LIMIT $limit
+    ".query_as<botel.Facet>()?
+}
+
+/// The values of a field with how many traces or logs have each. `key` is the attribute for `attribute_values`. An
+/// unknown field has no values.
+pub fn list_facets(facet_type: FacetType, field: str, key: Option<str>, service: Option<str>, since_ms: i64, limit: u64, now_ms: i64) -> Vec<botel.Facet>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let of_service = sql.opt(service) { name => sql"service_name = $name" }
+    // A list of services to choose from has them all.
+    let wanted: Option<str> = if field == "service" { .None } else { service.clone() }
+    let stats = match (facet_type, field) {
+        (.Logs, "service" | "severity" | "scope") => log_stats(LogFilter { since_ms, service: wanted }, field, limit)?,
+        (.Traces, "service" | "operation" | "status") => trace_stats(TraceFilter { since_ms, service: wanted }, field, .Count, limit, now_ms)?,
+        (.Traces, "attribute_keys") => return attribute_keys(sql.where_all([sql"started_at_ms >= $since_ms", of_service]), limit)?,
+        (.Traces, "attribute_values") => {
+            let .Some(name) = key else { return [] }
+            return attribute_values(name, sql.where_all([sql"start_time_ms >= $since_ms", of_service]), limit)?
+        },
+        _ => return [],
+    }
+    [botel.Facet { value: stat.group.clone(), count: stat.count } for stat in stats]
+}

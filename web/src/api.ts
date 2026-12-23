@@ -1,6 +1,6 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
-import { LogItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
+import { FacetItem, LogItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
 
 const ErrorResponse = Schema.Struct({ error: Schema.String })
 const NotFound = ErrorResponse.pipe(HttpApiSchema.status(404))
@@ -33,6 +33,7 @@ const SpanList = Schema.Struct({ data: Schema.Array(SpanItem) })
 const PaginatedSpanList = Schema.Struct({ data: Schema.Array(SpanItem), meta: Meta })
 const TraceResponse = Schema.Struct({ data: TraceItem })
 const LogList = Schema.Struct({ data: Schema.Array(LogItem), meta: Meta })
+const FacetList = Schema.Struct({ data: Schema.Array(FacetItem) })
 const StatList = Schema.Struct({ data: Schema.Array(StatsItem) })
 
 // Shared query parameter schemas
@@ -278,5 +279,28 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				})
 					.annotate(OpenApi.Summary, "Aggregate log statistics")
 					.annotate(OpenApi.Description, "Returns grouped log counts by fields like severity, service, scope, or attr.<key>. Supports attr.<key> and attrContains.<key> filters in the query string. Useful for quickly understanding log distribution before drilling into raw entries."),
+
+				HttpApiEndpoint.get("facets", "/api/facets", {
+					query: {
+						type: Schema.Literals(["traces", "logs"]).pipe(
+							Schema.annotateKey({ description: "Data source to facet: 'traces' facets span columns, 'logs' facets log columns" }),
+						),
+						field: Schema.String.pipe(
+							Schema.annotateKey({ description: "Column to facet. Traces: service, operation, status, attribute_keys, attribute_values. Logs: service, severity, scope. For attribute_values, also pass key=<attribute-name>." }),
+						),
+						key: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "Attribute key to get values for (required when field=attribute_values)." }),
+						),
+						service: ServiceParam,
+						lookback: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "Time window to look back. Examples: 30m, 1h, 6h, 7d. Default: BOTEL_OTEL_TRACE_LOOKBACK_MINUTES, which is 1d" }),
+						),
+						limit: LimitParam,
+					},
+					success: FacetList,
+					error: BadRequest,
+				})
+					.annotate(OpenApi.Summary, "Get facet value counts")
+					.annotate(OpenApi.Description, "Returns distinct values and their counts for a given field, useful for discovering what data exists before querying. Examples: ?type=logs&field=severity returns log level distribution; ?type=traces&field=attribute_keys&service=opencode lists top span attribute keys; ?type=traces&field=attribute_values&key=ai.model.id lists values seen for that key."),
 			)
 	)

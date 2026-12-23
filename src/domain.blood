@@ -77,6 +77,13 @@ pub struct Stat {
     pub count: i64,
 }
 
+/// A value of a field with the number of traces or logs that have it.
+@derive(std.Json, sql.Row)
+pub struct Facet {
+    pub value: str,
+    pub count: i64,
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Log {

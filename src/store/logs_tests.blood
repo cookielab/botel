@@ -199,6 +199,20 @@ test "indexes case-insensitive severity searches" {
     }
 }
 
+test "groups severity facets without changing persisted text" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed_severities()?
+            let facets = list_facets(.Logs, "severity", .None, .Some("severity-case-test"), 0, 20, NOW)?
+            assert ["${facet.value} ${facet.count}" for facet in facets] == ["INFO 3", "ERROR 1"]
+            assert sql.column<str>(sql"SELECT severity_text FROM logs WHERE service_name = 'severity-case-test' ORDER BY id")? == ["Info", "INFO", "info", "Error"]
+        }
+    }
+}
+
 test "searches log body case-insensitively" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

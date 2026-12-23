@@ -16,7 +16,7 @@ pub struct Config {
 
 /// The most that a setting other than the port may be: a hundred years in minutes. Far larger values would overflow
 /// the arithmetic with times and sizes.
-priv const MAX_AMOUNT: u64 = 52_560_000
+pub const MAX_AMOUNT: u64 = 52_560_000
 
 pub struct InvalidConfig {
     pub message: str,

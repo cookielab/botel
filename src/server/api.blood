@@ -61,6 +61,10 @@ pub service Api {
     @http.query_params(group_by: "groupBy", agg, service, trace_id: "traceId", span_id: "spanId", body, limit, lookback)
     @http.request(req)
     fn log_stats(group_by: Option<str>, agg: Option<str>, service: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, req: http.Request) -> http.Response
+
+    @http.get(path: "/api/facets", body_plan: .Worker)
+    @http.query_params(facet_type: "type", field, key, service, limit, lookback)
+    fn facets(facet_type: Option<str>, field: Option<str>, key: Option<str>, service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
 }
 
 @derive(std.Json)
@@ -114,6 +118,14 @@ priv fn parse_aggregate(value: Option<str>) -> Option<botel.store.TraceAggregate
         "avg_duration" => .Some(.AverageDuration),
         "p95_duration" => .Some(.P95Duration),
         "error_rate" => .Some(.ErrorRate),
+        _ => .None,
+    }
+}
+
+priv fn parse_facet_type(value: Option<str>) -> Option<botel.store.FacetType> {
+    match value ?? "" {
+        "traces" => .Some(.Traces),
+        "logs" => .Some(.Logs),
         _ => .None,
     }
 }
@@ -276,6 +288,24 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
                 attributes: attribute_filters(req)?,
             }
             let data = provide { sqlite.Connection(.Reader) } { botel.store.log_stats(filter, group, params.limit)? }
+            http.Response.json(200, Data { data })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn facets(facet_type: Option<str>, field: Option<str>, key: Option<str>, service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response {
+        try {
+            // As in Motel, a page has no bounds here. These only keep the numbers small enough to calculate with.
+            let bounds = ListBounds { default_limit: 20, max_limit: botel.MAX_AMOUNT, default_lookback: trace_lookback_minutes, max_lookback: botel.MAX_AMOUNT }
+            let params = list_params(bounds, limit, lookback, .None)?
+            let (.Some(counted), .Some(name)) = (parse_facet_type(facet_type), wanted(field)) else {
+                fail BadParameter { message: "Expected type=traces|logs and field=<name>" }
+            }
+            let now = now_ms()
+            let data = provide { sqlite.Connection(.Reader) } {
+                botel.store.list_facets(counted, name, wanted(key), wanted(service), params.since(now), params.limit, now)?
+            }
             http.Response.json(200, Data { data })
         } catch {
             BadParameter { message } => failure(400, message),

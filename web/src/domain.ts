@@ -86,6 +86,13 @@ export const LogItem = Schema.Struct({
 
 export type LogItem = typeof LogItem.Type
 
+export const FacetItem = Schema.Struct({
+	value: Schema.String.pipe(Schema.annotateKey({ description: "Distinct value for the faceted field" })),
+	count: Schema.Number.pipe(Schema.annotateKey({ description: "Number of traces or logs that have it" })),
+}).annotate({ identifier: "Facet" })
+
+export type FacetItem = typeof FacetItem.Type
+
 export const StatsItem = Schema.Struct({
 	group: Schema.String.pipe(Schema.annotateKey({ description: "Grouping key" })),
 	value: Schema.Number.pipe(Schema.annotateKey({ description: "Aggregate value for the chosen metric" })),

@@ -95,6 +95,9 @@ test("parameters that cannot be read are refused", async () => {
 		"logs?attr.a=%ff",
 		"logs/stats?groupBy=service&agg=avg",
 		"logs/stats?agg=count",
+		"facets?type=metrics&field=service",
+		"facets?type=logs",
+		"facets?type=logs&field=service&limit=x",
 	]) {
 		const response = await fetch(`${url}/api/${query}`)
 		expect([query, response.status, await response.json()]).toEqual([query, 400, { error: expect.any(String) }])

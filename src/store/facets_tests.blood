@@ -1,0 +1,44 @@
+namespace botel.store
+
+priv fn facets(facet_type: FacetType, field: str, key: Option<str>, service: Option<str>) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    ["${facet.value} ${facet.count}" for facet in list_facets(facet_type, field, key, service, 0, 20, NOW)?]
+}
+
+test "computes facet status without N+1 queries" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert facets(.Traces, "status", .None, .None)? == ["error 2", "ok 1"]
+        }
+    }
+}
+
+test "facets count traces, and attributes that tell them apart come first" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            let _ = ingest("other", [
+                span_json("trace-3", "a", "", "op", 5, 6, with_attributes([("sessionID", "session-1"), ("prompt", "x".repeat(512)), ("note", "x".repeat(511))])),
+                // Twice in one trace counts once.
+                span_json("trace-3", "b", "a", "op", 5, 6, with_attributes([("sessionID", "session-1")])),
+            ])?
+            assert facets(.Traces, "service", .None, .Some("other"))? == ["test-api 3", "other 1"]
+            assert facets(.Traces, "operation", .None, .Some("other"))? == ["op 1"]
+            // `env` and `service.name` have two values, `modelID`, `tool` and `note` one.
+            assert facets(.Traces, "attribute_keys", .None, .None)? == ["env 4", "service.name 4", "sessionID 3", "modelID 2", "note 1", "tool 1"]
+            assert facets(.Traces, "attribute_keys", .None, .Some("other"))? == ["env 1", "note 1", "service.name 1", "sessionID 1"]
+            assert facets(.Traces, "attribute_values", .Some("sessionID"), .None)? == ["session-1 2", "session-2 1"]
+            assert facets(.Traces, "attribute_values", .Some("sessionID"), .Some("other"))? == ["session-1 1"]
+            assert facets(.Traces, "attribute_values", .Some("prompt"), .None)?.is_empty()
+            assert facets(.Traces, "attribute_values", .Some("' OR 1=1 --"), .None)?.is_empty()
+            assert facets(.Traces, "attribute_values", .None, .None)?.is_empty()
+            assert facets(.Traces, "severity", .None, .None)?.is_empty() && facets(.Logs, "attribute_keys", .None, .None)?.is_empty()
+        }
+    }
+}

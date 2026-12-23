@@ -229,4 +229,14 @@ test("logs are filtered, counted and paged by what the request asks for, which i
 	const stats = await run(botel.api.logStats({ query: { groupBy: "severity", agg: "count" } }))
 	expect(stats.data).toEqual([{ group: "ERROR", value: 2, count: 2 }, { group: "INFO", value: 1, count: 1 }])
 	expect((await run(botel.api.logStats({ query: { groupBy: "attr.tenant", agg: "count", body: "retried" } }))).data).toEqual([{ group: "other", value: 1, count: 1 }])
+	expect((await run(botel.api.facets({ query: { type: "logs", field: "severity", service: "raw" } }))).data).toEqual([{ value: "ERROR", count: 2 }, { value: "INFO", count: 1 }])
+})
+
+test("facets look back as far as configured, or further if asked", async () => {
+	const botel = await startBotel(temporaryDatabase(), { BOTEL_OTEL_TRACE_LOOKBACK_MINUTES: "120" })
+	const hoursAgo = (hours: number) => ({ timeUnixNano: `${Date.now() - hours * 3_600_000}000000` })
+	await post(botel, "/v1/logs", "application/json", logsJson({}, hoursAgo(1.5), hoursAgo(3), hoursAgo(50)))
+	const count = async (lookback?: string) =>
+		(await run(botel.api.facets({ query: { type: "logs", field: "service", ...(lookback === undefined ? {} : { lookback }) } }))).data[0]!.count
+	expect([await count(), await count("1h"), await count("4h"), await count("7d")]).toEqual([2, 1, 3, 4])
 })
