@@ -392,6 +392,20 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		expect(servers()).toEqual([pid])
 	})
 
+	test("start gives up when the database refuses for 30 s, but not when the queue is full", async (context) => {
+		const { expect } = context
+		const [busy, full] = [await setUp(context), await setUp(context)]
+		const refusing = await fakeRegistered(busy, `response.writeHead(503, { "content-type": "application/json" }).end('{"error":"the database is busy"}')`)
+		await fakeRegistered(full, `
+			if (Date.now() - startedAt < 32_000) response.writeHead(503, { "content-type": "text/plain" }).end("Service Unavailable")
+			else response.end("{}")
+		`)
+		const [refused, waited] = await Promise.all([busy.run("start"), full.run("start")])
+		expect(refused).toMatchObject({ code: 1, status: null, stderr: expect.stringContaining("the database is busy") })
+		expect(refusing.exitCode ?? refusing.signalCode).toBe(null)
+		expect(waited).toMatchObject({ code: 0, status: { managed: true } })
+	})
+
 	test("stop lets a running request finish", async (context) => {
 		const { expect } = context
 		const { url, database, run, succeed } = await setUp(context)

@@ -391,7 +391,8 @@ priv fn find_or_launch(config: botel.Config) -> Entry
     launch(config)?
 }
 
-/// Sends empty requests until one is stored. The server lets the first wait until the database is open.
+/// Sends empty requests until one is stored. The server lets them wait until the database is open, but only a limited
+/// number, which applications can use up.
 priv fn store_nothing(url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { DaemonFailed } {
     let refused_at: Option<u64> = .None
     loop {
@@ -399,6 +400,11 @@ priv fn store_nothing(url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll
             error => fail DaemonFailed { message: "cannot reach the daemon: $error" },
         }
         if response.is_ok() { return }
+        // A full queue gets a text from `http` and says nothing about the database.
+        if !(response.header("content-type") ?? "").starts_with("application/json") {
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
         let now = std.sys.Clock.now()
         let since = refused_at ?? now
         if now - since >= REFUSAL_WAIT.ns.to_u64() {
