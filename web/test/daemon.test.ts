@@ -381,14 +381,16 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 
 	test("restart stops nothing if the daemon could not start again", async (context) => {
 		const { expect } = context
-		const { root, database, run, succeed, servers } = await setUp(context)
+		const { root, port, database, run, succeed, servers } = await setUp(context)
 		const { pid } = await succeed("start")
 		const taken = await freePort()
 		await fakeDaemon(context, taken, 0, health(database, "motel-local-server"))
 		const moved = await run("restart", root, { BOTEL_OTEL_PORT: `${taken}` })
 		expect(moved).toMatchObject({ code: 1, stderr: expect.stringContaining(`http://127.0.0.1:${taken} is in use by "motel-local-server"`) })
 		// An address that this machine doesn't have
-		expect((await run("restart", root, { BOTEL_OTEL_HOST: "192.0.2.1", BOTEL_OTEL_PORT: `${await freePort()}` })).stderr).toContain("cannot listen on 192.0.2.1:")
+		for (const wanted of [port, await freePort()]) {
+			expect((await run("restart", root, { BOTEL_OTEL_HOST: "192.0.2.1", BOTEL_OTEL_PORT: `${wanted}` })).stderr).toContain("cannot listen on 192.0.2.1:")
+		}
 		expect(servers()).toEqual([pid])
 
 		const second = { BOTEL_OTEL_PORT: `${await freePort()}` }

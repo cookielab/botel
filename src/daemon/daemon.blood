@@ -285,9 +285,9 @@ priv fn check_replaceable(config: botel.Config, entry: Entry)
     fails { std.sys.IoError, DaemonFailed }
 {
     for other in running_entries(config)? { if other.instance_id is .None { fail DaemonFailed { message: in_foreground(other) } } }
-    // The daemon itself has the port.
-    if entry.url.ends_with(":${config.port}") { return }
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port: config.port }) catch {
+    // The daemon itself has its port. Then any free port shows whether this machine has the host.
+    let port = if entry.url.ends_with(":${config.port}") { 0 } else { config.port }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port }) catch {
         std.sys.IoError { kind, .. } => {
             let url = url_of(config)
             let taken = View { listener: listener(url, QUICK_LOOK), entry: .None, url }
