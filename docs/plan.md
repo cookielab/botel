@@ -1,6 +1,6 @@
 # Delivery plan
 
-Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 22 chunks in merge order. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
+Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 23 chunks in merge order. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
 
 ## Rules for every chunk
 
@@ -25,13 +25,14 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 22 chunks i
 | 1.5 | Trace and span search, trace stats, attribute filters, cursors, `openapi.json` generated from the contract, search benchmark | 1.4 | `httpListPolicy.test.ts` and the matching store tests pass. Paging returns every trace once |
 | 1.6 | Log search and stats, logs per trace and span, facets | 1.5 | The log, severity, stats and facet tests pass |
 | 1.7 | AI calls, AI text search, docs endpoints, `botel-debug` skill | 1.6 | `domain.test.ts` and the AI tests pass. A real AI SDK call with a mock model appears in `/api/ai/calls` |
+| 1.7b | AI SDK 7's default `gen_ai` spans are listed as AI calls | 1.7 | An app on version 7 with default settings shows its calls with model, tokens, prompt, response and tool calls, and none twice |
 | 1.8 | Managed daemon: `start`, `status`, `stop`, `restart`, lock, registry, identity check | 1.3 | `daemon.test.ts` passes. Two simultaneous starts leave one daemon. Unrelated processes are never signalled |
 | 1.9 | Query CLI, `instructions`, `endpoints`, MCP server with all 19 tools | 1.7, 1.8 | Every command runs while the server writes. A real MCP client calls every tool |
 | 1.10 | Web UI: shell, trace list, trace detail with waterfall, API reference at `/docs` | 1.5 | Playwright opens a real trace served by the Botel binary |
-| 1.11 | Web UI: logs and AI calls | 1.7, 1.10 | Playwright follows a log and an AI call to their trace |
+| 1.11 | Web UI: logs and AI calls | 1.7b, 1.10 | Playwright follows a log and an AI call to their trace |
 | 1.12 | TUI: startup, trace list, services, sort, filter, themes, help, remembered state | 1.7, 1.8 | `filterParser`, `serviceSelection`, `cachedLoader` and `traceSortNav.repro` pass headless. One pseudo-terminal run starts, navigates and quits cleanly |
 | 1.13 | TUI: waterfall, span detail, service logs, attribute picker, copy and open | 1.12 | `waterfallNav`, `waterfallFilter` and the other repro suites pass |
-| 1.14 | TUI: AI transcript | 1.13 | All 28 `aiChatModel` tests pass. Fixtures render without overflow at 80 and 160 columns |
+| 1.14 | TUI: AI transcript | 1.7b, 1.13 | All 28 `aiChatModel` tests pass. Fixtures render without overflow at 80 and 160 columns |
 
 ## Phase 2: Blood ecosystem
 
