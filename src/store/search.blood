@@ -60,24 +60,28 @@ priv fn names_operation(text: str) -> sql.Query {
     }
 }
 
-/// Condition on `spans` that looks up the attributes of one span after the other, or is empty if there are no filters.
-priv fn has_attributes(filters: botel.AttributeFilters) -> sql.Query {
-    let of_span = sql"SELECT 1 FROM span_attributes a WHERE a.trace_id = spans.trace_id AND a.span_id = spans.span_id"
+/// Condition that looks up the attributes of one row after the other, or is empty if there are no filters. `attributes`
+/// selects those of the row from a table named `a`.
+priv fn has_attributes(filters: botel.AttributeFilters, attributes: sql.Query) -> sql.Query {
     let parts: Vec<sql.Query> = []
-    for (key, value) in filters.exact { parts.push(sql"EXISTS ($of_span AND a.key = $key AND a.value = $value)") }
-    for (key, part) in filters.contains { parts.push(sql"EXISTS ($of_span AND a.key = $key AND ${contains("a.value", part)})") }
+    for (key, value) in filters.exact { parts.push(sql"EXISTS ($attributes AND a.key = $key AND a.value = $value)") }
+    for (key, part) in filters.contains { parts.push(sql"EXISTS ($attributes AND a.key = $key AND ${contains("a.value", part)})") }
     sql.and_all(parts)
 }
 
-/// Selects the IDs of all spans that match, or is empty if there are no filters. The index holds the first 64
-/// characters of each value.
-priv fn spans_with(filters: botel.AttributeFilters) -> sql.Query {
+/// Selects `ids` of all rows in a table of attributes that match, or is empty if there are no filters. The index holds
+/// the first 64 characters of each value, up to a NUL. If the text is no longer than that, it is compared with them and
+/// the length, because reading the table takes longer.
+priv fn ids_with(filters: botel.AttributeFilters, ids: str, table: str) -> sql.Query {
     let parts: Vec<sql.Query> = []
+    let rows = sql"SELECT ${sql.frag(ids)} FROM ${sql.frag(table)}"
+    let start = "substr(value, 1, 64)"
     for (key, value) in filters.exact {
-        parts.push(sql"SELECT trace_id, span_id FROM span_attributes WHERE key = $key AND substr(value, 1, 64) = substr($value, 1, 64) AND value = $value")
+        let is_equal = sql"octet_length(value) = octet_length($value) AND (octet_length(substr($value, 1, 64)) = octet_length($value) OR value = $value)"
+        parts.push(sql"$rows WHERE key = $key AND ${sql.frag(start)} = substr($value, 1, 64) AND $is_equal")
     }
     for (key, part) in filters.contains {
-        parts.push(sql"SELECT trace_id, span_id FROM span_attributes WHERE key = $key AND ${contains("value", part)}")
+        parts.push(sql"$rows WHERE key = $key AND (${contains(start, part)} OR length(${sql.frag(start)}) = 64 AND ${contains("value", part)})")
     }
     sql.join_queries(parts, " INTERSECT ")
 }
@@ -90,7 +94,7 @@ priv fn trace_duration(now_ms: i64) -> sql.Query {
 /// The `WHERE` for `trace_summaries`.
 priv fn where_traces(filter: TraceFilter, now_ms: i64) -> sql.Query {
     let since_ms = filter.since_ms
-    let attributes = spans_with(filter.attributes)
+    let attributes = ids_with(filter.attributes, "trace_id, span_id", "span_attributes")
     sql.where_all([
         sql"started_at_ms >= $since_ms",
         sql.opt(filter.after) { last => sql"(started_at_ms, trace_id) < (${last.0}, ${last.1})" },
@@ -226,8 +230,8 @@ priv fn place_spans(rows: [SpanRow], now_ms: i64) -> Vec<botel.SpanItem> needs {
     items
 }
 
-/// How many of the newest spans to look at one by one for each span wanted.
-priv const NEWEST_PER_SPAN: u64 = 20
+/// How many of the newest spans or logs to look at one by one for each one wanted.
+priv const NEWEST_PER_ROW: u64 = 20
 
 priv fn query_spans(wanted: [sql.Query], limit: u64) -> Vec<SpanRow> needs { sql.Db } fails { sql.Error } {
     // Picks the rows before it reads them whole, because sorting all matches with their attributes takes twice as long.
@@ -253,12 +257,13 @@ pub fn search_spans(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.Sp
             sql"EXISTS (SELECT 1 FROM spans p WHERE p.trace_id = spans.trace_id AND p.span_id = spans.parent_span_id AND ${contains("p.operation_name", part)})"
         },
     ])
-    let attributes = spans_with(filter.attributes)
+    let attributes = ids_with(filter.attributes, "trace_id, span_id", "span_attributes")
     let rows: Vec<SpanRow> = []
     // A filter that many spans match fills the page from the newest ones. Collecting all matches can take seconds then.
     if !attributes.is_empty() && filter.operation is .None {
-        let newest = sql"rowid IN (SELECT rowid FROM spans WHERE $in_columns ORDER BY start_time_ms DESC, rowid LIMIT ${limit * NEWEST_PER_SPAN})"
-        rows = query_spans([newest, in_names.clone(), has_attributes(filter.attributes)], limit)?
+        let newest = sql"rowid IN (SELECT rowid FROM spans WHERE $in_columns ORDER BY start_time_ms DESC, rowid LIMIT ${limit * NEWEST_PER_ROW})"
+        let of_span = sql"SELECT 1 FROM span_attributes a WHERE a.trace_id = spans.trace_id AND a.span_id = spans.span_id"
+        rows = query_spans([newest, in_names.clone(), has_attributes(filter.attributes, of_span)], limit)?
     }
     if rows.len() < limit {
         rows = query_spans([in_columns, in_names, if attributes.is_empty() { attributes } else { sql"(trace_id, span_id) IN ($attributes)" }], limit)?
