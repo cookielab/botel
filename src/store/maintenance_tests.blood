@@ -181,3 +181,26 @@ test "a database that is too large loses its oldest rows, whether logs or traces
         }
     }
 }
+
+/// `count` words that hardly repeat, as in real text. `seed` keeps two texts apart.
+priv fn prose(seed: u64, count: u64) -> str {
+    std.text.join([ "w${(seed * 1_000 + i) * 7_919 % 1_000_003}" for i in 0..count ], " ")
+}
+
+test "a database with a few very large traces loses only as many as needed" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                for i in 0..8 { let _ = ingest("api", [ai_span("t$i", prose(i * 60, 50_000), i.to_i64())])? }
+            }
+            let megabytes = number(sql"SELECT page_count * page_size / 1048576 FROM pragma_page_count, pragma_page_size")?
+            maintain_now(Retention { max_size_mb: (megabytes - 1).to_u64(), ..default_retention() })?
+            assert number(sql"SELECT count(*) FROM spans")? == 7
+            assert number(sql"SELECT count(*) FROM spans WHERE trace_id = 't0'")? == 0
+        }
+    }
+}

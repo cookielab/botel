@@ -16,9 +16,8 @@ pub struct Cursors {
 }
 
 /// About the most that one step deletes. All other writes wait for it.
-priv const EVICT_TRACE_ROWS: i64 = 2000
-priv const EVICT_LOG_BYTES: i64 = 8 * 1024 * 1024
-/// What a span or log takes besides its text, roughly: attributes, indexes and full-text entries.
+priv const STEP_BYTES: i64 = 2 * 1024 * 1024
+/// What a span or log takes besides its text, roughly.
 priv const ROW_BYTES: i64 = 1024
 /// Rows that one step of a check reads.
 priv const CHECK_ROWS: i64 = 5000
@@ -69,21 +68,29 @@ priv fn reconcile_summaries(mut cursors: Cursors) needs { sql.Db } fails { sql.E
     }?
 }
 
+/// About how many bytes a trace takes, without its entries in the full-text indexes. Attributes are stored twice.
+priv fn trace_bytes(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"
+        SELECT
+            (SELECT coalesce(sum($ROW_BYTES + 2 * (octet_length(attributes_json) + octet_length(resource_json)) + octet_length(events_json)), 0) FROM spans WHERE trace_id = $id)
+            + (SELECT coalesce(sum(${sql.frag(LOG_BYTES)}), 0) FROM logs WHERE trace_id = $id)
+    ".scalar<i64>()?
+}
+
+priv const LOG_BYTES: str = "$ROW_BYTES + octet_length(body) + 2 * (octet_length(attributes_json) + octet_length(resource_json))"
+
 /// Deletes the first `batch` finished traces that match `doomed`, with everything that belongs to them, but stops
-/// after about `max_rows` spans and logs. Returns whether it deleted any.
-priv fn delete_traces(doomed: sql.Query, batch: u64, max_rows: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    // The first one always goes, whatever its size.
-    let ids = std.json.encode(sql.column<str>(sql"
-        SELECT trace_id FROM (
-            SELECT trace_id, sum(rows) OVER (ROWS UNBOUNDED PRECEDING) - rows AS rows_before
-            FROM (
-                SELECT trace_id, span_count + (SELECT count(*) FROM logs WHERE logs.trace_id = trace_summaries.trace_id) AS rows
-                FROM trace_summaries WHERE active_span_count = 0 AND $doomed LIMIT $batch
-            )
-        ) WHERE rows_before <= $max_rows
-    ")?)
-    if ids == "[]" { return false }
-    let chosen = sql"trace_id IN (SELECT value FROM json_each($ids))"
+/// after about `max_bytes`. The first one always goes. Returns how many bytes went.
+priv fn delete_traces(doomed: sql.Query, batch: u64, max_bytes: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    let bytes: i64 = 0
+    for id in sql.column<str>(sql"SELECT trace_id FROM trace_summaries WHERE active_span_count = 0 AND $doomed LIMIT $batch")? {
+        if bytes >= max_bytes { break }
+        bytes += trace_bytes(id)?
+        ids.push(id.clone())
+    }
+    if ids.is_empty() { return 0 }
+    let chosen = sql"trace_id IN (SELECT value FROM json_each(${std.json.encode(ids)}))"
     sql.tx_write { mut tx =>
         let _ = tx.exec(sql"DELETE FROM log_attributes WHERE log_id IN (SELECT id FROM logs WHERE $chosen)")?
         let _ = tx.exec(sql"DELETE FROM logs WHERE $chosen")?
@@ -91,56 +98,61 @@ priv fn delete_traces(doomed: sql.Query, batch: u64, max_rows: i64) -> bool need
         let _ = tx.exec(sql"DELETE FROM spans WHERE $chosen")?
         let _ = tx.exec(sql"DELETE FROM trace_summaries WHERE $chosen")?
     }?
-    true
+    // A summary without spans takes a row too.
+    std.num.max(bytes, 1)
 }
 
-/// Deletes the oldest `batch` logs that match `doomed`, but stops after about `max_bytes`. Returns whether it deleted
-/// any.
-priv fn delete_logs(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let ids = std.json.encode(sql.column<i64>(sql"
-        SELECT id FROM (
-            SELECT id, sum(bytes) OVER (ROWS UNBOUNDED PRECEDING) - bytes AS bytes_before
-            FROM (
-                SELECT id, $ROW_BYTES + octet_length(body) + octet_length(attributes_json) + octet_length(resource_json) AS bytes
-                FROM logs WHERE $doomed ORDER BY timestamp_ms, id LIMIT $batch
-            )
-        ) WHERE bytes_before <= $max_bytes
-    ")?)
-    if ids == "[]" { return false }
-    let chosen = sql"(SELECT value FROM json_each($ids))"
+@derive(sql.Row)
+priv struct Chosen {
+    pub ids: str,
+    pub bytes: i64,
+}
+
+/// The same for the oldest logs that match `doomed`.
+priv fn delete_logs(doomed: sql.Query, batch: u64, max_bytes: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let chosen = sql"
+        SELECT json_group_array(id) AS ids, coalesce(sum(bytes), 0) AS bytes FROM (
+            SELECT id, bytes, sum(bytes) OVER (ROWS UNBOUNDED PRECEDING) - bytes AS bytes_before
+            FROM (SELECT id, ${sql.frag(LOG_BYTES)} AS bytes FROM logs WHERE $doomed ORDER BY timestamp_ms, id LIMIT $batch)
+        ) WHERE bytes_before < $max_bytes
+    ".query_one<Chosen>()?
+    if chosen.bytes == 0 { return 0 }
+    let ids = sql"(SELECT value FROM json_each(${chosen.ids}))"
     sql.tx_write { mut tx =>
-        let _ = tx.exec(sql"DELETE FROM log_attributes WHERE log_id IN $chosen")?
-        let _ = tx.exec(sql"DELETE FROM logs WHERE id IN $chosen")?
+        let _ = tx.exec(sql"DELETE FROM log_attributes WHERE log_id IN $ids")?
+        let _ = tx.exec(sql"DELETE FROM logs WHERE id IN $ids")?
     }?
-    true
+    chosen.bytes
 }
 
-priv fn expire_traces(retention: Retention, cutoff_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    delete_traces(sql"ended_at_ms < $cutoff_ms ORDER BY ended_at_ms", retention.trace_batch, EVICT_TRACE_ROWS)?
+priv fn expire_traces(retention: Retention, cutoff_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    delete_traces(sql"ended_at_ms < $cutoff_ms ORDER BY ended_at_ms", retention.trace_batch, STEP_BYTES)?
 }
 
 /// Goes by the time of the log alone, because its trace may never have arrived.
-priv fn expire_logs(retention: Retention, cutoff_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    delete_logs(sql"timestamp_ms < $cutoff_ms", retention.log_batch, EVICT_LOG_BYTES)?
+priv fn expire_logs(retention: Retention, cutoff_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    delete_logs(sql"timestamp_ms < $cutoff_ms", retention.log_batch, STEP_BYTES)?
 }
 
 // While the database is too large, the oldest traces and logs go. Neither gets more than a batch ahead of the other,
 // so that many logs don't cost a few recent traces.
 
-priv fn evict_traces(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn evict_traces(retention: Retention) -> i64 needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
-    if excess == 0 { return false }
+    if excess == 0 { return 0 }
     let next_log = sql"SELECT timestamp_ms FROM logs ORDER BY timestamp_ms, id LIMIT 1 OFFSET ${retention.log_batch}"
     let oldest = sql"started_at_ms <= coalesce(($next_log), ${std.i64.MAX}) ORDER BY started_at_ms"
-    delete_traces(oldest, retention.trace_batch, std.num.min(excess / ROW_BYTES, EVICT_TRACE_ROWS))?
+    delete_traces(oldest, retention.trace_batch, std.num.min(excess, STEP_BYTES))?
 }
 
-priv fn evict_logs(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn evict_logs(retention: Retention) -> i64 needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
-    if excess == 0 { return false }
+    if excess == 0 { return 0 }
     // The `+` keeps SQLite from the index on finished traces, which it would have to sort.
-    let next_trace = sql"SELECT started_at_ms FROM trace_summaries WHERE +active_span_count = 0 ORDER BY started_at_ms LIMIT 1 OFFSET ${retention.trace_batch}"
-    delete_logs(sql"timestamp_ms <= coalesce(($next_trace), ${std.i64.MAX})", retention.log_batch, std.num.min(excess, EVICT_LOG_BYTES))?
+    let finished = sql"SELECT started_at_ms FROM trace_summaries WHERE +active_span_count = 0"
+    let next_trace = sql"$finished ORDER BY started_at_ms LIMIT 1 OFFSET ${retention.trace_batch}"
+    let oldest = sql"timestamp_ms <= coalesce(($next_trace), ${std.i64.MAX})"
+    delete_logs(oldest, retention.log_batch, std.num.min(excess, STEP_BYTES))?
 }
 
 /// Deletes attributes whose log is gone.
@@ -154,7 +166,7 @@ priv fn delete_orphans(mut cursors: Cursors) needs { sql.Db } fails { sql.Error 
     ".exec()?
 }
 
-/// Merges parts of the full-text indexes, which drops the entries of deleted rows. Returns whether there is more.
+/// Merges parts of the full-text indexes, which drops entries of deleted rows. Returns whether there is more.
 priv fn merge_indexes() -> bool needs { sql.Db } fails { sql.Error } {
     let before = sql"SELECT total_changes()".scalar<i64>()?
     let names: [str; 3] = ["span_operation_fts", "log_body_fts", "span_attr_fts"]
@@ -187,6 +199,14 @@ priv fn checkpoint() needs { sql.Db } fails { sql.Error } {
 /// How long the writer is free for others between two steps.
 priv const PAUSE_NS: u64 = 10_000_000
 
+/// Merges until nothing is left to do. Returns false if `stop` came first.
+priv fn merge_all(stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    loop {
+        if stop.wait_timeout(PAUSE_NS) { return false }
+        if !provide { sqlite.Connection(.Upkeep) } { merge_indexes()? } { return true }
+    }
+}
+
 /// Deletes what is too old or too much, and tidies up after it. It borrows the writer for one short step at a time
 /// and returns early once `stop` is set.
 pub fn maintain(retention: Retention, mut cursors: Cursors, stop: std.sync.WaitFlag)
@@ -198,21 +218,18 @@ pub fn maintain(retention: Retention, mut cursors: Cursors, stop: std.sync.WaitF
     let changed = false
     loop {
         if stop.wait_timeout(PAUSE_NS) { return }
-        let traces = provide { sqlite.Connection(.Upkeep) } { expire_traces(retention, cutoff_ms)? }
+        let deleted = provide { sqlite.Connection(.Upkeep) } { expire_traces(retention, cutoff_ms)? }
         if stop.wait_timeout(PAUSE_NS) { return }
-        let logs = provide { sqlite.Connection(.Upkeep) } { expire_logs(retention, cutoff_ms)? }
+        deleted += provide { sqlite.Connection(.Upkeep) } { expire_logs(retention, cutoff_ms)? }
         // Live data goes only once nothing old is left.
-        if !traces && !logs {
-            traces = provide { sqlite.Connection(.Upkeep) } { evict_traces(retention)? }
+        if deleted == 0 {
+            deleted = provide { sqlite.Connection(.Upkeep) } { evict_traces(retention)? }
             if stop.wait_timeout(PAUSE_NS) { return }
-            logs = provide { sqlite.Connection(.Upkeep) } { evict_logs(retention)? }
+            deleted += provide { sqlite.Connection(.Upkeep) } { evict_logs(retention)? }
         }
-        if !traces && !logs { break }
+        if deleted == 0 { break }
         changed = true
-        loop {
-            if stop.wait_timeout(PAUSE_NS) { return }
-            if !provide { sqlite.Connection(.Upkeep) } { merge_indexes()? } { break }
-        }
+        if !merge_all(stop)? { return }
     }
     provide { sqlite.Connection(.Upkeep) } { delete_orphans(mut cursors)? }
     loop {
