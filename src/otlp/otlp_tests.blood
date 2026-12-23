@@ -24,9 +24,28 @@ test "nested key-value lists become JSON" {
     assert nested == "{\"a \\\"b\\\"\":[1,\"x\"],\"n\":null,\"k\":{},\"i\":null}"
 }
 
-test "values that are not what they claim are refused with their place" {
-    assert (try text_of("{\"intValue\":\"five\"}")) is .Err(std.json.Bad { at: 12, .. })
-    assert (try text_of("{\"stringValue\":5}")).is_err()
+test "odd scalars are read as far as they make sense, and are absent otherwise" {
+    assert text_of("{\"intValue\":5.5}")? == "5.5"
+    assert text_of("{\"intValue\":\" 7 \"}")? == "7"
+    assert text_of("{\"doubleValue\":\"1.5\"}")? == "1.5"
+    assert text_of("{\"stringValue\":5}")? == "5"
+    assert text_of("{\"boolValue\":\"true\"}")? == "true"
+    assert text_of("{\"stringValue\":null,\"intValue\":4}")? == "4"
+    assert text_of("{\"intValue\":\"five\"}")? == ""
+    assert text_of("{\"stringValue\":{\"a\":[1]}}")? == ""
+
+    let span = std.json.decode<Span>("{\"traceId\":77,\"kind\":2.0,\"startTimeUnixNano\":\"1500000.7\",\"endTimeUnixNano\":\"\",\"status\":{\"code\":2.0}}")?
+    assert span.trace_id.value == .Some("77")
+    assert kind_label(span.kind) == .Some("server")
+    assert milliseconds(span.start_time_unix_nano) == 1 && milliseconds(span.end_time_unix_nano) == 0
+    assert span.status is .Some(Status { code: .Int(2) })
+    for kind in ["\"SPAN_KIND_SERVER\"", "2.5", "null", "{}"] {
+        assert kind_label(std.json.decode<Number>(kind)?) is .None
+    }
+}
+
+test "a value with the wrong structure is refused" {
+    assert (try text_of("{\"arrayValue\":\"x\"}")).is_err()
     // Deeper than the decoder allows.
     assert (try text_of("{\"arrayValue\":{\"values\":[".repeat(1000))).is_err()
 }

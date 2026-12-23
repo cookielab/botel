@@ -1,6 +1,7 @@
 namespace botel.otlp
 
-// OTLP trace requests, and the span records made from them. Only `Int` and `Double` know about JSON's rules.
+// OTLP trace requests, and the records made from them. Only the scalars, `Text`, `Flag` and `Number`, know about
+// JSON's rules. One with an unusable value counts as absent, so a single odd field doesn't lose the request.
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -28,19 +29,19 @@ pub struct ScopeSpans {
 
 @derive(std.Json)
 pub struct Scope {
-    pub name: Option<str>,
+    pub name: Text = Text {},
 }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Span {
-    pub trace_id: Option<str>,
-    pub span_id: Option<str>,
-    pub parent_span_id: Option<str>,
-    pub name: Option<str>,
-    pub kind: Option<i64>,
-    pub start_time_unix_nano: Option<Int>,
-    pub end_time_unix_nano: Option<Int>,
+    pub trace_id: Text = Text {},
+    pub span_id: Text = Text {},
+    pub parent_span_id: Text = Text {},
+    pub name: Text = Text {},
+    pub kind: Number = .Absent,
+    pub start_time_unix_nano: Number = .Absent,
+    pub end_time_unix_nano: Number = .Absent,
     pub attributes: Option<Vec<KeyValue>>,
     pub status: Option<Status>,
     pub events: Option<Vec<Event>>,
@@ -48,20 +49,20 @@ pub struct Span {
 
 @derive(Copy, std.Json)
 pub struct Status {
-    pub code: Option<i64>,
+    pub code: Number = .Absent,
 }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Event {
-    pub time_unix_nano: Option<Int>,
-    pub name: Option<str>,
+    pub time_unix_nano: Number = .Absent,
+    pub name: Text = Text {},
     pub attributes: Option<Vec<KeyValue>>,
 }
 
 @derive(std.Json)
 pub struct KeyValue {
-    pub key: str,
+    pub key: Text = Text {},
     pub value: Option<AnyValue>,
 }
 
@@ -69,11 +70,11 @@ pub struct KeyValue {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct AnyValue {
-    pub string_value: Option<str>,
-    pub bool_value: Option<bool>,
-    pub int_value: Option<Int>,
-    pub double_value: Option<Double>,
-    pub bytes_value: Option<str>,
+    pub string_value: Text = Text {},
+    pub bool_value: Flag = Flag {},
+    pub int_value: Number = .Absent,
+    pub double_value: Number = .Absent,
+    pub bytes_value: Text = Text {},
     pub array_value: Option<ArrayValue>,
     pub kvlist_value: Option<KeyValueList>,
 }
@@ -88,73 +89,91 @@ pub struct KeyValueList {
     pub values: Option<Vec<KeyValue>>,
 }
 
-/// A 64-bit integer, which JSON carries as a string or a number. One out of range becomes the nearest.
+/// A string. A number or boolean becomes its text.
+pub struct Text {
+    pub value: Option<str> = .None,
+}
+
 @derive(Copy)
-pub struct Int {
-    pub value: i64,
+pub struct Flag {
+    pub value: Option<bool> = .None,
 }
 
-/// A float, which JSON carries as a number or as `"NaN"`, `"Infinity"` or `"-Infinity"`.
+/// A number, which JSON may carry as a string. Whole numbers that fit are always `Int`.
 @derive(Copy)
-pub struct Double {
-    pub value: f64,
+pub enum Number {
+    Absent,
+    Int(i64),
+    Real(f64),
 }
 
-/// The text of a JSON number, or of a string that should hold one.
-priv fn number_text(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
-    let start = std.json.skip_ws(bytes, at)
-    if start < bytes.len() && bytes[start] == '"' {
-        std.Json.from_json_at<str>(bytes, mut at, depth)?
-    } else {
-        std.Json.from_json_at<std.json.Number>(bytes, mut at, depth)?.text
+/// Reads any JSON value. `.None` for `null`, a list or an object.
+priv fn scalar(bytes: [u8], mut at: u64, depth: u64) -> Option<str> fails { std.json.Bad } {
+    match std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)? {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        _ => .None,
     }
 }
 
-impl std.Json for Int {
+pub fn Number.parse(text: str) -> Number {
+    let digits = text.trim()
+    if (try std.num.parse_i64(digits)).ok() is .Some(n) { return .Int(n) }
+    let x = std.num.parse_f64(digits) catch { std.Malformed { .. } => return .Absent }
+    // Every float past this is whole, and `to_i64` would clamp it.
+    if x.abs() < 9.2e18 && x.to_i64().to_f64() == x { .Int(x.to_i64()) } else { .Real(x) }
+}
+
+impl std.Json for Text {
     fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.value, mut out, mut at) }
-    fn from_json(bytes: [u8], mut at: u64) -> Int fails { std.json.Bad } { std.Json.from_json_at<Int>(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Int fails { std.json.Bad } {
-        let start = at
-        let text = number_text(bytes, mut at, depth)?
-        let value = std.num.parse_i64(text) catch {
-            std.Overflow { .. } => if text.starts_with("-") { std.i64.MIN } else { std.i64.MAX },
-            std.Malformed { .. } => fail std.json.Bad { at: start, expected: "an integer", found: .Str },
-        }
-        Int { value }
-    }
-    fn absent() -> Int fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "an integer", found: .Missing } }
+    fn from_json(bytes: [u8], mut at: u64) -> Text fails { std.json.Bad } { std.Json.from_json_at<Text>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Text fails { std.json.Bad } { Text { value: scalar(bytes, mut at, depth)? } }
+    fn absent() -> Text fails { std.json.Bad } { Text {} }
 }
 
-impl std.Json for Double {
+impl std.Json for Flag {
     fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.value, mut out, mut at) }
-    fn from_json(bytes: [u8], mut at: u64) -> Double fails { std.json.Bad } { std.Json.from_json_at<Double>(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Double fails { std.json.Bad } {
-        let start = at
-        let text = number_text(bytes, mut at, depth)?
-        let value = std.num.parse_f64(text) catch {
-            std.Malformed { .. } => fail std.json.Bad { at: start, expected: "a number", found: .Str },
+    fn from_json(bytes: [u8], mut at: u64) -> Flag fails { std.json.Bad } { std.Json.from_json_at<Flag>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Flag fails { std.json.Bad } {
+        match scalar(bytes, mut at, depth)? ?? "" {
+            "true" => Flag { value: .Some(true) },
+            "false" => Flag { value: .Some(false) },
+            _ => Flag {},
         }
-        Double { value }
     }
-    fn absent() -> Double fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a number", found: .Missing } }
+    fn absent() -> Flag fails { std.json.Bad } { Flag {} }
 }
 
-/// `x` as JavaScript's `String(x)` writes it, except that long exponents start sooner.
-priv fn Double.text(x: Double) -> str {
-    let v = x.value
-    if v.is_nan() { return "NaN" }
-    if v > std.f64.MAX { return "Infinity" }
-    if v < -std.f64.MAX { return "-Infinity" }
-    // Every float this large is whole, and `to_i64` would clamp it.
-    if v.abs() < 9.2e18 && v.to_i64().to_f64() == v { return "${v.to_i64()}" }
-    std.json.encode(v)
+impl std.Json for Number {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.text(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Number fails { std.json.Bad } { std.Json.from_json_at<Number>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Number fails { std.json.Bad } { Number.parse(scalar(bytes, mut at, depth)? ?? "") }
+    fn absent() -> Number fails { std.json.Bad } { .Absent }
+}
+
+/// The number as JavaScript's `String(x)` writes it, except that long exponents start sooner.
+pub fn Number.text(x: Number) -> str {
+    match x {
+        .Absent => "",
+        .Int(n) => "$n",
+        .Real(v) => if v.is_finite() {
+            std.json.encode(v)
+        } else if v.is_nan() {
+            "NaN"
+        } else if v > 0.0 {
+            "Infinity"
+        } else {
+            "-Infinity"
+        },
+    }
 }
 
 /// The value as one line of text, the form Botel stores and searches.
 pub fn AnyValue.text(v: AnyValue) -> str {
-    if v.string_value is .Some(text) { return text.clone() }
-    if v.bytes_value is .Some(base64) { return base64.clone() }
-    if v.double_value is .Some(x) { return x.text() }
+    if v.string_value.value is .Some(text) { return text.clone() }
+    if v.bytes_value.value is .Some(base64) { return base64.clone() }
+    if !(v.double_value is .Absent) { return v.double_value.text() }
     if v.array_value is .Some(ArrayValue { values: .Some(values) }) {
         let parts: Vec<str> = []
         for item in values {
@@ -169,11 +188,16 @@ pub fn AnyValue.text(v: AnyValue) -> str {
 
 /// The value as JSON, for use inside a key-value list.
 priv fn AnyValue.json(v: AnyValue) -> str {
-    if v.string_value is .Some(text) { return std.json.encode(text) }
-    if v.bool_value is .Some(flag) { return if flag { "true" } else { "false" } }
-    if v.int_value is .Some(n) { return "${n.value}" }
-    if v.double_value is .Some(x) { return if x.value.is_finite() { x.text() } else { "null" } }
-    if v.bytes_value is .Some(base64) { return std.json.encode(base64) }
+    if v.string_value.value is .Some(text) { return std.json.encode(text) }
+    if v.bool_value.value is .Some(flag) { return if flag { "true" } else { "false" } }
+    for number in [v.int_value, v.double_value] {
+        match number {
+            .Absent => (),
+            .Real(x) if !x.is_finite() => return "null",
+            _ => return number.text(),
+        }
+    }
+    if v.bytes_value.value is .Some(base64) { return std.json.encode(base64) }
     if v.array_value is .Some(ArrayValue { values: .Some(values) }) {
         let parts: Vec<str> = [item.json() for item in values]
         return "[${std.text.join(parts, ",")}]"
@@ -182,7 +206,7 @@ priv fn AnyValue.json(v: AnyValue) -> str {
         let parts: Vec<str> = []
         for pair in values {
             let value = if pair.value is .Some(inner) { inner.json() } else { "null" }
-            parts.push("${std.json.encode(pair.key)}:$value")
+            parts.push("${std.json.encode(pair.key.value ?? "")}:$value")
         }
         return "{${std.text.join(parts, ",")}}"
     }
@@ -194,23 +218,27 @@ priv fn attribute_map(attributes: Option<Vec<KeyValue>>) -> std.SecureMap<str, s
     let map: std.SecureMap<str, str> = std.SecureMap.new()?
     if attributes is .Some(pairs) {
         for pair in pairs {
-            map.insert(pair.key.clone(), if pair.value is .Some(value) { value.text() } else { "" })
+            map.insert(pair.key.value.clone() ?? "", if pair.value is .Some(value) { value.text() } else { "" })
         }
     }
     map
 }
 
-priv fn milliseconds(nanos: Option<Int>) -> i64 {
-    if nanos is .Some(ns) { ns.value / botel.NS_PER_MS } else { 0 }
+priv fn milliseconds(nanos: Number) -> i64 {
+    match nanos {
+        .Absent => 0,
+        .Int(ns) => ns / botel.NS_PER_MS,
+        .Real(ns) => ns.to_i64() / botel.NS_PER_MS,
+    }
 }
 
-priv fn kind_label(kind: Option<i64>) -> Option<str> {
-    match kind ?? 0 {
-        1 => .Some("internal"),
-        2 => .Some("server"),
-        3 => .Some("client"),
-        4 => .Some("producer"),
-        5 => .Some("consumer"),
+priv fn kind_label(kind: Number) -> Option<str> {
+    match kind {
+        .Int(1) => .Some("internal"),
+        .Int(2) => .Some("server"),
+        .Int(3) => .Some("client"),
+        .Int(4) => .Some("producer"),
+        .Int(5) => .Some("consumer"),
         _ => .None,
     }
 }
@@ -231,17 +259,17 @@ pub fn span_records(export: TraceExport) -> Vec<botel.store.SpanRecord> needs { 
             ?? filled(resource.get_cloned_str("service_name"))
             ?? "unknown"
         for scope_spans in group.scope_spans ?? [] {
-            let scope_name: Option<str> = if scope_spans.scope is .Some(scope) { scope.name.clone() } else { .None }
+            let scope_name: Option<str> = if scope_spans.scope is .Some(scope) { scope.name.value.clone() } else { .None }
             for span in scope_spans.spans ?? [] {
-                let .Some(trace_id) = filled(span.trace_id) else { continue }
-                let .Some(span_id) = filled(span.span_id) else { continue }
+                let .Some(trace_id) = filled(span.trace_id.value) else { continue }
+                let .Some(span_id) = filled(span.span_id.value) else { continue }
                 let attributes = attribute_map(span.attributes)?
                 let tags = resource.clone()
                 attributes.for_each { key, value => tags.insert(key.clone(), value.clone()) }
                 let events: Vec<botel.store.EventRecord> = []
                 for event in span.events ?? [] {
                     events.push(botel.store.EventRecord {
-                        name: event.name.clone() ?? "event",
+                        name: event.name.value.clone() ?? "event",
                         timestamp: milliseconds(event.time_unix_nano),
                         attributes: std.json.encode_secure_map(attribute_map(event.attributes)?),
                     })
@@ -249,14 +277,14 @@ pub fn span_records(export: TraceExport) -> Vec<botel.store.SpanRecord> needs { 
                 records.push(botel.store.SpanRecord {
                     trace_id,
                     span_id,
-                    parent_span_id: filled(span.parent_span_id),
+                    parent_span_id: filled(span.parent_span_id.value),
                     service_name: service_name.clone(),
                     scope_name: scope_name.clone(),
-                    operation_name: span.name.clone() ?? "unknown",
+                    operation_name: span.name.value.clone() ?? "unknown",
                     kind: kind_label(span.kind),
                     start_ms: milliseconds(span.start_time_unix_nano),
                     end_ms: milliseconds(span.end_time_unix_nano),
-                    failed: span.status is .Some(Status { code: .Some(2) }),
+                    failed: span.status is .Some(Status { code: .Int(2) }),
                     attributes_json: std.json.encode_secure_map(attributes),
                     resource_json: resource_json.clone(),
                     events,
