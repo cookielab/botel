@@ -4,6 +4,7 @@ Package {
     entry: "botel.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sqlite", caps: [.Clock], allow_ffi: true }
     ]

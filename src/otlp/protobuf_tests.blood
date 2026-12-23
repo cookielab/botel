@@ -1,0 +1,146 @@
+namespace botel.otlp
+
+// Requests are written with `proto.Writer`, a message inside another as its bytes.
+
+priv const TRACE_HEX: str = "0123456789abcdef0123456789abcdef"
+priv const SPAN_HEX: str = "0123456789abcdef"
+
+/// One message with `payloads` as the values of the repeated or single field `number`.
+priv fn wrap(number: proto.FieldNumber, payloads: Vec<Vec<u8>>) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for payload in payloads { w.message(number, payload) }
+    w.finish()
+}
+
+priv fn string_value(value: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_string(1, value)
+    w.finish()
+}
+
+priv fn int_value(value: i64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_int64(3, value)
+    w.finish()
+}
+
+priv fn pair(key: str, value: Vec<u8>) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, key)
+    w.message(2, value)
+    w.finish()
+}
+
+priv fn trace_request(span: Vec<u8>) -> Vec<u8> { wrap(1, [wrap(2, [wrap(2, [span.clone()])])]) }
+
+priv fn log_request(log: Vec<u8>) -> Vec<u8> { trace_request(log) }
+
+priv fn value_text(value: Vec<u8>) -> str fails { proto.Error } {
+    let left = MAX_MESSAGES
+    read_value(reader(value)?, value, mut left)?.text()
+}
+
+priv fn fault_of(body: Vec<u8>) -> Option<proto.Fault> {
+    try {
+        let _ = LogExport.from_protobuf(body)?
+        .None
+    } catch {
+        proto.Error { fault, .. } => .Some(fault),
+    }
+}
+
+test "decodes traces into the JSON ingest shape" {
+    provide { std.sys.Host } {
+        let span = proto.Writer.new()
+        span.bytes(1, std.enc.hex_decode_vec(TRACE_HEX)?)
+        span.bytes(2, std.enc.hex_decode_vec(SPAN_HEX)?)
+        span.string(5, "op")
+        span.fixed64(7, 1_000_000)
+        span.fixed64(8, 2_000_000)
+        let resource = wrap(1, [pair("service.name", string_value("proto-svc"))])
+        let w = proto.Writer.new()
+        w.message(1, resource)
+        w.message(2, wrap(2, [span.finish()]))
+        let records = TraceExport.from_protobuf(wrap(1, [w.finish()]))?.records()?
+        assert records[0].service_name == "proto-svc"
+        let found = records[0].spans[0]
+        assert found.operation_name == "op"
+        assert found.trace_id == TRACE_HEX && found.span_id == SPAN_HEX
+        assert found.start_ms == 1 && found.end_ms == 2
+    }
+}
+
+test "decodes logs into the JSON ingest shape" {
+    provide { std.sys.Host } {
+        let log = proto.Writer.new()
+        log.fixed64(1, 5_000_000)
+        log.string(3, "WARN")
+        log.message(5, string_value("hello"))
+        let found = LogExport.from_protobuf(log_request(log.finish()))?.records()?[0].logs[0].clone()
+        assert found.time_ms == 5 && found.severity == "WARN" && found.body == "hello"
+        assert found.trace_id is .None && found.span_id is .None
+    }
+}
+
+test "values are the same text from protobuf as from JSON" {
+    let whole = proto.Writer.new()
+    whole.present_double(4, 2.0)
+    let falsy = proto.Writer.new()
+    falsy.present_bool(2, false)
+    let bytes = proto.Writer.new()
+    bytes.present_bytes(7, [1, 2])
+    let array = wrap(5, [wrap(1, [string_value("a"), [], int_value(9_007_199_254_740_993), falsy.view_of().to_vec()])])
+    let nested = wrap(6, [wrap(1, [pair("k", wrap(6, [wrap(1, [pair("list", array)])])), pair("b", bytes.view_of().to_vec())])])
+    let cases: Vec<(Vec<u8>, str)> = [
+        (int_value(std.i64.MIN), "{\"intValue\":\"-9223372036854775808\"}"),
+        (int_value(9_007_199_254_740_993), "{\"intValue\":\"9007199254740993\"}"),
+        (whole.finish(), "{\"doubleValue\":2}"),
+        (falsy.finish(), "{\"boolValue\":false}"),
+        (bytes.finish(), "{\"bytesValue\":\"AQI=\"}"),
+        (array, "{\"arrayValue\":{\"values\":[{\"stringValue\":\"a\"},{},{\"intValue\":\"9007199254740993\"},{\"boolValue\":false}]}}"),
+        (nested.clone(), "{\"kvlistValue\":{\"values\":[{\"key\":\"k\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"list\",\"value\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"a\"},{},{\"intValue\":\"9007199254740993\"},{\"boolValue\":false}]}}}]}}},{\"key\":\"b\",\"value\":{\"bytesValue\":\"AQI=\"}}]}}"),
+        ([], "{}"),
+    ]
+    for (wire, json) in cases { assert value_text(wire)? == text_of(json)? }
+    assert value_text(nested)? == "{\"k\":{\"list\":[\"a\",null,9007199254740993,false]},\"b\":\"AQI=\"}"
+}
+
+test "unknown fields are skipped" {
+    provide { std.sys.Host } {
+        let log = proto.Writer.new()
+        log.string(3, "WARN")
+        log.present_uint64(500, 7)
+        log.present_string(501, "later")
+        log.group(502, string_value("old"))
+        let body = proto.Writer.new()
+        body.message(1, wrap(2, [wrap(2, [log.finish()])]))
+        body.present_fixed32(99, 1)
+        assert LogExport.from_protobuf(body.finish())?.records()?[0].logs[0].severity == "WARN"
+    }
+}
+
+test "text that isn't UTF-8 doesn't lose the request" {
+    let value = proto.Writer.new()
+    value.present_bytes(1, [0x61, 0xc5])
+    assert value_text(value.finish())? == "a\u{fffd}"
+}
+
+test "broken protobuf is refused" {
+    let severity = proto.Writer.new()
+    severity.present_uint64(3, 1)
+    assert fault_of(log_request(severity.finish())) is .Some(.UnexpectedWire { .. })
+    assert fault_of([0x0a]) is .Some(_)
+    assert fault_of([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]) is .Some(_)
+
+    // Every cut ends inside a message.
+    let log = proto.Writer.new()
+    log.fixed64(1, 5)
+    log.message(5, string_value("hello"))
+    let whole = log_request(log.finish())
+    assert fault_of(whole) is .None
+    for end in 1..whole.len() { assert fault_of(whole.slice(0, end)) is .Some(_) }
+
+    let value = string_value("deep")
+    for _ in 0..100 { value = wrap(5, [wrap(1, [value])]) }
+    assert fault_of(log_request(wrap(5, [value]))) is .Some(.DepthLimit { .. })
+}

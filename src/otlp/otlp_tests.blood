@@ -2,6 +2,20 @@ namespace botel.otlp
 
 priv fn text_of(value: str) -> str fails { std.json.Bad } { std.json.decode<AnyValue>(value)?.text() }
 
+test "normalizes hex and canonical base64 IDs" {
+    assert normalize_id("0123456789ABCDEF", 8) == .Some("0123456789abcdef")
+    assert normalize_id("ASNFZ4mrze8=", 8) == .Some("0123456789abcdef")
+    assert normalize_id("ASNFZ4mrze8BI0VniavN7w==", 16) == .Some("0123456789abcdef0123456789abcdef")
+}
+
+test "preserves non-standard human-readable IDs" {
+    for id in ["ai-stream-1", "ai-stream-2", "trace-ai", "ASNFZ4mrze8", "abcd"] { assert normalize_id(id, 8) == .Some(id.clone()) }
+}
+
+test "returns null for absent IDs" {
+    assert normalize_id("", 16) is .None
+}
+
 test "attribute values become text as in Motel" {
     assert text_of("{\"stringValue\":\"a b\"}")? == "a b"
     assert text_of("{\"boolValue\":false}")? == "false"
@@ -48,4 +62,29 @@ test "a value with the wrong structure is refused" {
     assert (try text_of("{\"arrayValue\":\"x\"}")).is_err()
     // Deeper than the decoder allows.
     assert (try text_of("{\"arrayValue\":{\"values\":[".repeat(1000))).is_err()
+}
+
+/// The only log in a request with `fields`.
+priv fn log_of(fields: str) -> botel.store.LogRecord needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    std.json.decode<LogExport>("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{$fields}]}]}]}")?.records()?[0].logs[0].clone()
+}
+
+test "a log falls back to the observed time and to INFO" {
+    provide { std.sys.Host } {
+        for time in ["", "\"timeUnixNano\":\"0\",", "\"timeUnixNano\":0,"] {
+            let log = log_of("$time\"observedTimeUnixNano\":\"7000000\",\"severityText\":\"\"")?
+            assert log.time_ms == 7 && log.severity == "INFO" && log.body == ""
+        }
+        assert log_of("\"timeUnixNano\":\"3000000\",\"observedTimeUnixNano\":\"7000000\"")?.time_ms == 3
+    }
+}
+
+test "IDs in the attributes of a log win over its own" {
+    provide { std.sys.Host } {
+        let own = "\"traceId\":\"0123456789ABCDEF0123456789ABCDEF\",\"spanId\":\"ASNFZ4mrze8=\""
+        let log = log_of(own)?
+        assert log.trace_id == .Some("0123456789abcdef0123456789abcdef") && log.span_id == .Some("0123456789abcdef")
+        let moved = log_of("$own,\"attributes\":[{\"key\":\"trace_id\",\"value\":{\"stringValue\":\"t\"}},{\"key\":\"spanId\",\"value\":{\"stringValue\":\"FEDCBA9876543210\"}}]")?
+        assert moved.trace_id == .Some("t") && moved.span_id == .Some("fedcba9876543210")
+    }
 }

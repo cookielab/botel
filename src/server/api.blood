@@ -104,7 +104,7 @@ priv fn format_lookback(minutes: u64) -> str {
 
 priv fn post_traces(body: [u8]) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     try {
-        let resources = botel.otlp.resource_records(std.json.decode_bytes<botel.otlp.TraceExport>(body)?)?
+        let resources = std.json.decode_bytes<botel.otlp.TraceExport>(body)?.records()?
         let inserted_spans: u64 = if resources.is_empty() {
             0
         } else {

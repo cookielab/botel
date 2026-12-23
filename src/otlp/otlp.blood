@@ -1,7 +1,8 @@
 namespace botel.otlp
 
-// OTLP trace requests, and the records made from them. Only the scalars, `Text`, `Flag` and `Number`, know about
-// JSON's rules. One with an unusable value counts as absent, so a single odd field doesn't lose the request.
+// OTLP requests, and the records made from them. Only the scalars, `Text`, `Flag` and `Number`, know about JSON's
+// rules. One with an unusable value counts as absent, so a single odd field doesn't lose the request. `protobuf.blood`
+// fills the same types.
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -14,6 +15,26 @@ pub struct TraceExport {
 pub struct ResourceSpans {
     pub resource: Option<Resource>,
     pub scope_spans: Option<Vec<ScopeSpans>>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LogExport {
+    pub resource_logs: Option<Vec<ResourceLogs>>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResourceLogs {
+    pub resource: Option<Resource>,
+    pub scope_logs: Option<Vec<ScopeLogs>>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ScopeLogs {
+    pub scope: Option<Scope>,
+    pub log_records: Option<Vec<LogRecord>>,
 }
 
 @derive(std.Json)
@@ -58,6 +79,18 @@ pub struct Event {
     pub time_unix_nano: Number = .Absent,
     pub name: Text = Text {},
     pub attributes: Option<Vec<KeyValue>>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LogRecord {
+    pub time_unix_nano: Number = .Absent,
+    pub observed_time_unix_nano: Number = .Absent,
+    pub severity_text: Text = Text {},
+    pub body: Option<AnyValue>,
+    pub attributes: Option<Vec<KeyValue>>,
+    pub trace_id: Text = Text {},
+    pub span_id: Text = Text {},
 }
 
 @derive(std.Json)
@@ -107,6 +140,13 @@ pub enum Number {
     Real(f64),
 }
 
+/// How many messages, or objects in JSON, one request may hold. An empty one takes 2 bytes in a request but hundreds
+/// in memory. 100,000 logs with three attributes have 800,000.
+pub const MAX_MESSAGES: u64 = 2_000_000
+
+priv const TRACE_ID_BYTES: u64 = 16
+priv const SPAN_ID_BYTES: u64 = 8
+
 /// Reads any JSON value. `.None` for `null`, a list or an object.
 priv fn scalar(bytes: [u8], mut at: u64, depth: u64) -> Option<str> fails { std.json.Bad } {
     match std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)? {
@@ -120,7 +160,10 @@ priv fn scalar(bytes: [u8], mut at: u64, depth: u64) -> Option<str> fails { std.
 pub fn Number.parse(text: str) -> Number {
     let digits = text.trim()
     if (try std.num.parse_i64(digits)).ok() is .Some(n) { return .Int(n) }
-    let x = std.num.parse_f64(digits) catch { std.Malformed { .. } => return .Absent }
+    Number.from_f64(std.num.parse_f64(digits) catch { std.Malformed { .. } => return .Absent })
+}
+
+pub fn Number.from_f64(x: f64) -> Number {
     // Every float past this is whole, and `to_i64` would clamp it.
     if x.abs() < 9.2e18 && x.to_i64().to_f64() == x { .Int(x.to_i64()) } else { .Real(x) }
 }
@@ -243,18 +286,46 @@ priv fn kind_label(kind: Number) -> Option<str> {
     }
 }
 
-/// `text` unless it is missing or empty.
+/// `text` unless it is missing or empty, which protobuf cannot tell apart.
 priv fn filled(text: Option<str>) -> Option<str> {
     if text is .Some(value) && !value.is_empty() { .Some(value.clone()) } else { .None }
 }
 
+/// An ID of `size` bytes as lower-case hex, from hex or base64. Any other text stays as it is, because some
+/// exporters send readable IDs. `.None` if it is empty.
+priv fn normalize_id(id: str, size: u64) -> Option<str> {
+    if id.is_empty() { return .None }
+    for decoded in [try std.enc.hex_decode_vec(id), try std.enc.base64_decode_vec(id, .Standard)] {
+        if decoded is .Ok(bytes) && bytes.len() == size { return .Some(std.enc.hex_str(bytes)) }
+    }
+    .Some(id.clone())
+}
+
+priv fn scope_name(scope: Option<Scope>) -> Option<str> { if scope is .Some(found) { filled(found.name.value) } else { .None } }
+
+priv fn resource_attributes(resource: Option<Resource>) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    attribute_map(if resource is .Some(found) { found.attributes.clone() } else { .None })?
+}
+
+/// The first of `keys` with a value that isn't empty.
+priv fn first_filled(attributes: std.SecureMap<str, str>, keys: [str]) -> Option<str> {
+    for key in keys {
+        if filled(attributes.get_cloned(key)) is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+priv fn service_name(attributes: std.SecureMap<str, str>) -> str {
+    first_filled(attributes, ["service.name", "service_name"]) ?? "unknown"
+}
+
 priv fn span_record(span: Span, scope_name: Option<str>) -> Option<botel.store.SpanRecord> needs { std.sys.Random } fails { std.sys.IoError } {
-    let .Some(trace_id) = filled(span.trace_id.value) else { return .None }
-    let .Some(span_id) = filled(span.span_id.value) else { return .None }
+    let .Some(trace_id) = normalize_id(span.trace_id.value ?? "", TRACE_ID_BYTES) else { return .None }
+    let .Some(span_id) = normalize_id(span.span_id.value ?? "", SPAN_ID_BYTES) else { return .None }
     let events: Vec<botel.store.EventRecord> = []
     for event in span.events ?? [] {
         events.push(botel.store.EventRecord {
-            name: event.name.value.clone() ?? "event",
+            name: filled(event.name.value) ?? "event",
             timestamp: milliseconds(event.time_unix_nano),
             attributes: std.json.encode_secure_map(attribute_map(event.attributes)?),
         })
@@ -262,9 +333,9 @@ priv fn span_record(span: Span, scope_name: Option<str>) -> Option<botel.store.S
     .Some(botel.store.SpanRecord {
         trace_id,
         span_id,
-        parent_span_id: filled(span.parent_span_id.value),
+        parent_span_id: normalize_id(span.parent_span_id.value ?? "", SPAN_ID_BYTES),
         scope_name: scope_name.clone(),
-        operation_name: span.name.value.clone() ?? "unknown",
+        operation_name: filled(span.name.value) ?? "unknown",
         kind: kind_label(span.kind),
         start_ms: milliseconds(span.start_time_unix_nano),
         end_ms: milliseconds(span.end_time_unix_nano),
@@ -276,23 +347,50 @@ priv fn span_record(span: Span, scope_name: Option<str>) -> Option<botel.store.S
 
 /// The spans in `export` by resource, ready to store. A span without a trace or span ID is left out, and so is a
 /// resource without spans.
-pub fn resource_records(export: TraceExport) -> Vec<botel.store.ResourceSpans> needs { std.sys.Random } fails { std.sys.IoError } {
+pub fn TraceExport.records(export: TraceExport) -> Vec<botel.store.ResourceSpans> needs { std.sys.Random } fails { std.sys.IoError } {
     let records: Vec<botel.store.ResourceSpans> = []
     for group in export.resource_spans ?? [] {
         let spans: Vec<botel.store.SpanRecord> = []
         for scope_spans in group.scope_spans ?? [] {
-            let scope_name: Option<str> = if scope_spans.scope is .Some(scope) { scope.name.value.clone() } else { .None }
+            let scope = scope_name(scope_spans.scope)
             for span in scope_spans.spans ?? [] {
-                if span_record(span, scope_name)? is .Some(record) { spans.push(record) }
+                if span_record(span, scope)? is .Some(record) { spans.push(record) }
             }
         }
         if spans.is_empty() { continue }
-        let attributes = attribute_map(if group.resource is .Some(found) { found.attributes.clone() } else { .None })?
-        records.push(botel.store.ResourceSpans {
-            service_name: filled(attributes.get_cloned_str("service.name")) ?? filled(attributes.get_cloned_str("service_name")) ?? "unknown",
-            attributes,
-            spans,
-        })
+        let attributes = resource_attributes(group.resource)?
+        records.push(botel.store.ResourceSpans { service_name: service_name(attributes), attributes, spans })
+    }
+    records
+}
+
+priv fn log_record(log: LogRecord, scope_name: Option<str>) -> botel.store.LogRecord needs { std.sys.Random } fails { std.sys.IoError } {
+    let attributes = attribute_map(log.attributes)?
+    let time = if log.time_unix_nano is .Absent | .Int(0) { log.observed_time_unix_nano } else { log.time_unix_nano }
+    botel.store.LogRecord {
+        // Loggers without a span context put the IDs in attributes.
+        trace_id: normalize_id(first_filled(attributes, ["traceId", "trace_id"]) ?? log.trace_id.value.clone() ?? "", TRACE_ID_BYTES),
+        span_id: normalize_id(first_filled(attributes, ["spanId", "span_id"]) ?? log.span_id.value.clone() ?? "", SPAN_ID_BYTES),
+        scope_name: scope_name.clone(),
+        severity: filled(log.severity_text.value) ?? "INFO",
+        time_ms: milliseconds(time),
+        body: if log.body is .Some(value) { value.text() } else { "" },
+        attributes,
+    }
+}
+
+/// The logs in `export` by resource, ready to store. A resource without logs is left out.
+pub fn LogExport.records(export: LogExport) -> Vec<botel.store.ResourceLogs> needs { std.sys.Random } fails { std.sys.IoError } {
+    let records: Vec<botel.store.ResourceLogs> = []
+    for group in export.resource_logs ?? [] {
+        let logs: Vec<botel.store.LogRecord> = []
+        for scope_logs in group.scope_logs ?? [] {
+            let scope = scope_name(scope_logs.scope)
+            for log in scope_logs.log_records ?? [] { logs.push(log_record(log, scope)?) }
+        }
+        if logs.is_empty() { continue }
+        let attributes = resource_attributes(group.resource)?
+        records.push(botel.store.ResourceLogs { service_name: service_name(attributes), attributes, logs })
     }
     records
 }

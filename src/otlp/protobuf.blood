@@ -1,0 +1,229 @@
+namespace botel.otlp
+
+// The protobuf form of the OTLP requests. The field numbers are those of `opentelemetry-proto` 1.x. A field that isn't
+// listed is skipped, and a field with the wrong wire type fails.
+
+/// The message in `field`. `left` counts down how many more the request may hold.
+priv fn child(r: proto.Reader, data: [u8], field: proto.Field, mut left: u64) -> proto.Reader fails { proto.Error } {
+    if left == 0 { fail proto.Error { at: field.start(), fault: .FieldLimit { max: MAX_MESSAGES } } }
+    left -= 1
+    r.child(data, field)?
+}
+
+/// Text that isn't UTF-8 gets replacement characters. Some exporters cut long values in the middle of a character.
+priv fn text(r: proto.Reader, data: [u8], field: proto.Field) -> Text fails { proto.Error } {
+    Text { value: .Some(std.text.from_utf8_lossy(r.bytes_view(data, field)?)) }
+}
+
+/// Bytes as the base64 text that OTLP JSON has for them.
+priv fn base64(r: proto.Reader, data: [u8], field: proto.Field) -> Text fails { proto.Error } {
+    Text { value: .Some(std.enc.base64_str(r.bytes_view(data, field)?, .Standard)) }
+}
+
+priv fn time(r: proto.Reader, data: [u8], field: proto.Field) -> Number fails { proto.Error } {
+    let nanos = r.fixed64(data, field)?
+    if nanos <= std.i64.MAX.to_u64() { .Int(nanos.to_i64()) } else { .Real(nanos.to_f64()) }
+}
+
+priv fn read_values(move r: proto.Reader, data: [u8], mut left: u64) -> ArrayValue fails { proto.Error } {
+    let values: Vec<AnyValue> = []
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { values.push(read_value(child(r, data, f, mut left)?, data, mut left)?) }
+    }
+    ArrayValue { values: .Some(values) }
+}
+
+priv fn read_pairs(move r: proto.Reader, data: [u8], mut left: u64) -> KeyValueList fails { proto.Error } {
+    let values: Vec<KeyValue> = []
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { values.push(read_pair(child(r, data, f, mut left)?, data, mut left)?) }
+    }
+    KeyValueList { values: .Some(values) }
+}
+
+priv fn read_value(move r: proto.Reader, data: [u8], mut left: u64) -> AnyValue fails { proto.Error } {
+    let value = AnyValue { array_value: .None, kvlist_value: .None }
+    while r.next(data)? is .Some(f) {
+        // Only one of them can be set, so the last one replaces the others.
+        value = match f.number() {
+            1 => AnyValue { string_value: text(r, data, f)?, array_value: .None, kvlist_value: .None },
+            2 => AnyValue { bool_value: Flag { value: .Some(r.bool(data, f)?) }, array_value: .None, kvlist_value: .None },
+            3 => AnyValue { int_value: .Int(r.int64(data, f)?), array_value: .None, kvlist_value: .None },
+            4 => AnyValue { double_value: Number.from_f64(r.double(data, f)?), array_value: .None, kvlist_value: .None },
+            5 => AnyValue { array_value: .Some(read_values(child(r, data, f, mut left)?, data, mut left)?), kvlist_value: .None },
+            6 => AnyValue { array_value: .None, kvlist_value: .Some(read_pairs(child(r, data, f, mut left)?, data, mut left)?) },
+            7 => AnyValue { bytes_value: base64(r, data, f)?, array_value: .None, kvlist_value: .None },
+            _ => continue,
+        }
+    }
+    value
+}
+
+priv fn read_pair(move r: proto.Reader, data: [u8], mut left: u64) -> KeyValue fails { proto.Error } {
+    let pair = KeyValue { value: .None }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => pair.key = text(r, data, f)?,
+            2 => pair.value = .Some(read_value(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
+    }
+    pair
+}
+
+priv fn read_resource(move r: proto.Reader, data: [u8], mut left: u64) -> Resource fails { proto.Error } {
+    let attributes: Vec<KeyValue> = []
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { attributes.push(read_pair(child(r, data, f, mut left)?, data, mut left)?) }
+    }
+    Resource { attributes: .Some(attributes) }
+}
+
+priv fn read_scope(move r: proto.Reader, data: [u8], mut left: u64) -> Scope fails { proto.Error } {
+    let scope = Scope {}
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { scope.name = text(r, data, f)? }
+    }
+    scope
+}
+
+priv fn read_status(move r: proto.Reader, data: [u8], mut left: u64) -> Status fails { proto.Error } {
+    let status = Status {}
+    while r.next(data)? is .Some(f) {
+        if f.number() == 3 { status.code = .Int(r.int64(data, f)?) }
+    }
+    status
+}
+
+priv fn read_event(move r: proto.Reader, data: [u8], mut left: u64) -> Event fails { proto.Error } {
+    let event = Event { attributes: .None }
+    let attributes: Vec<KeyValue> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => event.time_unix_nano = time(r, data, f)?,
+            2 => event.name = text(r, data, f)?,
+            3 => attributes.push(read_pair(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
+    }
+    event.attributes = .Some(attributes)
+    event
+}
+
+priv fn read_span(move r: proto.Reader, data: [u8], mut left: u64) -> Span fails { proto.Error } {
+    let span = Span { attributes: .None, status: .None, events: .None }
+    let attributes: Vec<KeyValue> = []
+    let events: Vec<Event> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => span.trace_id = base64(r, data, f)?,
+            2 => span.span_id = base64(r, data, f)?,
+            4 => span.parent_span_id = base64(r, data, f)?,
+            5 => span.name = text(r, data, f)?,
+            6 => span.kind = .Int(r.int64(data, f)?),
+            7 => span.start_time_unix_nano = time(r, data, f)?,
+            8 => span.end_time_unix_nano = time(r, data, f)?,
+            9 => attributes.push(read_pair(child(r, data, f, mut left)?, data, mut left)?),
+            11 => events.push(read_event(child(r, data, f, mut left)?, data, mut left)?),
+            15 => span.status = .Some(read_status(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
+    }
+    span.attributes = .Some(attributes)
+    span.events = .Some(events)
+    span
+}
+
+priv fn read_scope_spans(move r: proto.Reader, data: [u8], mut left: u64) -> ScopeSpans fails { proto.Error } {
+    let scope: Option<Scope> = .None
+    let spans: Vec<Span> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data, mut left)?),
+            2 => spans.push(read_span(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
+    }
+    ScopeSpans { scope, spans: .Some(spans) }
+}
+
+priv fn read_resource_spans(move r: proto.Reader, data: [u8], mut left: u64) -> ResourceSpans fails { proto.Error } {
+    let resource: Option<Resource> = .None
+    let scope_spans: Vec<ScopeSpans> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => resource = .Some(read_resource(child(r, data, f, mut left)?, data, mut left)?),
+            2 => scope_spans.push(read_scope_spans(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
+    }
+    ResourceSpans { resource, scope_spans: .Some(scope_spans) }
+}
+
+priv fn read_log(move r: proto.Reader, data: [u8], mut left: u64) -> LogRecord fails { proto.Error } {
+    let log = LogRecord { body: .None, attributes: .None }
+    let attributes: Vec<KeyValue> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => log.time_unix_nano = time(r, data, f)?,
+            3 => log.severity_text = text(r, data, f)?,
+            5 => log.body = .Some(read_value(child(r, data, f, mut left)?, data, mut left)?),
+            6 => attributes.push(read_pair(child(r, data, f, mut left)?, data, mut left)?),
+            9 => log.trace_id = base64(r, data, f)?,
+            10 => log.span_id = base64(r, data, f)?,
+            11 => log.observed_time_unix_nano = time(r, data, f)?,
+            _ => (),
+        }
+    }
+    log.attributes = .Some(attributes)
+    log
+}
+
+priv fn read_scope_logs(move r: proto.Reader, data: [u8], mut left: u64) -> ScopeLogs fails { proto.Error } {
+    let scope: Option<Scope> = .None
+    let logs: Vec<LogRecord> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data, mut left)?),
+            2 => logs.push(read_log(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
+    }
+    ScopeLogs { scope, log_records: .Some(logs) }
+}
+
+priv fn read_resource_logs(move r: proto.Reader, data: [u8], mut left: u64) -> ResourceLogs fails { proto.Error } {
+    let resource: Option<Resource> = .None
+    let scope_logs: Vec<ScopeLogs> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => resource = .Some(read_resource(child(r, data, f, mut left)?, data, mut left)?),
+            2 => scope_logs.push(read_scope_logs(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
+    }
+    ResourceLogs { resource, scope_logs: .Some(scope_logs) }
+}
+
+/// The server has already limited the size of `data`.
+priv fn reader(data: [u8]) -> proto.Reader fails { proto.Error } { proto.Reader.new(data, proto.Options { max_message_bytes: std.u64.MAX, max_fields: MAX_MESSAGES })? }
+
+pub fn TraceExport.from_protobuf(data: [u8]) -> TraceExport fails { proto.Error } {
+    let r = reader(data)?
+    let left = MAX_MESSAGES
+    let resource_spans: Vec<ResourceSpans> = []
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { resource_spans.push(read_resource_spans(child(r, data, f, mut left)?, data, mut left)?) }
+    }
+    TraceExport { resource_spans: .Some(resource_spans) }
+}
+
+pub fn LogExport.from_protobuf(data: [u8]) -> LogExport fails { proto.Error } {
+    let r = reader(data)?
+    let left = MAX_MESSAGES
+    let resource_logs: Vec<ResourceLogs> = []
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { resource_logs.push(read_resource_logs(child(r, data, f, mut left)?, data, mut left)?) }
+    }
+    LogExport { resource_logs: .Some(resource_logs) }
+}

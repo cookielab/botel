@@ -13,7 +13,7 @@ priv fn span_json(trace: str, id: str, parent: str, name: str, start: i64, end: 
 priv fn ingest(service: str, spans: Vec<str>) -> u64 needs { sql.Db, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError } {
     let list = std.text.join(spans, ",")
     let body = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"$service\"}},{\"key\":\"env\",\"value\":{\"stringValue\":\"local\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"test-scope\"},\"spans\":[$list]}]}]}"
-    ingest_spans(botel.otlp.resource_records(std.json.decode<botel.otlp.TraceExport>(body)?)?)?
+    ingest_spans(std.json.decode<botel.otlp.TraceExport>(body)?.records()?)?
 }
 
 /// The traces of Motel's `telemetry.test.ts`.
