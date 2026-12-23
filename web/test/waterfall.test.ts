@@ -23,7 +23,7 @@ const mount = (spans: ReadonlyArray<TraceSpanItem>, selected: string | null = nu
 const grid = HtmlLocator.role("treegrid")
 const row = (name: string) => HtmlLocator.role("row", { name: new RegExp(`\\b${name}\\b`) })
 const bar = (name: string) => Locator.inside(row(name), Locator.attr("data-bar"))
-const selected = (spanId: string | null) => WaterfallEvents.Selected({ spanId })
+const selected = (spanId: string) => WaterfallEvents.Selected({ spanId })
 
 test("spans are nested, with their service, duration and logs", () =>
 	runPlay(Effect.gen(function* () {
@@ -60,8 +60,7 @@ test("the arrow keys move, collapse, expand and go to the parent", () =>
 		yield* play.keydown(grid, "ArrowDown")
 		yield* play.keydown(grid, "k")
 		yield* play.keydown(grid, "ArrowLeft")
-		yield* play.keydown(grid, "Escape")
-		expect(play.root.emitted).toEqual([selected("respond"), selected("render"), selected("render"), selected(null)])
+		expect(play.root.emitted).toEqual([selected("respond"), selected("render"), selected("render")])
 		// Ctrl and minus is the zoom of the browser.
 		yield* play.keydown(grid, "-", { ctrl: true })
 		yield* play.expectIgnored()

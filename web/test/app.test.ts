@@ -105,6 +105,8 @@ test("the selected span and the tab are in the address", () =>
 			// The other one is for narrow screens.
 			yield* play.click(Locator.inside(HtmlLocator.role("cell", text("SELECT")), HtmlLocator.role("button")))
 			expect(address()).toBe("/trace/t1?span=b&view=logs")
+			yield* play.press("Escape")
+			expect(address()).toBe("/trace/t1?view=logs")
 		})))
 
 test("the address alone brings back the span and the tab", () =>

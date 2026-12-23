@@ -1,7 +1,7 @@
 import { Effect, Layer, Option, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Command, Component, Head, Router, UiSchema } from "effect/ui"
-import { Html } from "effect/ui/html"
+import { Html, HtmlSubscription } from "effect/ui/html"
 import { Tabs } from "effect/ui/kit"
 import { BotelClient, GetTrace, ListTraceLogs } from "../client.ts"
 import { SpanDetail } from "../components/SpanDetail.ts"
@@ -12,8 +12,9 @@ import { formatDuration, formatTimestamp } from "../format.ts"
 import { AppRoute } from "../routes.ts"
 
 const TraceDetailMessage = UiSchema.TaggedEnum({
-	SelectedSpan: { spanId: Schema.NullOr(Schema.String) },
-	ClickedClose: {},
+	SelectedSpan: { spanId: Schema.String },
+	/** With the button or with Escape. */
+	RequestedClose: {},
 	SelectedTab: { value: Schema.String },
 	ClickedRefresh: {},
 })
@@ -43,12 +44,15 @@ export const TraceDetailPageNoDeps = Html.component({
 		const show = (search: { readonly span?: string | undefined; readonly view?: "logs" | undefined }) =>
 			$.run(Router.patchSearch(AppRoute, $.props.route, search).pipe(Command.asNoop))
 		return TraceDetailMessage.match(message, {
-			SelectedSpan: ({ spanId }) => show({ span: spanId ?? undefined }),
-			ClickedClose: () => show({ span: undefined }).run(FocusWaterfall.make().pipe(Command.asNoop)),
+			SelectedSpan: ({ spanId }) => show({ span: spanId }),
+			RequestedClose: () => show({ span: undefined }).run(FocusWaterfall.make().pipe(Command.asNoop)),
 			SelectedTab: ({ value }) => show({ view: value === "logs" ? "logs" : undefined }),
 			ClickedRefresh: () => $.run(Refresh.make()),
 		})
 	},
+	subscriptions: ({ props }) => [
+		props.route.search.span !== undefined && HtmlSubscription.shortcuts([{ key: "Escape", message: TraceDetailMessage.RequestedClose() }]),
+	],
 	head: ({ props, queries }) => [
 		Head.title(Option.match(AsyncResult.value(queries.trace), { onNone: () => `Trace ${props.route.params.traceId}`, onSome: ({ data }) => clip(data.rootOperationName) })),
 	],
@@ -163,7 +167,7 @@ export const TraceDetailPageNoDeps = Html.component({
 										span,
 										services: outlineOf(trace.spans).services,
 										logs: allLogs.filter(({ spanId }) => spanId === span.spanId).toReversed(),
-										onClose: TraceDetailMessage.ClickedClose(),
+										onClose: TraceDetailMessage.RequestedClose(),
 									}),
 							),
 						)

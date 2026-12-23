@@ -26,7 +26,7 @@ export const WaterfallMessage = UiSchema.TaggedEnum({
 	ResizedTimeline: { width: Schema.Number },
 })
 
-export const WaterfallEvents = UiSchema.TaggedEnum({ Selected: { spanId: Schema.NullOr(Schema.String) } })
+export const WaterfallEvents = UiSchema.TaggedEnum({ Selected: { spanId: Schema.String } })
 
 /**
  * Zooms with the wheel and a modifier, which is also what browsers send for a pinch, and moves with a sideways wheel or
@@ -137,7 +137,6 @@ export const Waterfall = Html.component({
 			if (key === "+" || key === "=") return show(Tree.zoom(view, duration, 0.5, 1 / 1.5))
 			if (key === "-") return show(Tree.zoom(view, duration, 0.5, 1.5))
 			if (key === "0") return $.evolve({ view: null })
-			if (key === "Escape") return $.emit(WaterfallEvents.Selected({ spanId: null }))
 
 			const { ends, parents, indexes } = outlineOf(spans)
 			const rows = Tree.visibleRows(spans, ends, $.model.collapsed)
@@ -342,4 +341,4 @@ export const Waterfall = Html.component({
 	},
 })
 
-const KEYS = new Set(["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "j", "k", "+", "=", "-", "0", "Escape", "Home", "End", "PageDown", "PageUp"])
+const KEYS = new Set(["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "j", "k", "+", "=", "-", "0", "Home", "End", "PageDown", "PageUp"])
