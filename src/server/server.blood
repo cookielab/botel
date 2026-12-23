@@ -139,14 +139,14 @@ priv fn read_asset(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs
     try { std.sys.Fs.read_text(std.path.join(std.path.parent(std.sys.Process.self_path()?)?, "web/$name"))? }.ok()
 }
 
-/// Fails unless the file at `path` is missing, empty or a Botel database. It never changes the file, which opening
-/// it for writing would.
-priv fn check_existing(path: str) needs { sqlite.Sys, std.sys.Fs, std.sys.Clock }
+/// The schema version of the file at `path`, or 0 if it is missing or empty. Fails if it isn't a Botel database. It never
+/// changes the file, which opening it for writing would.
+priv fn check_existing(path: str) -> i64 needs { sqlite.Sys, std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase }
 {
-    if !std.sys.Fs.exists(path)? { return }
+    if !std.sys.Fs.exists(path)? { return 0 }
     provide { sqlite.File.Open(path, read_only: true, readers: 1) } {
-        provide { sqlite.Connection(.Reader) } { let _ = botel.store.schema_version()? }
+        provide { sqlite.Connection(.Reader) } { botel.store.schema_version()? }
     }
 }
 
@@ -182,12 +182,15 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
     let path = config.database_path
     try {
         make_parent(path)?
-        check_existing(path)?
+        let version = check_existing(path)?
+        let is_old = version > 0 && version < botel.store.SCHEMA_VERSION
+        if is_old { std.sys.Stdio.eprintln("botel: upgrading $path from schema version $version. A large database takes minutes") }
         // One fewer than the workers, so slow reads cannot take them all.
         let readers = std.num.max(workers - 1, 1)
         provide { sqlite.File.Open(path, readers: readers) } {
             // An upgrade of a large database takes longer than a request may.
             provide { sqlite.Connection(.Upkeep) } { botel.store.set_up()? }
+            if is_old { std.sys.Stdio.eprintln("botel: the upgrade is done") }
             let stop = std.sync.WaitFlag.new()
             defer std.sync.WaitFlag.close(move stop)
             scope {
