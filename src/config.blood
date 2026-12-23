@@ -8,12 +8,15 @@ pub struct Config {
     pub database_path: str,
     /// How far back `/api/services` looks.
     pub trace_lookback_minutes: u64,
+    pub retention: store.Retention,
+    pub retention_interval_seconds: u64,
     /// Set by the process that starts the server as a managed daemon.
     pub instance_id: Option<str>,
 }
 
-/// A hundred years. Far larger values would overflow the time arithmetic.
-priv const MAX_LOOKBACK_MINUTES: u64 = 52_560_000
+/// The most that a setting other than the port may be: a hundred years in minutes. Far larger values would overflow
+/// the arithmetic with times and sizes.
+priv const MAX_AMOUNT: u64 = 52_560_000
 
 pub struct InvalidConfig {
     pub message: str,
@@ -37,6 +40,11 @@ pub fn parse_positive_int(value: str, fallback: u64) -> u64 {
         std.Malformed { .. } => 0,
     }
     if parsed > 0 { parsed } else { fallback }
+}
+
+/// A positive number from the environment, or `fallback`.
+priv fn amount(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    std.num.min(parse_positive_int(setting(name) ?? "", fallback), MAX_AMOUNT)
 }
 
 /// The directory for the database and, later, the daemon's files.
@@ -78,7 +86,14 @@ pub fn Config.load() -> Config needs { std.sys.Env } fails { InvalidConfig } {
         host: parse_host(setting("BOTEL_OTEL_HOST") ?? url.host)?,
         port: port.to_u16(),
         database_path,
-        trace_lookback_minutes: std.num.min(parse_positive_int(setting("BOTEL_OTEL_TRACE_LOOKBACK_MINUTES") ?? "", 1440), MAX_LOOKBACK_MINUTES),
+        trace_lookback_minutes: amount("BOTEL_OTEL_TRACE_LOOKBACK_MINUTES", 1440),
+        retention: store.Retention {
+            max_age_hours: amount("BOTEL_OTEL_RETENTION_HOURS", 168),
+            max_size_mb: amount("BOTEL_OTEL_MAX_DB_SIZE_MB", 1024),
+            trace_batch: amount("BOTEL_OTEL_RETENTION_TRACE_BATCH", 100),
+            log_batch: amount("BOTEL_OTEL_RETENTION_LOG_BATCH", 5000),
+        },
+        retention_interval_seconds: amount("BOTEL_OTEL_RETENTION_INTERVAL_SECONDS", 10),
         instance_id: setting("BOTEL_DAEMON_INSTANCE_ID"),
     }
 }

@@ -80,9 +80,22 @@ priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
 }
 
+/// Runs maintenance every `interval_seconds` until `stop` is set. What fails is tried again the next time.
+priv fn run_maintenance(retention: botel.store.Retention, interval_seconds: u64, stop: std.sync.WaitFlag)
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Stdio }
+{
+    let cursors = botel.store.Cursors {}
+    loop {
+        try { botel.store.maintain(retention, mut cursors, stop)? } catch {
+            error => std.sys.Stdio.eprintln("botel: maintenance failed and will be tried again: $error"),
+        }
+        if stop.wait_timeout(interval_seconds * 1_000_000_000) { return }
+    }
+}
+
 /// Opens the database and serves its routes until `pool` closes. Stops the server if that fails.
 priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, handle: http.ServerHandle)
-    needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { ServerFailed }
 {
     errdefer {
@@ -99,7 +112,14 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
         provide { sqlite.File.Open(path, readers: readers) } {
             // An upgrade of a large database takes longer than a request may.
             provide { sqlite.Connection(.Upkeep) } { botel.store.set_up()? }
-            provide { Worker(config.trace_lookback_minutes), http.SseHub.None } { pool.run() }
+            let stop = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move stop)
+            scope {
+                let maintenance = fork { run_maintenance(config.retention, config.retention_interval_seconds, stop) }
+                provide { Worker(config.trace_lookback_minutes), http.SseHub.None } { pool.run() }
+                stop.notify_all()
+                maintenance.join_ok()
+            }
         }
     } catch {
         std.sys.IoError { kind, path } => fail ServerFailed { message: "$path: ${kind.message()}" },

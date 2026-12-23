@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
 import { once } from "node:events"
+import { Agent, get } from "node:http"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Effect } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
-import { onTestFinished } from "vitest"
+import { expect, onTestFinished } from "vitest"
 import { BotelHttpApi } from "../src/api.ts"
 
 const binary = resolve(import.meta.dirname, "../../build/botel")
@@ -18,10 +19,10 @@ export const temporaryDatabase = () => {
 	return join(root, "state", "telemetry.sqlite")
 }
 
-const spawnServer = (databasePath: string) => {
+const spawnServer = (databasePath: string, settings: Record<string, string> = {}) => {
 	const { BOTEL_OTEL_HOST: _host, BOTEL_OTEL_PORT: _port, ...env } = process.env
 	const child = spawn(binary, ["server"], {
-		env: { ...env, BOTEL_OTEL_BASE_URL: "http://127.0.0.1:0", BOTEL_OTEL_DB_PATH: databasePath },
+		env: { ...env, BOTEL_OTEL_BASE_URL: "http://127.0.0.1:0", BOTEL_OTEL_DB_PATH: databasePath, ...settings },
 		stdio: ["ignore", "ignore", "pipe"],
 	})
 	onTestFinished(() => {
@@ -41,8 +42,8 @@ export const runToExit = async (databasePath: string) => {
 }
 
 /** Starts the built server on a free port and returns once its socket is open. */
-export const startBotel = async (databasePath: string) => {
-	const { child, output, exited } = spawnServer(databasePath)
+export const startBotel = async (databasePath: string, settings?: Record<string, string>) => {
+	const { child, output, exited } = spawnServer(databasePath, settings)
 	const port = await new Promise<string>((found, failed) => {
 		child.stderr.on("data", () => {
 			const match = output.stderr.match(/listening on 127\.0\.0\.1:(\d+)/)
@@ -56,6 +57,7 @@ export const startBotel = async (databasePath: string) => {
 	)
 	return {
 		url,
+		output,
 		api: client.telemetry,
 		post: (body: string) => fetch(`${url}/v1/traces`, { method: "POST", headers: { "content-type": "application/json" }, body }),
 		/** Asks the server to stop and returns its exit status. */
@@ -64,4 +66,23 @@ export const startBotel = async (databasePath: string) => {
 			return exited
 		},
 	}
+}
+
+/** Milliseconds each health answer took on one connection of its own, sent one after another while `busy` runs. */
+export const measureHealth = async (url: string, busy: () => boolean) => {
+	const agent = new Agent({ keepAlive: true, maxSockets: 1 })
+	const times: Array<number> = []
+	while (busy()) {
+		const startedAt = performance.now()
+		await new Promise<void>((answered, failed) => {
+			get(`${url}/api/health`, { agent }, (response) => {
+				expect(response.statusCode).toBe(200)
+				response.resume().on("end", answered)
+			}).on("error", failed)
+		})
+		// An answer counts only if the other work was still running when it came.
+		if (busy()) times.push(performance.now() - startedAt)
+	}
+	agent.destroy()
+	return times
 }

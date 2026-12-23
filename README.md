@@ -35,6 +35,11 @@ The first build compiles SQLite, which takes about a minute. Stop the server wit
 | `BOTEL_OTEL_PORT` | The port in the base URL |
 | `BOTEL_OTEL_DB_PATH` | `telemetry.sqlite` in the state directory |
 | `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services` looks |
+| `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs and finished traces are deleted |
+| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs and finished traces are deleted |
+| `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
+| `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
+| `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |
 | `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel` |
 
 The server creates the database and its directory. It upgrades a database from an older Botel, and refuses one that another program or a newer Botel made.

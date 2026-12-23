@@ -1,0 +1,183 @@
+namespace botel.store
+
+// Motel's tests on retention, and what else maintenance promises. The clock stands at `NOW`.
+
+priv const DAY_MS: i64 = 24 * 3_600_000
+
+priv fn default_retention() -> Retention { Retention { max_age_hours: 24, max_size_mb: 1024, trace_batch: 100, log_batch: 5000 } }
+
+/// One pass of maintenance at `NOW`.
+priv fn maintain_now(retention: Retention) needs { sqlite.File, sqlite.Sys } fails { sql.Error } {
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let cursors = Cursors {}
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: NOW * botel.NS_PER_MS })
+        maintain(retention, mut cursors, stop)?
+    }
+}
+
+test "retention prunes old correlated orphan logs and preserves recent logs" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = store_logs("retention-test", [
+                    log(NOW - 2 * DAY_MS, "expired-correlated-log", .Some("missing-old-trace"), .None)?,
+                    log(NOW, "recent-correlated-log", .Some("missing-recent-trace"), .None)?,
+                ])?
+            }
+            maintain_now(default_retention())?
+            assert number(sql"SELECT count(*) FROM logs")? == 1
+            assert number(sql"SELECT count(*) FROM log_attributes WHERE log_id = 1")? == 0
+            assert found("expired")? == [0, 0, 0] && found("recent")? == [0, 1, 0]
+            check_integrity()?
+        }
+    }
+}
+
+test "retention cleans orphan log indexes even when no logs are deleted" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = store_logs("api", [log(NOW, "kept", .None, .None)?])?
+                sql.exec_script("INSERT INTO log_attributes(log_id, key, value) VALUES (9999999, 'orphan', 'value')")?
+            }
+            maintain_now(default_retention())?
+            assert number(sql"SELECT count(*) FROM log_attributes WHERE log_id = 9999999")? == 0
+            assert number(sql"SELECT count(*) FROM log_attributes")? == 2
+        }
+    }
+}
+
+test "incremental_vacuum reclaims pages back to the OS after deletes" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = store_logs("api", [ log(NOW - 2 * DAY_MS, "filler ".repeat(100), .None, .None)? for _ in 0..1000 ])?
+                sql.exec_script("PRAGMA wal_checkpoint(TRUNCATE)")?
+            }
+            let before = std.sys.Fs.read(path)?.len()
+            maintain_now(default_retention())?
+            assert std.sys.Fs.read(path)?.len() * 2 < before
+        }
+    }
+}
+
+test "does not rewrite legacy auto_vacuum databases on startup" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = store_logs("api", [ log(if i == 0 { NOW } else { NOW - 2 * DAY_MS }, "filler ".repeat(100), .None, .None)? for i in 0..1000 ])?
+            sql.exec_script("PRAGMA auto_vacuum = NONE")?
+            sql.exec_script("VACUUM")?
+        }
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } { set_up()? }
+            maintain_now(default_retention())?
+            assert number(sql"PRAGMA auto_vacuum")? == 0
+            assert number(sql"SELECT count(*) FROM logs")? == 1
+            // Its free pages stay, for new data.
+            assert number(sql"PRAGMA freelist_count")? > 100
+        }
+    }
+}
+
+test "expired traces go as a whole and running ones stay" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let old = -3 * DAY_MS
+                let _ = ingest("api", [
+                    ai_span("gone", "expired", old),
+                    span_json("gone", "child", "s", "op expired", old, old + 5, ""),
+                    ai_span("running", "active", old),
+                    span_json("running", "child", "s", "op active", old, 0, ""),
+                    // It started long ago but has only just ended.
+                    span_json("long", "s", "", "op long", old, -1000, ""),
+                ])?
+                // One trace lost its summary, by which eviction goes.
+                let _ = ingest("api", [ai_span("lost", "expired", old)])?
+                sql.exec_script("DELETE FROM trace_summaries WHERE trace_id = 'lost'")?
+                let _ = store_logs("api", [log(NOW, "expired trace, new log", .Some("gone"), .None)?])?
+            }
+            maintain_now(default_retention())?
+            assert found("expired")? == [0, 0, 0] && found("active")? == [2, 0, 1] && found("long")? == [1, 0, 0]
+            for table in ["spans", "span_attributes", "trace_summaries", "logs"] {
+                assert number(sql"SELECT count(*) FROM ${sql.frag(table)} WHERE trace_id IN ('gone', 'lost')")? == 0
+            }
+            assert number(sql"SELECT count(*) FROM log_attributes")? == 0
+            // Even a full database keeps them. Nothing is left to delete, so it stays full.
+            let filler = "x".repeat(2 * 1024 * 1024)
+            provide { sqlite.Connection(.Writer) } { let _ = ingest("api", [span_json("running", "big", "s", "op", 0, 0, ",\"attributes\":[{\"key\":\"a\",\"value\":{\"stringValue\":\"$filler\"}}]")])? }
+            maintain_now(Retention { max_size_mb: 1, ..default_retention() })?
+            assert number(sql"SELECT count(*) FROM trace_summaries WHERE trace_id = 'running'")? == 1
+            assert number(sql"SELECT count(*) FROM trace_summaries")? == 1
+            check_integrity()?
+        }
+    }
+}
+
+test "replaced data leaves nothing behind, and live rows survive the size limit" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } { set_up()? }
+            let first_pages: i64 = 0
+            for round in 0..12 {
+                // Everything from the round before has expired. `mise run bench` does this a hundred times.
+                provide { sqlite.Connection(.Writer) } {
+                    sql.exec_script("UPDATE trace_summaries SET ended_at_ms = 1, started_at_ms = 1; UPDATE logs SET timestamp_ms = 1; UPDATE spans SET start_time_ms = 1, end_time_ms = 1")?
+                    let _ = ingest("api", [ ai_span("t$round-$i", "word$round item$i", 0) for i in 0..100 ])?
+                    let _ = store_logs("api", [ log(NOW, "log word$round item$i ${"text ".repeat(20)}", .None, .None)? for i in 0..500 ])?
+                }
+                maintain_now(Retention { max_size_mb: 1, ..default_retention() })?
+                assert found("word$round")? == [100, 500, 100]
+                if round > 0 { assert found("word${round - 1}")? == [0, 0, 0] }
+                let pages = number(sql"SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count")?
+                if round == 0 { first_pages = pages }
+                assert pages * 2 < first_pages * 3
+            }
+            check_integrity()?
+        }
+    }
+}
+
+test "a database that is too large loses its oldest rows, whether logs or traces" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = ingest("api", [ai_span("oldest", "oldest", -5000), ai_span("newest", "newest", 0)])?
+                let _ = store_logs("api", [ log(NOW - 4000 + i.to_i64(), "log$i ${"x".repeat(100_000)}", .None, .None)? for i in 0..20 ])?
+            }
+            maintain_now(Retention { max_size_mb: 1, log_batch: 2, ..default_retention() })?
+            assert found("oldest")? == [0, 0, 0] && found("newest")? == [1, 0, 1]
+            assert found("log0")? == [0, 0, 0] && found("log19")? == [0, 1, 0]
+            assert number(sql"SELECT count(*) FROM logs")? >= 6
+        }
+    }
+}

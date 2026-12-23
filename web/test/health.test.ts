@@ -1,27 +1,7 @@
-import { Agent, get } from "node:http"
 import { DatabaseSync } from "node:sqlite"
 import { Effect } from "effect"
 import { expect, test } from "vitest"
-import { startBotel, temporaryDatabase } from "./botel.ts"
-
-/** Milliseconds each health answer took on one connection of its own, sent one after another while `busy` runs. */
-const measureHealth = async (url: string, busy: () => boolean) => {
-	const agent = new Agent({ keepAlive: true, maxSockets: 1 })
-	const times: Array<number> = []
-	while (busy()) {
-		const startedAt = performance.now()
-		await new Promise<void>((answered, failed) => {
-			get(`${url}/api/health`, { agent }, (response) => {
-				expect(response.statusCode).toBe(200)
-				response.resume().on("end", answered)
-			}).on("error", failed)
-		})
-		// An answer counts only if the other work was still running when it came.
-		if (busy()) times.push(performance.now() - startedAt)
-	}
-	agent.destroy()
-	return times
-}
+import { measureHealth, startBotel, temporaryDatabase } from "./botel.ts"
 
 const settled = (promise: Promise<unknown>) => {
 	const state = { done: false }
