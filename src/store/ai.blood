@@ -63,7 +63,7 @@ priv fn matching_calls(filter: AiFilter) -> sql.Query {
     sql"spans INDEXED BY idx_spans_ai_calls $conditions"
 }
 
-/// Joins the tool calls `t` below a span and below its steps, where newer versions of the AI SDK put them.
+/// Joins the tool calls `t` below a span and below its steps, where the AI SDK often puts them.
 priv const TOOL_CALLS: str = """
     spans t INDEXED BY idx_spans_ai_parents ON t.trace_id = spans.trace_id AND t.operation_name LIKE 'ai.%' AND t.operation_name LIKE 'ai.toolCall%'
     AND t.parent_span_id IN (
