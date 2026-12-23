@@ -1,8 +1,10 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
-import { LogItem, SpanItem, TraceItem, TraceSummaryItem } from "./domain.ts"
+import { LogItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
 
-const NotFound = Schema.Struct({ error: Schema.String }).pipe(HttpApiSchema.status(404))
+const ErrorResponse = Schema.Struct({ error: Schema.String })
+const NotFound = ErrorResponse.pipe(HttpApiSchema.status(404))
+const BadRequest = ErrorResponse.pipe(HttpApiSchema.status(400))
 const Meta = Schema.Struct({
 	limit: Schema.Number,
 	lookback: Schema.String,
@@ -28,8 +30,10 @@ const IngestLogResponse = Schema.Struct({ insertedLogs: Schema.Number })
 const TraceSummaryList = Schema.Struct({ data: Schema.Array(TraceSummaryItem), meta: Meta })
 const SpanResponse = Schema.Struct({ data: SpanItem })
 const SpanList = Schema.Struct({ data: Schema.Array(SpanItem) })
+const PaginatedSpanList = Schema.Struct({ data: Schema.Array(SpanItem), meta: Meta })
 const TraceResponse = Schema.Struct({ data: TraceItem })
 const LogList = Schema.Struct({ data: Schema.Array(LogItem), meta: Meta })
+const StatList = Schema.Struct({ data: Schema.Array(StatsItem) })
 
 // Shared query parameter schemas
 const LookbackParam = Schema.optionalKey(Schema.String).pipe(
@@ -37,6 +41,18 @@ const LookbackParam = Schema.optionalKey(Schema.String).pipe(
 )
 const LimitParam = Schema.optionalKey(Schema.Number).pipe(
 	Schema.annotateKey({ description: "Maximum number of results to return" }),
+)
+const CursorParam = Schema.optionalKey(Schema.String).pipe(
+	Schema.annotateKey({ description: "Opaque pagination cursor from a previous response" }),
+)
+const OperationParam = Schema.optionalKey(Schema.String).pipe(
+	Schema.annotateKey({ description: "Words that begin words in the operation name, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring" }),
+)
+const MinDurationParam = Schema.optionalKey(Schema.Number).pipe(
+	Schema.annotateKey({ description: "Only traces that took at least this long (milliseconds). A running trace counts with its time so far" }),
+)
+const TraceStatusParam = Schema.optionalKey(TraceSpanStatus).pipe(
+	Schema.annotateKey({ description: "Filter by trace health: 'error' = at least one span errored, 'ok' = no errors" }),
 )
 const ServiceParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter by service name" }),
@@ -77,11 +93,44 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						service: ServiceParam,
 						limit: LimitParam,
 						lookback: LookbackParam,
+						cursor: CursorParam,
 					},
 					success: TraceSummaryList,
 				})
 					.annotate(OpenApi.Summary, "List recent traces")
-					.annotate(OpenApi.Description, "Returns compact trace summaries ordered by start time descending. Use /api/traces/{traceId} for the full span tree. Applies default/max limit and lookback bounds."),
+					.annotate(OpenApi.Description, "Returns compact trace summaries ordered by start time descending. Use /api/traces/{traceId} for the full span tree. Supports cursor pagination and applies default/max limit and lookback bounds."),
+
+				HttpApiEndpoint.get("searchTraces", "/api/traces/search", {
+					query: {
+						service: ServiceParam,
+						operation: OperationParam,
+						status: TraceStatusParam,
+						minDurationMs: MinDurationParam,
+						lookback: LookbackParam,
+						limit: LimitParam,
+						cursor: CursorParam,
+					},
+					success: TraceSummaryList,
+				})
+					.annotate(OpenApi.Summary, "Search traces with filters")
+					.annotate(OpenApi.Description, "Search compact trace summaries with filters. Use /api/traces/{traceId} for full details. Supports cursor pagination, and attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive) in the query string. One span of the trace has to match all attribute filters."),
+
+				HttpApiEndpoint.get("traceStats", "/api/traces/stats", {
+					query: {
+						groupBy: Schema.String.pipe(Schema.annotateKey({ description: "Grouping field: service, operation, status, or attr.<key>" })),
+						agg: Schema.Literals(["count", "avg_duration", "p95_duration", "error_rate"]),
+						service: ServiceParam,
+						operation: OperationParam,
+						status: TraceStatusParam,
+						minDurationMs: MinDurationParam,
+						lookback: LookbackParam,
+						limit: LimitParam,
+					},
+					success: StatList,
+					error: BadRequest,
+				})
+					.annotate(OpenApi.Summary, "Aggregate trace statistics")
+					.annotate(OpenApi.Description, "Returns grouped trace aggregates such as count, average duration, p95 duration, or error rate. Supports the same filters as trace search plus groupBy dimensions like service, operation, status, and attr.<key>."),
 
 				HttpApiEndpoint.get("trace", "/api/traces/:traceId", {
 					params: {
@@ -100,11 +149,12 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					query: {
 						lookback: LookbackParam,
 						limit: LimitParam,
+						cursor: CursorParam,
 					},
 					success: LogList,
 				})
 					.annotate(OpenApi.Summary, "Get logs for a trace")
-					.annotate(OpenApi.Description, "Returns log records correlated with the given trace, across all spans. Ordered by timestamp descending. Applies bounded lookback/limit defaults."),
+					.annotate(OpenApi.Description, "Returns log records correlated with the given trace, across all spans. Ordered by timestamp descending. Supports cursor pagination and bounded lookback/limit defaults."),
 
 				HttpApiEndpoint.get("traceSpans", "/api/traces/:traceId/spans", {
 					params: {
@@ -132,21 +182,42 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					query: {
 						lookback: LookbackParam,
 						limit: LimitParam,
+						cursor: CursorParam,
 					},
 					success: LogList,
 				})
 					.annotate(OpenApi.Summary, "Get logs for a span")
-					.annotate(OpenApi.Description, "Returns log records correlated with the given span. Ordered by timestamp descending. Applies bounded lookback/limit defaults."),
+					.annotate(OpenApi.Description, "Returns log records correlated with the given span. Ordered by timestamp descending. Supports cursor pagination and bounded lookback/limit defaults."),
+
+				HttpApiEndpoint.get("searchSpans", "/api/spans/search", {
+					query: {
+						service: ServiceParam,
+						traceId: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "Scope search to a single trace" }),
+						),
+						operation: OperationParam,
+						parentOperation: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "Substring of the parent's operation name (case-insensitive)" }),
+						),
+						status: Schema.optionalKey(TraceSpanStatus),
+						lookback: LookbackParam,
+						limit: LimitParam,
+					},
+					success: PaginatedSpanList,
+				})
+					.annotate(OpenApi.Summary, "Search spans directly")
+					.annotate(OpenApi.Description, "Search spans directly instead of root traces. Supports service, traceId, operation, parentOperation, status, lookback, limit, attr.<key>=<value> (exact match), and attrContains.<key>=<substring> (case-insensitive substring search inside attribute values) in the query string."),
 
 				HttpApiEndpoint.get("logs", "/api/logs", {
 					query: {
 						service: ServiceParam,
 						lookback: LookbackParam,
 						limit: LimitParam,
+						cursor: CursorParam,
 					},
 					success: LogList,
 				})
 					.annotate(OpenApi.Summary, "List recent logs")
-					.annotate(OpenApi.Description, "Returns log records ordered by timestamp descending, optionally for one service. Applies bounded lookback/limit defaults."),
+					.annotate(OpenApi.Description, "Returns log records ordered by timestamp descending, optionally for one service. Supports cursor pagination and bounded lookback/limit defaults."),
 			)
 	)

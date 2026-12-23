@@ -1,0 +1,323 @@
+namespace botel.store
+
+// Motel's tests on trace and span search and trace statistics, and what differs from Motel.
+
+priv fn trace_ids(filter: TraceFilter) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [trace.trace_id.clone() for trace in search_traces(filter, 100, NOW)?]
+}
+
+priv fn span_ids(filter: SpanFilter) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    [item.span.span_id.clone() for item in search_spans(filter, 100, NOW)?]
+}
+
+/// `group value count` of every group, highest value first.
+priv fn stats(group_by: str, aggregate: TraceAggregate, filter: TraceFilter) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    ["${stat.group} ${stat.value} ${stat.count}" for stat in trace_stats(filter, group_by, aggregate, 20, NOW)?]
+}
+
+priv fn having(exact: [(str, str)], contains: [(str, str)]) -> botel.AttributeFilters {
+    botel.AttributeFilters { exact: exact.to_vec(), contains: contains.to_vec() }
+}
+
+test "filters traces by attr.* fields" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert trace_ids(TraceFilter { since_ms: 0, service: .Some("test-api"), attributes: having([("sessionID", "session-1"), ("env", "local")], []) })? == ["trace-1"]
+            // Both are in the trace, but not on one span.
+            assert trace_ids(TraceFilter { since_ms: 0, attributes: having([("sessionID", "session-1"), ("tool", "search")], []) })?.is_empty()
+            assert trace_ids(TraceFilter { since_ms: 0, attributes: having([("sessionID", "session-1' OR '1'='1")], []) })?.is_empty()
+            assert trace_ids(TraceFilter { since_ms: 0, attributes: having([("sessionID' OR 1=1 --", "x")], []) })?.is_empty()
+        }
+    }
+}
+
+test "searches spans by operation, parent operation, and attr filters" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            let found = search_spans(SpanFilter {
+                since_ms: 0,
+                service: .Some("test-api"),
+                operation: .Some("tool.call"),
+                parent_operation: .Some("SessionProcessor.stream"),
+                attributes: having([("tool", "search")], []),
+            }, 100, NOW)?
+            assert found.len() == 1
+            assert found[0].trace_id == "trace-1" && found[0].span.operation_name == "tool.call" && found[0].span.depth == 1
+            assert found[0].parent_operation_name == .Some("SessionProcessor.stream") && found[0].root_operation_name == "SessionProcessor.stream"
+            assert span_ids(SpanFilter { since_ms: 0, parent_operation: .Some("PROCESSOR") })? == ["child-1"]
+        }
+    }
+}
+
+test "aggregates trace stats by operation" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert stats("operation", .AverageDuration, TraceFilter { since_ms: 0, service: .Some("test-api") })? == ["ai.generateText 35000.0 1", "SessionProcessor.stream 3000.0 2"]
+        }
+    }
+}
+
+test "searches trace summaries with status filter" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert trace_ids(TraceFilter { since_ms: 0, service: .Some("test-api"), status: .Some(.Error) })? == ["trace-ai", "trace-2"]
+            assert trace_ids(TraceFilter { since_ms: 0, status: .Some(.Ok) })? == ["trace-1"]
+        }
+    }
+}
+
+test "searches trace summaries with attribute filters" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert trace_ids(TraceFilter { since_ms: 0, service: .Some("test-api"), attributes: having([("sessionID", "session-1")], []) })? == ["trace-1"]
+        }
+    }
+}
+
+test "searches trace summaries with operation filter" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert trace_ids(TraceFilter { since_ms: 0, service: .Some("test-api"), operation: .Some("tool.call") })? == ["trace-1"]
+        }
+    }
+}
+
+test "searches spans by traceId" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert span_ids(SpanFilter { since_ms: 0, trace_id: .Some("trace-1") })? == ["child-1", "root-1"]
+        }
+    }
+}
+
+test "searches spans with attrContains substring filter" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert span_ids(SpanFilter { since_ms: 0, service: .Some("test-api"), attributes: having([], [("sessionID", "session")]) })? == ["root-2", "root-1"]
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([("modelID", "gpt-5.4")], [("sessionID", "ion-2")]) })? == ["root-2"]
+        }
+    }
+}
+
+test "searches spans with attrContains case-insensitively" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert span_ids(SpanFilter { since_ms: 0, service: .Some("test-api"), attributes: having([], [("modelID", "GPT")]) })? == ["root-2", "root-1"]
+        }
+    }
+}
+
+test "computes traceStats count via SQL" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            assert stats("status", .Count, TraceFilter { since_ms: 0, service: .Some("test-api") })? == ["error 2.0 2", "ok 1.0 1"]
+        }
+    }
+}
+
+test "computes traceStats error_rate via SQL" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            let groups = trace_stats(TraceFilter { since_ms: 0, service: .Some("test-api") }, "service", .ErrorRate, 20, NOW)?
+            assert groups.len() == 1 && groups[0].group == "test-api" && groups[0].count == 3
+            assert groups[0].value > 0.66666 && groups[0].value < 0.66667
+        }
+    }
+}
+
+test "operations match by the start of their words, or by substring if there are none" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            seed()?
+            let _ = ingest("api", [
+                span_json("names", "a", "", "GET /api/user_profile", 5, 0, ""),
+                span_json("names", "b", "", "Order OR refund", 4, 0, ""),
+                span_json("names", "c", "", "caf\u{e9} \u{fc}ber", 3, 0, ""),
+                span_json("names", "d", "", "100% done", 2, 0, ""),
+                span_json("names", "e", "", "\u{65e5}\u{672c} x", 1, 0, ""),
+            ])?
+            let cases: Vec<(str, Vec<str>)> = [
+                ("get API", ["a"]),
+                ("user", ["a"]),
+                ("rofile", []),
+                ("prof", ["a"]),
+                ("user_prof", ["a"]),
+                ("OR", ["b"]),
+                ("refund \" OR NEAR(", []),
+                // Only `caf` and `ber` are words by Motel's rules.
+                ("caf\u{e9}", ["c"]),
+                ("\u{fc}ber", []),
+                // One character is no word, so these are substrings.
+                ("\u{65e5}\u{672c}", ["e"]),
+                ("X", ["e"]),
+                ("%", ["d"]),
+                ("_", ["a"]),
+                ("/", ["a"]),
+            ]
+            for (operation, wanted) in cases {
+                std.test.assert_eq(operation, span_ids(SpanFilter { since_ms: 0, trace_id: .Some("names"), operation: .Some(operation.clone()) })?, wanted)
+                let traces: Vec<str> = if wanted.is_empty() { [] } else { ["names"] }
+                std.test.assert_eq(operation, trace_ids(TraceFilter { since_ms: 0, service: .Some("api"), operation: .Some(operation.clone()) })?, traces)
+            }
+        }
+    }
+}
+
+test "attribute values match as a whole and wildcards match themselves" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let long = "x".repeat(100)
+            let _ = ingest("api", [
+                span_json("t", "a", "", "op", 3, 4, with_attributes([("v", "${long}a"), ("rate", "50%")])),
+                span_json("t", "b", "", "op", 2, 4, with_attributes([("v", "${long}b"), ("rate", "505"), ("path", "a\\\\b_c")])),
+            ])?
+            // The first 64 characters are the same.
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([("v", "${long}b")], []) })? == ["b"]
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([("v", "x".repeat(64))], []) })?.is_empty()
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([], [("rate", "0%")]) })? == ["a"]
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([], [("path", "\\B_")]) })? == ["b"]
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([], [("path", "__c")]) })?.is_empty()
+            // A page that the newest spans fill.
+            for attributes in [having([("rate", "505")], []), having([("v", "${long}b")], [("path", "\\B_"), ("rate", "5")])] {
+                let page = search_spans(SpanFilter { since_ms: 0, attributes: attributes.clone() }, 1, NOW)?
+                assert page.len() == 1 && page[0].span.span_id == "b"
+            }
+        }
+    }
+}
+
+test "a page starts after the cursor, also among equal times and while traces arrive" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            for i in 0..25 { let _ = ingest("api", [span_json("old-${i / 10}$i", "s", "", "op", i.to_i64() / 10, 1_000, "")])? }
+            let seen: Vec<str> = []
+            let after: Option<(i64, str)> = .None
+            loop {
+                let page = search_traces(TraceFilter { since_ms: 0, after: after.clone(), operation: .Some("op") }, 4, NOW)?
+                if page.is_empty() { break }
+                for trace in page { seen.push(trace.trace_id.clone()) }
+                let last = page[page.len() - 1].clone()
+                after = .Some((std.time.parse_rfc3339(last.started_at)?.ns / botel.NS_PER_MS, last.trace_id))
+                let _ = ingest("api", [span_json("new-${seen.len()}", "s", "", "op", 5_000, 6_000, "")])?
+            }
+            assert seen.len() == 25
+            let unique: Set<str> = Set.new()
+            for id in seen {
+                assert id.starts_with("old-")
+                let _ = unique.insert(id.clone())
+            }
+            assert unique.len() == 25
+        }
+    }
+}
+
+test "statistics match values computed by hand" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Durations of 10, 20 up to 210 ms. The 95th percentile of 21 values is the 20th, because 0.95 * 21 is 19.95.
+            for i in 1..=21 {
+                let more = if i <= 3 { ",\"status\":{\"code\":2}" } else { with_attributes([("size", if i > 19 { "big" } else { "small" })]) }
+                let _ = ingest("api", [span_json("t$i", "s", "", "op", 0, i.to_i64() * 10, more)])?
+            }
+            let all = TraceFilter { since_ms: 0 }
+            assert stats("service", .P95Duration, all)? == ["api 200.0 21"]
+            assert stats("service", .AverageDuration, all)? == ["api 110.0 21"]
+            assert stats("attr.size", .Count, all)? == ["small 16.0 16", "unknown 3.0 3", "big 2.0 2"]
+            // Of 16 durations from 40 to 190 the 16th, because 0.95 * 16 is 15.2.
+            assert stats("attr.size", .P95Duration, all)? == ["big 210.0 2", "small 190.0 16", "unknown 30.0 3"]
+            assert stats("status", .ErrorRate, all)? == ["error 1.0 3", "ok 0.0 18"]
+            assert stats("nonsense", .Count, all)? == ["unknown 21.0 21"]
+            assert stats("service", .Count, TraceFilter { since_ms: 0, operation: .Some("op"), min_duration_ms: .Some(195.5) })? == ["api 2.0 2"]
+            assert trace_stats(all, "operation", .Count, 0, NOW)?.is_empty()
+        }
+    }
+}
+
+test "a running trace counts with its time so far" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = ingest("api", [span_json("running", "s", "", "op", -500, 0, ""), span_json("done", "s", "", "op", -900, -800, "")])?
+            assert trace_ids(TraceFilter { since_ms: 0, min_duration_ms: .Some(400.0) })? == ["running"]
+            assert stats("service", .AverageDuration, TraceFilter { since_ms: 0 })? == ["api 300.0 2"]
+        }
+    }
+}
+
+test "a span whose parent is missing says so" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = ingest("api", [span_json("t", "s", "gone", "op", 1, 2, ""), span_json("t", "below", "s", "child", 0, 1, "")])?
+            let found = search_spans(SpanFilter { since_ms: 0 }, 100, NOW)?
+            assert found[0].span.warnings == ["missing span gone (1 child)"] && found[0].span.depth == 1
+            assert found[0].parent_operation_name is .None && found[0].root_operation_name == "op"
+            assert found[1].span.warnings.is_empty() && found[1].span.depth == 2
+        }
+    }
+}

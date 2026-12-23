@@ -112,7 +112,7 @@ test("the OpenTelemetry exporters give the same answers in JSON and protobuf, an
 	expect(answers.traceLogs.data).toEqual(answers.logs.data.slice(1))
 	expect(answers.spanLogs.data).toEqual(answers.logs.data.slice(2))
 	expect(answers.spanLogs.data[0]).toMatchObject({ serviceName: "shop", scopeName: "cart", spanId, attributes: { ...text, replicas: "3" } })
-	expect(answers.logs.meta).toEqual({ limit: 100, lookback: "1h", returned: 3, truncated: false, nextCursor: null })
+	expect(answers.logs.meta).toEqual({ limit: 100, lookback: "1h", returned: 3, truncated: false, nextCursor: expect.any(String) })
 })
 
 test("accepts OTLP protobuf log payloads", async () => {

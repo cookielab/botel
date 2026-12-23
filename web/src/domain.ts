@@ -85,3 +85,11 @@ export const LogItem = Schema.Struct({
 }).annotate({ identifier: "Log" })
 
 export type LogItem = typeof LogItem.Type
+
+export const StatsItem = Schema.Struct({
+	group: Schema.String.pipe(Schema.annotateKey({ description: "Grouping key" })),
+	value: Schema.Number.pipe(Schema.annotateKey({ description: "Aggregate value for the chosen metric" })),
+	count: Schema.Number.pipe(Schema.annotateKey({ description: "Number of samples in the group" })),
+}).annotate({ identifier: "Stat" })
+
+export type StatsItem = typeof StatsItem.Type

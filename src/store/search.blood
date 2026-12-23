@@ -1,0 +1,207 @@
+namespace botel.store
+
+@derive(Copy, Eq)
+pub enum Status { Ok, Error }
+
+/// Which traces to list or count. Conditions that are absent don't matter.
+pub struct TraceFilter {
+    /// Traces that started at this time or later.
+    pub since_ms: i64,
+    /// Traces that come after this start and ID in a list, newest first.
+    pub after: Option<(i64, str)> = .None,
+    pub service: Option<str> = .None,
+    /// Words that begin words in the name of one of the spans.
+    pub operation: Option<str> = .None,
+    pub status: Option<Status> = .None,
+    pub min_duration_ms: Option<f64> = .None,
+    /// One of the spans has them all.
+    pub attributes: botel.AttributeFilters = botel.AttributeFilters {},
+}
+
+/// Which spans to list. Conditions that are absent don't matter.
+pub struct SpanFilter {
+    /// Spans that started at this time or later.
+    pub since_ms: i64,
+    pub service: Option<str> = .None,
+    pub trace_id: Option<str> = .None,
+    /// Words that begin words in the name.
+    pub operation: Option<str> = .None,
+    /// Part of the parent's name.
+    pub parent_operation: Option<str> = .None,
+    pub status: Option<Status> = .None,
+    pub attributes: botel.AttributeFilters = botel.AttributeFilters {},
+}
+
+/// Whether `column` contains `part`. ASCII letters match in either case.
+priv fn contains(column: str, part: str) -> sql.Query {
+    let escaped = part.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    let pattern = "%$escaped%"
+    sql"${sql.frag(column)} LIKE $pattern ESCAPE '\\'"
+}
+
+/// A full-text query for names in which each word of `text` begins a word, or `.None` if `text` has no word of two or
+/// more characters. The quotes keep words such as `OR` from being operators.
+priv fn match_query(text: str) -> Option<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) == '_') { continue }
+        if i - start > 1 { words.push("\"${text[start..i]}\" *") }
+        start = i + 1
+    }
+    if words.is_empty() { .None } else { .Some(std.text.join(words, " AND ")) }
+}
+
+/// Condition on `spans` for an operation name.
+priv fn names_operation(text: str) -> sql.Query {
+    match match_query(text) {
+        .Some(query) => sql"spans.rowid IN (SELECT rowid FROM span_operation_fts WHERE span_operation_fts MATCH $query)",
+        .None => contains("spans.operation_name", text),
+    }
+}
+
+/// Condition on `spans` that looks up the attributes of one span after the other, or is empty if there are no filters.
+priv fn has_attributes(filters: botel.AttributeFilters) -> sql.Query {
+    let of_span = sql"SELECT 1 FROM span_attributes a WHERE a.trace_id = spans.trace_id AND a.span_id = spans.span_id"
+    let parts: Vec<sql.Query> = []
+    for (key, value) in filters.exact { parts.push(sql"EXISTS ($of_span AND a.key = $key AND a.value = $value)") }
+    for (key, part) in filters.contains { parts.push(sql"EXISTS ($of_span AND a.key = $key AND ${contains("a.value", part)})") }
+    sql.and_all(parts)
+}
+
+/// Selects the IDs of all spans that match, or is empty if there are no filters. The index holds the first 64
+/// characters of each value.
+priv fn spans_with(filters: botel.AttributeFilters) -> sql.Query {
+    let parts: Vec<sql.Query> = []
+    for (key, value) in filters.exact {
+        parts.push(sql"SELECT trace_id, span_id FROM span_attributes WHERE key = $key AND substr(value, 1, 64) = substr($value, 1, 64) AND value = $value")
+    }
+    for (key, part) in filters.contains {
+        parts.push(sql"SELECT trace_id, span_id FROM span_attributes WHERE key = $key AND ${contains("value", part)}")
+    }
+    sql.join_queries(parts, " INTERSECT ")
+}
+
+/// The duration of a trace in `trace_summaries`, which grows while it is running.
+priv fn trace_duration(now_ms: i64) -> sql.Query {
+    sql"CASE WHEN active_span_count > 0 THEN max(0, $now_ms - started_at_ms) ELSE duration_ms END"
+}
+
+/// The `WHERE` for `trace_summaries`.
+priv fn where_traces(filter: TraceFilter, now_ms: i64) -> sql.Query {
+    let since_ms = filter.since_ms
+    let attributes = spans_with(filter.attributes)
+    sql.where_all([
+        sql"started_at_ms >= $since_ms",
+        sql.opt(filter.after) { last => sql"(started_at_ms, trace_id) < (${last.0}, ${last.1})" },
+        sql.opt(filter.service) { name => sql"service_name = $name" },
+        sql.opt(filter.status) { status => if status == .Error { sql"error_count > 0" } else { sql"error_count = 0" } },
+        sql.opt(filter.min_duration_ms) { least => sql"${trace_duration(now_ms)} >= $least" },
+        // No span starts before its trace.
+        sql.opt(filter.operation) { text => sql"trace_id IN (SELECT trace_id FROM spans WHERE start_time_ms >= $since_ms AND ${names_operation(text)})" },
+        if attributes.is_empty() { attributes } else { sql"trace_id IN (SELECT trace_id FROM ($attributes))" },
+    ])
+}
+
+/// Traces, newest first.
+pub fn search_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.TraceSummary> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"
+        SELECT trace_id, service_name, root_operation_name, started_at_ms, ended_at_ms, active_span_count, span_count, error_count
+        FROM trace_summaries ${where_traces(filter, now_ms)} ORDER BY started_at_ms DESC, trace_id DESC LIMIT $limit
+    ".query_as<SummaryRow>()?
+    let summaries: Vec<botel.TraceSummary> = []
+    for row in move rows {
+        let is_running = row.active_span_count > 0
+        summaries.push(botel.TraceSummary {
+            trace_id: row.trace_id,
+            service_name: row.service_name,
+            root_operation_name: row.root_operation_name,
+            started_at: botel.iso_timestamp(row.started_at_ms),
+            is_running,
+            duration_ms: duration(row.started_at_ms, if is_running { now_ms } else { row.ended_at_ms }),
+            span_count: row.span_count,
+            error_count: row.error_count,
+            warnings: [],
+        })
+    }
+    summaries
+}
+
+/// How many of the newest spans to look at one by one for each span wanted.
+priv const NEWEST_PER_SPAN: u64 = 20
+
+priv fn query_spans(wanted: [sql.Query], limit: u64) -> Vec<SpanRow> needs { sql.Db } fails { sql.Error } {
+    // Picks the rows before it reads them whole, because sorting all matches with their attributes takes twice as long.
+    sql"
+        SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans
+        WHERE rowid IN (SELECT rowid FROM spans ${sql.where_all(wanted)} ORDER BY start_time_ms DESC, rowid LIMIT $limit)
+        ORDER BY start_time_ms DESC, rowid
+    ".query_as<SpanRow>()?
+}
+
+/// Spans, newest first.
+pub fn search_spans(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let in_columns = sql.and_all([
+        sql"start_time_ms >= ${filter.since_ms}",
+        sql.opt(filter.service) { name => sql"service_name = $name" },
+        sql.opt(filter.trace_id) { id => sql"trace_id = $id" },
+        // Written out, because the index on errors serves only this text.
+        sql.opt(filter.status) { status => if status == .Error { sql"status = 'error'" } else { sql"status = 'ok'" } },
+    ])
+    let in_names = sql.and_all([
+        sql.opt(filter.operation) { text => names_operation(text) },
+        sql.opt(filter.parent_operation) { part =>
+            sql"EXISTS (SELECT 1 FROM spans p WHERE p.trace_id = spans.trace_id AND p.span_id = spans.parent_span_id AND ${contains("p.operation_name", part)})"
+        },
+    ])
+    let attributes = spans_with(filter.attributes)
+    let rows: Vec<SpanRow> = []
+    // A filter that many spans match fills the page from the newest ones. Collecting all matches can take seconds then.
+    if !attributes.is_empty() && filter.operation is .None {
+        let newest = sql"rowid IN (SELECT rowid FROM spans WHERE $in_columns ORDER BY start_time_ms DESC, rowid LIMIT ${limit * NEWEST_PER_SPAN})"
+        rows = query_spans([newest, in_names.clone(), has_attributes(filter.attributes)], limit)?
+    }
+    if rows.len() < limit {
+        rows = query_spans([in_columns, in_names, if attributes.is_empty() { attributes } else { sql"(trace_id, span_id) IN ($attributes)" }], limit)?
+    }
+    let items: Vec<botel.SpanItem> = []
+    for row in rows {
+        let item = with_context(row, true, now_ms)?
+        if item.parent_operation_name is .None && row.parent_span_id is .Some(parent) {
+            item.span.warnings.push("missing span $parent (1 child)")
+        }
+        items.push(item)
+    }
+    items
+}
+
+@derive(Copy, Eq)
+pub enum TraceAggregate { Count, AverageDuration, P95Duration, ErrorRate }
+
+/// The highest values of `aggregate` over groups of traces. `group_by` is `service`, `operation`, `status` or
+/// `attr.<key>`, and anything else puts all traces into the group `unknown`.
+pub fn trace_stats(filter: TraceFilter, group_by: str, aggregate: TraceAggregate, limit: u64, now_ms: i64) -> Vec<botel.Stat> needs { sql.Db } fails { sql.Error } {
+    let group = match group_by {
+        "service" => sql"service_name",
+        "operation" => sql"root_operation_name",
+        "status" => sql"CASE WHEN error_count > 0 THEN 'error' ELSE 'ok' END",
+        _ if group_by.starts_with("attr.") => {
+            // The `+` keeps SQLite from reading every span with this key for each trace.
+            sql"coalesce((SELECT value FROM span_attributes a WHERE a.trace_id = trace_summaries.trace_id AND +a.key = ${group_by["attr.".len()..]} LIMIT 1), 'unknown')"
+        },
+        _ => sql"'unknown'",
+    }
+    let traces = sql"SELECT $group AS name, ${trace_duration(now_ms)} AS duration_ms, error_count > 0 AS failed FROM trace_summaries ${where_traces(filter, now_ms)}"
+    let groups = match aggregate {
+        .Count => sql"SELECT name, count(*) AS value, count(*) AS count FROM ($traces) GROUP BY name",
+        .AverageDuration => sql"SELECT name, avg(duration_ms) AS value, count(*) AS count FROM ($traces) GROUP BY name",
+        .ErrorRate => sql"SELECT name, avg(failed) AS value, count(*) AS count FROM ($traces) GROUP BY name",
+        .P95Duration => sql"
+            SELECT name, duration_ms AS value, count FROM (
+                SELECT name, duration_ms, row_number() OVER (PARTITION BY name ORDER BY duration_ms) AS rank, count(*) OVER (PARTITION BY name) AS count
+                FROM ($traces)
+            ) WHERE rank = (count * 95 + 99) / 100
+        ",
+    }
+    sql"SELECT name AS \"group\", CAST(value AS REAL) AS value, count FROM ($groups) ORDER BY value DESC, name LIMIT $limit".query_as<botel.Stat>()?
+}

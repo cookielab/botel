@@ -1,0 +1,43 @@
+namespace botel
+
+/// Conditions on attributes, as pairs of a key and a text. No key comes twice in either list.
+pub struct AttributeFilters {
+    /// The value is the text.
+    pub exact: Vec<(str, str)> = [],
+    /// The value contains the text.
+    pub contains: Vec<(str, str)> = [],
+}
+
+/// The last text for a key counts.
+priv fn put(mut filters: Vec<(str, str)>, move key: str, text: str) {
+    for filter in mut filters {
+        if filter.0 == key {
+            filter.1 = text.clone()
+            return
+        }
+    }
+    filters.push((key, text.clone()))
+}
+
+/// Picks `attr.<key>` and `attrContains.<key>` out of the parameters of a URL.
+pub fn AttributeFilters.from_params(params: [(str, str)]) -> AttributeFilters {
+    let filters = AttributeFilters {}
+    for (name, text) in params {
+        if name.starts_with("attr.") {
+            put(mut filters.exact, name["attr.".len()..].clone(), text)
+        } else if name.starts_with("attrContains.") {
+            put(mut filters.contains, name["attrContains.".len()..].clone(), text)
+        }
+    }
+    filters
+}
+
+/// Picks `attr.<key>=<value>` and `attrContains.<key>=<text>` out of the arguments of a command. For the CLI in 1.9.
+priv fn filters_from_args(args: [str]) -> AttributeFilters {
+    let params: Vec<(str, str)> = []
+    for arg in args {
+        let at = arg.find("=") catch { NotFound => continue }
+        params.push((arg[..at].clone(), arg[at + 1..].clone()))
+    }
+    AttributeFilters.from_params(params)
+}

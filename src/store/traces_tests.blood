@@ -16,13 +16,19 @@ priv fn ingest(service: str, spans: Vec<str>) -> u64 needs { sql.Db, std.sys.Ran
     ingest_spans(std.json.decode<botel.otlp.TraceExport>(body)?.records()?)?
 }
 
+/// The end of a span with these attributes.
+priv fn with_attributes(pairs: [(str, str)]) -> str {
+    let list = [ "{\"key\":\"${pair.0}\",\"value\":{\"stringValue\":\"${pair.1}\"}}" for pair in pairs ]
+    ",\"attributes\":[${std.text.join(list, ",")}]"
+}
+
 /// The traces of Motel's `telemetry.test.ts`.
 priv fn seed() needs { sql.Db, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError, WrongDatabase } {
     set_up()?
     let _ = ingest("test-api", [
-        span_json("trace-1", "root-1", "", "SessionProcessor.stream", 0, 4_000, ""),
-        span_json("trace-1", "child-1", "root-1", "tool.call", 1_000, 2_000, ",\"attributes\":[{\"key\":\"tool\",\"value\":{\"stringValue\":\"search\"}},{\"key\":\"env\",\"value\":{\"stringValue\":\"span\"}}]"),
-        span_json("trace-2", "root-2", "", "SessionProcessor.stream", 10_000, 12_000, ",\"status\":{\"code\":2}"),
+        span_json("trace-1", "root-1", "", "SessionProcessor.stream", 0, 4_000, with_attributes([("sessionID", "session-1"), ("modelID", "gpt-5.4")])),
+        span_json("trace-1", "child-1", "root-1", "tool.call", 1_000, 2_000, with_attributes([("tool", "search"), ("env", "span")])),
+        span_json("trace-2", "root-2", "", "SessionProcessor.stream", 10_000, 12_000, ",\"status\":{\"code\":2}${with_attributes([("sessionID", "session-2"), ("modelID", "gpt-5.4")])}"),
         span_json("trace-ai", "ai-stream-1", "", "ai.streamText", 20_000, 40_000, ""),
         span_json("trace-ai", "ai-stream-1-do", "ai-stream-1", "ai.streamText.doStream", 21_000, 39_000, ""),
         span_json("trace-ai", "ai-tool-1", "ai-stream-1", "ai.toolCall", 25_000, 26_000, ""),
@@ -38,7 +44,7 @@ priv fn trace_of(id: str) -> botel.Trace needs { sql.Db, std.sys.Random } fails 
 }
 
 priv fn summary_of(id: str) -> botel.TraceSummary needs { sql.Db } fails { sql.Error } {
-    for summary in list_trace_summaries(.None, 0, 100, NOW)? {
+    for summary in search_traces(TraceFilter { since_ms: 0 }, 100, NOW)? {
         if summary.trace_id == id { return summary.clone() }
     }
     fail .NotFound
@@ -51,7 +57,7 @@ test "lists trace summaries without loading spans" {
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             seed()?
-            let summaries = list_trace_summaries(.None, NOW - 60_000, 100, NOW)?
+            let summaries = search_traces(TraceFilter { since_ms: NOW - 60_000 }, 100, NOW)?
             assert [s.trace_id.clone() for s in summaries] == ["trace-ai", "trace-2", "trace-1"]
             assert summaries[2].service_name == "test-api"
             assert summaries[2].root_operation_name == "SessionProcessor.stream"
@@ -60,8 +66,8 @@ test "lists trace summaries without loading spans" {
             assert summaries[2].duration_ms == 4_000
             assert summaries[1].error_count == 1
 
-            assert list_trace_summaries(.None, NOW - 60_000, 2, NOW)?.len() == 2
-            assert list_trace_summaries(.None, NOW + 10_000, 100, NOW)?.len() == 2
+            assert search_traces(TraceFilter { since_ms: NOW - 60_000 }, 2, NOW)?.len() == 2
+            assert search_traces(TraceFilter { since_ms: NOW + 10_000 }, 100, NOW)?.len() == 2
         }
     }
 }
@@ -74,8 +80,8 @@ test "lists trace summaries filtered by service" {
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             seed()?
             let _ = ingest("other", [span_json("trace-other", "o", "", "op", 0, 1, "")])?
-            assert list_trace_summaries(.Some("test-api"), 0, 100, NOW)?.len() == 3
-            assert list_trace_summaries(.Some("' OR 1=1 --"), 0, 100, NOW)?.is_empty()
+            assert search_traces(TraceFilter { since_ms: 0, service: .Some("test-api") }, 100, NOW)?.len() == 3
+            assert search_traces(TraceFilter { since_ms: 0, service: .Some("' OR 1=1 --") }, 100, NOW)?.is_empty()
         }
     }
 }

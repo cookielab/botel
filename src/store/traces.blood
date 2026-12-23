@@ -42,37 +42,6 @@ pub fn list_services(since_ms: i64) -> Vec<str> needs { sql.Db } fails { sql.Err
     ")?
 }
 
-/// Traces that started at `since_ms` or later, newest first.
-pub fn list_trace_summaries(service: Option<str>, since_ms: i64, limit: u64, now_ms: i64) -> Vec<botel.TraceSummary>
-    needs { sql.Db }
-    fails { sql.Error }
-{
-    let filter = sql.where_all([
-        sql"started_at_ms >= $since_ms",
-        sql.opt(service) { name => sql"service_name = $name" },
-    ])
-    let rows = sql"
-        SELECT trace_id, service_name, root_operation_name, started_at_ms, ended_at_ms, active_span_count, span_count, error_count
-        FROM trace_summaries $filter ORDER BY started_at_ms DESC, trace_id DESC LIMIT $limit
-    ".query_as<SummaryRow>()?
-    let summaries: Vec<botel.TraceSummary> = []
-    for row in move rows {
-        let is_running = row.active_span_count > 0
-        summaries.push(botel.TraceSummary {
-            trace_id: row.trace_id,
-            service_name: row.service_name,
-            root_operation_name: row.root_operation_name,
-            started_at: botel.iso_timestamp(row.started_at_ms),
-            is_running,
-            duration_ms: duration(row.started_at_ms, if is_running { now_ms } else { row.ended_at_ms }),
-            span_count: row.span_count,
-            error_count: row.error_count,
-            warnings: [],
-        })
-    }
-    summaries
-}
-
 priv fn duration(start_ms: i64, end_ms: i64) -> i64 { std.num.max(0, end_ms - start_ms) }
 
 /// Resource attributes and those of a span or log as one JSON object. The resource's lose.
@@ -273,25 +242,32 @@ pub fn list_trace_spans(trace_id: str, now_ms: i64) -> Vec<botel.SpanItem> needs
     items
 }
 
-/// One span, without loading the rest of its trace.
-pub fn find_span(span_id: str, now_ms: i64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let .Some(row) = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE span_id = $span_id LIMIT 1".query_opt<SpanRow>()? else { return .None }
+/// The span of `row` with the names that place it in its trace, without loading the rest of the trace. As in Motel, only
+/// a search counts a parent that isn't stored in the depth, and names the span itself if the trace has no root.
+priv fn with_context(row: SpanRow, in_search: bool, now_ms: i64) -> botel.SpanItem needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let trace_id = row.trace_id.clone()
     let parent_operation_name = sql"SELECT operation_name FROM spans WHERE trace_id = $trace_id AND span_id = ${row.parent_span_id}".scalar_opt<str>()?
     // `UNION` drops repeated rows, so parents that form a circle end the recursion.
     let depth = sql"
-        WITH RECURSIVE ancestors(span_id, parent_span_id) AS (
-            SELECT span_id, parent_span_id FROM spans WHERE trace_id = $trace_id AND span_id = ${row.parent_span_id}
+        WITH RECURSIVE ancestors(id) AS (
+            SELECT ${row.parent_span_id}
             UNION
-            SELECT s.span_id, s.parent_span_id FROM ancestors a JOIN spans s ON s.trace_id = $trace_id AND s.span_id = a.parent_span_id
+            SELECT s.parent_span_id FROM ancestors a JOIN spans s ON s.trace_id = $trace_id AND s.span_id = a.id
         )
-        SELECT count(*) FROM ancestors
+        SELECT count(id) FROM ancestors WHERE $in_search OR EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = $trace_id AND s.span_id = id)
     ".scalar<u64>()?
     let root = sql"SELECT operation_name FROM spans WHERE trace_id = $trace_id AND parent_span_id IS NULL ORDER BY start_time_ms LIMIT 1".scalar_opt<str>()?
-    .Some(botel.SpanItem {
+    botel.SpanItem {
         trace_id,
-        root_operation_name: root ?? "unknown",
+        root_operation_name: root ?? if in_search { row.operation_name.clone() } else { "unknown" },
         parent_operation_name,
         span: botel.Span { depth, ..to_span(row, now_ms)? },
-    })
+    }
+}
+
+pub fn find_span(span_id: str, now_ms: i64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    match sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE span_id = $span_id LIMIT 1".query_opt<SpanRow>()? {
+        .Some(row) => .Some(with_context(row, false, now_ms)?),
+        .None => .None,
+    }
 }

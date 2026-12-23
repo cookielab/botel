@@ -69,6 +69,14 @@ pub struct SpanItem {
     pub span: Span,
 }
 
+/// A group of traces or logs with its aggregate.
+@derive(std.Json, sql.Row)
+pub struct Stat {
+    pub group: str,
+    pub value: f64,
+    pub count: i64,
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Log {

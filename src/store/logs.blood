@@ -22,17 +22,21 @@ pub enum LogFilter {
     Span(str),
 }
 
-/// Logs from `since_ms` or later, newest first.
-pub fn list_logs(filter: LogFilter, since_ms: i64, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let wanted = match filter {
-        .All => sql"timestamp_ms >= $since_ms",
-        .Service(name) => sql"service_name = $name AND timestamp_ms >= $since_ms",
-        .Trace(id) => sql"trace_id = $id AND timestamp_ms >= $since_ms",
-        .Span(id) => sql"span_id = $id AND timestamp_ms >= $since_ms",
-    }
+/// Logs from `since_ms` or later, newest first. With `after`, only those that come after this time and ID.
+pub fn list_logs(filter: LogFilter, since_ms: i64, after: Option<(i64, i64)>, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let wanted = sql.where_all([
+        sql"timestamp_ms >= $since_ms",
+        match filter {
+            .All => sql.frag(""),
+            .Service(name) => sql"service_name = $name",
+            .Trace(id) => sql"trace_id = $id",
+            .Span(id) => sql"span_id = $id",
+        },
+        sql.opt(after) { last => sql"(timestamp_ms, id) < (${last.0}, ${last.1})" },
+    ])
     let rows = sql"
         SELECT id, trace_id, span_id, service_name, scope_name, severity_text, timestamp_ms, body, attributes_json, resource_json
-        FROM logs WHERE $wanted ORDER BY timestamp_ms DESC, id DESC LIMIT $limit
+        FROM logs $wanted ORDER BY timestamp_ms DESC, id DESC LIMIT $limit
     ".query_as<LogRow>()?
     let logs: Vec<botel.Log> = []
     for row in move rows {

@@ -1,0 +1,140 @@
+namespace botel.server
+
+// What the list and search routes share: bounds, lookback, cursors and the data about a page.
+
+priv const MINUTE_MS: i64 = 60_000
+priv const DAY_MINUTES: u64 = 1440
+
+@derive(Copy)
+priv struct ListBounds {
+    default_limit: u64,
+    max_limit: u64,
+}
+
+priv const TRACE_LIST: ListBounds = ListBounds { default_limit: 20, max_limit: 100 }
+priv const SPAN_LIST: ListBounds = ListBounds { default_limit: 100, max_limit: 500 }
+priv const LOG_LIST: ListBounds = ListBounds { default_limit: 100, max_limit: 500 }
+priv const TRACE_STATS: ListBounds = ListBounds { default_limit: 20, max_limit: 100 }
+
+/// A parameter that cannot be read.
+priv struct BadParameter {
+    message: str,
+}
+
+/// The last item of a page. Clients get it as base64 and send it back for the next page.
+@derive(Eq, std.Json)
+pub struct Cursor {
+    /// `trace` or `log`.
+    kind: str,
+    /// When the trace started, or the time of the log.
+    at: str,
+    id: str,
+}
+
+pub struct ListParams {
+    limit: u64,
+    lookback_minutes: u64,
+    cursor: Option<Cursor>,
+}
+
+@derive(std.Json)
+priv struct Page<T> {
+    data: Vec<T>,
+    meta: ListMeta,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ListMeta {
+    limit: u64,
+    lookback: str,
+    returned: u64,
+    truncated: bool,
+    next_cursor: Option<str>,
+}
+
+/// Minutes in a text like `30m`, `6h` or `1d`, at most a day. Anything else is an hour.
+priv fn parse_lookback(value: Option<str>) -> u64 {
+    let text = (value ?? "").trim()
+    if text.len() < 2 { return 60 }
+    let unit: u64 = match text.byte(text.len() - 1) {
+        'm' | 'M' => 1,
+        'h' | 'H' => 60,
+        'd' | 'D' => DAY_MINUTES,
+        _ => return 60,
+    }
+    for i in 0..text.len() - 1 {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return 60 }
+    }
+    let amount = botel.parse_positive_int(text, 0)
+    if amount == 0 { 60 } else { std.num.min(std.num.min(amount, DAY_MINUTES) * unit, DAY_MINUTES) }
+}
+
+priv fn format_lookback(minutes: u64) -> str {
+    if minutes % DAY_MINUTES == 0 {
+        "${minutes / DAY_MINUTES}d"
+    } else if minutes % 60 == 0 {
+        "${minutes / 60}h"
+    } else {
+        "${minutes}m"
+    }
+}
+
+priv fn Cursor.encode(cursor: Cursor) -> str {
+    let json = std.json.encode(cursor)
+    std.enc.base64_str(json, .UrlNoPad)
+}
+
+/// `.None` for a text that isn't a cursor.
+priv fn Cursor.decode(text: str) -> Option<Cursor> {
+    try { std.json.decode_bytes<Cursor>(std.enc.base64_decode_vec(text, .UrlNoPad)?)? }.ok()
+}
+
+/// The time in milliseconds and the ID, if the cursor is of this kind.
+pub fn ListParams.after(params: ListParams, kind: str) -> Option<(i64, str)> {
+    let .Some(cursor) = params.cursor else { return .None }
+    if cursor.kind != kind { return .None }
+    let time = std.time.parse_rfc3339(cursor.at) catch { std.Malformed { .. } => return .None }
+    .Some((time.ns / botel.NS_PER_MS, cursor.id.clone()))
+}
+
+pub fn ListParams.since(params: ListParams, now: i64) -> i64 { now - params.lookback_minutes.to_i64() * MINUTE_MS }
+
+priv fn parse_number(name: str, value: Option<str>) -> Option<f64> fails { BadParameter } {
+    let .Some(text) = value else { return .None }
+    .Some(std.num.parse_f64(text) catch { std.Malformed { .. } => fail BadParameter { message: "$name must be a number" } })
+}
+
+priv fn list_params(bounds: ListBounds, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> ListParams fails { BadParameter } {
+    let _ = parse_number("limit", limit)?
+    ListParams {
+        limit: std.num.min(botel.parse_positive_int(limit ?? "", bounds.default_limit), bounds.max_limit),
+        lookback_minutes: parse_lookback(lookback),
+        cursor: Cursor.decode(cursor ?? ""),
+    }
+}
+
+/// The page of `items`, which hold one more than the limit if there are others. `cursor_of` is the cursor for an item.
+priv fn page<T>(move items: Vec<T>, params: ListParams, cursor_of: |T| -> Option<Cursor>) -> Page<T> {
+    let data = items
+    let truncated = data.len() > params.limit
+    data.truncate(params.limit)
+    let next_cursor: Option<str> = .None
+    if data.len() > 0 && cursor_of(data[data.len() - 1]) is .Some(cursor) { next_cursor = .Some(cursor.encode()) }
+    let meta = ListMeta {
+        limit: params.limit,
+        lookback: format_lookback(params.lookback_minutes),
+        returned: data.len(),
+        truncated,
+        next_cursor,
+    }
+    Page { data, meta }
+}
+
+priv fn trace_page(move traces: Vec<botel.TraceSummary>, params: ListParams) -> Page<botel.TraceSummary> {
+    page(traces, params) { trace => .Some(Cursor { kind: "trace", at: trace.started_at.clone(), id: trace.trace_id.clone() }) }
+}
+
+priv fn log_page(move logs: Vec<botel.Log>, params: ListParams) -> Page<botel.Log> {
+    page(logs, params) { log => .Some(Cursor { kind: "log", at: log.timestamp.clone(), id: log.id.clone() }) }
+}

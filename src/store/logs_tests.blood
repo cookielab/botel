@@ -14,7 +14,7 @@ priv fn store_logs(service: str, move logs: Vec<LogRecord>) -> u64 needs { sql.D
 }
 
 priv fn bodies(filter: LogFilter, since_ms: i64, limit: u64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    [found.body.clone() for found in list_logs(filter, since_ms, limit)?]
+    [found.body.clone() for found in list_logs(filter, since_ms, .None, limit)?]
 }
 
 test "each log of a batch keeps its own attributes" {
@@ -58,7 +58,7 @@ test "lists logs by service, trace and span, newest first" {
             assert bodies(.Span("s"), 0, 10)? == ["other", "first"]
             assert bodies(.Service("' OR 1=1 --"), 0, 10)?.is_empty()
 
-            let first = list_logs(.Trace("t"), 0, 10)?[1].clone()
+            let first = list_logs(.Trace("t"), 0, .None, 10)?[1].clone()
             assert first.timestamp == "2027-01-15T08:00:00.000Z" && first.service_name == "api"
             assert first.trace_id == .Some("t") && first.span_id == .Some("s")
             assert first.attributes.contains("\"env\":\"log\"") && first.attributes.contains("\"service.name\":\"api\"")

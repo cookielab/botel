@@ -55,7 +55,7 @@ test("a trace from an OpenTelemetry app reads back through the typed client, als
 	const { services, list, detail, spans, child } = await read(first)
 
 	expect(services.data).toEqual(["shop"])
-	expect(list.meta).toEqual({ limit: 5, lookback: "1h", returned: 1, truncated: false, nextCursor: null })
+	expect(list.meta).toEqual({ limit: 5, lookback: "1h", returned: 1, truncated: false, nextCursor: expect.any(String) })
 	expect(list.data[0]).toMatchObject({ traceId, serviceName: "shop", rootOperationName: "GET /cart", spanCount: 2, errorCount: 1, isRunning: false })
 
 	expect(detail.data.spans.map((span) => [span.depth, span.spanId])).toEqual([[0, rootId], [1, childId]])

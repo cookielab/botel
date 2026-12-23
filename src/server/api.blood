@@ -8,8 +8,24 @@ pub service Api {
     fn services() -> http.Response
 
     @http.get(path: "/api/traces", body_plan: .Worker)
-    @http.query_params(service, limit, lookback)
-    fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
+    @http.query_params(service, limit, lookback, cursor)
+    fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response
+
+    /// Reads `attr.<key>` and `attrContains.<key>` from the request, as the two below do.
+    @http.get(path: "/api/traces/search", body_plan: .Worker)
+    @http.query_params(service, operation, status, min_duration: "minDurationMs", lookback, limit, cursor)
+    @http.request(req)
+    fn search_traces(service: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, lookback: Option<str>, limit: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response
+
+    @http.get(path: "/api/traces/stats", body_plan: .Worker)
+    @http.query_params(group_by: "groupBy", agg, service, operation, status, min_duration: "minDurationMs", lookback, limit)
+    @http.request(req)
+    fn trace_stats(group_by: Option<str>, agg: Option<str>, service: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, lookback: Option<str>, limit: Option<str>, req: http.Request) -> http.Response
+
+    @http.get(path: "/api/spans/search", body_plan: .Worker)
+    @http.query_params(service, trace_id: "traceId", operation, parent_operation: "parentOperation", status, lookback, limit)
+    @http.request(req)
+    fn search_spans(service: Option<str>, trace_id: Option<str>, operation: Option<str>, parent_operation: Option<str>, status: Option<str>, lookback: Option<str>, limit: Option<str>, req: http.Request) -> http.Response
 
     @http.get(path: "/api/traces/{trace_id}", body_plan: .Worker)
     fn trace(trace_id: str) -> http.Response
@@ -18,19 +34,19 @@ pub service Api {
     fn trace_spans(trace_id: str) -> http.Response
 
     @http.get(path: "/api/traces/{trace_id}/logs", body_plan: .Worker)
-    @http.query_params(limit, lookback)
-    fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>) -> http.Response
+    @http.query_params(limit, lookback, cursor)
+    fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response
 
     @http.get(path: "/api/spans/{span_id}", body_plan: .Worker)
     fn span(span_id: str) -> http.Response
 
     @http.get(path: "/api/spans/{span_id}/logs", body_plan: .Worker)
-    @http.query_params(limit, lookback)
-    fn span_logs(span_id: str, limit: Option<str>, lookback: Option<str>) -> http.Response
+    @http.query_params(limit, lookback, cursor)
+    fn span_logs(span_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response
 
     @http.get(path: "/api/logs", body_plan: .Worker)
-    @http.query_params(service, limit, lookback)
-    fn logs(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
+    @http.query_params(service, limit, lookback, cursor)
+    fn logs(service: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response
 }
 
 @derive(std.Json)
@@ -39,32 +55,9 @@ priv struct Data<T> {
 }
 
 @derive(std.Json)
-priv struct Page<T> {
-    data: Vec<T>,
-    meta: ListMeta,
-}
-
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct ListMeta {
-    limit: u64,
-    lookback: str,
-    returned: u64,
-    truncated: bool,
-    next_cursor: Option<str>,
-}
-
-@derive(std.Json)
 priv struct Failure {
     error: str,
 }
-
-priv const MINUTE_MS: i64 = 60_000
-priv const DAY_MINUTES: u64 = 1440
-priv const DEFAULT_TRACES: u64 = 20
-priv const MAX_TRACES: u64 = 100
-priv const DEFAULT_LOGS: u64 = 100
-priv const MAX_LOGS: u64 = 500
 
 priv fn failure(status: u16, move error: str) -> http.Response { http.Response.json(status, Failure { error }) }
 
@@ -79,68 +72,6 @@ priv fn database_failure(error: sql.Error) -> http.Response {
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / botel.NS_PER_MS }
 
-/// Minutes in a text like `30m`, `6h` or `1d`, at most a day. Anything else is an hour.
-priv fn parse_lookback(value: Option<str>) -> u64 {
-    let text = (value ?? "").trim()
-    if text.len() < 2 { return 60 }
-    let unit: u64 = match text.byte(text.len() - 1) {
-        'm' | 'M' => 1,
-        'h' | 'H' => 60,
-        'd' | 'D' => DAY_MINUTES,
-        _ => return 60,
-    }
-    for i in 0..text.len() - 1 {
-        if text.byte(i) < '0' || text.byte(i) > '9' { return 60 }
-    }
-    let amount = botel.parse_positive_int(text, 0)
-    if amount == 0 { 60 } else { std.num.min(std.num.min(amount, DAY_MINUTES) * unit, DAY_MINUTES) }
-}
-
-priv fn format_lookback(minutes: u64) -> str {
-    if minutes % DAY_MINUTES == 0 {
-        "${minutes / DAY_MINUTES}d"
-    } else if minutes % 60 == 0 {
-        "${minutes / 60}h"
-    } else {
-        "${minutes}m"
-    }
-}
-
-/// The bounds of a list.
-@derive(Copy)
-priv struct ListParams {
-    limit: u64,
-    lookback_minutes: u64,
-}
-
-/// `.None` for a `limit` that isn't a number.
-priv fn list_params(limit: Option<str>, lookback: Option<str>, default_limit: u64, max_limit: u64) -> Option<ListParams> {
-    if limit is .Some(text) && (try std.num.parse_f64(text)).is_err() { return .None }
-    .Some(ListParams {
-        limit: std.num.min(botel.parse_positive_int(limit ?? "", default_limit), max_limit),
-        lookback_minutes: parse_lookback(lookback),
-    })
-}
-
-priv fn ListParams.since(params: ListParams, now: i64) -> i64 { now - params.lookback_minutes.to_i64() * MINUTE_MS }
-
-/// Answers with `items`, which hold one more than the limit if there are others.
-priv fn page<T: std.Json>(move items: Vec<T>, params: ListParams) -> http.Response {
-    let data = items
-    let truncated = data.len() > params.limit
-    data.truncate(params.limit)
-    let meta = ListMeta {
-        limit: params.limit,
-        lookback: format_lookback(params.lookback_minutes),
-        returned: data.len(),
-        truncated,
-        next_cursor: .None,
-    }
-    http.Response.json(200, Page { data, meta })
-}
-
-priv fn bad_limit() -> http.Response { failure(400, "limit must be a number") }
-
 /// `value` unless it is empty.
 priv fn wanted(value: Option<str>) -> Option<str> { if value is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None } }
 
@@ -154,29 +85,55 @@ priv fn get_services(lookback_minutes: u64) -> http.Response needs { sqlite.File
     }
 }
 
-priv fn get_traces(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock }
-{
-    let .Some(params) = list_params(limit, lookback, DEFAULT_TRACES, MAX_TRACES) else { return bad_limit() }
-    try {
-        let now = now_ms()
-        let traces = provide { sqlite.Connection(.Reader) } {
-            botel.store.list_trace_summaries(wanted(service), params.since(now), params.limit + 1, now)?
-        }
-        page(traces, params)
-    } catch {
-        error => database_failure(error),
+priv fn parse_status(value: Option<str>) -> Option<botel.store.Status> fails { BadParameter } {
+    let .Some(text) = value else { return .None }
+    match text {
+        "ok" => .Some(.Ok),
+        "error" => .Some(.Error),
+        _ => fail BadParameter { message: "status must be ok or error" },
     }
 }
 
-priv fn get_logs(filter: botel.store.LogFilter, limit: Option<str>, lookback: Option<str>) -> http.Response
+priv fn parse_aggregate(value: Option<str>) -> Option<botel.store.TraceAggregate> {
+    match value ?? "" {
+        "count" => .Some(.Count),
+        "avg_duration" => .Some(.AverageDuration),
+        "p95_duration" => .Some(.P95Duration),
+        "error_rate" => .Some(.ErrorRate),
+        _ => .None,
+    }
+}
+
+priv fn attribute_filters(req: http.Request) -> botel.AttributeFilters fails { BadParameter } {
+    let query = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => fail BadParameter { message: "the query is not UTF-8" } }
+    botel.AttributeFilters.from_params(http.parse_query_pairs(query) catch { e => fail BadParameter { message: "$e" } })
+}
+
+/// The filter that trace search and trace statistics share.
+priv fn trace_filter(since_ms: i64, service: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, req: http.Request) -> botel.store.TraceFilter
+    fails { BadParameter }
+{
+    botel.store.TraceFilter {
+        since_ms,
+        service: wanted(service),
+        operation: wanted(operation),
+        status: parse_status(status)?,
+        min_duration_ms: parse_number("minDurationMs", min_duration)?,
+        attributes: attribute_filters(req)?,
+    }
+}
+
+priv fn get_logs(filter: botel.store.LogFilter, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
 {
-    let .Some(params) = list_params(limit, lookback, DEFAULT_LOGS, MAX_LOGS) else { return bad_limit() }
     try {
-        let logs = provide { sqlite.Connection(.Reader) } { botel.store.list_logs(filter, params.since(now_ms()), params.limit + 1)? }
-        page(logs, params)
+        let params = list_params(LOG_LIST, limit, lookback, cursor)?
+        let after: Option<(i64, i64)> = .None
+        if params.after("log") is .Some((time_ms, id)) && (try std.num.parse_i64(id)).ok() is .Some(number) { after = .Some((time_ms, number)) }
+        let found = provide { sqlite.Connection(.Reader) } { botel.store.list_logs(filter, params.since(now_ms()), after, params.limit + 1)? }
+        http.Response.json(200, log_page(found, params))
     } catch {
+        BadParameter { message } => failure(400, message),
         error => database_failure(error),
     }
 }
@@ -214,13 +171,72 @@ priv fn get_span(span_id: str) -> http.Response needs { sqlite.File, sqlite.Sys,
 
 pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     fn services() -> http.Response { get_services(trace_lookback_minutes) }
-    fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response { get_traces(service, limit, lookback) }
+    fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response {
+        try {
+            let params = list_params(TRACE_LIST, limit, lookback, cursor)?
+            let now = now_ms()
+            let filter = botel.store.TraceFilter { since_ms: params.since(now), after: params.after("trace"), service: wanted(service) }
+            let found = provide { sqlite.Connection(.Reader) } { botel.store.search_traces(filter, params.limit + 1, now)? }
+            http.Response.json(200, trace_page(found, params))
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn search_traces(service: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, lookback: Option<str>, limit: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
+        try {
+            let params = list_params(TRACE_LIST, limit, lookback, cursor)?
+            let now = now_ms()
+            let filter = trace_filter(params.since(now), service, operation, status, min_duration, req)?
+            filter.after = params.after("trace")
+            let found = provide { sqlite.Connection(.Reader) } { botel.store.search_traces(filter, params.limit + 1, now)? }
+            http.Response.json(200, trace_page(found, params))
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn trace_stats(group_by: Option<str>, agg: Option<str>, service: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, lookback: Option<str>, limit: Option<str>, req: http.Request) -> http.Response {
+        try {
+            let params = list_params(TRACE_STATS, limit, lookback, .None)?
+            let now = now_ms()
+            let filter = trace_filter(params.since(now), service, operation, status, min_duration, req)?
+            let (.Some(group), .Some(aggregate)) = (wanted(group_by), parse_aggregate(agg)) else {
+                fail BadParameter { message: "Expected groupBy and agg=count|avg_duration|p95_duration|error_rate" }
+            }
+            let data = provide { sqlite.Connection(.Reader) } { botel.store.trace_stats(filter, group, aggregate, params.limit, now)? }
+            http.Response.json(200, Data { data })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn search_spans(service: Option<str>, trace_id: Option<str>, operation: Option<str>, parent_operation: Option<str>, status: Option<str>, lookback: Option<str>, limit: Option<str>, req: http.Request) -> http.Response {
+        try {
+            let params = list_params(SPAN_LIST, limit, lookback, .None)?
+            let now = now_ms()
+            let filter = botel.store.SpanFilter {
+                since_ms: params.since(now),
+                service: wanted(service),
+                trace_id: wanted(trace_id),
+                operation: wanted(operation),
+                parent_operation: wanted(parent_operation),
+                status: parse_status(status)?,
+                attributes: attribute_filters(req)?,
+            }
+            let found = provide { sqlite.Connection(.Reader) } { botel.store.search_spans(filter, params.limit + 1, now)? }
+            http.Response.json(200, page(found, params) { _ => .None })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
     fn trace(trace_id: str) -> http.Response { get_trace(trace_id) }
     fn trace_spans(trace_id: str) -> http.Response { get_trace_spans(trace_id) }
-    fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>) -> http.Response { get_logs(.Trace(trace_id.clone()), limit, lookback) }
+    fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response { get_logs(.Trace(trace_id.clone()), limit, lookback, cursor) }
     fn span(span_id: str) -> http.Response { get_span(span_id) }
-    fn span_logs(span_id: str, limit: Option<str>, lookback: Option<str>) -> http.Response { get_logs(.Span(span_id.clone()), limit, lookback) }
-    fn logs(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response {
-        get_logs(if wanted(service) is .Some(name) { .Service(name) } else { .All }, limit, lookback)
+    fn span_logs(span_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response { get_logs(.Span(span_id.clone()), limit, lookback, cursor) }
+    fn logs(service: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response {
+        get_logs(if wanted(service) is .Some(name) { .Service(name) } else { .All }, limit, lookback, cursor)
     }
 }

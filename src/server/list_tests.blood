@@ -1,0 +1,57 @@
+namespace botel.server
+
+// Motel's `httpListPolicy.test.ts`.
+
+priv fn summary(id: str, started_ms: i64) -> botel.TraceSummary {
+    botel.TraceSummary {
+        trace_id: id.clone(),
+        service_name: "api",
+        root_operation_name: "GET /",
+        started_at: botel.iso_timestamp(started_ms),
+        is_running: false,
+        duration_ms: 1,
+        span_count: 1,
+        error_count: 0,
+        warnings: [],
+    }
+}
+
+test "bounds list parameters and extracts attribute filters" {
+    let params = list_params(LOG_LIST, .Some("9999"), .Some("9d"), .None)?
+    assert params.limit == 500 && params.lookback_minutes == 24 * 60
+    let filters = botel.AttributeFilters.from_params(http.parse_query_pairs("limit=9999&lookback=9d&attr.session.id=abc&attrContains.message=failed")?)
+    assert filters.exact == [("session.id", "abc")] && filters.contains == [("message", "failed")]
+}
+
+test "round-trips a trace cursor through page metadata" {
+    let first = trace_page([summary("trace-1", 1000), summary("trace-2", 900)], list_params(TRACE_LIST, .Some("1"), .None, .None)?)
+    assert first.meta.truncated && first.data.len() == 1
+    let next = list_params(TRACE_LIST, .None, .None, first.meta.next_cursor)?
+    assert next.after("trace") == .Some((1000, "trace-1"))
+    assert next.after("log") is .None
+    for broken in ["", "zzz", "%", "e30"] { assert list_params(TRACE_LIST, .None, .None, .Some(broken.clone()))?.cursor is .None }
+}
+
+test "formats log page metadata and emits a cursor" {
+    let log = botel.Log {
+        id: "12",
+        timestamp: botel.iso_timestamp(1200),
+        service_name: "api",
+        severity_text: "INFO",
+        body: "ready",
+        trace_id: .None,
+        span_id: .None,
+        scope_name: .None,
+        attributes: "{}",
+    }
+    let params = list_params(LOG_LIST, .Some("10"), .Some("120m"), .None)?
+    let only = log_page([log], params)
+    assert only.meta.limit == 10 && only.meta.lookback == "2h" && only.meta.returned == 1 && !only.meta.truncated
+    assert list_params(LOG_LIST, .None, .None, only.meta.next_cursor)?.after("log") == .Some((1200, "12"))
+    assert log_page([], params).meta.next_cursor is .None
+}
+
+test "keeps aggregate log queries bounded to twenty groups by default" {
+    // The bounds of log statistics come with their route in 1.6. Those of trace statistics are the same.
+    assert list_params(TRACE_STATS, .None, .None, .None)?.limit == 20
+}
