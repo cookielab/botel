@@ -305,16 +305,20 @@ priv fn close_inherited_files_on_exec() needs { std.sys.Fs, std.os.Libc } fails 
     }
 }
 
-/// What the log says from the byte `from` on, at most its last 2 KB.
+/// The most to show of the log. More than the longest line, which holds a path.
+priv const LOG_END: u64 = 8192
+
+/// What the log says from the byte `from` on, or the whole lines at its end if that is long.
 priv fn log_since(config: botel.Config, from: u64) -> str needs { std.sys.Fs } {
     let read: Option<str> = try {
         let log = std.sys.Fs.open(log_path(config), .Read)?
         defer { std.sys.Fs.close(move log) ?? () }
         let size = std.sys.Fs.size(log)?
-        let start = std.num.max(from, if size > 2048 { size - 2048 } else { 0 })
+        let start = std.num.max(from, if size > LOG_END { size - LOG_END } else { 0 })
         let bytes = std.bytes.Bytes.new()
         if size > start { let _ = std.sys.Fs.read_at(log, start, size - start, mut bytes)? }
-        bytes.to_str()?
+        let skipped = if start > from { std.bytes.find_byte_opt(bytes, '\n') ?? 0 } else { 0 }
+        std.text.from_utf8_slice(bytes.view_of()[skipped..bytes.len()])?
     }
     (read ?? "").trim()
 }
@@ -436,7 +440,8 @@ priv fn wait_for_ingest(config: botel.Config, entry: Entry)
         }
         storing.join() catch {
             error => {
-                if is_running(entry) { fail error }
+                // The connection ends before the process does.
+                if !wait_gone(entry, GRACE) { fail error }
                 fail DaemonFailed { message: "the daemon stopped before it was ready. ${log_path(config)} says:\n${log_since(config, 0)}" }
             },
         }

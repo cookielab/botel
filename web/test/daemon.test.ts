@@ -406,6 +406,17 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		expect(waited).toMatchObject({ code: 0, status: { managed: true } })
 	})
 
+	test("start shows the log if the daemon ends after its connection", async (context) => {
+		const { expect } = context
+		const daemon = await setUp(context)
+		await fakeRegistered(daemon, "request.socket.destroy(); setTimeout(() => process.exit(), 500)")
+		writeFileSync(join(daemon.state, "daemon.log"), "botel: the reason\n")
+		const { code, stderr } = await daemon.run("start")
+		expect(code).toBe(1)
+		expect(stderr).toContain("the daemon stopped before it was ready")
+		expect(stderr).toContain("botel: the reason")
+	})
+
 	test("stop lets a running request finish", async (context) => {
 		const { expect } = context
 		const { url, database, run, succeed } = await setUp(context)

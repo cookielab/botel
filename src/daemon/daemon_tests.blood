@@ -87,3 +87,20 @@ test "only the registered process of this user is signalled" {
         assert outcome(registered) == changed
     }
 }
+
+test "the end of a long log begins with a whole line, whatever it holds" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("BOTEL_RUNTIME_DIR", "/s")
+        let config = botel.Config.load("/")?
+        std.sys.Fs.make_dir_all("/s")?
+        // Every other cut falls into the middle of an "é".
+        for padding in ["", "x"] {
+            let line = "$padding${std.text.repeat("é", 50)}\n"
+            std.sys.write_text("/s/daemon.log", "${std.text.repeat(line, 200)}the reason$padding\n")?
+            let end = log_since(config, 0)
+            assert end.ends_with("é\nthe reason$padding")
+            assert end.starts_with("${padding}é")
+            assert log_since(config, 200 * line.len()) == "the reason$padding"
+        }
+    }
+}
