@@ -331,11 +331,17 @@ priv fn run_maintenance(retention: botel.store.Retention, interval_seconds: u64,
 {
     let progress = botel.store.Progress {}
     loop {
-        try { botel.store.maintain(retention, mut progress, stop)? } catch {
-            error => std.sys.Stdio.eprintln("botel: maintenance failed and will be tried again: $error"),
+        let is_over = try {
+            botel.store.maintain(retention, mut progress, stop)?
+            let _ = std.mem.trim_heap()
+            botel.store.rest(interval_seconds, mut progress, stop)?
+        } catch {
+            error => {
+                std.sys.Stdio.eprintln("botel: maintenance failed and will be tried again: $error")
+                stop.wait_timeout(interval_seconds * 1_000_000_000)
+            },
         }
-        let _ = std.mem.trim_heap()
-        if stop.wait_timeout(interval_seconds * 1_000_000_000) { return }
+        if is_over { return }
     }
 }
 

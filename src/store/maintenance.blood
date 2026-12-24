@@ -50,6 +50,8 @@ priv const MERGE_PAGES: i64 = 1000
 priv const VACUUM_PAGES: i64 = 200
 /// Pages of a write-ahead log that is too long. SQLite empties it from 4,000 on, but only at a moment when nobody reads.
 priv const LONG_LOG: i64 = 8000
+/// From here on, about 128 MB, a checkpoint waits longer for readers, in proportion. The file keeps that much anyway.
+priv const HUGE_LOG: i64 = 32_000
 /// How long a checkpoint waits for readers. The limit is well below the 5 s that a request waits for the writer.
 priv const CHECKPOINT_WAIT_MS: i64 = 100
 priv const MAX_CHECKPOINT_WAIT_MS: i64 = 2000
@@ -471,7 +473,7 @@ priv fn shorten_log(mut progress: Progress) needs { sql.Db } fails { sql.Error }
     if pages < progress.long_log { return }
     // Slow readers can stop it. Waiting for them after every step would keep others from writing, so it tries again once
     // the log has grown, and waits longer then.
-    let wait_ms = std.num.min(pages * CHECKPOINT_WAIT_MS / LONG_LOG, MAX_CHECKPOINT_WAIT_MS)
+    let wait_ms = std.num.clamp(pages * CHECKPOINT_WAIT_MS / HUGE_LOG, CHECKPOINT_WAIT_MS, MAX_CHECKPOINT_WAIT_MS)
     progress.long_log = if checkpoint(wait_ms)? { LONG_LOG } else { pages + LONG_LOG }
 }
 
@@ -575,4 +577,16 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
     }
     provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? }
     if progress.needs_checkpoint { progress.needs_checkpoint = !provide { sqlite.Connection(.Upkeep) } { checkpoint(CHECKPOINT_WAIT_MS)? } }
+}
+
+/// How often the write-ahead log is looked at between two passes. Clients can write 100 MB in a second.
+priv const LOOKS_PER_SECOND: u64 = 4
+
+/// Waits `seconds` for the next pass and keeps the write-ahead log short meanwhile. Returns true if `stop` came first.
+pub fn rest(seconds: u64, mut progress: Progress, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    for _ in 0..seconds * LOOKS_PER_SECOND {
+        if stop.wait_timeout(1_000_000_000 / LOOKS_PER_SECOND) { return true }
+        provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? }
+    }
+    false
 }

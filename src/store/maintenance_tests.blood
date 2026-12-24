@@ -472,6 +472,29 @@ test "the write-ahead log starts over although SQLite never found a moment witho
     }
 }
 
+test "the write-ahead log starts over between two passes" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let progress = Progress { long_log: 100 }
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = store_logs("api", [ log(NOW, "filler ".repeat(100), .None, .None)? for _ in 0..1000 ])?
+                assert sql"PRAGMA wal_checkpoint(NOOP)".query_one<Checkpoint>()?.log > 100
+            }
+            assert !rest(1, mut progress, stop)?
+            provide { sqlite.Connection(.Writer) } {
+                let _ = store_logs("api", [log(NOW, "next", .None, .None)?])?
+                assert sql"PRAGMA wal_checkpoint(NOOP)".query_one<Checkpoint>()?.log < 100
+            }
+        }
+    }
+}
+
 test "compacting ends while requests add as much as three clients do" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
