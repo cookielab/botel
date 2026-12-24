@@ -522,3 +522,100 @@ test "compacting ends, and gets to the end, while requests write" {
         }
     }
 }
+
+/// `count` points of one series each, one second apart from `start` on, in milliseconds from `NOW`. Their attribute has 1,000 bytes.
+priv fn store_points(service: str, start: i64, count: u64) needs { sql.Db, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError } {
+    let filler = "x".repeat(1000)
+    let points = [ gauge("m", start + i.to_i64() * 1000, "1", label("a", "$service$i $filler")) for i in 0..count ]
+    let _ = store_metrics(label("service.name", service), "", std.text.join(points, ","))?
+}
+
+priv fn points_of(service: str) -> i64 needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    number(sql"SELECT count(*) FROM metric_points WHERE series_id IN (SELECT s.id FROM metric_series s JOIN metrics m ON m.id = metric_id WHERE service_name = $service)")?
+}
+
+test "expired points go with their series and metrics, and series that go on stay" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                store_points("gone", -2 * DAY_MS, 50)?
+                let _ = store_metrics("", "", "${gauge("both", -2 * DAY_MS, "1", "")},${gauge("both", 0, "1", "")},${gauge("both", -2 * DAY_MS, "1", label("a", "1"))}")?
+            }
+            maintain_now(default_retention())?
+            assert number(sql"SELECT count(*) FROM metric_points")? == 1 && number(sql"SELECT count(*) FROM metric_series")? == 1 && number(sql"SELECT count(*) FROM metrics")? == 1
+            // What is counted follows what is there, down to nothing.
+            provide { sqlite.Connection(.Writer) } { assert metric_bytes()?.0 == metric_bytes()?.1 }
+            maintain_at(NOW + 2 * DAY_MS, default_retention())?
+            provide { sqlite.Connection(.Writer) } { assert metric_bytes()? == (0, 0) }
+        }
+    }
+}
+
+test "metrics that have more than half of a database that is too large go first, however new" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = ingest("api", [ span_json("t$i", "s", "", "op", -9_000_000, -8_999_000, with_attributes([("a", "x".repeat(20_000))])) for i in 0..20 ])?
+                let _ = store_logs("api", [ log(NOW - 9_000_000, "x".repeat(20_000), .None, .None)? for _ in 0..20 ])?
+                store_points("old", -4_800_000, 1500)?
+                store_points("new", -2_400_000, 1500)?
+            }
+            maintain_now(Retention { max_size_mb: 4, ..default_retention() })?
+            assert number(sql"SELECT count(*) FROM trace_summaries")? == 20 && number(sql"SELECT count(*) FROM logs")? == 20
+            assert points_of("old")? < 1500 && points_of("new")? == 1500
+            assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 4 * 1024 * 1024
+        }
+    }
+}
+
+test "metrics that have less than half go by their age, like traces and logs" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for points_first in [true, false] {
+            let (points_at, logs_at): (i64, i64) = if points_first { (-9_000_000, -1000) } else { (-1_800_000, -9_000_000) }
+            provide { sqlite.File.Open(dir.join("$points_first.sqlite")?, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    store_points("api", points_at, 3000)?
+                    let _ = store_logs("api", [ log(NOW + logs_at + i.to_i64(), "x".repeat(100_000), .None, .None)? for i in 0..60 ])?
+                    let _ = ingest("api", [span_json("t", "s", "", "op", 0, 1, "")])?
+                }
+                maintain_now(Retention { max_size_mb: 8, log_batch: 2, ..default_retention() })?
+                let (points, logs) = (points_of("api")?, number(sql"SELECT count(*) FROM logs")?)
+                assert if points_first { points > 0 && points < 3000 && logs == 60 } else { points == 3000 && logs > 0 && logs < 60 }
+                assert number(sql"SELECT count(*) FROM trace_summaries")? == 1
+            }
+        }
+    }
+}
+
+test "points that are dated ahead go first if the database is too large, and their series end with the points that are left" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                store_points("fresh", -600_000, 200)?
+                store_points("ahead", 2 * DAY_MS, 1500)?
+                // A series with points in both times.
+                let _ = store_metrics("", "", "${gauge("both", 0, "1", "")},${gauge("both", 3 * DAY_MS, "1", "")}")?
+            }
+            maintain_now(default_retention())?
+            assert points_of("ahead")? == 1500
+            maintain_now(Retention { max_size_mb: 1, ..default_retention() })?
+            assert points_of("ahead")? == 0 && points_of("fresh")? == 200
+            assert number(sql"SELECT count(*) FROM metrics WHERE last_time_ms > ${NOW + PERIOD_MS}")? == 0
+            // They would stay until the date of their last point.
+            maintain_at(NOW + DAY_MS + 2 * PERIOD_MS, default_retention())?
+            assert number(sql"SELECT count(*) FROM metric_series")? == 0
+        }
+    }
+}

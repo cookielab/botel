@@ -29,6 +29,11 @@ priv const ROW_BYTES: i64 = 1024
 priv const MAX_UNCOMPACTED: i64 = 128 * 1024 * 1024
 /// While the database is too large, one part in this many of the size limit is enough.
 priv const UNCOMPACTED_PART: i64 = 20
+/// The most points or series that one step deletes, with less than 3 MB together.
+priv const POINT_BATCH: i64 = 20_000
+/// While the database is too large, metrics may keep one part in this many of the size limit. An application that sends a
+/// thousand series would push out all traces and logs of the last days otherwise.
+priv const METRICS_PART: i64 = 2
 /// Rows that one step of a check reads.
 priv const CHECK_ROWS: i64 = 5000
 /// Pages that one step merges in a full-text index. It has to be more than requests add between two steps, or compacting
@@ -148,6 +153,83 @@ priv fn delete_logs(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool needs
     true
 }
 
+@derive(sql.Row, Copy)
+priv struct ChosenPoints {
+    pub period: i64,
+    pub series_id: i64,
+    pub time_ms: i64,
+    pub variant: i64,
+    pub bytes: i64,
+}
+
+/// The same for the first points of the periods that match `doomed`. A series goes with its last point and can take far more
+/// than the point, so it counts for each point of its last period.
+priv fn delete_points(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    // The last of them. All before it go too, and in the order of the key they are next to each other.
+    let last = sql"
+        SELECT period, series_id, time_ms, variant, bytes FROM (
+            SELECT *, sum(size) OVER (ROWS UNBOUNDED PRECEDING) AS bytes, sum(size + coalesce(series_size, 0)) OVER (ROWS UNBOUNDED PRECEDING) AS total FROM (
+                SELECT period, series_id, time_ms, variant, ${sql.frag(POINT_BYTES)} AS size,
+                    (SELECT iif(last_period > period, 0, ${sql.frag(SERIES_BYTES)}) FROM metric_series WHERE id = series_id) AS series_size
+                FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT $POINT_BATCH
+            )
+        ) WHERE total <= $max_bytes OR bytes = size ORDER BY bytes DESC LIMIT 1
+    ".query_opt<ChosenPoints>()?
+    let .Some(end) = last else { return false }
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"
+            DELETE FROM metric_points
+            WHERE $doomed AND (period, series_id, time_ms, variant) <= (${end.period}, ${end.series_id}, ${end.time_ms}, ${end.variant})
+        ")?
+        count_metrics(tx, -end.bytes)?
+    }?
+    true
+}
+
+/// Deletes the first series that match `doomed`, and metrics that have none left. Returns whether there were any.
+priv fn delete_series(doomed: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
+    let ids = sql"SELECT json_group_array(id) FROM (SELECT id FROM metric_series WHERE $doomed LIMIT $POINT_BATCH)".scalar<str>()?
+    if ids == "[]" { return false }
+    // Checked again, because another server on this file may have stored a late point meanwhile.
+    let chosen = sql"id IN (SELECT value FROM json_each($ids)) AND $doomed"
+    sql.tx_write { mut tx =>
+        let metrics = tx.scalar<str>(sql"SELECT json_group_array(DISTINCT metric_id) FROM metric_series WHERE $chosen")?
+        let bytes = tx.scalar<i64>(sql"SELECT coalesce(sum(${sql.frag(SERIES_BYTES)}), 0) FROM metric_series WHERE $chosen")?
+        let _ = tx.exec(sql"DELETE FROM metric_series WHERE $chosen")?
+        let empty = sql"id IN (SELECT value FROM json_each($metrics)) AND NOT EXISTS (SELECT 1 FROM metric_series WHERE metric_id = metrics.id)"
+        bytes += tx.scalar<i64>(sql"SELECT coalesce(sum(${sql.frag(METRIC_BYTES)}), 0) FROM metrics WHERE $empty")?
+        let _ = tx.exec(sql"DELETE FROM metrics WHERE $empty")?
+        count_metrics(tx, -bytes)?
+    }?
+    true
+}
+
+@derive(sql.Row, Copy)
+priv struct FirstPoint {
+    pub period: i64,
+    pub series_id: i64,
+}
+
+/// Deletes series whose points are gone. Points go in the order of their key, so those are all that end before the first point.
+priv fn delete_ended_series() -> bool needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT period, series_id FROM metric_points ORDER BY period, series_id LIMIT 1".query_opt<FirstPoint>()? {
+        .Some(first) => delete_series(sql"(last_period, id) < (${first.period}, ${first.series_id})")?,
+        .None => delete_series(sql"1")?,
+    }
+}
+
+/// After points that were dated ahead are gone, deletes the series that had no others. The rest and their metrics count as if
+/// their last point were in the latest period that is left, or they would stay until that date. Returns whether there were any.
+priv fn end_future_series() -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(last) = sql"SELECT max(period) FROM metric_points".scalar<Option<i64>>()? else { return false }
+    if sql"SELECT max(last_period) FROM metric_series".scalar<i64>()? <= last { return false }
+    let end_ms = (last + 1) * PERIOD_MS - 1
+    let _ = sql"UPDATE metrics SET last_time_ms = $end_ms WHERE last_time_ms > $end_ms".exec()?
+    if delete_series(sql"last_period > $last AND first_period > $last")? { return true }
+    let _ = sql"UPDATE metric_series SET last_period = $last WHERE id IN (SELECT id FROM metric_series WHERE last_period > $last LIMIT $POINT_BATCH)".exec()?
+    true
+}
+
 priv fn expire_traces(retention: Retention, cutoff_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     delete_traces(sql"ended_at_ms < $cutoff_ms ORDER BY ended_at_ms", retention.trace_batch, STEP_BYTES)?
 }
@@ -156,10 +238,13 @@ priv fn expire_logs(retention: Retention, cutoff_ms: i64) -> bool needs { sql.Db
     delete_logs(sql"timestamp_ms < $cutoff_ms", retention.log_batch, STEP_BYTES)?
 }
 
-// While the database is too large, the oldest traces and logs go. The age of a trace is that of its last sign of life, so
-// one that still gets spans goes last, and one that never ends cannot push out newer data. Neither traces nor logs get
-// more than a batch ahead of the other, so that many logs don't cost a few recent traces. If the other has no more than
-// a batch, its oldest row counts, so one of the two can always go on.
+/// Points go by whole periods, once all of one is too old.
+priv fn expire_points(cutoff_ms: i64) -> bool needs { sql.Db } fails { sql.Error } { delete_points(sql"period < ${period_of(cutoff_ms)}", STEP_BYTES)? }
+
+// While the database is too large, the oldest traces, logs and points go. The age of a trace is that of its last sign of life,
+// so one that still gets spans goes last, and one that never ends cannot push out newer data. The age of a point is that of its
+// period. None of the three gets more than a batch ahead of the others, so that many logs don't cost a few recent traces. If
+// another has no more than a batch, its oldest row counts, so one of them can always go on.
 
 /// The most that data may be dated ahead before it goes first. It is the largest offset of a time zone, because an
 /// application that sends local time as UTC would otherwise lose all its new data.
@@ -174,24 +259,49 @@ priv fn evict_future(retention: Retention, now_ms: i64) -> bool needs { sql.Db }
     let max_bytes = std.num.min(excess, STEP_BYTES)
     delete_traces(sql"ended_at_ms > $latest ORDER BY ended_at_ms", retention.trace_batch, max_bytes)?
         || delete_logs(sql"timestamp_ms > $latest", retention.log_batch, max_bytes)?
+        || delete_points(sql"period > ${period_of(latest)}", max_bytes)?
 }
+
+/// While the database is too large, metrics that have more than their part lose their oldest points before all other live data.
+priv fn evict_excess_points(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
+    let excess = excess(retention)?
+    if excess == 0 { return false }
+    let bytes = sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'metric_bytes'".scalar_opt<i64>()? ?? 0
+    let over = bytes - retention.max_size_mb.to_i64() * 1024 * 1024 / METRICS_PART
+    if over <= 0 { return false }
+    delete_points(sql"1", std.num.min(std.num.min(excess, over), STEP_BYTES))?
+}
+
+/// The time up to which the others may go: where the first `batch` rows of a table end, by `time`.
+priv fn batch_end(table: str, time: str, order: str, batch: i64) -> sql.Query {
+    let sorted = sql.frag("SELECT $time FROM $table ORDER BY $order LIMIT 1")
+    sql"coalesce(($sorted OFFSET $batch), ($sorted), ${std.i64.MAX})"
+}
+
+priv fn traces_end(retention: Retention) -> sql.Query { batch_end("trace_summaries", "ended_at_ms", "ended_at_ms", retention.trace_batch.to_i64()) }
+
+priv fn logs_end(retention: Retention) -> sql.Query { batch_end("logs", "timestamp_ms", "timestamp_ms, id", retention.log_batch.to_i64()) }
+
+priv fn points_end() -> sql.Query { batch_end("metric_points", "period * $PERIOD_MS", "period, series_id, time_ms, variant", POINT_BATCH) }
 
 priv fn evict_traces(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    let next_log = sql"SELECT timestamp_ms FROM logs ORDER BY timestamp_ms, id LIMIT 1 OFFSET ${retention.log_batch}"
-    let oldest_log = sql"SELECT min(timestamp_ms) FROM logs"
-    let oldest = sql"ended_at_ms <= coalesce(($next_log), ($oldest_log), ${std.i64.MAX}) ORDER BY ended_at_ms"
+    let oldest = sql"ended_at_ms <= min(${logs_end(retention)}, ${points_end()}) ORDER BY ended_at_ms"
     delete_traces(oldest, retention.trace_batch, std.num.min(excess, STEP_BYTES))?
 }
 
 priv fn evict_logs(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    let next_trace = sql"SELECT ended_at_ms FROM trace_summaries ORDER BY ended_at_ms LIMIT 1 OFFSET ${retention.trace_batch}"
-    let oldest_trace = sql"SELECT min(ended_at_ms) FROM trace_summaries"
-    let oldest = sql"timestamp_ms <= coalesce(($next_trace), ($oldest_trace), ${std.i64.MAX})"
-    delete_logs(oldest, retention.log_batch, std.num.min(excess, STEP_BYTES))?
+    delete_logs(sql"timestamp_ms <= min(${traces_end(retention)}, ${points_end()})", retention.log_batch, std.num.min(excess, STEP_BYTES))?
+}
+
+priv fn evict_points(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
+    let excess = excess(retention)?
+    if excess == 0 { return false }
+    let end_ms = sql"SELECT min(${traces_end(retention)}, ${logs_end(retention)})".scalar<i64>()?
+    delete_points(sql"period <= ${period_of(end_ms)}", std.num.min(excess, STEP_BYTES))?
 }
 
 /// Deletes attributes whose log is gone.
@@ -303,14 +413,18 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
         if stop.wait_timeout(PAUSE_NS) { return }
         let logs = provide { sqlite.Connection(.Upkeep) } { expire_logs(retention, cutoff_ms)? }
         if provide { sqlite.Connection(.Upkeep) } { needs_compacting(retention)? } && !compact(mut progress, stop)? { return }
+        if stop.wait_timeout(PAUSE_NS) { return }
+        let points = provide { sqlite.Connection(.Upkeep) } { expire_points(cutoff_ms)? || delete_ended_series()? || end_future_series()? }
         // Live data goes only once nothing old is left, neither rows nor many of their entries in the indexes.
-        if !traces && !logs { traces = provide { sqlite.Connection(.Upkeep) } { evict_future(retention, now_ms)? } }
-        if !traces && !logs {
+        if !traces && !logs && !points { points = provide { sqlite.Connection(.Upkeep) } { evict_future(retention, now_ms)? || evict_excess_points(retention)? } }
+        if !traces && !logs && !points {
             traces = provide { sqlite.Connection(.Upkeep) } { evict_traces(retention)? }
             if stop.wait_timeout(PAUSE_NS) { return }
             logs = provide { sqlite.Connection(.Upkeep) } { evict_logs(retention)? }
+            if stop.wait_timeout(PAUSE_NS) { return }
+            points = provide { sqlite.Connection(.Upkeep) } { evict_points(retention)? }
         }
-        if !traces && !logs { break }
+        if !traces && !logs && !points { break }
         progress.needs_checkpoint = true
         provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? }
     }
