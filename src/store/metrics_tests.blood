@@ -170,16 +170,17 @@ test "texts beside a metric are cut, and long ones still tell metrics apart" {
     }
 }
 
-test "storing a point counts what deleting it does, for every length of its distribution" {
+test "storing counts what deleting does, for every length of the attributes and the distribution" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
             set_up()?
-            let lengths: [u64; 11] = [0, 1, 929, 930, 931, 5021, 5022, 5023, 9113, 9114, 50_000]
+            let lengths: [u64; 17] = [0, 1, 929, 930, 931, 1299, 1300, 1999, 2000, 3999, 4000, 5021, 5022, 5023, 9113, 9114, 50_000]
             for i in 0..=lengths.len {
                 let distribution: Option<str> = if i == lengths.len { .None } else { .Some("x".repeat(lengths[i])) }
-                let point = PointRecord { attributes: "{}", start_ms: .None, time_ms: NOW + i.to_i64(), distribution }
+                let attributes = if i == lengths.len { "{}" } else { "x".repeat(lengths[i]) }
+                let point = PointRecord { attributes, start_ms: .None, time_ms: NOW, count: .Int(1), distribution }
                 let metric = MetricRecord { name: "m", type: .Histogram, unit: .None, description: .None, temporality: .None, is_monotonic: .None, points: [point] }
                 let _ = ingest_metrics([ResourceMetrics { service_name: "api", attributes: "{}", scopes: [ScopeMetrics { name: .None, version: .None, attributes: "{}", metrics: [metric] }] }])?
                 let (counted, there) = metric_bytes()?

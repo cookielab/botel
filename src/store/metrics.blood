@@ -91,11 +91,17 @@ priv const SERIES_BYTES: str = with_texts(80, "octet_length(attributes_json)")
 /// From about 930 bytes on, SQLite moves most of a distribution to overflow pages, each for one point only.
 priv const POINT_BYTES: str = "CASE WHEN distribution_json IS NULL THEN 44 WHEN octet_length(distribution_json) < 930 THEN 70 + octet_length(distribution_json) * 6 / 5 ELSE 620 + (octet_length(distribution_json) + 3162) / 4092 * 4096 END"
 
-/// The same as `POINT_BYTES`. Asking SQLite for it with `RETURNING` takes 75% more time for a request.
-priv fn point_bytes(distribution: Option<str>) -> i64 {
-    let .Some(text) = distribution else { return 44 }
+// The same as `POINT_BYTES` and `SERIES_BYTES`. Asking SQLite for them with `RETURNING` takes up to 75% more time for a request.
+
+priv fn point_bytes(point: PointRecord) -> i64 {
+    let .Some(text) = point.distribution else { return 44 }
     let length = text.len().to_i64()
     if length < 930 { 70 + length * 6 / 5 } else { 620 + (length + 3162) / 4092 * 4096 }
+}
+
+priv fn series_bytes(attributes: str) -> i64 {
+    let length = attributes.len().to_i64()
+    80 + if length < 1300 { length } else if length < 2000 { 2048 } else if length < 4000 { 4096 } else { length * 6 / 5 }
 }
 
 /// Adds to the count of what metrics take in the database.
@@ -190,12 +196,9 @@ priv fn write_series(tx: sql.Tx, metric_id: i64, attributes: str, period: i64, m
         }
         return series.id
     }
-    let new = tx.returning_one<SizedRow>(sql"
-        INSERT INTO metric_series (metric_id, identity, attributes_json, first_period, last_period) VALUES ($metric_id, $key, $attributes, $period, $period)
-        RETURNING id, ${sql.frag(SERIES_BYTES)} AS bytes
-    ")?
-    bytes += new.bytes
-    new.id
+    let _ = tx.exec(sql"INSERT INTO metric_series (metric_id, identity, attributes_json, first_period, last_period) VALUES ($metric_id, $key, $attributes, $period, $period)")?
+    bytes += series_bytes(attributes)
+    tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
 }
 
 /// Returns false if there is such a point already.
@@ -238,7 +241,7 @@ pub fn ingest_metrics(resources: [ResourceMetrics]) -> u64 needs { sql.Db } fail
                     let metric_id = write_metric(tx, metric, scope, resource, last_ms, mut bytes)?
                     for point in metric.points {
                         let series_id = write_series(tx, metric_id, point.attributes, period_of(point.time_ms), mut bytes)?
-                        if write_point(tx, series_id, point)? { bytes += point_bytes(point.distribution) }
+                        if write_point(tx, series_id, point)? { bytes += point_bytes(point) }
                     }
                 }
             }
