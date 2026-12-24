@@ -84,6 +84,16 @@ pub enum Command {
     Metrics {
         @cli.Command(positional: true, allow_hyphen_values: true) service: Option<str>,
     },
+    @cli.Command(help: "Print the attributes that a metric can be filtered and grouped by")
+    MetricAttributes {
+        @cli.Command(positional: true, allow_hyphen_values: true) name: str,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [key=<key>] [lookback=<time>] [limit=<values>]") filters: Vec<str>,
+    },
+    @cli.Command(help: "Print a metric over time")
+    MetricSeries {
+        @cli.Command(positional: true, allow_hyphen_values: true) name: str,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [groupBy=attr.<key>] [lookback=<time>] [step=<time>] [limit=<groups>] [attr.<key>=<value> ...]") filters: Vec<str>,
+    },
     @cli.Command(help: "Print how to debug with Botel, for agents")
     Instructions,
     @cli.Command(help: "Print the addresses and the path of the database")

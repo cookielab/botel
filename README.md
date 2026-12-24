@@ -51,6 +51,7 @@ curl 'http://127.0.0.1:27686/api/spans/search?parentOperation=checkout&attrConta
 curl 'http://127.0.0.1:27686/api/traces/stats?groupBy=operation&agg=p95_duration'
 curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
 curl http://127.0.0.1:27686/api/metrics
+curl 'http://127.0.0.1:27686/api/metrics/series?name=http.server.request.duration&groupBy=attr.http.route'
 ```
 
 `/docs` describes every route, `/openapi.json` does the same for programs, and `/api/docs` lists the documents for agents. The server reads all of them and the pages from the directory `web` beside its executable, so keep the two together.
@@ -66,6 +67,7 @@ botel search-logs <service> "rate limit" attrContains.url=/api
 botel trace-stats operation p95_duration <service>
 botel facets traces attribute_keys
 botel metrics
+botel metric-series http.server.request.duration <service> groupBy=attr.http.route lookback=6h
 ```
 
 `botel help` lists all commands. They read the database file, so they also work while the server is stopped, except `span`. `""` as the service means all. `botel instructions` prints a text that tells an agent how to debug with Botel.

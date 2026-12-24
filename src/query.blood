@@ -5,6 +5,9 @@ pub struct QueryFailed {
     pub message: str,
 }
 
+/// How long a command may read in all, and each of its statements.
+priv const READ_MS: u64 = 60_000
+
 /// How many groups or values the statistics and facets have.
 priv const GROUP_LIMIT: u64 = 20
 
@@ -67,6 +70,7 @@ priv fn check_required(command: Command) fails { QueryFailed } {
         .Span { span_id } | .SpanLogs { span_id } => span_id.is_empty(),
         .TraceStats { group_by, .. } | .LogStats { group_by, .. } => group_by.is_empty(),
         .Facets { field, .. } => field.is_empty(),
+        .MetricAttributes { name, .. } | .MetricSeries { name, .. } => name.is_empty(),
         _ => false,
     }
     if is_empty { fail QueryFailed { message: "a required argument is empty" } }
@@ -76,6 +80,11 @@ priv fn check_required(command: Command) fails { QueryFailed } {
 priv fn status_filter(filters: [(str, str)]) -> Option<store.Status> fails { BadFilter } {
     let .Some(text) = filter_value(filters, "status") else { return .None }
     .Some(store.Status.parse(text) ?? fail BadFilter { message: "status must be ok or error" })
+}
+
+/// The limit and the time of a list, with the bounds that it has over HTTP.
+priv fn list_params(bounds: server.ListBounds, filters: [(str, str)]) -> server.ListParams fails { BadFilter } {
+    server.list_params(bounds, filter_value(filters, "limit"), filter_value(filters, "lookback"), .None) catch { server.BadParameter { message } => fail BadFilter { message } }
 }
 
 /// Answers `command` as JSON from the open database.
@@ -145,6 +154,25 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
             std.json.encode(store.list_facets(counted, field, .None, .None, since_ms, GROUP_LIMIT, now)?)
         },
         .Metrics { service } => std.json.encode(store.list_metrics(since_ms, if service == .Some("") { .None } else { service.clone() }, .None, store.MAX_METRICS)?),
+        .MetricAttributes { name, filters } => {
+            let named = named_filters(filters, ["key", "lookback", "limit"])?
+            let params = list_params(server.ATTRIBUTE_LIST, named)?
+            std.json.encode(store.metric_attributes(name, leading(filters), filter_value(named, "key"), params.since(now), params.limit)?)
+        },
+        .MetricSeries { name, filters } => {
+            let named = named_filters(filters, ["groupBy", "step", "lookback", "limit"])?
+            let params = list_params(server.SERIES_LIST, named)?
+            let request = SeriesRequest {
+                name: name.clone(),
+                service: leading(filters),
+                group_by: filter_value(named, "groupBy"),
+                attributes: filters_from_args(filters)?,
+                step: filter_value(named, "step"),
+                lookback_minutes: params.lookback_minutes,
+                limit: params.limit,
+            }
+            std.json.encode(series_answer(request.filter(now, READ_MS)?)?)
+        },
         _ => fail QueryFailed { message: "this command doesn't read the database" },
     }
 }
@@ -166,7 +194,7 @@ priv fn read_database(command: Command, config: Config) -> str needs { sqlite.Sy
         // SQLite cannot open what a server left that was killed while it created the file.
         if store.is_unfinished(path) { fail QueryFailed { message: "$path is empty. Run botel start and send telemetry to it" } }
         // A long query keeps the server from shrinking its write-ahead log.
-        provide { sqlite.File.Open(path, read_only: true, readers: 1, deadline: std.time.seconds(60)) } {
+        provide { sqlite.File.Open(path, read_only: true, readers: 1, deadline: std.time.millis(READ_MS.to_i64())) } {
             provide { sqlite.Connection(.Reader) } {
                 check_version(path)?
                 answer(command, config)?

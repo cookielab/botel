@@ -6,7 +6,7 @@ priv const MINUTE_MS: i64 = 60_000
 priv const DAY_MINUTES: u64 = 1440
 
 @derive(Copy)
-priv struct ListBounds {
+pub struct ListBounds {
     default_limit: u64,
     max_limit: u64,
     /// In minutes, as is the next.
@@ -24,9 +24,13 @@ priv const AI_LIST: ListBounds = ListBounds { default_limit: 20, max_limit: 500 
 priv const TRACE_STATS: ListBounds = ListBounds { default_limit: 20, max_limit: 100 }
 priv const LOG_STATS: ListBounds = ListBounds { default_limit: 20, max_limit: 500 }
 
+/// For the attributes of a metric. The limit is for the values of each.
+pub const ATTRIBUTE_LIST: ListBounds = ListBounds { default_limit: 20, max_limit: 500, default_lookback: DAY_MINUTES, max_lookback: botel.MAX_AMOUNT }
+pub const SERIES_LIST: ListBounds = ListBounds { default_limit: 20, max_limit: 500, max_lookback: botel.MAX_AMOUNT }
+
 /// A parameter that cannot be read.
-priv struct BadParameter {
-    message: str,
+pub struct BadParameter {
+    pub message: str,
 }
 
 /// The last item of a page. Clients get it as base64 and send it back for the next page.
@@ -113,7 +117,7 @@ priv fn parse_number(name: str, value: Option<str>) -> Option<f64> fails { BadPa
     .Some(std.num.parse_f64(text) catch { std.Malformed { .. } => fail BadParameter { message: "$name must be a number" } })
 }
 
-priv fn list_params(bounds: ListBounds, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> ListParams fails { BadParameter } {
+pub fn list_params(bounds: ListBounds, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> ListParams fails { BadParameter } {
     let _ = parse_number("limit", limit)?
     ListParams {
         limit: std.num.min(botel.parse_positive_int(limit ?? "", bounds.default_limit), bounds.max_limit),

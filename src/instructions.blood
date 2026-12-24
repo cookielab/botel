@@ -34,6 +34,8 @@ pub fn instructions(config: Config) -> str {
     - AI stats: GET $url/api/ai/stats
     - Facets: GET $url/api/facets?type=logs&field=severity
     - Metrics that exist: GET $url/api/metrics
+    - Attributes of a metric: GET $url/api/metrics/attributes?name=<metric>
+    - A metric over time: GET $url/api/metrics/series?name=<metric>&groupBy=attr.<key>
     - OpenAPI: GET $url/openapi.json
     - Docs: GET $url/api/docs
 
@@ -62,6 +64,7 @@ pub fn instructions(config: Config) -> str {
        - curl "$url/api/spans/search?service=<svc>&traceId=<trace-id>&attrContains.ai.prompt=<phrase>"
        - curl "$url/api/logs/search?service=<svc>&severity=ERROR&attr.debug.session=<session>"
        - curl "$url/api/logs/search?service=<svc>&attrContains.debug.label=<substring>"
+       - curl "$url/api/metrics/series?service=<svc>&name=http.server.request.duration&groupBy=attr.http.route"
     6. Evaluate each hypothesis (CONFIRMED / REJECTED / INCONCLUSIVE) with cited evidence.
     7. Fix only with runtime evidence. Keep instrumentation during verification.
     8. Reproduce again to verify the fix with before/after evidence.
@@ -76,7 +79,8 @@ pub fn instructions(config: Config) -> str {
     - Use attr.<key>=<value> for an exact attribute match, attrContains.<key>=<substring> for a case-insensitive substring of at most 200 characters in the first 300,000 of the value.
     - /api/logs supports severity=ERROR|WARN|INFO|DEBUG|TRACE and a case-insensitive search for words in the body.
     - /api/spans/search supports traceId to scope to one trace.
-    - Lists look back one hour by default. lookback=1d is the most, except for the logs of one trace or span, which may be of any age.
+    - Lists look back one hour by default. lookback=1d is the most, except for metrics and the logs of one trace or span, which may be of any age.
+    - Metrics take attr.<key>=<value>, but not attrContains. Percentiles of histograms are estimates from their buckets, and one named in atLeast can be higher.
     - Lists of traces and logs include meta.nextCursor. Pass it as cursor for the next page while meta.truncated is true.
     """
 }

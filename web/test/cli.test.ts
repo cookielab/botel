@@ -110,7 +110,7 @@ test("a command refuses a database that it cannot read, says why and leaves it a
 test("wrong arguments end with status 1 and nothing on stdout", async () => {
 	const database = temporaryDatabase()
 	await (await startBotel(database)).stop()
-	for (const args of [["trace"], ["trace", ""], ["trace-spans", ""], ["trace-logs", ""], ["span", ""], ["span-logs", ""], ["log-stats", ""], ["trace-stats", "", "count"], ["facets", "traces", ""], ["trace-stats", "service"], ["trace-stats", "service", "median"], ["facets", "spans", "service"], ["traces", "shop", "many"], ["unknown"], ["search-logs", "shop", "東".repeat(201)]]) {
+	for (const args of [["trace"], ["trace", ""], ["trace-spans", ""], ["trace-logs", ""], ["span", ""], ["span-logs", ""], ["log-stats", ""], ["trace-stats", "", "count"], ["metric-series", ""], ["facets", "traces", ""], ["trace-stats", "service"], ["trace-stats", "service", "median"], ["facets", "spans", "service"], ["traces", "shop", "many"], ["unknown"], ["search-logs", "shop", "東".repeat(201)]]) {
 		const { code, stdout, stderr } = await runBotel(args, database)
 		expect({ args, code, stdout }).toEqual({ args, code: 1, stdout: "" })
 		expect(stderr).not.toBe("")
@@ -121,6 +121,7 @@ test("wrong arguments end with status 1 and nothing on stdout", async () => {
 		[["search-spans", "shop", "cart", "service=shop"], "parent=<value>, status=<value>"],
 		[["search-logs", "shop", "user_id=5"], "write a space instead of ="],
 		[["log-stats", "severity", "status=error"], "attr.<key>=<value>"],
+		[["metric-series", "requests", "by=route"], "groupBy=<value>, step=<value>, lookback=<value>, limit=<value>"],
 	] as const) expect(await runBotel(args, database)).toEqual({ code: 1, stdout: "", stderr: expect.stringContaining(known) })
 	// This is a text.
 	expect(await runBotel(["search-spans", "shop", "GET /cart?a=b"], database)).toEqual({ code: 0, stdout: "[]\n", stderr: "" })

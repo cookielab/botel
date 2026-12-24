@@ -87,8 +87,8 @@ export const LogItem = Schema.Struct({
 export type LogItem = typeof LogItem.Type
 
 export const FacetItem = Schema.Struct({
-	value: Schema.String.pipe(Schema.annotateKey({ description: "Distinct value for the faceted field" })),
-	count: Schema.Number.pipe(Schema.annotateKey({ description: "Number of traces or logs that have it" })),
+	value: Schema.String.pipe(Schema.annotateKey({ description: "Distinct value of the field or attribute" })),
+	count: Schema.Number.pipe(Schema.annotateKey({ description: "Number of traces, logs or series that have it" })),
 }).annotate({ identifier: "Facet" })
 
 export type FacetItem = typeof FacetItem.Type
@@ -114,6 +114,64 @@ export const MetricItem = Schema.Struct({
 }).annotate({ identifier: "Metric" })
 
 export type MetricItem = typeof MetricItem.Type
+
+export const MetricAttributeItem = Schema.Struct({
+	key: Schema.String,
+	valueCount: Schema.Number.pipe(Schema.annotateKey({ description: "How many different values there are" })),
+	values: Schema.Array(FacetItem).pipe(Schema.annotateKey({ description: "The most frequent ones, each with the number of series that have it" })),
+}).annotate({ identifier: "MetricAttribute" })
+
+export type MetricAttributeItem = typeof MetricAttributeItem.Type
+
+const known = (description: string) => Schema.optionalKey(Schema.Number).pipe(Schema.annotateKey({ description }))
+const metricStats = {
+	increase: known("Sums: how much was counted. It can have a fraction, because what was counted between two points is spread evenly over the steps between them"),
+	rate: known("Sums: the increase per second"),
+	last: known("Gauges, and cumulative sums that are not monotonic: the last value"),
+	count: known("Histograms and summaries: how many values were recorded"),
+	average: known("Gauges, histograms and summaries"),
+	min: known("Gauges"),
+	max: known("Gauges"),
+	p50: known("Histograms: an estimate from the buckets, as p95 and p99"),
+	p95: known("Histograms"),
+	p99: known("Histograms"),
+	atLeast: Schema.optionalKey(Schema.Array(Schema.Literals(["p50", "p95", "p99"]))).pipe(
+		Schema.annotateKey({ description: "The percentiles that can be higher than given, because they are in the last bucket, which has no upper bound" }),
+	),
+	quantiles: Schema.optionalKey(Schema.Array(Schema.Struct({ quantile: Schema.Number, value: Schema.Number }))).pipe(
+		Schema.annotateKey({ description: "Summaries: what the application computed. Absent if several series have a point in the step, because quantiles can't be combined" }),
+	),
+}
+
+export const MetricStats = Schema.Struct(metricStats).annotate({ identifier: "MetricStats" })
+
+export type MetricStats = typeof MetricStats.Type
+
+export const MetricPoint = Schema.Struct({
+	time: Schema.String.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp of the start of the step" })),
+	...metricStats,
+}).annotate({ identifier: "MetricPoint" })
+
+export type MetricPoint = typeof MetricPoint.Type
+
+export const MetricGroup = Schema.Struct({
+	group: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "The value of the attribute, or null if the series don't have it or groupBy is absent" })),
+	seriesCount: Schema.Number.pipe(Schema.annotateKey({ description: "Number of series that were added up" })),
+	isEstimate: Schema.optionalKey(Schema.Boolean).pipe(Schema.annotateKey({ description: "True if p50, p95 and p99 are estimated from the buckets of a histogram" })),
+	total: MetricStats.pipe(Schema.annotateKey({ description: "Over the whole time. last is that of the last step, and quantiles are only in the points" })),
+	points: Schema.Array(MetricPoint).pipe(Schema.annotateKey({ description: "In the order of time. Steps without data are missing" })),
+}).annotate({ identifier: "MetricGroup" })
+
+export type MetricGroup = typeof MetricGroup.Type
+
+export const MetricSeriesItem = Schema.Struct({
+	...MetricItem.fields,
+	groups: Schema.Array(MetricGroup).pipe(Schema.annotateKey({ description: "Highest total first: last of gauges, increase of sums, count of histograms and summaries" })),
+	leftOut: Schema.Number.pipe(Schema.annotateKey({ description: "How many groups with lower totals are missing" })),
+	skippedPoints: Schema.Number.pipe(Schema.annotateKey({ description: "How many points had NaN or infinity, which no number here includes" })),
+}).annotate({ identifier: "MetricSeries" })
+
+export type MetricSeriesItem = typeof MetricSeriesItem.Type
 
 export const AiUsage = Schema.Struct({
 	inputTokens: Schema.NullOr(Schema.Number),

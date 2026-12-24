@@ -88,6 +88,7 @@ Metrics, since [3.1](specs/3.1-metrics-store.md):
 - `metrics` has a row for each resource, scope and metric, with type, unit, temporality and the attributes of the resource. `metric_series` has one for each set of attributes of such a metric. A million series would store the resource a million times otherwise.
 - `metric_points(period, series_id, time_ms, variant, start_time_ms, value, count, sum, min, max, distribution_json)` has no `rowid`, and its first four columns are the key. A period is ten minutes. So the oldest points are next to each other, and deleting them frees whole pages. That took 44 bytes per point instead of 77 with an index on series and time and one on time.
 - `distribution_json` holds histogram buckets or summary quantiles. Rates, resets and percentiles are computed in Blood, per series first and then per group.
+- Queries read the points of one group of series after the other, in chunks, and keep only the steps of the answer. They end after 8 s in all. The spec of [3.1b](specs/3.1b-metric-queries.md) says what an increase, a rate and a percentile are.
 - A point that is sent again is stored once. Others of the same series and millisecond get a `variant` of their own, made from what they hold. So equal increments in one millisecond, which Sentry can send, would be one point. 4.2 has to add them up or tell them apart.
 
 Errors, in 4.1:
@@ -149,6 +150,7 @@ Since [1.15b](specs/1.15b-memory-limits.md). In one measurement the server staye
 | What one statement returns, such as names | 128 MB as JSON. Over 20 MB one at a time, and spans and logs over 16 MB | 422, or 503 after 2 s |
 | What SQLite sorts and groups for a reader | About 2 MB. The rest goes to files | |
 | Answers that clients haven't read | 128 MB together, and what the system holds for each of 200 connections | 503 for queries. More connections are closed |
+| Points of a metric | 20,000 or 20 MB at a time, the steps of one group, and 100,000 series | 422 |
 | Values built from stored JSON | 250,000 for each text | It stays a text |
 
 Layers around the sockets count what arrives and what clients haven't read, because `http` doesn't say. Spans and logs are measured before they leave SQLite. Freed memory goes back to the system before each large piece of work, because each thread keeps its largest block. The CLI and the terminal have the same limits for reading, each in its own process.

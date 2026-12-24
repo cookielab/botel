@@ -181,7 +181,8 @@ priv fn answer(trace_lookback_minutes: u64, is_full: bool, turn: std.sync.Semaph
 {
     if is_full { return failure(503, "clients have not read the last answers yet") }
     let small = query(trace_lookback_minutes, SMALL_READ, mut req)
-    if small.status != TOO_LARGE { return small }
+    // Series are as much work the second time.
+    if small.status != TOO_LARGE || req.pattern == "/api/metrics/series" { return small }
     if !turn.acquire_timeout(1, std.time.seconds(2)) { return failure(503, "the database is busy") }
     defer turn.release(1)
     let _ = std.mem.trim_heap()

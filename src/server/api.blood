@@ -70,6 +70,15 @@ pub service Api {
     @http.query_params(service, limit, lookback)
     fn metrics(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
 
+    @http.get(path: "/api/metrics/attributes", body_plan: .Worker)
+    @http.query_params(name, service, key, limit, lookback)
+    fn metric_attributes(name: Option<str>, service: Option<str>, key: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
+
+    @http.get(path: "/api/metrics/series", body_plan: .Worker)
+    @http.query_params(name, service, group_by: "groupBy", step, limit, lookback)
+    @http.request(req)
+    fn metric_series(name: Option<str>, service: Option<str>, group_by: Option<str>, step: Option<str>, limit: Option<str>, lookback: Option<str>, req: http.Request) -> http.Response
+
     @http.get(path: "/api/ai/calls", body_plan: .Worker)
     @http.query_params(service, trace_id: "traceId", session_id: "sessionId", function_id: "functionId", provider, model, operation, status, min_duration: "minDurationMs", text, lookback, limit)
     fn ai_calls(service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, text: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response
@@ -163,6 +172,13 @@ priv fn attribute_filters(req: http.Request) -> botel.AttributeFilters fails { B
     let query = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => fail BadParameter { message: "the query is not UTF-8" } }
     let params = http.parse_query_pairs(query) catch { e => fail BadParameter { message: "$e" } }
     botel.AttributeFilters.from_params(params) catch { botel.BadFilter { message } => fail BadParameter { message } }
+}
+
+/// How long a query for a metric may read, all statements together.
+priv const READ_MS: u64 = 8000
+
+priv fn wanted_metric(name: Option<str>) -> str fails { BadParameter } {
+    wanted(name) ?? fail BadParameter { message: "Expected name=<metric>, as in /api/metrics" }
 }
 
 /// The filter that trace search and trace statistics share.
@@ -373,6 +389,44 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             http.Response.json(200, page(found, params) { _ => .None })
         } catch {
             BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn metric_attributes(name: Option<str>, service: Option<str>, key: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response {
+        try {
+            let params = list_params(ATTRIBUTE_LIST, limit, lookback, .None)?
+            let metric = wanted_metric(name)?
+            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } {
+                botel.store.metric_attributes(metric, wanted(service), wanted(key), params.since(now_ms()), params.limit)?
+            }
+            let truncated = found.len() > botel.store.MAX_KEYS
+            found.truncate(botel.store.MAX_KEYS)
+            let meta = ListMeta { limit: params.limit, lookback: format_lookback(params.lookback_minutes), returned: found.len(), truncated, next_cursor: .None }
+            http.Response.json(200, Page { data: found, meta })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn metric_series(name: Option<str>, service: Option<str>, group_by: Option<str>, step: Option<str>, limit: Option<str>, lookback: Option<str>, req: http.Request) -> http.Response {
+        try {
+            let params = list_params(SERIES_LIST, limit, lookback, .None)?
+            let request = botel.SeriesRequest {
+                name: wanted_metric(name)?,
+                service: wanted(service),
+                group_by: wanted(group_by),
+                attributes: attribute_filters(req)?,
+                step: wanted(step),
+                lookback_minutes: params.lookback_minutes,
+                limit: params.limit,
+            }
+            let filter = request.filter(now_ms(), READ_MS) catch { botel.BadFilter { message } => fail BadParameter { message } }
+            // Its memory is bounded by itself, so it needs no turn among the large answers.
+            let answer = provide { sqlite.Connection(.SmallReader), botel.telemetry.Statements } { botel.series_answer(filter)? }
+            http.Response.json(200, answer)
+        } catch {
+            BadParameter { message } => failure(400, message),
+            botel.store.TooLarge { message } => failure(TOO_LARGE, message),
             error => database_failure(error),
         }
     }

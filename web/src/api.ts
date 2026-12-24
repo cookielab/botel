@@ -1,6 +1,6 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
-import { AiCallDetail, AiCallSummary, FacetItem, LogItem, MetricItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
+import { AiCallDetail, AiCallSummary, FacetItem, LogItem, MetricAttributeItem, MetricItem, MetricSeriesItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
 
 const ErrorResponse = Schema.Struct({ error: Schema.String })
 const NotFound = ErrorResponse.pipe(HttpApiSchema.status(404))
@@ -45,6 +45,16 @@ const LogList = Schema.Struct({ data: Schema.Array(LogItem), meta: Meta })
 const FacetList = Schema.Struct({ data: Schema.Array(FacetItem) })
 const StatList = Schema.Struct({ data: Schema.Array(StatsItem) })
 const MetricList = Schema.Struct({ data: Schema.Array(MetricItem), meta: Meta })
+const MetricAttributeList = Schema.Struct({ data: Schema.Array(MetricAttributeItem), meta: Meta })
+const MetricSeriesList = Schema.Struct({
+	data: Schema.Array(MetricSeriesItem),
+	meta: Schema.Struct({
+		from: Schema.String.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp of the start of the first step" })),
+		to: Schema.String.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp of the end, which is now" })),
+		step: Schema.Number.pipe(Schema.annotateKey({ description: "Seconds from one step to the next. Longer than asked for if there would be over 1,000" })),
+		truncated: Schema.Boolean.pipe(Schema.annotateKey({ description: "True if over 10 metrics have this name. Pass service" })),
+	}),
+})
 const AiCallList = Schema.Struct({ data: Schema.Array(AiCallSummary), meta: Meta })
 const AiCallDetailResponse = Schema.Struct({ data: AiCallDetail })
 const DocIndex = Schema.Struct({
@@ -95,6 +105,7 @@ const BodyParam = Schema.optionalKey(Schema.String).pipe(
 const ServiceParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter by service name" }),
 )
+const MetricNameParam = Schema.String.pipe(Schema.annotateKey({ description: "Name of the metric, as in /api/metrics" }))
 /** What the list and the statistics of AI calls share. */
 const aiFilters = {
 	service: ServiceParam,
@@ -364,6 +375,43 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				})
 					.annotate(OpenApi.Summary, "List metrics")
 					.annotate(OpenApi.Description, "Returns which metrics exist, by service and name, with type, unit, description, temporality, the number of series and the time of the last point. The same name with another type or unit is another entry."),
+
+				HttpApiEndpoint.get("metricAttributes", "/api/metrics/attributes", {
+					query: {
+						name: MetricNameParam,
+						service: ServiceParam,
+						key: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Only this attribute" })),
+						lookback: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "Only series with a point in this time. Examples: 30m, 1h, 6h, 7d. Default: 1d" }),
+						),
+						limit: Schema.optionalKey(Schema.Number).pipe(Schema.annotateKey({ description: "Maximum number of values for each attribute. Default: 20, maximum: 500" })),
+					},
+					success: MetricAttributeList,
+					error: [BadRequest, TooLarge],
+				})
+					.annotate(OpenApi.Summary, "List the attributes of a metric")
+					.annotate(OpenApi.Description, "Returns up to 100 keys to filter and group the metric by, with their most frequent values. Keys with several values come first. Attributes of the resource are included."),
+
+				HttpApiEndpoint.get("metricSeries", "/api/metrics/series", {
+					query: {
+						name: MetricNameParam,
+						service: ServiceParam,
+						groupBy: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "attr.<key>, which makes one group for each value, by their first 500 characters. Without it, all series are added up" }),
+						),
+						lookback: AnyLookbackParam,
+						step: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "Time from one point to the next. Examples: 10s, 5m, 1h. By default there are 12 to 24 points, and at most 1,000" }),
+						),
+						limit: Schema.optionalKey(Schema.Number).pipe(
+							Schema.annotateKey({ description: "Maximum number of groups. Default: 20, maximum: 500, and fewer if they had over 10,000 points together" }),
+						),
+					},
+					success: MetricSeriesList,
+					error: [BadRequest, TooLarge],
+				})
+					.annotate(OpenApi.Summary, "Read a metric over time")
+					.annotate(OpenApi.Description, "Returns one entry for each metric with this name, which can differ in service, type or unit, with its groups over time. Supports attr.<key>=<value> (exact match) in the query string. What a counter counted is computed for each series by itself, also over restarts, and then added up. Percentiles of histograms are estimates. Returns 422 if the points cannot be read in 8 seconds."),
 
 				HttpApiEndpoint.get("docs", "/api/docs", { success: DocIndex })
 					.annotate(OpenApi.Summary, "List available documentation")

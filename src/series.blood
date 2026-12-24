@@ -1,0 +1,72 @@
+namespace botel
+
+/// A question for a metric over time, as a client asks it.
+pub struct SeriesRequest {
+    pub name: str,
+    pub service: Option<str>,
+    /// `attr.<key>`.
+    pub group_by: Option<str>,
+    pub attributes: AttributeFilters,
+    /// A length like `10s`, `5m` or `1h`.
+    pub step: Option<str>,
+    pub lookback_minutes: u64,
+    pub limit: u64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SeriesAnswer {
+    pub data: Vec<MetricSeries>,
+    pub meta: SeriesMeta,
+}
+
+@derive(std.Json)
+pub struct SeriesMeta {
+    pub from: str,
+    pub to: str,
+    /// The length that was used, in seconds.
+    pub step: i64,
+    /// There are more metrics with this name.
+    pub truncated: bool,
+}
+
+/// Milliseconds in a text like `10s`, `5m`, `1h` or `1d`.
+priv fn parse_step(text: str) -> Option<i64> {
+    if text.len() < 2 { return .None }
+    let unit: u64 = match text.byte(text.len() - 1) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86_400, _ => return .None }
+    let amount = std.num.parse_u64(text[..text.len() - 1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if amount == 0 { .None } else { .Some((std.num.min(amount, MAX_AMOUNT) * unit * 1000).to_i64()) }
+}
+
+pub fn SeriesRequest.filter(request: SeriesRequest, now_ms: i64, max_ms: u64) -> store.SeriesFilter fails { BadFilter } {
+    if !request.attributes.contains.is_empty() { fail BadFilter { message: "metrics have no attrContains.<key>. Use attr.<key>=<value> with the whole value" } }
+    let group_by: Option<str> = .None
+    if request.group_by is .Some(text) {
+        if !text.starts_with("attr.") || text == "attr." { fail BadFilter { message: "metrics are grouped by attr.<key>, not by ${std.json.encode(text)}" } }
+        group_by = .Some(text["attr.".len()..].clone())
+    }
+    let step: Option<i64> = .None
+    if request.step is .Some(text) {
+        step = parse_step(text)
+        if step is .None { fail BadFilter { message: "step must be a length like 10s, 5m or 1h" } }
+    }
+    let length_ms = request.lookback_minutes.to_i64() * 60_000
+    store.SeriesFilter {
+        name: request.name.clone(),
+        service: request.service.clone(),
+        group_by,
+        attributes: request.attributes.exact.clone(),
+        since_ms: now_ms - length_ms,
+        now_ms,
+        step_ms: store.choose_step(length_ms, step),
+        limit: request.limit,
+        max_ms,
+    }
+}
+
+pub fn series_answer(filter: store.SeriesFilter) -> SeriesAnswer needs { sql.Db, std.sys.Clock } fails { sql.Error, store.TooLarge } {
+    let data = store.metric_series(filter)?
+    let truncated = data.len() > store.MAX_NAMESAKES
+    data.truncate(store.MAX_NAMESAKES)
+    SeriesAnswer { data, meta: SeriesMeta { from: iso_timestamp(filter.start_ms()), to: iso_timestamp(filter.now_ms), step: filter.step_ms / 1000, truncated } }
+}
