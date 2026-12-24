@@ -36,9 +36,9 @@ Rejected: `bsqlite`, for the reasons above. The system library, because versions
 
 - The reactor thread answers health, OpenAPI, docs and static files. It never touches the database.
 - `http.WorkerPool` runs every database route. `sqlite.File` is a `shareable` service that owns the connections. A `sql.Db` layer borrows one for the length of a request and rolls back anything left open, so query functions only declare `needs { sql.Db }`. A query function whose statements must agree with each other runs them in one read transaction, because telemetry arrives in between.
-- Workers: `min(5, WorkerPool.max_workers())`. Readers: one fewer but at least one, so slow reads cannot take every worker. The writer is one connection.
+- Telemetry has one worker, and queries have up to four with a reader each. So queries and telemetry never wait for each other. The writer is one connection.
 - A request waits up to 5 s for the writer and 250 ms for a reader, then gets `503`. Queries have an 8 s deadline, enforced by SQLite's progress handler.
-- Ingest decodes and validates before it takes the writer, and serialises the response after it lets go.
+- Ingest decodes and validates before it takes the writer, and serialises the response after it lets go. A request that waited over 5 s for the worker of telemetry gets `503`.
 - The socket opens before the database is ready. Requests for database routes wait in the worker queue until the schema is in place, as in Motel. If setup fails, the server exits with a clear message.
 
 Measured: health stayed at 0.6 ms median during four 6.7 s queries, and ingest at 1 ms. Ingest behind 12 slow queries waited 1.8 s, which we accept for a local tool.
@@ -118,11 +118,11 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 ## 5. HTTP surface
 
 - The routes that read the database are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
-- The two OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take hundreds of times their size in memory. What it would store, with the attributes of the resource for every span and log, may count 320 MB. That keeps it from holding the writer for much more than 5 s. More gets 413.
+- The two OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take over a hundred times their size in memory. What it would store, with the attributes of the resource for every span and log, may count 320 MB. That keeps it from holding the writer for much more than 5 s. More gets 413.
 - JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
 - A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON, except those that the HTTP server makes by itself, such as the 413 for a body that is too long and the 400 for a URL with a broken escape.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
-- A substring has at most 200 characters, because no deadline ends its comparison with one value. Words for the full-text index have no limit.
+- A substring has at most 200 characters and is searched in the first 300,000 of a value, because no deadline ends its comparison with one value. Words for the full-text index have no limit.
 - CORS is enabled on the Sentry envelope route only.
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
 - The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive of 2.2.
@@ -130,6 +130,21 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 - The pages of the web app are fixed paths that all answer with `index.html`, and every other unknown path is a 404. Assets come from a list that the server reads at the start, so a request never becomes a path in the file system. A content security policy keeps the page from loading anything from elsewhere.
 
 Rejected: an OpenAPI renderer in Blood, because the contract already exists in the form the web app needs.
+
+### What bounds the memory
+
+Since [1.15b](specs/1.15b-memory-limits.md). The server stayed at 1.06 GB with all of this at once.
+
+| What | Bound | Above it |
+|---|---|---|
+| Bodies that arrive or wait | 128 MB together, and 32 MB more for those of up to 1 MB | 503 at the head |
+| Decoding and storing | One request at a time, 0.5 GB for the worst one | Waits 5 s, then 503 |
+| Spans and logs for one answer | 100 MB, which take 300 MB while the answer is made. Over 16 MB one at a time | 422, or 503 after 2 s |
+| What one statement returns | 128 MB | 422 |
+| Answers that clients haven't read | 128 MB together, and 64 KB more for each of 2,000 connections | 503 for queries |
+| Values built from stored JSON | 250,000 for each text | It stays a text |
+
+What is received is counted before it is read, and what is stored before it leaves SQLite. Freed memory goes back to the system before each large piece of work, because each thread keeps its largest block. The CLI and the terminal have the same limits for reading, each in its own process.
 
 ## 6. Processes
 
