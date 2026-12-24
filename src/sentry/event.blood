@@ -75,12 +75,11 @@ priv fn has_app(frames: std.json.Cursor) -> bool {
     false
 }
 
-/// The source line, which stays the same if it moves, or else its number and the column in it. As far as they were sent.
+/// The source line, which stays the same if it moves, or else its number, and the column in it. As far as they were sent.
 priv fn place_in_file(frame: std.json.Cursor) -> str {
     let number = (try frame.opt_u64("lineno")).ok() ?? .None
-    if text(frame, "context_line") is .Some(line) { return line }
+    let line = text(frame, "context_line") ?? (if number is .Some(n) { "$n" } else { "" })
     let column = (try frame.opt_u64("colno")).ok() ?? .None
-    let line = if number is .Some(n) { "$n" } else { "" }
     if column is .Some(c) { "$c $line" } else { line }
 }
 

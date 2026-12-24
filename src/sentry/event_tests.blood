@@ -54,6 +54,9 @@ test "two different errors are in two groups" {
             // Java leaves out `in_app` for the application.
             group(exception("Error", "a", "{\"filename\":\"x.js\",\"lineno\":1}"))?,
             group(exception("Error", "a", "{\"filename\":\"x.js\",\"lineno\":2}"))?,
+            // Two places on one source line.
+            group(exception("Error", "a", "{\"filename\":\"y.js\",\"lineno\":1,\"colno\":5,\"context_line\":\"f(); g()\"}"))?,
+            group(exception("Error", "a", "{\"filename\":\"y.js\",\"lineno\":1,\"colno\":10,\"context_line\":\"f(); g()\"}"))?,
         ]
         let unique: Set<str> = Set.new()
         for id in events { unique.insert(id.clone()) }
