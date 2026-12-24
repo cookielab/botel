@@ -47,4 +47,4 @@ The last two commands refresh the `blood` agent skill, which ships with the comp
 
 For SQLite, change the URL too, and compare the archive's SHA3-256 with the one on [sqlite.org](https://sqlite.org/download.html) before you commit the lock. The test in `sqlite/` also names the version.
 
-`mise lock` keeps the platforms already in the lockfile: macOS arm64, Linux x64 and Linux arm64. Don't add others. Blood has no builds for Intel Macs or musl, and for Intel Macs and Windows mise locks `api-sigs.tar.gz`, which isn't the compiler.
+`mise lock` keeps the platforms already in the lockfile: macOS arm64, Linux x64 and Linux arm64. Don't add others. Blood has no builds for Intel Macs or musl, and for Intel Macs mise locks `api-sigs.tar.gz`, which isn't the compiler. The builds for Windows are experimental.
