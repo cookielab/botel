@@ -1,11 +1,11 @@
 import { Clock, Layer, Option, Schema, Stream } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Command, Component, Head, Router, Subscription, UiSchema } from "effect/ui"
-import { Html } from "effect/ui/html"
+import { Html, HtmlCommand } from "effect/ui/html"
 import { BotelClient, GetMetricSeries, isRefusal, ListMetricAttributes, ListMetrics, ListServices } from "../client.ts"
 import { MetricChart } from "../components/MetricChart.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
-import { clip, explain, Loaded, Notice, Refresh, TextButton } from "../components/shared.ts"
+import { clip, explain, isPlain, Loaded, Notice, Refresh, TextButton } from "../components/shared.ts"
 import type { MetricAttributeItem, MetricItem, MetricSeriesItem } from "../domain.ts"
 import { formatRelativeTime, formatTimestamp, plural } from "../format.ts"
 import { DEFAULT_RANGE, filterText, identityOf, parseFilters, RANGE_NAMES, RANGES, typeOf, viewOf, viewsOf } from "../metrics.ts"
@@ -17,9 +17,16 @@ const MetricsPageMessage = UiSchema.TaggedEnum({
 	SelectedKey: { key: Schema.String },
 	SelectedValue: { value: Schema.String },
 	SelectedView: { show: Schema.String },
+	SelectedRange: { range: Schema.Literals(RANGE_NAMES) },
+	ChoseGroup: { group: Schema.String },
+	/** As the address has it. */
+	RemovedFilter: { text: Schema.String },
 	ClickedRefresh: {},
 	Ticked: { now: Schema.Number },
 })
+
+/** Where the focus goes when the link that had it goes away with its filter or chart. */
+const FilterSelect = Html.ref("MetricsPage.filter", "select")
 
 export const MetricsPageNoDeps = Html.component({
 	name: "MetricsPage",
@@ -60,7 +67,12 @@ export const MetricsPageNoDeps = Html.component({
 	update: ($, message) => {
 		const { search } = $.props.route
 		const show = (changes: Partial<typeof search>) => Router.patchSearch(AppRoute, $.props.route, changes, { history: "push" }).pipe(Command.asNoop)
+		const focusFilters = HtmlCommand.Focus.make({ ref: FilterSelect }).pipe(Command.asNoop)
+		// These don't follow their links, because the router would send the focus to the top of the page.
 		return MetricsPageMessage.match(message, {
+			SelectedRange: ({ range }) => $.run(show({ range: range === DEFAULT_RANGE ? undefined : range })),
+			ChoseGroup: ({ group }) => $.run(show({ by: undefined, attr: [...(search.attr ?? []), filterText(search.by!, group)] })).run(focusFilters),
+			RemovedFilter: ({ text }) => $.run(show({ attr: search.attr?.filter((other) => other !== text) })).run(focusFilters),
 			SelectedGroup: ({ by }) => $.run(show({ by: by || undefined })),
 			SelectedKey: ({ key }) => $.evolve({ key }),
 			SelectedValue: ({ value }) => $.evolve({ key: "" }).run(show({ attr: [...(search.attr ?? []), filterText($.model.key, value.slice(1))] })),
@@ -170,7 +182,7 @@ export const MetricsPageNoDeps = Html.component({
 				// With a key, because some come and go, and another one would take over the element and its focus.
 				h.label.key(label).class("flex min-w-0 items-center gap-2 text-ink-2").children(
 					label,
-					h.select.class("max-w-48 min-w-0 rounded border border-line bg-panel px-2 py-1 text-ink").value(selected).on("change", ({ value }) => choose(value)).children(
+					(label === "Filter by" ? h.select.ref(FilterSelect) : h.select).class("max-w-48 min-w-0 rounded border border-line bg-panel px-2 py-1 text-ink").value(selected).on("change", ({ value }) => choose(value)).children(
 						options.map(({ id, label }) => h.option.key(id).attr("value", id).children(clip(label))),
 					),
 				)
@@ -217,7 +229,7 @@ export const MetricsPageNoDeps = Html.component({
 								filters.length === 0 && fact("Series", metric.seriesCount.toLocaleString("en-US")),
 							),
 							metric.groups.length > 0
-								? MetricChart(h, { key: identityOf(metric), props: { metric, meta, route: h.props.route } })
+								? MetricChart(h, { key: identityOf(metric), props: { metric, meta, route: h.props.route }, onEmit: { ChoseGroup: ({ group }) => MetricsPageMessage.ChoseGroup({ group }) } })
 								: h.p.class("text-ink-2").children(`${plural(metric.skippedPoints, "point")} arrived in this time, but none had a finite number as its value.`),
 						)
 					}),
@@ -235,6 +247,7 @@ export const MetricsPageNoDeps = Html.component({
 						h.ul.class("-mx-2 flex flex-wrap").children(RANGE_NAMES.map((other) =>
 							h.li.key(other).children(
 								h.a.attrs({ href: AppRoute.Metrics.href({ search: { ...search, range: other === DEFAULT_RANGE ? undefined : other } }), "aria-current": other === range ? "true" : undefined })
+									.on("click", (press) => (isPlain(press) ? MetricsPageMessage.SelectedRange({ range: other }) : undefined), { preventDefault: true })
 									.class("block rounded px-2 py-1", other === range ? "bg-raised font-medium text-ink" : "text-ink-2 hover:bg-raised/50 hover:text-ink")
 									.children(RANGES[other].label),
 							)
@@ -248,9 +261,9 @@ export const MetricsPageNoDeps = Html.component({
 						// The server cuts longer ones, and only a whole one matches. The sign tells an empty value from none.
 						...(values?.values ?? []).filter(({ value }) => value.length < 500).map(({ value }) => ({ id: `=${value}`, label: value === "" ? "empty" : value })),
 					], (value) => MetricsPageMessage.SelectedValue({ value })),
-					filters.length > 0 && h.ul.attr("aria-label", "Filters").class("flex min-w-0 flex-wrap gap-2").children(filters.map(({ key, value }, index) =>
+					filters.length > 0 && h.ul.attr("aria-label", "Filters").class("flex min-w-0 flex-wrap gap-2").children(filters.map(({ text, key, value }, index) =>
 						h.li.key(`${index}`).class("min-w-0").children(
-							h.a.attrs({ href: without(index), "aria-label": `Remove the filter ${clip(key)} = ${clip(value)}`, title: clip(value) }).class("flex items-center gap-2 rounded border border-line bg-panel px-2 py-1 hover:bg-raised").children(
+							h.a.attrs({ href: without(index), "aria-label": `Remove the filter ${clip(key)} = ${clip(value)}`, title: clip(value) }).on("click", (press) => (isPlain(press) ? MetricsPageMessage.RemovedFilter({ text }) : undefined), { preventDefault: true }).class("flex items-center gap-2 rounded border border-line bg-panel px-2 py-1 hover:bg-raised").children(
 								h.span.class("max-w-64 truncate").children(h.span.class("text-ink-2").children(`${clip(key)} = `), clip(value)),
 								h.span.attr("aria-hidden", "true").class("text-ink-3").children("×"),
 							),

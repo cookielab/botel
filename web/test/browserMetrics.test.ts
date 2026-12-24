@@ -91,9 +91,18 @@ test("50 series are cut with a note, and the pointer and the keyboard read them"
 	await page.mouse.move(0, 0)
 	await expect.poll(() => reading(page)).toMatch(/: \/route\/50 50\/s$/)
 
+	// The focus stays where the address was changed, or goes to the filters if that place is gone.
+	const focused = () => page.evaluate(() => document.activeElement?.closest("label")?.firstChild?.textContent ?? document.activeElement?.textContent)
+	await page.getByRole("link", { name: "15 minutes" }).focus()
+	await page.keyboard.press("Enter")
+	await page.waitForURL(/range=15m/)
+	await slider.waitFor()
+	expect(await focused()).toBe("15 minutes")
+	await page.goBack()
 	await page.getByRole("link", { name: "Only this: /route/40" }).focus()
 	await page.keyboard.press("Enter")
 	await expect.poll(() => reading(page)).toMatch(/: Rate 40\/s$/)
+	expect(await focused()).toBe("Filter by")
 	await slider.focus()
 	await page.keyboard.press("Home")
 	await page.keyboard.press("ArrowRight")

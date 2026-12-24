@@ -42,6 +42,9 @@ export const LongText = <M>(h: Html.H<M>, text: string) =>
 /** A name from telemetry for one line. The browser would measure all of a longer one, even if it shows only the start. */
 export const clip = (name: string) => (name.length <= 300 ? name : `${name.slice(0, 300)}…`)
 
+/** Whether a click follows a link here, and doesn't open it elsewhere. */
+export const isPlain = ({ button, shift, ctrl, alt, meta }: Html.PointerPayload) => button === 0 && !shift && !ctrl && !alt && !meta
+
 /** What a page shows in place of its content. `isPage` if the page has no other heading. */
 export const Notice = <M, C extends View.Children<M> = []>(h: Html.H<M>, options: { readonly title: string; readonly isPage?: boolean; readonly children?: C }) =>
 	h.div.class("max-w-prose px-4 py-12 md:px-6").children(

@@ -5,7 +5,7 @@ import { MetricSeriesItem } from "../domain.ts"
 import { formatClock, formatDay, formatTimestamp, plural } from "../format.ts"
 import { assignSlots, draw, type Drawing, filterText, formatStep, formatValue, type Line, pathsOf, SIZE, timeTicks, xOf, yOf } from "../metrics.ts"
 import { AppRoute } from "../routes.ts"
-import { clip, TextButton } from "./shared.ts"
+import { clip, isPlain, TextButton } from "./shared.ts"
 
 /** Lines with a color and a number of their own. All others are grey, so no two that differ look alike by accident. */
 const SLOTS = 6
@@ -20,7 +20,11 @@ const MetricChartMessage = UiSchema.TaggedEnum({
 	ClickedLine: { key: Schema.String },
 	ToggledTable: {},
 	ChangedLines: { isOtherView: Schema.Boolean },
+	ClickedOnly: { group: Schema.String },
 })
+
+/** The page adds a filter for this group. */
+export const MetricChartEvents = UiSchema.TaggedEnum({ ChoseGroup: { group: Schema.String } })
 
 /** Follows the pointer. Its events say where it is in the window, and only the page knows where the plot is. */
 const TrackPointer = Mount.makeStream("TrackPointer", {}, (node: HTMLElement) =>
@@ -128,6 +132,7 @@ export const MetricChart = Html.component({
 		hasTable: Schema.Boolean,
 	}),
 	message: MetricChartMessage,
+	events: MetricChartEvents,
 }).make({
 	init: ($) => ({ at: null, line: null, slots: assignSlots(NO_SLOTS, drawingOf($.props).drawing.lines.map(({ key }) => key)), hasTable: false }),
 	onPropsChange: (props, previous) => MetricChartMessage.ChangedLines({ isOtherView: props.route.search.show !== previous.route.search.show }),
@@ -169,6 +174,7 @@ export const MetricChart = Html.component({
 			},
 			ClickedLine: ({ key }) => $.evolve({ line: (line) => (line === key ? null : key) }),
 			ToggledTable: () => $.evolve({ hasTable: (shown) => !shown }),
+			ClickedOnly: ({ group }) => $.emit(MetricChartEvents.ChoseGroup({ group })),
 			// Other groups can be the highest in another view, and they should have the colors.
 			ChangedLines: ({ isOtherView }) => $.evolve({ slots: (slots) => assignSlots(isOtherView ? NO_SLOTS : slots, lines.map(({ key }) => key)) }),
 		})
@@ -285,7 +291,7 @@ export const MetricChart = Html.component({
 						canFilter && h.td.class(cell, "pr-0 text-right").children(
 							// The server cuts longer values, and only a whole one matches.
 							group !== null && group.length < 500 &&
-								h.a.attrs({ href: AppRoute.Metrics.href({ search: { ...route.search, by: undefined, attr: [...(route.search.attr ?? []), filterText(by, group)] } }), "aria-label": `Only this: ${clip(line.name)}` }).class("text-teal hover:underline").children("Only this"),
+								h.a.attrs({ href: AppRoute.Metrics.href({ search: { ...route.search, by: undefined, attr: [...(route.search.attr ?? []), filterText(by, group)] } }), "aria-label": `Only this: ${clip(line.name)}` }).class("text-teal hover:underline").on("click", (press) => (isPlain(press) ? MetricChartMessage.ClickedOnly({ group }) : undefined), { preventDefault: true }).children("Only this"),
 						),
 					)
 				})),
