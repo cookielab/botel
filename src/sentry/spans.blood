@@ -28,7 +28,7 @@ priv fn without_query(address: str) -> str {
 
 /// The name that a span is shown with. It is the one that was sent, but SDKs name what a browser measures after an address or an
 /// element, or all of it the same, depending on their version. So `op` and the address make those names.
-priv fn shown_name(name: Option<str>, attributes: std.SecureMap<str, str>) -> str {
+priv fn shown_name(name: Option<str>, attributes: std.SecureMap<str, str>, event: std.json.Cursor) -> str {
     let op = attributes.get_cloned("sentry.op") ?? ""
     let sent = name.clone() ?? if op.is_empty() { "unknown" } else { op.clone() }
     let path = attributes.get_cloned("url.path") ?? ""
@@ -36,7 +36,8 @@ priv fn shown_name(name: Option<str>, attributes: std.SecureMap<str, str>) -> st
     if op == "http.client" && !path.is_empty() && sent.ends_with(" ${attributes.get_cloned("url.domain") ?? ""}") { return "$sent$path" }
     if op.starts_with("ui.interaction.") { return "$op $sent" }
     if !(op is "pageload" | "navigation" || op.starts_with("browser.") || op.starts_with("resource.")) { return sent }
-    // The application chose it.
+    // The application chose it. If it did so in `beforeSendTransaction`, only the event says that.
+    if field(event, "transaction_info") is .Some(info) && text(info, "source") == .Some("custom") { return sent }
     let source = attributes.get_cloned("sentry.segment.name.source") ?? attributes.get_cloned("sentry.source") ?? ""
     if source == "custom" { return sent }
     if sent.starts_with("/") || sent.contains("://") { return "$op ${without_query(sent)}" }
@@ -80,7 +81,7 @@ priv fn span_record(span: std.json.Cursor, event: std.json.Cursor, name: Option<
         span_id,
         parent_span_id: hex_text(span, "parent_span_id", 16),
         scope_name: sender.scope_name(),
-        operation_name: shown_name(name, attributes),
+        operation_name: shown_name(name, attributes, event),
         kind: kind_of(attributes),
         start_ms,
         end_ms: time_ms(event, "end_timestamp") ?? time_ms(event, "timestamp") ?? 0,

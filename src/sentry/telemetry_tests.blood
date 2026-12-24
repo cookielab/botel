@@ -91,6 +91,9 @@ test "what a browser measures has a name that says what it is, in both versions"
             let found = spans("{\"items\":[${streamed("CartPage", "${typed("sentry.op", "\"pageload\"")},${typed("url.path", "\"/cart\"")},${typed(key, "\"custom\"")}")}]}", sender())?
             assert found.records[0].spans[0].operation_name == "CartPage"
         }
+        // `beforeSendTransaction` can give a name that only the event knows.
+        let named = transaction("{\"transaction\":\"CartPage\",\"transaction_info\":{\"source\":\"custom\"},\"start_timestamp\":1,\"contexts\":{\"trace\":{\"trace_id\":\"$TRACE\",\"span_id\":\"00000000000000b1\",\"op\":\"pageload\",\"data\":{\"url.path\":\"/cart\",\"sentry.segment.name.source\":\"url\"}}}}", sender())?
+        assert named.records[0].spans[0].operation_name == "CartPage"
         // Version 2 calls every file by its host.
         for (more, shown) in [("", "resource.css http://a.test/b.css"), (",${typed("http.request.same_origin", "true")}", "resource.css /b.css")] {
             let found = spans("{\"items\":[${streamed("a.test", "${typed("sentry.op", "\"resource.css\"")},${typed("url.full", "\"http://a.test/b.css?c\"")}$more")}]}", sender())?
