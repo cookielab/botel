@@ -66,9 +66,10 @@ END
 has "$answers" '"structuredContent":{"data":["shop"]}'
 
 echo "- terminal"
-# Quits once the trace is on the screen.
-{ until grep -q checkout ~/screen 2>/dev/null; do sleep 0.2; done; printf q; } |
+# Quits once the trace is on the screen, or after 20 s, which fails.
+{ for _ in {1..100}; do if grep -q checkout ~/screen 2>/dev/null; then break; fi; sleep 0.2; done; printf q; } |
   timeout 30 script -qfec 'stty cols 100 rows 20; botel; echo "ended with $?"' /dev/null >~/screen || fail "the interface: $(cat -v ~/screen)"
+has "$(cat ~/screen)" checkout
 has "$(cat ~/screen)" 'ended with 0'
 
 echo "- without a directory for temporary files"
