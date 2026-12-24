@@ -27,8 +27,12 @@ Sentry.setTag("tenant", "acme")
 Sentry.addBreadcrumb({ message: "opened the cart" })
 const fail = (id) => { throw new TypeError("no user " + id, { cause: new Error("cause " + id) }) }
 const load = (id) => { try { fail(id) } catch (error) { Sentry.captureException(error, { extra: { large: "x".repeat(40_000) } }) } }
+// Groups are listed by the millisecond of their last error.
+const pause = () => new Promise((done) => setTimeout(done, 5))
 for (const id of [1, 2]) load(id)
+await pause()
 try { fail(3) } catch (error) { Sentry.captureException(error) }
+await pause()
 Sentry.captureMessage("only a message")
 setTimeout(() => { throw new RangeError("nobody caught it") }, 100)`)
 	expect(code).toBe(1)
