@@ -74,8 +74,23 @@ test("a request that the server fails is an error with a log, and one that the c
 	const [request, statement] = await traceOf(url, "GET /api/traces/stats")
 	expect([request.status, request.tags["error.type"]]).toEqual(["error", "500"])
 	expect([statement.status, statement.tags["error.type"]]).toEqual(["error", expect.stringContaining("Syntax")])
-	const logs = (await quietly(`${url}/api/traces/${(await quietly(`${url}/api/spans/${request.spanId}`)).data.traceId}/logs`)).data
-	expect(logs).toMatchObject([{ severityText: "ERROR", spanId: request.spanId, body: `GET /api/traces/stats answered 500: ${error}` }])
+	const { traceId } = (await quietly(`${url}/api/spans/${request.spanId}`)).data
+	expect((await quietly(`${url}/api/traces/${traceId}/logs`)).data).toMatchObject([{ severityText: "ERROR", spanId: request.spanId, body: `GET /api/traces/stats answered 500: ${error}` }])
+})
+
+test("a refresh that the server fails leaves a log, but no trace", async () => {
+	const database = temporaryDatabase()
+	const { url } = await startBotel(database, ON)
+	await quietly(`${url}/api/services`)
+	const other = new DatabaseSync(database)
+	other.exec("ALTER TABLE trace_summaries RENAME TO gone")
+	await quietly(`${url}/api/traces`)
+	other.exec("ALTER TABLE gone RENAME TO trace_summaries")
+	other.close()
+	const errors = async () => (await quietly(`${url}/api/logs?severity=ERROR`)).data
+	await expect.poll(errors, { timeout: 5000 }).toHaveLength(1)
+	expect(await errors()).toMatchObject([{ body: expect.stringMatching(/^GET \/api\/traces answered 500: /), traceId: null }])
+	expect(spanCount(database)).toBe(0)
 })
 
 test("Botel records nothing about telemetry, health and refreshes, so its own does not grow by itself", async () => {

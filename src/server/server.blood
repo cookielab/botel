@@ -198,12 +198,12 @@ priv fn observed_answer(outbox: botel.telemetry.Outbox, meta: http.RequestMeta, 
 {
     let span = outbox.start_request(meta, req)
     let response = provide { botel.telemetry.Trace.Of(outbox, span.context) } { answer(trace_lookback_minutes, is_full, turn, mut req) }
-    if !span.is_recording() { return response }
     let failed = problem(response)
     if failed is .Some(message) {
-        std.Log.log(.Error, "botel", "${span.name} answered ${response.status}: $message", [], .Some(botel.telemetry.log_context(span.context)))
+        // The span of a refresh has no name.
+        std.Log.log(.Error, "botel", "${http.method_name(req.head.method)} ${req.pattern} answered ${response.status}: $message", [], .Some(botel.telemetry.log_context(span.context)))
     }
-    outbox.end_request(move span, response.status, failed)
+    if span.is_recording() { outbox.end_request(move span, response.status, failed) }
     response
 }
 
