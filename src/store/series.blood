@@ -177,9 +177,9 @@ priv struct Pace {
 /// Whether the next point should have come in this time.
 priv fn Pace.is_overdue(pace: Pace, waited_ms: i64) -> bool { waited_ms > 3 * std.num.max(std.num.max(pace.interval_ms, pace.earlier_ms), LEAST_PACE_MS) }
 
-/// The next point comes after `interval_ms`. Returns whether that is a gap. Two long pauses in a row are a slower pace.
+/// The next point comes after `interval_ms`. Returns whether that is a gap, for which two pairs before are the measure. Two long pauses in a row are a slower pace.
 priv fn Pace.go_on(mut pace: Pace, interval_ms: i64) -> bool {
-    let is_gap = pace.interval_ms > 0 && pace.is_overdue(interval_ms) && !pace.is_after_gap
+    let is_gap = pace.earlier_ms > 0 && pace.is_overdue(interval_ms) && !pace.is_after_gap
     pace.is_after_gap = is_gap
     if !is_gap && interval_ms > 0 {
         pace.earlier_ms = pace.interval_ms
@@ -460,10 +460,10 @@ priv struct App {
     is_awaited: bool,
 }
 
-/// The application that sent something at `times`, and last at `last_ms`.
-priv fn App.new(id: i64, move times: Vec<i64>, last_ms: i64, window: Window) -> App {
+/// The application that sent something at `times`, and last at `newest_ms`.
+priv fn App.new(id: i64, move times: Vec<i64>, newest_ms: i64, window: Window) -> App {
     // A point dated ahead is no export yet.
-    if last_ms <= window.now_ms && (times.is_empty() || times[times.len() - 1] < last_ms) { times.push(last_ms) }
+    if newest_ms <= window.now_ms && (times.is_empty() || times[times.len() - 1] < newest_ms) { times.push(newest_ms) }
     if times.is_empty() { return App { id, times, last_ms: window.now_ms, steps: [], is_awaited: false } }
     let pace = Pace {}
     for i in 1..times.len() {
