@@ -87,6 +87,10 @@ test "a page cannot hide where it is from, and what can't be stored is left out 
         let log = found.records[0].logs[0]
         assert log.severity == "WARN" && log.body == "low" && log.time_ms == 1798148249145
         assert log.trace_id == .Some(TRACE) && log.span_id == .Some("00000000000000b1")
+        for key in ["sentry.segment.name.source", "sentry.source"] {
+            let found = spans("{\"items\":[${streamed("CartPage", "${typed("sentry.op", "\"pageload\"")},${typed("url.path", "\"/cart\"")},${typed(key, "\"custom\"")}")}]}", sender())?
+            assert found.records[0].spans[0].operation_name == "CartPage"
+        }
         for payload in ["", "7", "[]", "{\"items\":", "{}{}"] {
             assert (try spans(payload, sender())).is_err() && (try transaction(payload, sender())).is_err() && (try logs(payload, sender())).is_err() && (try metrics(payload, sender())).is_err()
         }

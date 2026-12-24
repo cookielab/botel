@@ -36,6 +36,9 @@ priv fn shown_name(name: Option<str>, attributes: std.SecureMap<str, str>) -> st
     if op.starts_with("ui.interaction.") { return "$op $sent" }
     if !(op is "pageload" | "navigation" || op.starts_with("browser.") || op.starts_with("resource.")) { return sent }
     if sent.starts_with("/") || sent.contains("://") { return "$op ${without_query(sent)}" }
+    // The application chose it.
+    let source = attributes.get_cloned("sentry.segment.name.source") ?? attributes.get_cloned("sentry.source") ?? ""
+    if source == "custom" { return sent }
     if !path.is_empty() { return "$op $path" }
     let .Some(url) = attributes.get_cloned("url.full") else { return "$op $sent" }
     let is_same = attributes.get_cloned("http.request.same_origin") == .Some("true")
