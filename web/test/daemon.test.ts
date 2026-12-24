@@ -2,13 +2,12 @@ import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
-import { createServer as createTcpServer, type AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { DatabaseSync } from "node:sqlite"
 import { describe, test, type TestContext } from "vitest"
-import { binary } from "./botel.ts"
+import { binary, freePort } from "./botel.ts"
 
 interface Status {
 	readonly running: boolean
@@ -31,14 +30,6 @@ const processesWith = (marker: string) =>
 			return false
 		}
 	})
-
-const freePort = async () => {
-	const server = createTcpServer()
-	await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening))
-	const { port } = server.address() as AddressInfo
-	await new Promise((closed) => server.close(closed))
-	return port
-}
 
 /** What the registry says about a process, as Botel reads it from `/proc`. */
 const identity = (pid: number) => ({

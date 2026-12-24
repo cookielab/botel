@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
 import { once } from "node:events"
 import { Agent, get } from "node:http"
+import { type AddressInfo, createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { Effect } from "effect"
@@ -11,6 +12,14 @@ import { expect, onTestFinished } from "vitest"
 import { BotelHttpApi } from "../src/api.ts"
 
 export const binary = resolve(import.meta.dirname, "../../build/botel")
+
+export const freePort = async () => {
+	const server = createServer()
+	await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening))
+	const { port } = server.address() as AddressInfo
+	await new Promise((closed) => server.close(closed))
+	return port
+}
 
 /** A new path for a database, removed after the test. Its directory does not exist yet. */
 export const temporaryDatabase = () => {

@@ -57,6 +57,9 @@ importers:
       '@types/node':
         specifier: 26.6.12
         version: 26.6.12
+      '@xterm/headless':
+        specifier: 6.0.0
+        version: 6.0.0
       ai:
         specifier: 7.1.17
         version: 7.1.17(zod@4.6.7)
@@ -582,6 +585,9 @@ packages:
 
   '@workflow/serde@4.1.0':
     resolution: {integrity: sha512-pav4F2BoirECWR7Nf1TKt+2eETcBj7jj4cBefQ8VXQCA6NPkaKeLfj/zMgi+3zYV5ZIBT4GuUiphsj0/b9hPQQ==}
+
+  '@xterm/headless@6.0.0':
+    resolution: {integrity: sha512-5Yj1QINYCyzrZtf8OFIHi47iQtI+0qYFPHmouEfG8dHNxbZ9Tb9YGSuLcsEwj9Z+OL75GJqPyJbyoFer80a2Hw==}
 
   ai@7.1.17:
     resolution: {integrity: sha512-tGMZeaK50RtHaPkBnIdps2TqA7wHp6TmFT7fppwlxpXz/6MO6b/LBRLUdfpCjFtuLCH5JKmdLNUSZkS3mkBvnw==}
@@ -1352,6 +1358,8 @@ snapshots:
   '@vitest/spy@5.1.2': {}
 
   '@workflow/serde@4.1.0': {}
+
+  '@xterm/headless@6.0.0': {}
 
   ai@7.1.17(zod@4.6.7):
     dependencies:
