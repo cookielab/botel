@@ -1,0 +1,185 @@
+/// Botel's own telemetry: a span for each request to the API, one for each statement that it runs, and logs. They wait in
+/// bounded queues until `send` takes them to an OTLP server, by default this one.
+namespace botel.telemetry
+
+pub const SERVICE_NAME: str = "botel"
+
+/// The queues. What finds one full is dropped.
+priv const MAX_SPANS: u64 = 2048
+priv const MAX_LOGS: u64 = 256
+/// The most bytes of one attribute. The longest statement, which lists AI calls, has about 11,000.
+priv const MAX_TEXT: u32 = 12_000
+/// So few that they stay below 1 MB, which is what the worker for small requests takes.
+priv const BATCH: u64 = 64
+
+priv const PAUSE_NS: u64 = 1_000_000_000
+priv const TIMEOUT_MS: u64 = 5000
+
+/// What waits to be sent.
+pub struct Outbox {
+    /// Botel observes itself. Nothing is recorded otherwise.
+    priv is_on: bool,
+    priv tracer: std.sync.Mutex<otel.Tracer>,
+    priv spans: otel.SharedBatchProcessor,
+    pub logs: log.otlp.Queue,
+}
+
+pub fn Outbox.new(is_on: bool, version: str) -> Outbox needs { std.sys.Random } fails { std.os.Errno } {
+    let limits = otel.SpanLimits { max_attribute_value_len: MAX_TEXT }
+    let resource = otel.Resource.new([otel.Attribute.str("service.name", SERVICE_NAME), otel.Attribute.str("service.version", version)])
+    Outbox {
+        is_on,
+        tracer: std.sync.Mutex.new(otel.Tracer.new(otel.TracerConfig { scope: otel.Scope.new("botel"), limits })?),
+        spans: otel.SharedBatchProcessor.new(resource, otel.BatchConfig { max_queue_size: MAX_SPANS, max_export_batch_size: BATCH }),
+        logs: log.otlp.Queue.new(MAX_LOGS),
+    }
+}
+
+pub fn Outbox.close(move outbox: Outbox) {
+    let Outbox { tracer, spans, logs, .. } = move outbox
+    let _ = std.sync.Mutex.into_inner(move tracer)
+    spans.release()
+    logs.close()
+}
+
+priv fn wall_ns() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() }
+
+/// Sent by the web app when a page asks again for what it shows. A page that stays open would otherwise add hundreds of traces
+/// an hour.
+priv const REFRESH_HEADER: str = "x-botel-refresh"
+
+/// Starts the span of a request, which had to wait for its worker since it arrived. `http` knows that time to the millisecond.
+pub fn Outbox.start_request(outbox: Outbox, meta: http.RequestMeta, req: http.Request) -> otel.Span needs { std.sys.Clock } {
+    if !outbox.is_on || req.header(REFRESH_HEADER) is .Some(_) { return otel.Span.non_recording(otel.SpanContext.invalid()) }
+    let waited = std.sys.Clock.now().saturating_sub(meta.start_ns + 1_000_000)
+    let (method, route) = (http.method_name(req.head.method), req.pattern.clone())
+    let span = outbox.tracer.with { mut tracer => tracer.start_span("$method $route", .Server, otel.SpanContext.invalid(), wall_ns().saturating_sub(waited)) }
+    span.set_str("http.request.method", method)
+    span.set_str("http.route", route)
+    span.set_str("url.scheme", "http")
+    span.set_str("url.path", std.text.from_utf8_slice(req.path()) ?? "")
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    if !query.is_empty() { span.set_str("url.query", query) }
+    if req.header("user-agent") is .Some(agent) { span.set_str("user_agent.original", agent) }
+    span
+}
+
+/// Ends it. `problem` says why the server failed.
+pub fn Outbox.end_request(outbox: Outbox, move span: otel.Span, status: u16, problem: Option<str>) needs { std.sys.Clock } {
+    span.set_int("http.response.status_code", status.to_i64())
+    if problem is .Some(message) {
+        span.set_str("error.type", "$status")
+        span.set_status(.Error, message)
+    }
+    if span.finish_now() is .Some(done) { let _ = outbox.spans.on_end(done) }
+}
+
+/// Records the statements of the request that a worker is at.
+pub service Trace {
+    fn begin(text: str) -> otel.Span;
+    fn end(move span: otel.Span, rows: Option<u64>, error: Option<sql.Error>);
+}
+
+pub layer Trace.Of(outbox: Outbox, request: otel.SpanContext): Trace needs { std.sys.Clock } {
+    fn begin(text: str) -> otel.Span { begin_statement(outbox, request, text) }
+    fn end(move span: otel.Span, rows: Option<u64>, error: Option<sql.Error>) { end_statement(outbox, move span, rows, error) }
+}
+
+/// What a statement reads from first, such as `SELECT spans`. Every one that a request runs is a `SELECT`, though some have a
+/// `WITH` before it.
+priv fn statement_name(text: str) -> str {
+    let from: u64 = 0
+    while (try text.find_from("FROM ", from)).ok() is .Some(at) {
+        from = at + "FROM ".len()
+        let end = from
+        while end < text.len() && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) == '_') { end += 1 }
+        if end > from { return "SELECT ${text[from..end]}" }
+    }
+    "SELECT"
+}
+
+priv fn begin_statement(outbox: Outbox, request: otel.SpanContext, text: str) -> otel.Span needs { std.sys.Clock } {
+    if !request.is_sampled() { return otel.Span.non_recording(otel.SpanContext.invalid()) }
+    let now = wall_ns()
+    let span = outbox.tracer.with { mut tracer => tracer.start_span(statement_name(text), .Client, request, now) }
+    span.set_str("db.system.name", "sqlite")
+    // The values are not in it, only their placeholders.
+    span.set_str("db.query.text", text.trim())
+    span
+}
+
+priv fn end_statement(outbox: Outbox, move span: otel.Span, rows: Option<u64>, error: Option<sql.Error>) needs { std.sys.Clock } {
+    if !span.is_recording() { return }
+    if rows is .Some(count) { span.set_int("db.response.returned_rows", count.to_i64()) }
+    if error is .Some(reason) {
+        span.set_str("error.type", "$reason")
+        span.set_status(.Error, "$reason")
+    }
+    if span.finish_now() is .Some(done) { let _ = outbox.spans.on_end(done) }
+}
+
+/// Wraps the connection of a request, so that each statement gets a span.
+pub layer Statements: sql.Db needs { sql.Db, Trace } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let span = Trace.begin(s)
+        let out = sql.Db.run(tx, kind, s, params, stmt_id) catch {
+            error => {
+                Trace.end(move span, .None, .Some(error))
+                fail error
+            },
+        }
+        // Moved, because a borrowed one would be copied with all its rows.
+        match move out {
+            .Rows { rows } => {
+                Trace.end(move span, .Some(rows.len()), .None)
+                .Rows { rows: move rows }
+            },
+            .Exec { changes } => {
+                Trace.end(move span, .None, .None)
+                .Exec { changes }
+            },
+        }
+    }
+    ..
+}
+
+/// `context` for `std.Log`.
+pub fn log_context(context: otel.SpanContext) -> std.log.SpanContext {
+    std.log.SpanContext {
+        trace_id: std.log.TraceId.from_u64s(context.trace_id.hi, context.trace_id.lo),
+        span_id: std.log.SpanId.from_u64(context.span_id.raw),
+        flags: context.trace_flags.raw,
+    }
+}
+
+/// Sends what waits to the OTLP server at `endpoint` once a second until `stop` is set, and then a last time if `sends_last`.
+/// Nothing is sent twice, because a log that is stored twice stays twice. What fails goes to stderr, because a log would have
+/// to be sent too.
+pub fn Outbox.send(outbox: Outbox, endpoint: str, sends_last: bool, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint: "$endpoint/v1/traces", headers: [("X-Botel-Self", "1")], timeout_ms: TIMEOUT_MS, max_retries: 0 })
+    let logs = log.otlp.Config {
+        endpoint: endpoint.clone(),
+        service_name: SERVICE_NAME,
+        headers: [log.otlp.Header { name: "X-Botel-Self", value: std.Redacted.new("1") }],
+        gzip: false,
+        max_retries: 0,
+    }
+    let is_failing = false
+    loop {
+        let is_last = stop.wait_timeout(PAUSE_NS)
+        if is_last && !sends_last { return }
+        let (sent, lost) = (outbox.spans.stats().exported, outbox.logs.failed())
+        let count = log.otlp.drain_once(outbox.logs, logs)
+        let problem: Option<str> = if outbox.logs.failed() > lost { outbox.logs.last_error() } else { .None }
+        if (try exporter.flush_shared_all(outbox.spans)) is .Err(error) {
+            problem = .Some(match error { .Http { detail, .. } => detail.clone(), other => "$other" })
+        }
+        if problem is .Some(message) {
+            if !is_failing { std.sys.Stdio.eprintln("botel: cannot send its own telemetry to $endpoint, so it is dropped: $message") }
+            is_failing = true
+        } else if count > 0 || outbox.spans.stats().exported > sent {
+            is_failing = false
+        }
+        if is_last { return }
+    }
+}

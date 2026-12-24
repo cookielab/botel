@@ -1,0 +1,126 @@
+import { createServer as createHttpServer } from "node:http"
+import { type AddressInfo, createServer, type Server } from "node:net"
+import { DatabaseSync } from "node:sqlite"
+import { setTimeout as sleep } from "node:timers/promises"
+import { Effect } from "effect"
+import { expect, onTestFinished, test } from "vitest"
+import { startBotel, temporaryDatabase } from "./botel.ts"
+
+const run = Effect.runPromise
+const ON = { BOTEL_OTEL_ENABLED: "true" }
+
+const listen = async (server: Server) => {
+	await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening))
+	onTestFinished(() => void server.close())
+	return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+const spanCount = (database: string) => {
+	const probe = new DatabaseSync(database, { readOnly: true })
+	const { count } = probe.prepare("SELECT count(*) AS count FROM spans").get() as { count: number }
+	probe.close()
+	return count
+}
+
+/** Asks as the web app does to keep a page up to date, which is not recorded. */
+const quietly = async (url: string) => (await (await fetch(url, { headers: { "x-botel-refresh": "1" } })).json()) as { data: any }
+
+/** The spans of the only trace that has `route` as its name, once it is stored. */
+const traceOf = async (url: string, route: string) => {
+	const matching = async () => (await quietly(`${url}/api/traces`)).data.filter(({ rootOperationName }: any) => rootOperationName === route)
+	await expect.poll(matching, { timeout: 5000 }).toHaveLength(1)
+	const [{ traceId }] = await matching()
+	return (await quietly(`${url}/api/traces/${traceId}`)).data.spans as ReadonlyArray<any>
+}
+
+test("a request to the API becomes a trace with its statements, without their values", async () => {
+	const { url, api } = await startBotel(temporaryDatabase(), ON)
+	expect((await run(api.health())).telemetryUrl).toBe(url)
+	const response = await fetch(`${url}/api/traces/search?service=secret-name&attr.tenant=secret-tenant`, { headers: { "user-agent": "test" } })
+	expect(response.status).toBe(200)
+
+	const [request, ...statements] = await traceOf(url, "GET /api/traces/search")
+	expect(request).toMatchObject({
+		serviceName: "botel", kind: "server", status: "ok", depth: 0,
+		tags: {
+			"http.request.method": "GET", "http.route": "/api/traces/search", "http.response.status_code": "200", "url.scheme": "http",
+			"url.path": "/api/traces/search", "url.query": "service=secret-name&attr.tenant=secret-tenant", "user_agent.original": "test",
+		},
+	})
+	expect(statements.length).toBeGreaterThan(0)
+	for (const { operationName, kind, depth, tags } of statements) {
+		expect([operationName, kind, depth]).toEqual(["SELECT trace_summaries", "client", 1])
+		expect(tags).toMatchObject({ "db.system.name": "sqlite", "db.query.text": expect.stringContaining("?"), "db.response.returned_rows": "0" })
+		expect(tags["db.query.text"]).not.toContain("secret")
+	}
+})
+
+test("a request that the server fails is an error with a log, and one that the client gets wrong is not", async () => {
+	const database = temporaryDatabase()
+	const { url } = await startBotel(database, ON)
+	expect((await fetch(`${url}/api/traces?limit=abc`)).status).toBe(400)
+	const [wrong] = await traceOf(url, "GET /api/traces")
+	expect(wrong).toMatchObject({ status: "ok", tags: { "http.response.status_code": "400" } })
+
+	const other = new DatabaseSync(database)
+	other.exec("ALTER TABLE trace_summaries RENAME TO gone")
+	const failed = await fetch(`${url}/api/traces/stats?groupBy=service&agg=count`)
+	other.exec("ALTER TABLE gone RENAME TO trace_summaries")
+	other.close()
+	const { error } = (await failed.json()) as { error: string }
+	expect([failed.status, error]).toEqual([500, expect.stringContaining("database error")])
+	const [request, statement] = await traceOf(url, "GET /api/traces/stats")
+	expect([request.status, request.tags["error.type"]]).toEqual(["error", "500"])
+	expect([statement.status, statement.tags["error.type"]]).toEqual(["error", expect.stringContaining("Syntax")])
+	const logs = (await quietly(`${url}/api/traces/${(await quietly(`${url}/api/spans/${request.spanId}`)).data.traceId}/logs`)).data
+	expect(logs).toMatchObject([{ severityText: "ERROR", spanId: request.spanId, body: `GET /api/traces/stats answered 500: ${error}` }])
+})
+
+test("Botel records nothing about telemetry, health and refreshes, so its own does not grow by itself", async () => {
+	const database = temporaryDatabase()
+	const { url, post } = await startBotel(database, { ...ON, BOTEL_OTEL_RETENTION_INTERVAL_SECONDS: "1" })
+	await Promise.all(Array.from({ length: 5 }, () => fetch(`${url}/api/services`)))
+	await expect.poll(() => spanCount(database), { timeout: 5000 }).toBe(10)
+	for (let i = 0; i < 20; i++) {
+		expect((await post("{}")).status).toBe(200)
+		await fetch(`${url}/api/health`)
+		await quietly(`${url}/api/traces`)
+	}
+	await sleep(3500)
+	expect(spanCount(database)).toBe(10)
+}, 15_000)
+
+test("nothing is recorded by default", async () => {
+	const database = temporaryDatabase()
+	const { url, api } = await startBotel(database)
+	expect(await run(api.health())).not.toHaveProperty("telemetryUrl")
+	await fetch(`${url}/api/services`)
+	await sleep(1500)
+	expect((await fetch(`${url}/api/services`).then((response) => response.json()) as { data: unknown }).data).toEqual([])
+})
+
+test("another server gets the telemetry, also that of the last second", async () => {
+	const got: Array<string> = []
+	const target = await listen(createHttpServer((request, response) => {
+		got.push(`${request.method} ${request.url} ${request.headers["x-botel-self"]} ${request.headers["content-type"]}`)
+		request.resume().on("end", () => response.end())
+	}))
+	const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: target })
+	await fetch(`${botel.url}/api/services`)
+	expect(await botel.stop()).toBe(0)
+	expect(got.sort()).toEqual(["POST /v1/logs 1 application/x-protobuf", "POST /v1/traces 1 application/x-protobuf"])
+})
+
+test("a server that never answers slows neither requests nor the stop", async () => {
+	const target = await listen(createServer((socket) => void socket.on("error", () => {}).resume()))
+	const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: target })
+	const { url } = botel
+	// More than the queue holds.
+	const startedAt = performance.now()
+	for (let i = 0; i < 1500; i++) expect((await fetch(`${url}/api/services`)).status).toBe(200)
+	expect((performance.now() - startedAt) / 1500).toBeLessThan(20)
+	const stoppedAt = performance.now()
+	expect(await botel.stop()).toBe(0)
+	expect(performance.now() - stoppedAt).toBeLessThan(2500)
+	expect(botel.output.stderr.match(/cannot send its own telemetry/g)).toHaveLength(1)
+}, 30_000)

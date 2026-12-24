@@ -57,7 +57,7 @@ const setUp = async ({ onTestFinished }: TestContext) => {
 	const port = await freePort()
 	const state = join(root, "state")
 	const instances = join(state, "instances")
-	const { BOTEL_OTEL_HOST: _host, BOTEL_OTEL_PORT: _port, BOTEL_OTEL_DB_PATH: _path, BOTEL_DAEMON_INSTANCE_ID: _id, ...inherited } = process.env
+	const { BOTEL_OTEL_HOST: _host, BOTEL_OTEL_PORT: _port, BOTEL_OTEL_DB_PATH: _path, BOTEL_DAEMON_INSTANCE_ID: _id, BOTEL_OTEL_ENABLED: _enabled, BOTEL_OTEL_EXPORTER_ENDPOINT: _endpoint, ...inherited } = process.env
 	const env = { ...inherited, XDG_STATE_HOME: join(root, "xdg"), BOTEL_RUNTIME_DIR: state, BOTEL_OTEL_BASE_URL: `http://127.0.0.1:${port}` }
 	/** Runs a command until it and everything that holds one of its pipes, such as the fourth, has ended. */
 	const run = async (command: string, cwd = root, settings: Record<string, string> = {}) => {
@@ -236,6 +236,14 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		expect(probe.prepare("SELECT service_name, count(*) AS count FROM logs GROUP BY 1").all()).toEqual([{ service_name: "recursion-fixture", count: 1 }])
 		expect(probe.prepare("SELECT count(*) AS count FROM spans").get()).toEqual({ count: 0 })
 		probe.close()
+	})
+
+	test("the daemon observes itself if the command that starts it has the setting", async (context) => {
+		const { expect } = context
+		const { url, root, succeed } = await setUp(context)
+		await succeed("start", root, { BOTEL_OTEL_ENABLED: "1" })
+		expect(await (await fetch(`${url}/api/health`)).json()).toMatchObject({ telemetryUrl: url })
+		await expect.poll(async () => ((await (await fetch(`${url}/api/services`)).json()) as { data: unknown }).data, { timeout: 5000 }).toEqual(["botel"])
 	})
 
 	test("cleans a stale registry pid identity without signaling it", async (context) => {

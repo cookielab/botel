@@ -23,6 +23,10 @@ pub struct Config {
     pub retention_interval_seconds: u64,
     /// The server that `botel mcp` asks, instead of one from the registry.
     pub server_url: Option<str>,
+    /// Botel records its own requests and logs.
+    pub observes_itself: bool,
+    /// The OTLP server that gets them, instead of this one.
+    pub export_endpoint: Option<str>,
     /// Set by `botel start` for the daemon that it launches.
     pub instance_id: Option<str>,
 }
@@ -58,6 +62,28 @@ pub fn parse_positive_int(value: str, fallback: u64) -> u64 {
 /// A positive number from the environment, or `fallback`.
 priv fn amount(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     std.num.min(parse_positive_int(setting(name) ?? "", fallback), MAX_AMOUNT)
+}
+
+/// As in Motel, whatever isn't blank or one of these words turns a setting on.
+priv fn is_on(name: str) -> bool needs { std.sys.Env } {
+    match std.text.ascii_lower_str(setting(name) ?? "") {
+        "" | "0" | "false" | "no" | "off" => false,
+        _ => true,
+    }
+}
+
+/// The address to which `/v1/traces` and `/v1/logs` can be added. It has no name, because the system can take 10 s to look one
+/// up, and nothing can end that when the server stops.
+priv fn export_endpoint() -> Option<str> needs { std.sys.Env } fails { InvalidConfig } {
+    let .Some(value) = setting("BOTEL_OTEL_EXPORTER_ENDPOINT") else { return .None }
+    let endpoint = value.replace("//localhost", "//127.0.0.1")
+    let host = (try { std.url.parse(endpoint)?.host }).ok() ?? ""
+    let is_valid = (try (log.otlp.Config { endpoint: endpoint.clone() }).validate()).is_ok()
+        && std.text.ascii_lower_str(endpoint).starts_with("http://")
+        && (try std.sys.Ipv4Addr.parse(host)).is_ok()
+    // The message doesn't repeat the address, which may hold a password.
+    if !is_valid { fail InvalidConfig { message: "BOTEL_OTEL_EXPORTER_ENDPOINT must be like http://127.0.0.1:4318, with an IPv4 address or localhost" } }
+    .Some(endpoint)
 }
 
 /// The directory for the database and the daemon's files.
@@ -115,6 +141,8 @@ pub fn Config.load(workdir: str) -> Config needs { std.sys.Env } fails { Invalid
         },
         retention_interval_seconds: amount("BOTEL_OTEL_RETENTION_INTERVAL_SECONDS", 10),
         server_url: setting("BOTEL_URL"),
+        observes_itself: is_on("BOTEL_OTEL_ENABLED"),
+        export_endpoint: export_endpoint()?,
         instance_id: setting("BOTEL_DAEMON_INSTANCE_ID"),
     }
 }

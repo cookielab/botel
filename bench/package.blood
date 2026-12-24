@@ -2,7 +2,7 @@ Package {
     name: "bench"
     entry: "bench.main"
     deps: [
-        Dep { name: "botel", caps: [.Env, .Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "botel", caps: [.Env, .Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sqlite", caps: [.Clock], allow_ffi: true }
     ]

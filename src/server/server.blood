@@ -15,6 +15,8 @@ pub struct Health {
     pub workdir: str,
     pub started_at: str,
     pub version: str,
+    /// Where it sends its own telemetry, if it observes itself.
+    @std.Json(omit_empty: true) pub telemetry_url: Option<str>,
     @std.Json(omit_empty: true) pub instance_id: Option<str>,
 }
 
@@ -164,12 +166,51 @@ priv fn reshape(move response: http.Response) -> http.Response {
 /// 100 MB takes 300 MB while it is made.
 priv const SMALL_READ: u64 = 16_000_000
 
-priv fn query(trace_lookback_minutes: u64, max_bytes: u64, mut req: http.Request) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn query(trace_lookback_minutes: u64, max_bytes: u64, mut req: http.Request) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     provide { Api.Live(trace_lookback_minutes, max_bytes), Api.App } { reshape(http.App.handle(mut req)) }
 }
 
-/// Runs the database routes on a worker thread.
-pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore): http.WorkerHandler needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+/// Answers a request that reads the database.
+priv fn answer(trace_lookback_minutes: u64, is_full: bool, turn: std.sync.Semaphore, mut req: http.Request) -> http.Response
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace }
+{
+    if is_full { return failure(503, "clients have not read the last answers yet") }
+    let small = query(trace_lookback_minutes, SMALL_READ, mut req)
+    if small.status != TOO_LARGE { return small }
+    if !turn.acquire_timeout(1, std.time.seconds(2)) { return failure(503, "the database is busy") }
+    defer turn.release(1)
+    let _ = std.mem.trim_heap()
+    query(trace_lookback_minutes, botel.store.MAX_READ, mut req)
+}
+
+/// The message of an answer that says that the server failed.
+priv fn problem(response: http.Response) -> Option<str> {
+    if response.status < 500 { return .None }
+    match (try std.json.decode_bytes<Failure>(response.body.as_bytes())).ok() {
+        .Some(failure) => .Some(failure.error),
+        .None => .Some("no message"),
+    }
+}
+
+/// `answer` with a span for the request, and a log if the server failed.
+priv fn observed_answer(outbox: botel.telemetry.Outbox, meta: http.RequestMeta, trace_lookback_minutes: u64, is_full: bool, turn: std.sync.Semaphore, mut req: http.Request) -> http.Response
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.Log }
+{
+    let span = outbox.start_request(meta, req)
+    let response = provide { botel.telemetry.Trace.Of(outbox, span.context) } { answer(trace_lookback_minutes, is_full, turn, mut req) }
+    if !span.is_recording() { return response }
+    let failed = problem(response)
+    if failed is .Some(message) {
+        std.Log.log(.Error, "botel", "${span.name} answered ${response.status}: $message", [], .Some(botel.telemetry.log_context(span.context)))
+    }
+    outbox.end_request(move span, response.status, failed)
+    response
+}
+
+/// Runs the database routes on a worker thread. Requests with telemetry are never observed, because Botel sends some itself.
+pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, outbox: botel.telemetry.Outbox): http.WorkerHandler
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log }
+{
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let is_full = held.with({ mut held => held.unread() }) > MAX_UNREAD
         let now_ms = ticks()
@@ -180,19 +221,7 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: 
             TRACES_ROUTE | LOGS_ROUTE if is_late => failure(503, "the database is busy"),
             TRACES_ROUTE => receive_otlp(.Traces, req, conn, held),
             LOGS_ROUTE => receive_otlp(.Logs, req, conn, held),
-            _ if is_full => failure(503, "clients have not read the last answers yet"),
-            _ => {
-                let small = query(trace_lookback_minutes, SMALL_READ, mut req)
-                if small.status != TOO_LARGE {
-                    small
-                } else if turn.acquire_timeout(1, std.time.seconds(2)) {
-                    defer turn.release(1)
-                    let _ = std.mem.trim_heap()
-                    query(trace_lookback_minutes, botel.store.MAX_READ, mut req)
-                } else {
-                    failure(503, "the database is busy")
-                }
-            },
+            _ => observed_answer(outbox, meta, trace_lookback_minutes, is_full, turn, mut req),
         })
     }
 }
@@ -251,9 +280,15 @@ priv fn run_maintenance(retention: botel.store.Retention, interval_seconds: u64,
     }
 }
 
+/// Says it on stderr, and in Botel's own logs if it observes itself.
+priv fn say(text: str) needs { std.sys.Stdio, std.Log } {
+    std.sys.Stdio.eprintln("botel: $text")
+    std.Log.log(.Info, "botel", text)
+}
+
 /// Opens the database and serves its routes until `pools` close. Stops the server if that fails.
-priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, handle: http.ServerHandle)
-    needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, outbox: botel.telemetry.Outbox, handle: http.ServerHandle)
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.Log }
     fails { ServerFailed }
 {
     errdefer {
@@ -266,16 +301,16 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
         make_parent(path)?
         let version = check_existing(path)?
         let is_old = version > 0 && version < botel.store.SCHEMA_VERSION
-        if is_old { std.sys.Stdio.eprintln("botel: upgrading $path from schema version $version. A large database takes minutes") }
+        if is_old { say("upgrading $path from schema version $version. A large database takes minutes") }
         provide { sqlite.File.Open(path, readers: readers) } {
             // An upgrade of a large database takes longer than a request may.
             provide { sqlite.Connection(.Upkeep) } { botel.store.set_up()? }
-            if is_old { std.sys.Stdio.eprintln("botel: the upgrade is done") }
+            if is_old { say("the upgrade is done") }
             let stop = std.sync.WaitFlag.new()
             defer std.sync.WaitFlag.close(move stop)
             scope {
                 let maintenance = fork { run_maintenance(config.retention, config.retention_interval_seconds, stop) }
-                provide { Worker(config.trace_lookback_minutes, held, turn), http.SseHub.None } {
+                provide { Worker(config.trace_lookback_minutes, held, turn, outbox), http.SseHub.None } {
                     let batches = fork { pools.batches.run() }
                     let telemetry = fork { pools.telemetry.run() }
                     pools.queries.run()
@@ -311,10 +346,27 @@ priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatche
     }
 }
 
+/// How long the end of the server waits for its last spans and logs to be sent.
+priv const LAST_SEND_NS: u64 = 1_000_000_000
+
+/// Runs the reactor and the database until the server stops.
+priv fn run_server(move server: http.BoundServer, signals: std.sys.SignalWatcher, config: botel.Config, workers: u64, pools: Pools, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, outbox: botel.telemetry.Outbox, handle: http.ServerHandle, health: Health, assets: Assets)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.Log }
+    fails { ServerFailed }
+{
+    say("listening on ${config.host.text()}:${handle.port()}")
+    scope {
+        let database = fork { run_database(config, workers, pools, held, turn, outbox, handle)? }
+        let served = try run_reactor(move server, signals, pools, held, health, assets)
+        database.join()?
+        served?
+    }
+}
+
 /// Serves until SIGINT or SIGTERM, then finishes the open requests. The socket opens before the database, and
 /// requests that need the database wait for it.
 pub fn serve(move config: botel.Config)
-    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, std.Log }
     fails { std.sys.IoError, http.WorkerLimitExceeded, ServerFailed }
 {
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -333,6 +385,10 @@ pub fn serve(move config: botel.Config)
     let held = std.sync.Mutex.new(Held {})
     defer { let _ = std.sync.Mutex.into_inner(move held) }
     let turn = std.sync.Semaphore.new(1)
+    let outbox = botel.telemetry.Outbox.new(config.observes_itself, VERSION) catch {
+        std.os.Errno { code } => fail ServerFailed { message: (std.os.Errno { code }).message() },
+    }
+    defer outbox.close()
     let limits = http.Config { max_body: MAX_BODY_BYTES, idle_ms: BODY_MS, read_progress_ms: BODY_PAUSE_MS }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port: config.port, config: limits, max_conns: MAX_CONNECTIONS }) catch {
         std.sys.IoError { kind, .. } => fail std.sys.io(kind, "${config.host.text()}:${config.port}"),
@@ -347,6 +403,7 @@ pub fn serve(move config: botel.Config)
         workdir: config.workdir.clone(),
         started_at: botel.iso_timestamp(now_ms()),
         version: VERSION,
+        telemetry_url: if config.observes_itself { .Some(config.export_endpoint.clone() ?? botel.address(config.host, handle.port())) } else { .None },
         instance_id: config.instance_id.clone(),
     }
     let assets = Assets {
@@ -377,11 +434,31 @@ pub fn serve(move config: botel.Config)
     // A line on stderr that nobody reads any more must not end the server. No process that it starts inherits this, because
     // only the lines above start one, on macOS.
     std.sys.Process.ignore_sigpipe()
-    std.sys.Stdio.eprintln("botel: listening on ${config.host.text()}:${handle.port()}")
+    let .Some(target) = health.telemetry_url.clone() else {
+        run_server(move server, signals, config, workers, pools, held, turn, outbox, handle, health, assets)?
+        return
+    }
+    let (stop, sent) = (std.sync.WaitFlag.new(), std.sync.WaitFlag.new())
+    defer std.sync.WaitFlag.close(move stop)
+    defer std.sync.WaitFlag.close(move sent)
+    // This server stores nothing any more once it has stopped.
+    let is_other = config.export_endpoint is .Some(_)
     scope {
-        let database = fork { run_database(config, workers, pools, held, turn, handle)? }
-        let served = try run_reactor(move server, signals, pools, held, health, assets)
-        database.join()?
+        let sender = fork {
+            defer sent.notify_all()
+            provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                outbox.send(target, is_other, stop)
+            }
+        }
+        let served = try {
+            provide { log.otlp.Exporter(outbox.logs, .Info) } {
+                run_server(move server, signals, config, workers, pools, held, turn, outbox, handle, health, assets)?
+            }
+        }
+        stop.notify_all()
+        let _ = sent.wait_timeout(LAST_SEND_NS)
+        // Whatever still hangs ends here.
+        std.tasks.Task.cancel(move sender)
         served?
     }
 }

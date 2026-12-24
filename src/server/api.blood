@@ -113,10 +113,10 @@ priv fn wanted(value: Option<str>) -> Option<str> { if value is .Some(text) && !
 /// The connection for an answer that may read `max_bytes`.
 priv fn reader(max_bytes: u64) -> sqlite.Access { if max_bytes < botel.store.MAX_READ { .SmallReader } else { .Reader } }
 
-priv fn get_services(lookback_minutes: u64, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock } {
+priv fn get_services(lookback_minutes: u64, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, botel.telemetry.Trace } {
     try {
         let since = now_ms() - lookback_minutes.to_i64() * MINUTE_MS
-        let data = provide { sqlite.Connection(reader(max_bytes)) } { botel.store.list_services(since)? }
+        let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_services(since)? }
         http.Response.json(200, Data { data })
     } catch {
         error => database_failure(error),
@@ -181,7 +181,7 @@ priv fn trace_filter(since_ms: i64, service: Option<str>, operation: Option<str>
 
 /// A page of the logs that match `filter`, from the time and the attributes in the request.
 priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace }
 {
     try {
         let params = list_params(bounds, limit, lookback, cursor)?
@@ -189,7 +189,7 @@ priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: 
         filter.body = wanted_words("body", filter.body)?
         filter.attributes = attribute_filters(req)?
         if params.after("log") is .Some((time_ms, id)) && (try std.num.parse_i64(id)).ok() is .Some(number) { filter.after = .Some((time_ms, number)) }
-        let found = provide { sqlite.Connection(reader(filter.max_bytes)) } { botel.store.search_logs(filter, params.limit + 1)? }
+        let found = provide { sqlite.Connection(reader(filter.max_bytes)), botel.telemetry.Statements } { botel.store.search_logs(filter, params.limit + 1)? }
         http.Response.json(200, log_page(found, params))
     } catch {
         BadParameter { message } => failure(400, message),
@@ -198,9 +198,9 @@ priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: 
     }
 }
 
-priv fn get_trace(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn get_trace(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     try {
-        match provide { sqlite.Connection(reader(max_bytes)) } { botel.store.find_trace(trace_id, now_ms(), max_bytes)? } {
+        match provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.find_trace(trace_id, now_ms(), max_bytes)? } {
             .Some(data) => http.Response.json(200, Data { data }),
             .None => failure(404, "Trace not found"),
         }
@@ -210,9 +210,9 @@ priv fn get_trace(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite
     }
 }
 
-priv fn get_trace_spans(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn get_trace_spans(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     try {
-        let data = provide { sqlite.Connection(reader(max_bytes)) } { botel.store.list_trace_spans(trace_id, now_ms(), max_bytes)? }
+        let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_trace_spans(trace_id, now_ms(), max_bytes)? }
         http.Response.json(200, Data { data })
     } catch {
         botel.store.TooLarge { message } => failure(TOO_LARGE, message),
@@ -220,9 +220,9 @@ priv fn get_trace_spans(trace_id: str, max_bytes: u64) -> http.Response needs { 
     }
 }
 
-priv fn get_ai_call(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn get_ai_call(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     try {
-        match provide { sqlite.Connection(reader(max_bytes)) } { botel.store.find_ai_call(span_id, max_bytes)? } {
+        match provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.find_ai_call(span_id, max_bytes)? } {
             .Some(data) => http.Response.json(200, Data { data }),
             .None => failure(404, "AI call not found"),
         }
@@ -232,9 +232,9 @@ priv fn get_ai_call(span_id: str, max_bytes: u64) -> http.Response needs { sqlit
     }
 }
 
-priv fn get_span(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn get_span(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     try {
-        match provide { sqlite.Connection(reader(max_bytes)) } { botel.store.find_span(span_id, now_ms(), max_bytes)? } {
+        match provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.find_span(span_id, now_ms(), max_bytes)? } {
             .Some(data) => http.Response.json(200, Data { data }),
             .None => failure(404, "Span not found"),
         }
@@ -245,14 +245,14 @@ priv fn get_span(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.F
 }
 
 /// Answers that need more than `max_bytes` are `TOO_LARGE`.
-pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     fn services() -> http.Response { get_services(trace_lookback_minutes, max_bytes) }
     fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response {
         try {
             let params = list_params(TRACE_LIST, limit, lookback, cursor)?
             let now = now_ms()
             let filter = botel.store.TraceFilter { since_ms: params.since(now), after: params.after("trace"), service: wanted(service) }
-            let found = provide { sqlite.Connection(reader(max_bytes)) } { botel.store.search_traces(filter, params.limit + 1, now)? }
+            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.search_traces(filter, params.limit + 1, now)? }
             http.Response.json(200, trace_page(found, params))
         } catch {
             BadParameter { message } => failure(400, message),
@@ -266,7 +266,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             let filter = trace_filter(params.since(now), service, operation, status, min_duration, req)?
             filter.after = params.after("trace")
             filter.ai_text = wanted(ai_text)
-            let found = provide { sqlite.Connection(reader(max_bytes)) } { botel.store.search_traces(filter, params.limit + 1, now)? }
+            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.search_traces(filter, params.limit + 1, now)? }
             http.Response.json(200, trace_page(found, params))
         } catch {
             BadParameter { message } => failure(400, message),
@@ -281,7 +281,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             let (.Some(group), .Some(aggregate)) = (wanted(group_by), botel.store.TraceAggregate.parse(agg ?? "")) else {
                 fail BadParameter { message: "Expected groupBy and agg=count|avg_duration|p95_duration|error_rate" }
             }
-            let data = provide { sqlite.Connection(reader(max_bytes)) } { botel.store.trace_stats(filter, group, aggregate, params.limit, now)? }
+            let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.trace_stats(filter, group, aggregate, params.limit, now)? }
             http.Response.json(200, Data { data })
         } catch {
             BadParameter { message } => failure(400, message),
@@ -302,7 +302,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
                 attributes: attribute_filters(req)?,
                 max_bytes,
             }
-            let found = provide { sqlite.Connection(reader(max_bytes)) } { botel.store.search_spans(filter, params.limit + 1, now)? }
+            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.search_spans(filter, params.limit + 1, now)? }
             http.Response.json(200, page(found, params) { _ => .None })
         } catch {
             botel.store.TooLarge { message } => failure(TOO_LARGE, message),
@@ -338,7 +338,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
                 body: wanted_words("body", body)?,
                 attributes: attribute_filters(req)?,
             }
-            let data = provide { sqlite.Connection(reader(max_bytes)) } { botel.store.log_stats(filter, group, params.limit)? }
+            let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.log_stats(filter, group, params.limit)? }
             http.Response.json(200, Data { data })
         } catch {
             BadParameter { message } => failure(400, message),
@@ -354,7 +354,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
                 fail BadParameter { message: "Expected type=traces|logs and field=<name>" }
             }
             let now = now_ms()
-            let data = provide { sqlite.Connection(reader(max_bytes)) } {
+            let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } {
                 botel.store.list_facets(counted, name, wanted(key), wanted(service), params.since(now), params.limit, now)?
             }
             http.Response.json(200, Data { data })
@@ -379,7 +379,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
                 min_duration_ms: parse_number("minDurationMs", min_duration)?,
                 text: wanted_words("text", text)?,
             }
-            let found = provide { sqlite.Connection(reader(max_bytes)) } { botel.store.search_ai_calls(filter, params.limit + 1)? }
+            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.search_ai_calls(filter, params.limit + 1)? }
             http.Response.json(200, page(found, params) { _ => .None })
         } catch {
             BadParameter { message } => failure(400, message),
@@ -407,7 +407,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
                 status: parse_status(status)?,
                 min_duration_ms: parse_number("minDurationMs", min_duration)?,
             }
-            let data = provide { sqlite.Connection(reader(max_bytes)) } { botel.store.ai_stats(filter, group, aggregate, params.limit)? }
+            let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.ai_stats(filter, group, aggregate, params.limit)? }
             http.Response.json(200, Data { data })
         } catch {
             BadParameter { message } => failure(400, message),

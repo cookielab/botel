@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces and logs sent over OTLP, shows them and the calls to language models in the browser and in the terminal, and answers queries over HTTP, on the command line and through MCP. It does what Motel does, except that it doesn't observe itself yet. That, metrics and Sentry come next, as the [plan](docs/plan.md) says.
+A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces and logs sent over OTLP, shows them and the calls to language models in the browser and in the terminal, and answers queries over HTTP, on the command line and through MCP. It does what Motel does. Metrics and Sentry come next, as the [plan](docs/plan.md) says.
 
 ## Build and run
 
@@ -85,6 +85,10 @@ It asks the server that `botel start` launched, also if that starts or moves lat
 
 The state directory, `~/.local/state/botel` by default, holds the database, the log `daemon.log`, and the list of running servers in `instances`. After an update of Botel run `botel restart`, because `botel start` keeps the old server if it still runs. The new one may have to upgrade a large database, which takes minutes. `start` and `restart` wait for that and say so. If you interrupt it, the server goes on.
 
+### Botel in Botel
+
+With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements and its logs as the service `botel`. Run `botel restart` with it if a server already runs. The pages don't record what they ask for only to stay up to date.
+
 ### Development
 
 `mise run ci` runs every check, the same way CI does. It downloads a browser for the tests of the pages, which on Linux needs [some libraries](https://playwright.dev/docs/browsers#install-system-dependencies). `pnpm dev` in `web/` serves the pages while you change them, with the data of the server at `BOTEL_URL`, by default the one on port 27686. `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
@@ -106,6 +110,8 @@ The state directory, `~/.local/state/botel` by default, holds the database, the 
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |
+| `BOTEL_OTEL_ENABLED` | Off. `1` makes the server record its own requests and logs |
+| `BOTEL_OTEL_EXPORTER_ENDPOINT` | This server. Another OTLP server for them, such as `http://127.0.0.1:4318`, with an IPv4 address or `localhost` |
 | `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel`. Another one, with another port, gives a second, separate daemon |
 | `BOTEL_URL` | The server that `botel mcp` asks. By default it finds one that runs |
 
