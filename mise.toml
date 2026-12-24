@@ -22,6 +22,7 @@ run = [
   "node web/src/openapi.ts >build/web/openapi.json",
   "cp skills/botel-debug/SKILL.md build/web/debug.md",
   "cp skills/botel-debug/references/effect.md build/web/effect.md",
+  "cp docs/blood-apps.md build/web/blood.md",
 ]
 
 [tasks.build]
@@ -33,7 +34,13 @@ run = ["mkdir -p build", "blood build botel.main -o build/botel"]
 description = "Typecheck web/ and run its tests against build/botel, some of them in the browser that Playwright pins"
 depends = ["web-packages"]
 dir = "web"
-run = ["pnpm typecheck", "pnpm exec playwright install chromium-headless-shell", "pnpm test"]
+run = [
+  "pnpm typecheck",
+  "pnpm exec playwright install chromium-headless-shell",
+  "pnpm test --exclude test/bloodApp.test.ts",
+  # By itself, because it compiles an app on all cores, and others have limits of time.
+  "pnpm test bloodApp",
+]
 
 [tasks.bench]
 description = "Measure ingest and search, and check that a hundred rounds of retention leave nothing behind"

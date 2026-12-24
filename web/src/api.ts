@@ -348,7 +348,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					error: NotFound,
 				})
 					.annotate(OpenApi.Summary, "Get a documentation page")
-					.annotate(OpenApi.Description, "Returns the full markdown content of a documentation page. Available documents: 'debug' (hypothesis-driven debugging workflow using Botel), 'effect' (Effect-specific instrumentation and runtime guidance)."),
+					.annotate(OpenApi.Description, "Returns the full markdown content of a documentation page. Available documents: 'debug' (hypothesis-driven debugging workflow using Botel), 'effect' (Effect-specific instrumentation and runtime guidance), 'blood' (setup and instrumentation of Blood apps)."),
 
 				HttpApiEndpoint.get("aiCalls", "/api/ai/calls", {
 					query: {

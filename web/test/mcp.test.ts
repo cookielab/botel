@@ -56,7 +56,7 @@ test("the official client lists 19 tools and gets an answer from each", async ()
 		ai_stats: [{ groupBy: "model", agg: "count" }, group("gpt", 1)],
 		traces_stats: [{ groupBy: "service", agg: "p95_duration", ...odd }, group("shop", 1)],
 		logs_stats: [{ groupBy: "severity" }, group("WARN", 2)],
-		docs_index: [{}, { docs: [expect.objectContaining({ name: "debug" }), expect.objectContaining({ name: "effect" })] }],
+		docs_index: [{}, { docs: [expect.objectContaining({ name: "debug" }), expect.objectContaining({ name: "effect" }), expect.objectContaining({ name: "blood" })] }],
 		get_doc: [{ name: "debug" }, { data: expect.stringContaining("# Botel debug") }],
 		openapi: [{}, expect.objectContaining({ openapi: "3.1.0" })],
 	}

@@ -239,6 +239,10 @@ Prompts and responses are private data. Quote only what the user needs to see.
 
 If the target repo uses Effect, read `references/effect.md` before you change its runtime or add instrumentation. A running server has the same text at `GET /api/docs/effect`.
 
+## Blood
+
+If the target repo is written in Blood, read `GET /api/docs/blood` before you add instrumentation. It has a file to copy that sends spans and logs, and says how to use it. If the app already exports with `otel` or `log.otlp`, change only the address. In debug blocks, set the keys above with `span.set_str("debug.hypothesis", "cache-miss")`, and in logs with `.Str("debug.hypothesis", "cache-miss")` in the list of fields.
+
 ## Cleanup
 
 `scripts/clear-botel-debug.mts` removes every block between the two markers from the JavaScript and TypeScript files below a directory. It needs Node 22.18 or newer:

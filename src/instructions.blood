@@ -38,6 +38,7 @@ pub fn instructions(config: Config) -> str {
     Documentation:
     - Debug workflow: GET $url/api/docs/debug
     - Effect guide: GET $url/api/docs/effect
+    - Guide for Blood apps: GET $url/api/docs/blood
 
     For full API details, query the OpenAPI spec at $url/openapi.json.
     For setup guidance with Effect, query $url/api/docs/effect.

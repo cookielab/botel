@@ -48,6 +48,7 @@ pub struct Assets {
     pub openapi: Option<str> = .None,
     pub debug: Option<str> = .None,
     pub effect: Option<str> = .None,
+    pub blood: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -135,12 +136,14 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): ht
                 docs: [
                     Doc { name: "debug", title: "Botel Debug Workflow", path: "/api/docs/debug" },
                     Doc { name: "effect", title: "Effect Instrumentation Guide", path: "/api/docs/effect" },
+                    Doc { name: "blood", title: "Guide for Blood Apps", path: "/api/docs/blood" },
                 ],
             }),
             DOC_ROUTE => match req.param(0) ?? "" {
                 "debug" => asset(assets.debug, "debug.md", PLAIN),
                 "effect" => asset(assets.effect, "effect.md", PLAIN),
-                _ => failure(404, "Unknown doc. Available: debug, effect"),
+                "blood" => asset(assets.blood, "blood.md", PLAIN),
+                _ => failure(404, "Unknown doc. Available: debug, effect, blood"),
             },
             _ => http.Response.json(200, health),
         })
@@ -412,6 +415,7 @@ pub fn serve(move config: botel.Config)
         openapi: read_asset("openapi.json"),
         debug: read_asset("debug.md"),
         effect: read_asset("effect.md"),
+        blood: read_asset("blood.md"),
     }
     let entry = botel.daemon.Entry {
         pid: health.pid,
