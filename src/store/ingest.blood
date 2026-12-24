@@ -47,6 +47,38 @@ pub struct LogRecord {
     pub attributes: std.SecureMap<str, str>,
 }
 
+/// What an attribute takes besides its text, with its IDs and index entries, roughly.
+priv const ATTRIBUTE_BYTES: u64 = 200
+
+/// About how many bytes the attributes take for one span or log. Each is stored as JSON and as a row.
+priv fn attributes_bytes(attributes: std.SecureMap<str, str>) -> u64 {
+    attributes.len() * ATTRIBUTE_BYTES + 2 * std.json.encode_secure_map(attributes).len()
+}
+
+/// About how many bytes `ingest_spans` would write. Every span stores the attributes of its resource again, so it can be
+/// thousands of times the size of the request.
+pub fn spans_bytes(resources: [ResourceSpans]) -> u64 {
+    let bytes: u64 = 0
+    for resource in resources {
+        let shared = attributes_bytes(resource.attributes)
+        for span in resource.spans {
+            bytes += shared + attributes_bytes(span.attributes) + span.operation_name.len()
+            for event in span.events { bytes += event.name.len() + event.attributes.len() }
+        }
+    }
+    bytes
+}
+
+/// The same for `ingest_logs`.
+pub fn logs_bytes(resources: [ResourceLogs]) -> u64 {
+    let bytes: u64 = 0
+    for resource in resources {
+        let shared = attributes_bytes(resource.attributes)
+        for log in resource.logs { bytes += shared + attributes_bytes(log.attributes) + log.body.len() }
+    }
+    bytes
+}
+
 priv fn write_attributes(tx: sql.Tx, span: SpanRecord, attributes: std.SecureMap<str, str>) needs { sql.Db } fails { sql.Error } {
     let keys = attributes.keys_view()
     let values = attributes.values_view()

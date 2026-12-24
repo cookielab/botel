@@ -172,6 +172,24 @@ test("a body that cannot be decoded or is too large changes nothing", async () =
 	expect((await post(botel, "/api/nope", "text/plain", "x".repeat(1024 * 1024 + 1))).status).toBe(413)
 })
 
+test("a request that would store far more than it holds is refused, and the largest batch of a Collector is not", async () => {
+	const botel = await startBotel(temporaryDatabase())
+	const now = `${Date.now()}000000`
+	const records = (count: number) => Array.from({ length: count }, (_, i) => ({ traceId: "ab".repeat(16), spanId: `${i + 1}`.padStart(16, "0"), timeUnixNano: now, startTimeUnixNano: now, endTimeUnixNano: now }))
+	const attributes = (count: number, length: number) => Array.from({ length: count }, (_, i) => ({ key: `attribute.${i}`, value: { stringValue: "x".repeat(length) } }))
+	const traces = (count: number, resource: { attributes: unknown }) => JSON.stringify({ resourceSpans: [{ resource, scopeSpans: [{ spans: records(count) }] }] })
+	const logs = (count: number, resource: { attributes: unknown }) => JSON.stringify({ resourceLogs: [{ resource, scopeLogs: [{ logRecords: records(count) }] }] })
+	for (const resource of [{ attributes: attributes(1, 1_000_000) }, { attributes: attributes(1000, 1) }]) {
+		for (const [path, body] of [["/v1/traces", traces(4000, resource)], ["/v1/logs", logs(4000, resource)]] as const) {
+			const refused = await post(botel, path, "application/json", body)
+			expect([refused.status, await refused.json()]).toEqual([413, { error: expect.stringContaining("would store over 256 MB") }])
+		}
+	}
+	expect((await run(botel.api.services())).data).toEqual([])
+	const stored = await post(botel, "/v1/traces", "application/json", traces(8192, { attributes: attributes(30, 50) }))
+	expect(await stored.json()).toEqual({ insertedSpans: 8192 })
+}, 30_000)
+
 test("log lists have Motel's bounds", async () => {
 	const botel = await startBotel(temporaryDatabase())
 	const old = { timeUnixNano: `${Date.now() - 2 * 3_600_000}000000`, body: { stringValue: "old" }, traceId: "t" }

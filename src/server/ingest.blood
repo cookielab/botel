@@ -2,6 +2,17 @@ namespace botel.server
 
 priv const MAX_OTLP_BYTES: u64 = 32 * 1024 * 1024
 
+/// The most that one request may write, as `spans_bytes` and `logs_bytes` count it. All other writes wait meanwhile.
+priv const MAX_STORED_MB: u64 = 256
+
+/// The request would write more than that.
+@derive(Copy)
+priv struct TooMuch {}
+
+priv fn check_stored(bytes: u64) fails { TooMuch } {
+    if bytes > MAX_STORED_MB * 1024 * 1024 { fail TooMuch {} }
+}
+
 @derive(Copy)
 priv enum Signal { Traces, Logs }
 
@@ -19,19 +30,21 @@ priv struct IngestedLogs {
 
 priv fn ingest_traces(body: [u8], is_protobuf: bool) -> u64
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
-    fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error }
+    fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error, TooMuch }
 {
     let export = if is_protobuf { botel.otlp.TraceExport.from_protobuf(body)? } else { std.json.decode_bytes<botel.otlp.TraceExport>(body)? }
     let resources = export.records()?
+    check_stored(botel.store.spans_bytes(resources))?
     provide { sqlite.Connection(.Writer) } { botel.store.ingest_spans(resources)? }
 }
 
 priv fn ingest_logs(body: [u8], is_protobuf: bool) -> u64
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
-    fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error }
+    fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error, TooMuch }
 {
     let export = if is_protobuf { botel.otlp.LogExport.from_protobuf(body)? } else { std.json.decode_bytes<botel.otlp.LogExport>(body)? }
     let resources = export.records()?
+    check_stored(botel.store.logs_bytes(resources))?
     provide { sqlite.Connection(.Writer) } { botel.store.ingest_logs(resources)? }
 }
 
@@ -55,6 +68,7 @@ priv fn post_otlp(signal: Signal, req: http.Request) -> http.Response needs { sq
         std.json.Bad { at, expected, .. } => failure(400, "invalid OTLP JSON at byte $at: expected $expected"),
         proto.Error { fault: .FieldLimit { .. }, .. } => too_many_messages(),
         proto.Error { at, fault } => failure(400, "invalid OTLP protobuf at byte $at: $fault"),
+        TooMuch {} => failure(413, "the request would store over $MAX_STORED_MB MB. Every span and log stores the attributes of its resource"),
         std.sys.IoError { kind, .. } => failure(500, kind.message()),
         error => database_failure(error),
     }
