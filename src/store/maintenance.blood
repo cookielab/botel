@@ -218,12 +218,12 @@ priv struct FirstPoint {
     pub series_id: i64,
 }
 
-/// Deletes series whose points are gone. Points go in the order of their key, so those are all that end before the first point.
-priv fn delete_ended_series() -> bool needs { sql.Db } fails { sql.Error } {
-    match sql"SELECT period, series_id FROM metric_points ORDER BY period, series_id LIMIT 1".query_opt<FirstPoint>()? {
-        .Some(first) => delete_series(sql"(last_period, id) < (${first.period}, ${first.series_id})")?,
-        .None => delete_series(sql"1")?,
-    }
+/// Deletes series whose points are gone, of those that only had some in periods after `after`. In the order of the key, a series
+/// that ends before the first point there has none.
+priv fn delete_ended_series(after: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let first = sql"SELECT period, series_id FROM metric_points WHERE period > $after ORDER BY period, series_id LIMIT 1".query_opt<FirstPoint>()?
+        ?? FirstPoint { period: std.i64.MAX, series_id: std.i64.MAX }
+    delete_series(sql"last_period > $after AND first_period > $after AND (last_period, id) < (${first.period}, ${first.series_id})")?
 }
 
 /// After points that were dated ahead are gone, deletes the series that had no others. The rest and their metrics count as if
@@ -325,7 +325,7 @@ priv fn run_step(step: Step, retention: Retention, now_ms: i64) -> bool needs { 
             match step {
                 .ExpireTraces => expire_traces(retention, cutoff_ms)?,
                 .ExpireLogs => expire_logs(retention, cutoff_ms)?,
-                .ExpirePoints => expire_points(cutoff_ms)? || delete_ended_series()? || end_future_series()?,
+                .ExpirePoints => expire_points(cutoff_ms)? || delete_ended_series(std.i64.MIN)? || delete_ended_series(period_of(now_ms + MAX_AHEAD_MS))? || end_future_series()?,
                 .EvictFuture => evict_future(retention, now_ms)? || evict_excess_points(retention)?,
                 .EvictTraces => evict_traces(retention)?,
                 .EvictLogs => evict_logs(retention)?,

@@ -611,7 +611,11 @@ test "points that are dated ahead go first if the database is too large, and the
             maintain_now(default_retention())?
             assert points_of("ahead")? == 1500
             maintain_now(Retention { max_size_mb: 1, ..default_retention() })?
-            assert points_of("ahead")? == 0 && points_of("fresh")? == 200
+            assert points_of("ahead")? < 100 && points_of("fresh")? == 200
+            // Once the last of them are gone, the series that has older points too and its metric end with those.
+            provide { sqlite.Connection(.Writer) } { sql.exec_script("DELETE FROM metric_points WHERE time_ms > ${NOW + DAY_MS}")? }
+            maintain_now(default_retention())?
+            assert points_of("ahead")? == 0
             assert number(sql"SELECT count(*) FROM metrics WHERE last_time_ms > ${NOW + PERIOD_MS}")? == 0
             // They would stay until the date of their last point.
             maintain_at(NOW + DAY_MS + 2 * PERIOD_MS, default_retention())?
@@ -702,6 +706,23 @@ test "deleting points reads no others, however many are left" {
             let (first, last) = (ChosenPoint { period: 1, series_id: 1, time_ms: 1, variant: 0, bytes: 0 }, ChosenPoint { period: 2, series_id: 1, time_ms: 1, variant: 0, bytes: 0 })
             let plan = sql"EXPLAIN QUERY PLAN DELETE FROM metric_points WHERE ${points_between(first, last)}".query_as<PlanStep>()?
             assert plan[0].detail == "SEARCH metric_points USING PRIMARY KEY ((period,series_id,time_ms,variant)>(?,?,?,?) AND (period,series_id,time_ms,variant)<(?,?,?,?))"
+        }
+    }
+}
+
+test "series whose points were dated ahead go with their last one, also while others are left" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                store_points("fresh", -600_000, 20)?
+                store_points("ahead", 2 * DAY_MS, 3000)?
+            }
+            maintain_now(Retention { max_size_mb: 2, ..default_retention() })?
+            assert points_of("ahead")? > 0 && points_of("ahead")? < 3000 && points_of("fresh")? == 20
+            assert number(sql"SELECT count(*) FROM metric_series WHERE id NOT IN (SELECT series_id FROM metric_points)")? == 0
         }
     }
 }
