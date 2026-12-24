@@ -647,7 +647,7 @@ test "what another server stores or deletes right before a step counts" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
-        let old = NOW - 8 * DAY_MS
+        let (old, late) = (NOW - 8 * DAY_MS, period_of(NOW + 2 * DAY_MS))
         let cases: Vec<(str, Step, str, str)> = [
             // A trace that looked expired gets a span.
             (
@@ -657,6 +657,11 @@ test "what another server stores or deletes right before a step counts" {
             ),
             // The other server deleted the same.
             ("logs", .ExpireLogs, "DELETE FROM logs; DELETE FROM log_attributes; INSERT INTO maintenance VALUES ('uncompacted_bytes', 7)", "SELECT value = 7 FROM maintenance WHERE key = 'uncompacted_bytes'"),
+            ("points", .ExpirePoints, "DELETE FROM metric_points; DELETE FROM metric_series; DELETE FROM metrics; UPDATE maintenance SET value = 0", "SELECT value = 0 FROM maintenance WHERE key = 'metric_bytes'"),
+            // A series without points gets one.
+            ("series", .ExpirePoints, "INSERT INTO metric_points (period, series_id, time_ms, variant, value) SELECT ${period_of(NOW)}, id, $NOW, 0, 7 FROM metric_series", "SELECT count(*) = 1 FROM metric_series"),
+            // So does one whose points were dated ahead.
+            ("ahead", .ExpirePoints, "INSERT INTO metric_points (period, series_id, time_ms, variant, value) SELECT $late, id, $late * $PERIOD_MS, 0, 7 FROM metric_series WHERE last_period = $late", "SELECT count(*) = 2 FROM metric_series"),
         ]
         let wrong: Vec<str> = []
         for (name, step, script, expected) in cases {
@@ -666,7 +671,16 @@ test "what another server stores or deletes right before a step counts" {
                     set_up()?
                     match name {
                         "trace" => { let _ = ingest("api", [ai_span("t", "x", old - NOW)])? },
-                        _ => { let _ = store_logs("api", [log(old, "x", .None, .None)?])? },
+                        "logs" => { let _ = store_logs("api", [log(old, "x", .None, .None)?])? },
+                        "points" => { let _ = store_metrics("", "", gauge("m", old - NOW, "1", ""))? },
+                        "series" => {
+                            let _ = store_metrics("", "", gauge("m", 0, "1", ""))?
+                            sql.exec_script("DELETE FROM metric_points")?
+                        },
+                        _ => {
+                            let _ = store_metrics("", "", "${gauge("m", 0, "1", "")},${gauge("m", 2 * DAY_MS, "1", label("a", "1"))}")?
+                            sql.exec_script("DELETE FROM metric_points WHERE period = $late")?
+                        },
                     }
                 }
                 let waits = std.sync.Mutex.new(true)
