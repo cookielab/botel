@@ -168,7 +168,7 @@ export type MetricGroup = typeof MetricGroup.Type
 
 export const MetricSeriesItem = Schema.Struct({
 	...MetricItem.fields,
-	groups: Schema.Array(MetricGroup).pipe(Schema.annotateKey({ description: "Highest total first: last of gauges, increase of sums, count of histograms and summaries" })),
+	groups: Schema.Array(MetricGroup).pipe(Schema.annotateKey({ description: "Highest total first: last of gauges and of cumulative sums that are not monotonic, increase of other sums, count of histograms and summaries" })),
 	leftOut: Schema.Number.pipe(Schema.annotateKey({ description: "How many groups with lower totals are missing" })),
 	skippedPoints: Schema.Number.pipe(Schema.annotateKey({ description: "How many points had NaN or infinity, which no number here includes" })),
 }).annotate({ identifier: "MetricSeries" })
