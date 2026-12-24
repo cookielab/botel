@@ -270,7 +270,7 @@ export const MetricChart = Html.component({
 				h.thead(h.tr(
 					h.th.attr("scope", "col").class(head, "w-full max-w-0 truncate pl-0 text-left align-bottom").attr("title", clip(by ?? "")).children(clip(by ?? "Line")),
 					h.th.attr("scope", "col").class(head, "text-right align-bottom", model.at !== null && "text-ink").children(timeOf(drawing, step), step >= pending && h.span.class("block text-xs").children("can still change")),
-					hasTotal && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children("Whole time"),
+					hasTotal && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children(["rate", "increase", "count"].includes(view.id) ? "Total" : "Whole time"),
 					hasGaps && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children("In gaps"),
 					canFilter && h.th.attr("scope", "col").class(head, "pr-0").children(h.span.class("sr-only").children("Filter")),
 				)),
@@ -286,7 +286,7 @@ export const MetricChart = Html.component({
 							),
 						),
 						h.td.class(cell, "text-right font-medium").children(valueOf(h.props, drawing, line, step) ?? h.span.attr("aria-label", "no value").class("font-normal text-ink-3").children("–")),
-						hasTotal && h.td.class(cell, "text-right text-ink-2 max-sm:hidden").children(line.total === undefined ? "–" : `${line.totalAtLeast ? "≥ " : ""}${formatValue(line.total, unit, view.id === "rate")}`),
+						hasTotal && h.td.class(cell, "text-right text-ink-2 max-sm:hidden").children(line.total === undefined ? "–" : `${line.totalAtLeast ? "≥ " : ""}${formatValue(line.total, unit, false)}`),
 						hasGaps && h.td.class(cell, "text-right text-ink-2 max-sm:hidden").children(amountInGaps(metric, line.group.inGaps ?? 0)),
 						canFilter && h.td.class(cell, "pr-0 text-right").children(
 							// The server cuts longer values, and only a whole one matches.

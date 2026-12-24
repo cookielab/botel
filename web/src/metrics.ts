@@ -101,6 +101,7 @@ export interface Line {
 	readonly values: ReadonlyArray<number | undefined>
 	/** Whether the real value is that or higher. */
 	readonly atLeast: ReadonlyArray<boolean>
+	/** Over the whole time. For a rate it is the amount, because the time before the application started would lower the rate. */
 	readonly total: number | undefined
 	readonly totalAtLeast: boolean
 	/** The first step that can still change. */
@@ -159,7 +160,7 @@ export const draw = (metric: MetricSeriesItem, meta: Meta, by: string | undefine
 			breaks[step] = !goesOn
 		}
 		const complete = Math.floor((Date.parse(group.completeUntil) - from) / stepMs)
-		return { key, name, group, values, atLeast, breaks, total: readStat(group.total, stat), totalAtLeast: isAtLeast(group.total), pending: Math.max(0, Math.min(steps, complete)) }
+		return { key, name, group, values, atLeast, breaks, total: readStat(group.total, stat === "rate" ? "increase" : stat), totalAtLeast: isAtLeast(group.total), pending: Math.max(0, Math.min(steps, complete)) }
 	}
 	const serverRank = serverRankOf(metric)
 	// The totals of a summary have no percentiles.

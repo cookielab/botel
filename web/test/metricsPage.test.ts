@@ -92,6 +92,15 @@ test("the chart is read with the keys: the time, the value and the line", () => 
 		}))
 })
 
+test("a rate has the amount beside it, because the time before the application started would lower a rate for the whole time", () => {
+	const metric = series([group(null, [0, 0, 7, 7], { total: { increase: 840, rate: 3.5 } })])
+	return open("/metrics?name=requests", fakeServer({ [PATH]: () => answer([metric]) }), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("columnheader", text("Total"))).toExist()
+			yield* play.expect(HtmlLocator.role("row", text(/^Rate/))).toHaveText(/7\/s840$/)
+		}))
+})
+
 test("what the answer leaves out is said", () => {
 	const metric = series([group("/cart", [1, 2, 3, 4], { inGaps: 12 })], { leftOut: 30, skippedPoints: 1 })
 	return open("/metrics?name=requests&by=route", fakeServer({ [PATH]: () => answer([metric], { truncated: true, step: 300 }) }), (play) =>
