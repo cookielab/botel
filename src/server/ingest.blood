@@ -3,7 +3,7 @@ namespace botel.server
 priv const MAX_OTLP_BYTES: u64 = 32 * 1024 * 1024
 
 /// The most that one request may write, as `spans_bytes` and `logs_bytes` count it. All other writes wait meanwhile.
-priv const MAX_STORED_MB: u64 = 256
+priv const MAX_STORED_MB: u64 = 320
 
 /// The request would write more than that.
 @derive(Copy)

@@ -172,7 +172,7 @@ test("a body that cannot be decoded or is too large changes nothing", async () =
 	expect((await post(botel, "/api/nope", "text/plain", "x".repeat(1024 * 1024 + 1))).status).toBe(413)
 })
 
-test("a request that would store far more than it holds is refused, and the largest batch of a Collector is not", async () => {
+test("a request that would store far more than it holds is refused, and a full batch of a Collector is not", async () => {
 	const botel = await startBotel(temporaryDatabase())
 	const now = `${Date.now()}000000`
 	const records = (count: number) => Array.from({ length: count }, (_, i) => ({ traceId: "ab".repeat(16), spanId: `${i + 1}`.padStart(16, "0"), timeUnixNano: now, startTimeUnixNano: now, endTimeUnixNano: now }))
@@ -181,7 +181,7 @@ test("a request that would store far more than it holds is refused, and the larg
 	const logs = (count: number, resource: { attributes: unknown }) => JSON.stringify({ resourceLogs: [{ resource, scopeLogs: [{ logRecords: records(count) }] }] })
 	const refuse = async (path: string, body: string) => {
 		const refused = await post(botel, path, "application/json", body)
-		expect([refused.status, await refused.json()]).toEqual([413, { error: expect.stringContaining("would store over 256 MB") }])
+		expect([refused.status, await refused.json()]).toEqual([413, { error: expect.stringContaining("would store over 320 MB") }])
 	}
 	for (const resource of [{ attributes: attributes(1, 1_000_000) }, { attributes: attributes(1000, 1) }]) {
 		for (const [path, body] of [["/v1/traces", traces(4000, resource)], ["/v1/logs", logs(4000, resource)]] as const) {
@@ -195,9 +195,11 @@ test("a request that would store far more than it holds is refused, and the larg
 	const longIds = records(1000).map((record) => ({ ...record, traceId: "x".repeat(10_000) }))
 	await refuse("/v1/traces", JSON.stringify({ resourceSpans: [{ resource: { attributes: attributes(100, 1) }, scopeSpans: [{ spans: longIds }] }] }))
 	await refuse("/v1/traces", JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: Array.from({ length: 250_000 }, (_, i) => ({ traceId: "t", spanId: `${i}` })) }] }] }))
-	expect(botel.output.stderr).toContain("botel: refused telemetry: the request would store over 256 MB")
+	expect(botel.output.stderr).toContain("botel: refused telemetry: the request would store over 320 MB")
 	expect((await run(botel.api.services())).data).toEqual([])
-	const stored = await post(botel, "/v1/traces", "application/json", traces(8192, { attributes: attributes(30, 50) }))
+	const spans = records(8192).map((record) => ({ ...record, attributes: attributes(24, 15) }))
+	const batch = JSON.stringify({ resourceSpans: [{ resource: { attributes: attributes(30, 50) }, scopeSpans: [{ spans }] }] })
+	const stored = await post(botel, "/v1/traces", "application/json", batch)
 	expect(await stored.json()).toEqual({ insertedSpans: 8192 })
 }, 30_000)
 
