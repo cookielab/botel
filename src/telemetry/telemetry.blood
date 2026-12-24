@@ -156,7 +156,7 @@ pub fn log_context(context: otel.SpanContext) -> std.log.SpanContext {
 /// Nothing is sent twice, because a log that is stored twice stays twice. What fails goes to stderr, because a log would have
 /// to be sent too.
 pub fn Outbox.send(outbox: Outbox, endpoint: str, sends_last: bool, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
-    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint: "$endpoint/v1/traces", headers: [("X-Botel-Self", "1")], timeout_ms: TIMEOUT_MS, max_retries: 0 })
+    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint: log.otlp.traces_url(endpoint), headers: [("X-Botel-Self", "1")], timeout_ms: TIMEOUT_MS, max_retries: 0 })
     let logs = log.otlp.Config {
         endpoint: endpoint.clone(),
         service_name: SERVICE_NAME,
