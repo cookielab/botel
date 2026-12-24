@@ -46,10 +46,15 @@ priv fn start(other: Option<OtherDaemon>, config: botel.Config) -> Msg
 priv enum Job {
     Start,
     Stop(OtherDaemon),
-    Load(Query),
+    Load(Wanted),
     /// Say `done` if it worked.
     Run { program: Program, done: str },
 }
+
+/// Enough that none waits for another kind: the list, two traces, the logs, and two for the attributes, which are the slowest.
+priv const QUERY_WORKERS: u64 = 6
+/// A program that opens a browser can stay for two seconds.
+priv const PROGRAM_WORKERS: u64 = 2
 
 /// Does jobs until there are no more to come.
 priv fn work(jobs: std.sync.Channel<Job>, messages: std.sync.Channel<Msg>, waker: terminal.Waker, config: botel.Config)
@@ -59,7 +64,7 @@ priv fn work(jobs: std.sync.Channel<Job>, messages: std.sync.Channel<Msg>, waker
         let answer: Msg = match job {
             .Start => provide { OnScreen(messages, waker) } { start(.None, config) },
             .Stop(other) => provide { OnScreen(messages, waker) } { start(.Some(other.clone()), config) },
-            .Load(query) => .Loaded { query: query.clone(), result: load_traces(query, config) },
+            .Load(wanted) => load(wanted, config),
             .Run { program, done } => .Notice(match program.start() { .Ok(_) => done.clone(), .Err(message) => message.clone() }),
         }
         tell(move answer, messages, waker)
@@ -99,7 +104,7 @@ priv fn act(mut session: Session, jobs: std.sync.Channel<Job>, programs: std.syn
         let job: Result<Job, str> = match effect {
             .Start => .Ok(.Start),
             .Stop(other) => .Ok(.Stop(other.clone())),
-            .Load(query) => .Ok(.Load(query.clone())),
+            .Load(wanted) => .Ok(.Load(wanted.clone())),
             .Copy { text, done } => run_job(copier(text), done),
             .CopyInstructions => run_job(copier(botel.instructions(config)), "Copied instructions"),
             .Open { url, done } => run_job(opener(url), done),
@@ -155,11 +160,9 @@ pub fn run(config: botel.Config)
     let wake = terminal.WakeChannel.open()
     let waker = wake.waker()
     scope {
-        // Two each, because a query can be slow, and a program that opens a browser can stay for two seconds.
-        let first = fork { work(jobs, messages, waker, config) }
-        let second = fork { work(jobs, messages, waker, config) }
-        let third = fork { work(programs, messages, waker, config) }
-        let fourth = fork { work(programs, messages, waker, config) }
+        let workers = Vec.new_linear()
+        for _ in 0..QUERY_WORKERS { workers.push_linear(fork { work(jobs, messages, waker, config) }) }
+        for _ in 0..PROGRAM_WORKERS { workers.push_linear(fork { work(programs, messages, waker, config) }) }
         let clock = fork { ring(alarms, messages, waker) }
         let _ = act(mut session, jobs, programs, alarms, config)
         let status = tui.run(
@@ -168,10 +171,13 @@ pub fn run(config: botel.Config)
             options,
             wake,
             messages,
-            { mut session, mut v => draw(mut session.app, std.sys.Clock.wall().ns / botel.NS_PER_MS, mut v) },
+            { mut session, mut v =>
+                let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
+                draw(mut session.app, now_ms, zone_offset(now_ms), mut v)
+            },
             { mut session, move msg =>
                 if msg is .Due { session.alarm = .None }
-                session.app.on_message(msg, std.sys.Clock.now())
+                session.app.on_message(move msg, std.sys.Clock.now())
                 act(mut session, jobs, programs, alarms, config)
             },
             { mut session, event, input =>
@@ -185,10 +191,7 @@ pub fn run(config: botel.Config)
         jobs.close()
         programs.close()
         alarms.close()
-        first.join_ok()
-        second.join_ok()
-        third.join_ok()
-        fourth.join_ok()
+        workers.drain_with { move worker => worker.join_ok() }
         clock.join_ok()
     }
     jobs.release()

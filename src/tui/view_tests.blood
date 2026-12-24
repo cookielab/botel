@@ -24,7 +24,8 @@ priv fn hostile_screen(columns: u16, lines: u16) -> Screen {
 }
 
 test "names cannot control the terminal or move the columns" {
-    let screen = hostile_screen(60, 20)
+    // Too low for a trace below the list.
+    let screen = hostile_screen(60, 17)
     let sent = screen.terminal_app.ansi_str()
     for bad in ["\x1b[2J", "\x1b]", "\x07", "\x08", "\t", "\u{9b}", "\u{85}", "\u{202e}", "\u{2066}", "\u{200f}", "\u{2028}"] { assert !sent.contains(bad) }
     for i in 0..NAMES.len() {
@@ -64,7 +65,7 @@ test "every screen fits every size" {
 test "the smallest terminal shows traces, and all of the help by scrolling" {
     let screen = hostile_screen(40, 8)
     assert screen.terminal_app.row(3).ends_with("5ms    1sp   0s")
-    assert screen.terminal_app.row(7) == " j/k move · ? help · q quit"
+    assert screen.terminal_app.row(7) == " enter open · ? help · q quit"
     send(mut screen, "?")
     assert screen.terminal_app.contains("move selection")
     send(mut screen, "jjjjjjjjjjjjjjjjjjjj")
@@ -90,4 +91,86 @@ test "the selected row is inverted where there are too few colors for its backgr
     answer(mut screen, Query { service: "shop", ai_text: .None }, list_of([row("a", "first"), row("b", "second")]))
     let sent = screen.terminal_app.ansi_str()
     assert sent.contains("\x1b[1;7m") || sent.contains("\x1b[0;1;7m")
+}
+
+/// The interface with a trace, logs and facets whose every text is one of `NAMES`.
+priv fn hostile_details(columns: u16, lines: u16) -> Screen {
+    let screen = hostile_screen(columns, lines)
+    let spans: Vec<botel.Span> = []
+    let logs: Vec<botel.Log> = []
+    for i in 0..60 {
+        let name = NAMES[i % 10]
+        let text = std.json.encode({ name })
+        let tags = "{$text:$text,\"long\":${std.json.encode({ name.repeat(200) })}}"
+        spans.push(botel.Span {
+            service_name: name.clone(),
+            scope_name: .Some(name.clone()),
+            kind: .Some(name.clone()),
+            is_running: i % 7 == 1,
+            // Deeper than the column with the names is wide.
+            depth: i,
+            status: if i % 3 == 0 { "error" } else { "ok" },
+            duration_ms: if i % 9 == 0 { std.i64.MAX } else { i.to_i64() - 1 },
+            start_time: if i % 5 == 4 { name.clone() } else { "1970-01-01T00:00:00.00${i % 10}Z" },
+            warnings: [name.clone(), name.clone(), name.clone()],
+            events: [botel.SpanEvent { name: name.clone(), timestamp: name.clone(), attributes: tags.clone() }],
+            ..span_of("$i$name", 0, .Some(name.clone()), tags)
+        })
+        logs.push(botel.Log { severity_text: name.clone(), scope_name: .Some(name.clone()), attributes: tags, ..log_of("$i", name, .Some(name.clone()), .Some("0${NAMES[0]}")) })
+    }
+    let trace = botel.Trace {
+        trace_id: "t0", service_name: "", root_operation_name: "", started_at: "", is_running: true, duration_ms: 7, span_count: 60, error_count: 20, warnings: ["w"], spans,
+    }
+    screen.app.on_message(.TraceLoaded { row: row("t0", ""), spans: .Loaded(LoadedTrace.new(trace)), logs: logs.clone() }, screen.now)
+    screen.app.effects.clear()
+    screen
+}
+
+/// What leads to every place, in some of its states.
+priv const WAYS: [str; 12] = ["", "\r", "\rG", "\rjjjh", "\r/a", "\r/a\rnn", "\r\r", "\r\rG", "\r\r\x04\x04\x04", "\t", "\tG", "f"]
+
+priv fn go(mut screen: Screen, keys: str) {
+    send(mut screen, keys)
+    if screen.app.place == .Logs {
+        let logs = screen.app.trace.logs.clone()
+        answer_logs(mut screen, logs)
+        send(mut screen, "j")
+    }
+    if screen.app.picker.is_open {
+        screen.app.on_message(.FacetsLoaded { query: FacetQuery { service: "shop", key: .None }, result: .Ok([botel.Facet { value: name.clone(), count: std.i64.MAX } for name in NAMES]) }, screen.now)
+        send(mut screen, "\x1b[Bx\x7f")
+    }
+}
+
+test "attributes, events, logs and facets cannot control the terminal" {
+    for keys in WAYS {
+        let screen = hostile_details(130, 40)
+        go(mut screen, keys)
+        let sent = screen.terminal_app.ansi_str()
+        for bad in ["\x1b[2J", "\x1b]", "\x07", "\x08", "\t", "\u{9b}", "\u{85}", "\u{202e}", "\u{2066}", "\u{200f}", "\u{2028}"] { assert !sent.contains(bad) }
+    }
+}
+
+test "every place fits every size, also while it changes" {
+    let sizes: Vec<(u16, u16)> = [(40, 8), (41, 9), (80, 24), (99, 17), (100, 10), (100, 8), (300, 100), (1, 1), (20, 4)]
+    for keys in WAYS {
+        let screen = hostile_details(80, 24)
+        go(mut screen, keys)
+        for (columns, lines) in sizes {
+            screen.terminal_app.resize(columns, lines)
+            paint(mut screen)
+            assert tui.lint_layout(screen.terminal_app.rt.view.decl, screen.terminal_app.rt.laid).is_empty()
+        }
+    }
+}
+
+test "at 40 x 8 every place shows what is selected and the way out" {
+    for (keys, wanted) in [("\r", "esc back"), ("\r\r", "esc back"), ("\t", "esc back"), ("f", "esc cancel")] {
+        let screen = show_trace(build_tree(), 40, 8)
+        send(mut screen, keys)
+        if screen.app.place == .Logs { answer_logs(mut screen, [log_of("1", "root of all logs")]) }
+        screen.app.on_message(.FacetsLoaded { query: FacetQuery { service: "shop", key: .None }, result: .Ok([botel.Facet { value: "root", count: 1 }]) }, screen.now)
+        paint(mut screen)
+        assert screen.terminal_app.contains(wanted) && screen.terminal_app.contains("root")
+    }
 }

@@ -1,0 +1,285 @@
+namespace botel.tui
+
+// `waterfallNav.test.ts` in Motel. Its tests of `resolveCollapseStep` press the keys here.
+
+priv fn span_of(id: str, depth: u64, parent: Option<str> = .None, tags: str = "{}") -> botel.Span {
+    botel.Span {
+        span_id: id.clone(),
+        parent_span_id: parent.clone(),
+        service_name: "svc",
+        scope_name: .None,
+        kind: .None,
+        operation_name: id.clone(),
+        start_time: "1970-01-01T00:00:00.000Z",
+        is_running: false,
+        duration_ms: 1,
+        status: "ok",
+        depth,
+        tags: tags.clone(),
+        warnings: [],
+        events: [],
+    }
+}
+
+/// root ( a ( a1 a2 ) b ( b1 ( b1a ) ) c )
+priv fn build_tree() -> Vec<botel.Span> {
+    [
+        span_of("root", 0), span_of("a", 1, .Some("root")), span_of("a1", 2, .Some("a")), span_of("a2", 2, .Some("a")),
+        span_of("b", 1, .Some("root")), span_of("b1", 2, .Some("b")), span_of("b1a", 3, .Some("b1")), span_of("c", 1, .Some("root")),
+    ]
+}
+
+priv const ALL: str = "root a a1 a2 b b1 b1a c"
+
+priv fn index_of(spans: [botel.Span], id: str) -> u64 { spans.find_index({ span => span.span_id == id }) ?? 999 }
+
+priv fn visible_ids(spans: [botel.Span], collapsed: str) -> str {
+    let ids: Set<str> = Set.new()
+    for id in collapsed.split(" ") { let _ = ids.insert(id.clone()) }
+    let names: Vec<str> = [spans[at].span_id.clone() for at in visible_rows(spans, tree_of(spans, 0), ids)]
+    std.text.join(names, " ")
+}
+
+/// The interface with a trace of `spans` in the list, which is loaded.
+priv fn show_trace(spans: [botel.Span], columns: u16 = 160, lines: u16 = 40) -> Screen {
+    let screen = open_screen(columns, lines)
+    answer(mut screen, Query { service: "shop", ai_text: .None }, list_of([row("t", "op")]))
+    load_spans(mut screen, spans, [])
+    screen
+}
+
+/// Answers for the trace `t` with these spans.
+priv fn load_spans(mut screen: Screen, spans: [botel.Span], logs: [botel.Log]) {
+    screen.app.effects.clear()
+    let trace = botel.Trace {
+        trace_id: "t",
+        service_name: "svc",
+        root_operation_name: "op",
+        started_at: "1970-01-01T00:00:00.000Z",
+        is_running: false,
+        duration_ms: 5,
+        span_count: spans.len(),
+        error_count: 0,
+        warnings: [],
+        spans: [span.clone() for span in spans],
+    }
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Loaded(LoadedTrace.new(trace)), logs: [log.clone() for log in logs] }, screen.now)
+    paint(mut screen)
+}
+
+priv fn selected_id(screen: Screen) -> str { match screen.app.trace.selected_span() { .Some(span) => span.span_id.clone(), .None => "" } }
+
+priv fn shown_ids(screen: Screen) -> str {
+    let .Some(loaded) = screen.app.trace.loaded else { return "" }
+    let names: Vec<str> = [loaded.trace.spans[at].span_id.clone() for at in screen.app.trace.rows]
+    std.text.join(names, " ")
+}
+
+priv fn click_span(mut screen: Screen, id: str) {
+    let at = index_of(build_tree(), id)
+    screen.app.on_message(.SelectSpan(at), screen.now)
+}
+
+/// The waterfall of the tree with these spans collapsed, `id` selected and then `keys` pressed.
+priv fn step(collapsed: str, id: str, keys: str) -> Screen {
+    let screen = show_trace(build_tree())
+    for one in collapsed.split(" ") {
+        if one.is_empty() { continue }
+        click_span(mut screen, one)
+        send(mut screen, "h")
+    }
+    click_span(mut screen, id)
+    send(mut screen, keys)
+    screen
+}
+
+priv fn is_collapsed(screen: Screen, id: str) -> bool { screen.app.trace.collapsed.contains(id) }
+
+test "getVisibleSpans: returns the full list when nothing is collapsed" { assert visible_ids(build_tree(), "") == ALL }
+
+test "getVisibleSpans: hides direct children of a collapsed node" { assert visible_ids(build_tree(), "a") == "root a b b1 b1a c" }
+
+test "getVisibleSpans: hides transitive descendants of a collapsed node" { assert visible_ids(build_tree(), "b") == "root a a1 a2 b c" }
+
+test "getVisibleSpans: collapsing a leaf changes nothing visually (no children to hide)" { assert visible_ids(build_tree(), "c") == ALL }
+
+test "getVisibleSpans: handles multiple collapsed sibling subtrees" { assert visible_ids(build_tree(), "a b") == "root a b c" }
+
+test "getVisibleSpans: collapsing root hides everything but root" { assert visible_ids(build_tree(), "root") == "root" }
+
+test "getVisibleSpans: collapsing a node and its descendant is idempotent" { assert visible_ids(build_tree(), "b b1") == "root a a1 a2 b c" }
+
+test "getWaterfallSuffixMetrics: uses the widest visible duration as the shared suffix width" {
+    assert duration_width([1, 57_000, 120]) == "120ms".len()
+}
+
+test "getWaterfallSuffixMetrics: layout reserves the suffix once and leaves the rest for the bar" {
+    let columns = columns_of(72, duration_width([57_000, 1]))
+    assert columns.duration == 3 && columns.label + 1 + columns.bar + 1 + columns.duration == 72
+}
+
+test "getWaterfallSuffixMetrics: layout fits inside contentWidth at narrow widths without overflow" {
+    for width in 14u64..=120 {
+        for duration in [3u64, 5, 7] {
+            let columns = columns_of(width, duration)
+            assert columns.label + 1 + columns.bar + 1 + duration == width && columns.bar >= 1 && columns.label >= 4
+        }
+    }
+}
+
+test "findParentIndex: returns null for the root span" { assert tree_of(build_tree(), 0)[0].parent is .None }
+
+test "findParentIndex: returns the immediate parent index in the same list" {
+    let spans = build_tree()
+    let nodes = tree_of(spans, 0)
+    for (child, parent) in [("a1", "a"), ("b1a", "b1"), ("c", "root")] { assert nodes[index_of(spans, child)].parent == .Some(index_of(spans, parent)) }
+}
+
+test "findParentIndex: works against a filtered (visible) list — parent is the nearest shallower ancestor before index" {
+    assert selected_id(step("b1", "b1", "h")) == "b"
+}
+
+test "findParentIndex: returns null on out-of-range index instead of crashing" {
+    let (spans, collapsed): (Vec<botel.Span>, Set<str>) = (build_tree(), Set.new())
+    assert collapse_step(spans, tree_of(spans, 0), mut collapsed, 999, false) == 999 && collapsed.is_empty()
+}
+
+test "findParentIndex: returns null on empty input" {
+    let collapsed: Set<str> = Set.new()
+    assert tree_of([], 0).is_empty() && collapse_step([], [], mut collapsed, 0, false) == 0
+}
+
+test "findFirstChildIndex: returns next index when the next span is deeper" {
+    let spans = build_tree()
+    for (parent, child) in [("a", "a1"), ("b1", "b1a"), ("root", "a")] { assert first_child(tree_of(spans, 0), index_of(spans, parent)) == .Some(index_of(spans, child)) }
+}
+
+test "findFirstChildIndex: returns null for leaf spans" {
+    let spans = build_tree()
+    for leaf in ["a1", "c"] { assert first_child(tree_of(spans, 0), index_of(spans, leaf)) is .None }
+}
+
+test "findFirstChildIndex: returns null on out-of-range index" { assert first_child(tree_of(build_tree(), 0), 999) is .None }
+
+test "findFirstChildIndex: returns null on empty input" { assert first_child([], 0) is .None }
+
+test "`right`: expanding a collapsed node keeps the same span selected" {
+    let screen = step("a", "a", "l")
+    assert !is_collapsed(screen, "a") && selected_id(screen) == "a" && shown_ids(screen) == ALL
+}
+
+test "`right`: on an expanded parent, walks selection into its first visible child" {
+    let screen = step("", "a", "l")
+    assert screen.app.trace.collapsed.is_empty() && selected_id(screen) == "a1"
+}
+
+test "`right`: on a leaf, is a no-op" {
+    let screen = step("", "a1", "l")
+    assert screen.app.trace.collapsed.is_empty() && selected_id(screen) == "a1"
+}
+
+test "`right`: on root (expanded with children) walks into first child" { assert selected_id(step("", "root", "l")) == "a" }
+
+test "`right`: on root (collapsed) expands it" {
+    let screen = step("root", "root", "l")
+    assert !is_collapsed(screen, "root") && selected_id(screen) == "root" && shown_ids(screen) == ALL
+}
+
+test "`right`: when nothing is selected, is a no-op" {
+    // In the list no span is selected.
+    let screen = show_trace(build_tree())
+    send(mut screen, "l")
+    assert screen.app.trace.collapsed.is_empty() && shown_ids(screen) == ALL
+}
+
+test "`right`: when index is stale (past visible end), is a no-op rather than crashing" {
+    let screen = step("", "c", "")
+    screen.app.trace.selected = 999
+    send(mut screen, "l")
+    assert screen.app.trace.collapsed.is_empty() && shown_ids(screen) == ALL
+}
+
+test "`left`: collapsing an expanded parent keeps the same span selected" {
+    let screen = step("", "a", "h")
+    assert is_collapsed(screen, "a") && selected_id(screen) == "a" && shown_ids(screen) == "root a b b1 b1a c"
+}
+
+test "`left`: on a leaf, walks to its parent" {
+    let screen = step("", "a1", "h")
+    assert selected_id(screen) == "a" && screen.app.trace.collapsed.is_empty()
+}
+
+test "`left`: on a deep leaf, walks to its immediate parent (not all the way to root)" { assert selected_id(step("", "b1a", "h")) == "b1" }
+
+test "`left`: on a collapsed parent, walks to its parent (since it has no expanded kids to collapse)" {
+    let screen = step("a", "a", "h")
+    assert selected_id(screen) == "root" && is_collapsed(screen, "a")
+}
+
+test "`left`: on root, is a no-op" { assert selected_id(step("root", "root", "h")) == "root" }
+
+test "`left`: when nothing is selected, is a no-op" {
+    let screen = show_trace(build_tree())
+    send(mut screen, "h")
+    assert screen.app.trace.collapsed.is_empty() && shown_ids(screen) == ALL
+}
+
+test "press l then l: navigates root → a → a1 (no double-collapse)" {
+    let screen = step("", "root", "l")
+    assert selected_id(screen) == "a"
+    send(mut screen, "l")
+    assert selected_id(screen) == "a1"
+}
+
+test "h-then-h-then-h on a leaf reaches root via collapse-then-walk pattern" {
+    let screen = step("", "b1a", "h")
+    assert selected_id(screen) == "b1" && !is_collapsed(screen, "b1")
+    send(mut screen, "h")
+    assert selected_id(screen) == "b1" && is_collapsed(screen, "b1")
+    send(mut screen, "h")
+    assert selected_id(screen) == "b"
+}
+
+test "rapid collapse/expand on the same node converges to the original state" {
+    let screen = step("", "a", "hlhlhlhlhl")
+    assert screen.app.trace.collapsed.is_empty() && selected_id(screen) == "a"
+}
+
+test "walking right past a leaf is idempotent (no crash, no state change)" {
+    let screen = step("", "a1", "")
+    for _ in 0..3 {
+        send(mut screen, "l")
+        assert selected_id(screen) == "a1"
+    }
+}
+
+test "walking left past root is idempotent" { assert selected_id(step("root", "root", "hh")) == "root" }
+
+test "collapse then move to another span then expand: state stays consistent" {
+    let screen = step("", "a", "h")
+    click_span(mut screen, "b1a")
+    send(mut screen, "h")
+    assert selected_id(screen) == "b1" && is_collapsed(screen, "a")
+}
+
+test "never returns a selectedIndex that is out of the new visible range" {
+    for (collapsed, id) in [("", "root"), ("", "a"), ("", "a2"), ("", "b1a"), ("a", "a"), ("a", "b"), ("b", "b"), ("root", "root")] {
+        for key in ["h", "l"] {
+            let screen = step(collapsed, id, key)
+            assert screen.app.trace.rows.contains(screen.app.trace.selected)
+        }
+    }
+}
+
+test "collapsing then expanding the same node restores the original state" {
+    let screen = step("", "a", "hl")
+    assert screen.app.trace.collapsed.is_empty() && selected_id(screen) == "a" && shown_ids(screen) == ALL
+}
+
+test "collapsing an ancestor of the currently selected span keeps the ancestor visible (selection moves up)" {
+    let spans = build_tree()
+    let collapsed: Set<str> = Set.new()
+    let _ = collapsed.insert("b")
+    let rows = visible_rows(spans, tree_of(spans, 0), collapsed)
+    assert !rows.contains(index_of(spans, "b1a")) && rows[place_in(rows, index_of(spans, "b1a"))] == index_of(spans, "b")
+}

@@ -1,0 +1,352 @@
+namespace botel.tui
+
+priv fn shop_query() -> Query { Query { service: "shop", ai_text: .None } }
+
+/// The loads that the interface wants now, as texts.
+priv fn take_loads(mut screen: Screen) -> str {
+    let found: Vec<str> = []
+    for effect in std.mem.take(mut screen.app.effects) {
+        let .Load(wanted) = effect else { continue }
+        found.push(match wanted {
+            .Traces(query) => if query.attribute is .Some((key, value)) { "list $key=$value" } else { "list" },
+            .Trace { row, with_spans } => if with_spans { "spans ${row.trace_id}" } else { "logs ${row.trace_id}" },
+            .Logs(service) => "logs of $service",
+            .Facets(query) => "facets of ${query.key ?? "keys"}",
+        })
+    }
+    std.text.join(found, ", ")
+}
+
+/// The texts that were copied, and the addresses that were opened.
+priv fn take_texts(mut screen: Screen) -> Vec<str> {
+    let texts: Vec<str> = []
+    for effect in std.mem.take(mut screen.app.effects) {
+        match effect { .Copy { text, .. } => texts.push(text.clone()), .Open { url, .. } => texts.push(url.clone()), _ => () }
+    }
+    texts
+}
+
+priv fn log_of(id: str, body: str, trace: Option<str> = .None, span: Option<str> = .None) -> botel.Log {
+    botel.Log {
+        id: id.clone(),
+        timestamp: "1970-01-01T00:00:00.000Z",
+        service_name: "shop",
+        severity_text: "ERROR",
+        body: body.clone(),
+        trace_id: trace.clone(),
+        span_id: span.clone(),
+        scope_name: .None,
+        attributes: "{\"service.name\":\"shop\",\"job\":\"nightly\"}",
+    }
+}
+
+priv fn answer_logs(mut screen: Screen, logs: [botel.Log]) {
+    screen.app.on_message(.LogsLoaded { service: "shop", result: .Ok([log.clone() for log in logs]) }, screen.now)
+    paint(mut screen)
+}
+
+priv fn many_spans(count: u64, prefix: str) -> Vec<botel.Span> {
+    let spans: Vec<botel.Span> = [span_of("root", 0)]
+    for i in 0..count { spans.push(span_of("$prefix$i", 1, .Some("root"))) }
+    spans
+}
+
+test "the selected span stays on its line when the trace is loaded again, when spans arrive before it, and when the trace is evicted" {
+    let screen = show_trace(many_spans(40, "op"), 160, 20)
+    send(mut screen, "\r\x04\x04")
+    let (id, line) = (selected_id(screen), selected_line(screen))
+    let y = 0u64
+    for i in 0..20 { if screen.terminal_app.row(i) == line { y = i } }
+    load_spans(mut screen, many_spans(40, "op"), [])
+    assert selected_id(screen) == id && screen.terminal_app.row(y) == line
+
+    let more = many_spans(3, "new")
+    for i in 1..41 { more.push(many_spans(40, "op")[i].clone()) }
+    load_spans(mut screen, more, [])
+    assert selected_id(screen) == id && screen.terminal_app.row(y) == line
+
+    // Another trace takes its place in the list, and the database no longer has it.
+    answer(mut screen, shop_query(), list_of([row("u", "other")]))
+    assert selected_id(screen) == id && screen.terminal_app.row(y) == line
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Gone, logs: [] }, screen.now)
+    paint(mut screen)
+    assert selected_id(screen) == id && screen.terminal_app.row(y) == line && screen.terminal_app.contains("no longer stored")
+    // Back in the list the other one is shown.
+    send(mut screen, "\x1b[27u")
+    assert screen.app.trace.id() == .Some("u") && take_loads(mut screen).contains("spans u")
+}
+
+test "a selected span that ends up below a collapsed one gives the selection to it" {
+    let screen = step("a", "c", "")
+    // `c` is below `a` now.
+    load_spans(mut screen, [span_of("root", 0), span_of("a", 1), span_of("c", 2), span_of("d", 1)], [])
+    assert selected_id(screen) == "a" && shown_ids(screen) == "root a d"
+}
+
+test "spans are loaded again only when the trace has changed, and its logs always" {
+    let screen = show_trace(build_tree())
+    let _ = take_loads(mut screen)
+    let changed = Row { span_count: 9, ..row("t", "op") }
+    let running = Row { is_running: true, ..row("t", "op") }
+    for (listed, wanted) in [(row("t", "op"), "logs t"), (changed, "spans t"), (running, "spans t")] {
+        answer(mut screen, shop_query(), list_of([listed.clone()]))
+        assert take_loads(mut screen) == wanted
+        screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: [] }, screen.now)
+    }
+    // Unless somebody asks.
+    send(mut screen, "r")
+    answer(mut screen, shop_query(), list_of([row("t", "op")]))
+    assert take_loads(mut screen).contains("spans t")
+}
+
+test "only two traces are loaded at once, and then the one that is selected" {
+    let screen = open_screen(160, 30)
+    let rows: Vec<Row> = [row("t$i", "op$i") for i in 0..9]
+    answer(mut screen, shop_query(), list_of(rows))
+    let _ = take_loads(mut screen)
+    send(mut screen, "jjjjj")
+    assert take_loads(mut screen) == "spans t1"
+    screen.app.on_message(.TraceFailed { row: row("t0", "op0"), message: "too late" }, screen.now)
+    assert take_loads(mut screen) == "spans t5" && screen.app.trace.error is .None
+}
+
+test "a failed reload keeps the trace, and a failed first one says why" {
+    let screen = show_trace(build_tree())
+    screen.app.on_message(.TraceFailed { row: row("t", "op"), message: "the disk is gone" }, screen.now)
+    paint(mut screen)
+    assert shown_ids(screen) == ALL && screen.terminal_app.row(39).contains("the disk is gone")
+
+    let empty = open_screen(160, 30)
+    answer(mut empty, shop_query(), list_of([row("t", "op")]))
+    assert empty.terminal_app.contains("Loading trace details...")
+    empty.app.on_message(.TraceFailed { row: row("t", "op"), message: "the disk is gone" }, empty.now)
+    paint(mut empty)
+    assert empty.terminal_app.row(6).contains("the disk is gone")
+}
+
+test "Ctrl-N and Ctrl-P open the traces around the open one, also after it left the list" {
+    let screen = open_screen(160, 30)
+    answer(mut screen, shop_query(), list_of([row("a", "one"), row("b", "two"), row("c", "three")]))
+    send(mut screen, "\r\x0e")
+    assert screen.app.place == .Waterfall && screen.app.trace.id() == .Some("b")
+    answer(mut screen, shop_query(), list_of([row("a", "one"), row("c", "three")]))
+    assert screen.app.trace.id() == .Some("b")
+    send(mut screen, "\x0e")
+    assert screen.app.trace.id() == .Some("c")
+    // The last one stays.
+    send(mut screen, "\x0e")
+    assert screen.app.trace.id() == .Some("c") && screen.app.place == .Waterfall
+    send(mut screen, "\x10")
+    assert screen.app.trace.id() == .Some("a")
+}
+
+/// Would end a line, clear the screen, end a paste, set the title and turn the text around.
+priv const HOSTILE: str = "one\n\x1b[2J\x1b[201~\x1b]0;t\x07\ttwo\u{202e}\u{9b}\r"
+
+test "what is copied cannot control a terminal, and values keep their newlines" {
+    let screen = open_screen(160, 30)
+    answer(mut screen, shop_query(), list_of([row("t$HOSTILE", "op")]))
+    let quoted = std.json.encode({ HOSTILE })
+    let span = botel.Span { warnings: [HOSTILE], ..span_of("s$HOSTILE", 0, .None, "{\"plain\":\"${"long ".repeat(3000)}\",$quoted:$quoted}") }
+    let trace = botel.Trace {
+        trace_id: "", service_name: "", root_operation_name: "", started_at: "", is_running: false, duration_ms: 0, span_count: 1, error_count: 0, warnings: [], spans: [span],
+    }
+    let logs: Vec<botel.Log> = [log_of("1", HOSTILE, .Some("t$HOSTILE"), .Some("s$HOSTILE"))]
+    screen.app.on_message(.TraceLoaded { row: row("t$HOSTILE", "op"), spans: .Loaded(LoadedTrace.new(trace)), logs: logs.clone() }, screen.now)
+    let _ = take_texts(mut screen)
+    send(mut screen, "y\ryo\ryjyjyjy")
+    let ids = "traceId=tone  two spanId=sone  two"
+    let url = "http://127.0.0.1:1/trace/tone%0A%1B%5B2J%1B%5B201~%1B%5D0%3Bt%07%09two%E2%80%AE%C2%9B%0D?span=sone%0A%1B%5B2J%1B%5B201~%1B%5D0%3Bt%07%09two%E2%80%AE%C2%9B%0D"
+    // A tab becomes a space, so that words stay apart. The long value is whole.
+    assert take_texts(mut screen) == ["traceId=tone  two", ids.clone(), url, "long ".repeat(3000), "one\n two", "one\n two", "one\n two"]
+
+    send(mut screen, "\t")
+    answer_logs(mut screen, logs)
+    let _ = take_texts(mut screen)
+    send(mut screen, "y")
+    assert take_texts(mut screen) == [ids]
+}
+
+test "the picker says that it is loading while everything else works, and its choice filters the traces" {
+    let screen = open_screen(120, 30)
+    answer(mut screen, shop_query(), list_of([row("a", "one"), row("b", "two")]))
+    let _ = take_loads(mut screen)
+    send(mut screen, "f")
+    assert screen.terminal_app.contains("Loading attributes...") && take_loads(mut screen) == "facets of keys"
+    // It can be left, and what comes later isn't loaded twice.
+    send(mut screen, "\x1b[27uj")
+    assert selected_line(screen).starts_with(" · two") && !screen.terminal_app.contains("Loading attributes")
+    send(mut screen, "fuser")
+    assert take_loads(mut screen) == "spans b"
+    let keys: Vec<botel.Facet> = [botel.Facet { value: "http.method", count: 2 }, botel.Facet { value: "user.id", count: 1 }]
+    screen.app.on_message(.FacetsLoaded { query: FacetQuery { service: "shop", key: .None }, result: .Ok(keys) }, screen.now)
+    paint(mut screen)
+    assert !screen.terminal_app.contains("http.method") && screen.terminal_app.contains("user.id")
+    send(mut screen, "\r")
+    assert screen.terminal_app.contains("Loading values...") && take_loads(mut screen) == "facets of user.id"
+    screen.app.on_message(.FacetsLoaded { query: FacetQuery { service: "shop", key: .Some("user.id") }, result: .Ok([botel.Facet { value: "7", count: 1 }]) }, screen.now)
+    send(mut screen, "\r")
+    assert take_loads(mut screen) == "list user.id=7" && screen.terminal_app.row(0).contains("[user.id=7]")
+    let filtered = Query { attribute: .Some(("user.id", "7")), ..shop_query() }
+    answer(mut screen, filtered, list_of([row("b", "two")]))
+    assert screen.terminal_app.contains("TRACES 1 ")
+    // What was loaded before the filter is still known.
+    send(mut screen, "\x1b[27u")
+    assert screen.app.attribute is .None && screen.terminal_app.contains("TRACES 2 ")
+}
+
+test "the selected log stays when new ones arrive, and leads to its trace, also if a filter hides that" {
+    let screen = open_screen(120, 30)
+    answer(mut screen, shop_query(), list_of([row("a", "one"), row("b", "two")]))
+    send(mut screen, "/one\r\t")
+    assert screen.terminal_app.contains("Loading recent service logs...")
+    let old = [log_of("3", "third"), log_of("2", "second", .Some("b"), .Some("s")), log_of("1", "first", .Some("gone"))]
+    answer_logs(mut screen, old)
+    send(mut screen, "j")
+    let line = selected_line(screen)
+    assert line.contains("second") && screen.terminal_app.contains("job  nightly")
+    let more: Vec<botel.Log> = [log_of("4", "fourth")]
+    for log in old { more.push(log.clone()) }
+    answer_logs(mut screen, more)
+    assert selected_line(screen) == line
+
+    send(mut screen, "j\r")
+    assert screen.app.place == .Logs && screen.terminal_app.contains("not in the list")
+    send(mut screen, "k\r")
+    assert screen.app.place == .Traces && selected_line(screen).starts_with(" · two")
+}
+
+test "Tab goes to the logs and back to the span that was open" {
+    let screen = step("", "a1", "\r")
+    assert screen.app.place == .Span
+    send(mut screen, "\t")
+    assert screen.app.place == .Logs
+    send(mut screen, "\t")
+    assert screen.app.place == .Span && selected_id(screen) == "a1"
+    // Another service has other traces.
+    send(mut screen, "\t]\t")
+    assert screen.app.place == .Traces && screen.app.service == "blog"
+}
+
+test "a value that is longer than the screen can be read to its end, and a reload doesn't move it" {
+    let text = std.text.join(["line $i" for i in 0..60], "\\n")
+    let spans = [span_of("s", 0, .None, "{\"short\":\"1\",\"long\":\"$text\",\"last\":\"2\"}")]
+    let screen = show_trace(spans, 80, 20)
+    send(mut screen, "\r\rj")
+    assert screen.terminal_app.contains("▸ long") && !screen.terminal_app.contains("line 59")
+    let pages: u64 = 0
+    while !screen.terminal_app.contains("line 59") && pages < 9 {
+        send(mut screen, "\x04")
+        pages += 1
+        assert screen.app.trace.content.selected == 1
+    }
+    let shown = screen.terminal_app.text()
+    load_spans(mut screen, spans, [])
+    assert pages == 5 && screen.terminal_app.text() == shown
+    send(mut screen, "j")
+    assert screen.terminal_app.contains("▸ last")
+}
+
+test "the wheel moves the rows below the mouse, and a click opens a span" {
+    let screen = show_trace(many_spans(60, "op"), 160, 20)
+    // The waterfall is on the right.
+    send(mut screen, "\x1b[<65;100;10M\x1b[<65;100;10M")
+    assert screen.app.trace.scroll.offset == 2 && screen.app.scroll.offset == 0
+    send(mut screen, "\x1b[<0;100;8M")
+    assert screen.app.place == .Waterfall && selected_id(screen) == "op2"
+}
+
+test "bars are drawn in eighths of a cell, or in whole ones without colors" {
+    assert bar_of(0, 100, 100, 4) == Bar { start: 0, end: 32 }
+    // Nothing is outside of the trace, and every span can be seen.
+    assert bar_of(100, 5, 100, 4) == Bar { start: 31, end: 32 } && bar_of(-5, -5, 100, 4) == Bar { start: 0, end: 1 }
+    assert bar_of(0, 0, 0, 4) == Bar { start: 0, end: 8 }
+    assert bar_parts(Bar { start: 12, end: 26 }, 5, true) == [(.Lane, " "), (.BarStart, "▌"), (.Bar, "█"), (.BarEnd, "▎"), (.Row, " ")]
+    assert bar_parts(Bar { start: 12, end: 26 }, 5, false) == [(.Lane, " "), (.Bar, "███"), (.Row, " ")]
+    for (start, end) in [(0u64, 1u64), (3, 8), (7, 9), (0, 40), (39, 40)] {
+        for is_exact in [true, false] {
+            let cells: u64 = 0
+            for (_, text) in bar_parts(Bar { start, end }, 5, is_exact) { cells += text.str_width() }
+            assert cells == 5
+        }
+    }
+}
+
+test "text is broken into safe lines, and says when it goes on" {
+    assert wrap("", 10, 3) == [""]
+    assert wrap("one two three", 8, 3) == ["one two", "three"]
+    assert wrap("a\n\nb\n", 8, 9) == ["a", "", "b", ""]
+    assert wrap("日本語日本語", 5, 9) == ["日本", "語日", "本語"]
+    assert wrap("aaaabbbbcccc", 4, 2) == ["aaaa", "bbb…"]
+    assert wrap(HOSTILE, 20, 9) == ["one", " two"]
+}
+
+/// A copy of 10,000 spans needs more.
+@budget(max_heap_allocs: 8000)
+priv fn send_cheaply(mut screen: Screen, keys: str) { send(mut screen, keys) }
+
+test "a key in a trace of 10,000 spans copies none of them" {
+    // Shorter names wouldn't be on the heap.
+    let screen = show_trace(many_spans(10_000, "an operation with a long name "))
+    send(mut screen, "\r")
+    for keys in ["j", "\x04", "G", "k", "\r", "\x1b[27u", "h", "l", "\x1b[<65;9;10M"] { send_cheaply(mut screen, keys) }
+    assert selected_id(screen) == "an operation with a long name 0"
+}
+
+test "a trace that the database evicted is found out also when only its logs are asked for, and keeps them" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-tui")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let config = botel.Config { database_path: dir.join("t.sqlite")?, ..botel.Config.load("/")? }
+        store_spans(config.database_path, "shop", ["{\"traceId\":\"kept\",\"spanId\":\"s\",\"name\":\"op\",\"startTimeUnixNano\":\"1000000\",\"endTimeUnixNano\":\"2000000\"}"])?
+        for (id, is_kept) in [("kept", true), ("evicted", false)] {
+            let screen = open_screen(160, 30)
+            answer(mut screen, shop_query(), list_of([row(id, "op")]))
+            let trace = botel.Trace { trace_id: "", service_name: "", root_operation_name: "", started_at: "", is_running: false, duration_ms: 1, span_count: 1, error_count: 0, warnings: [], spans: [span_of("s", 0)] }
+            screen.app.on_message(.TraceLoaded { row: row(id, "op"), spans: .Loaded(LoadedTrace.new(trace)), logs: [log_of("1", "kept log", .Some(id.clone()), .Some("s"))] }, screen.now)
+            screen.app.effects.clear()
+            send(mut screen, "\r")
+            // Newer traces push it out of the list.
+            answer(mut screen, shop_query(), list_of([]))
+            load_all(mut screen, config)
+            assert screen.app.trace.is_gone == !is_kept && screen.app.trace.logs.is_empty() == is_kept && selected_id(screen) == "s"
+        }
+    }
+}
+
+test "a trace that was left and opened again gets its spans, also if only its logs were on their way" {
+    let screen = open_screen(160, 30)
+    let rows = [row("t", "op"), row("u", "other")]
+    answer(mut screen, shop_query(), list_of(rows))
+    load_spans(mut screen, build_tree(), [])
+    answer(mut screen, shop_query(), list_of(rows))
+    assert take_loads(mut screen) == "logs t"
+    send(mut screen, "jk")
+    let _ = take_loads(mut screen)
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: [] }, screen.now)
+    assert take_loads(mut screen) == "spans t"
+}
+
+test "a click on a span ends the filter of the list, and the filter has room beside the number of services" {
+    let screen = show_trace(build_tree(), 100, 30)
+    send(mut screen, "/op :error")
+    assert screen.terminal_app.contains("TRACES 0/1 · filter: op :error")
+    // The filter hid the trace, so it is loaded again.
+    send(mut screen, "\x03op")
+    load_spans(mut screen, build_tree(), [])
+    send(mut screen, "\x1b[<0;70;8M")
+    assert screen.app.place == .Waterfall && !screen.app.is_filter_open && selected_id(screen) == "a"
+}
+
+test "beside the waterfall the attributes keep half of the lines, however many logs there are" {
+    let screen = open_screen(120, 20)
+    answer(mut screen, shop_query(), list_of([row("t", "op")]))
+    let tags = "{${std.text.join(["\"key$i\":\"value$i\"" for i in 0..9], ",")}}"
+    let logs: Vec<botel.Log> = [log_of("$i", "a\nb\nc", .None, .Some("s")) for i in 0..4]
+    load_spans(mut screen, [span_of("s", 0, .None, tags)], logs)
+    send(mut screen, "\r")
+    for shown in ["key0  value0", "key3  value3", "… 5 more", "LOGS", "a"] { assert screen.terminal_app.contains(shown) }
+    // Without logs there is room for all.
+    load_spans(mut screen, [span_of("s", 0, .None, tags)], [])
+    assert screen.terminal_app.contains("key8  value8") && !screen.terminal_app.contains("more")
+}

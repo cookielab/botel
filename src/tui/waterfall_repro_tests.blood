@@ -1,0 +1,96 @@
+namespace botel.tui
+
+// `waterfallNav.repro.test.ts` and `traceDetailsWidth.repro.test.ts` in Motel, with the trace of `waterfallNav.repro.seed.ts`.
+
+/// ID, parent, name, and when the span starts and ends.
+priv const SPANS: [(str, str, str, i64, i64); 13] = [
+    ("1111", "", "root.op", 0, 100),
+    ("2222", "1111", "siblingBefore.op", 1, 2),
+    ("3333", "1111", "parent.op", 5, 60),
+    ("aaaa", "3333", "childA.op", 6, 8),
+    ("bbbb", "3333", "childB.op", 10, 12),
+    ("cccc", "3333", "childC.op", 14, 18),
+    ("dddd", "3333", "childD.op", 20, 25),
+    ("eeee", "3333", "childE.op", 28, 35),
+    ("ffff", "3333", "childF.op", 40, 55),
+    ("4444", "1111", "siblingAfter.op", 65, 68),
+    ("5555", "1111", "tail.op", 70, 95),
+    ("6666", "5555", "tailChild.op", 72, 90),
+    ("7777", "6666", "tailGrandchild.op", 75, 85),
+]
+
+/// The interface with this trace from a real database, after `keys`.
+priv fn open_waterfall(columns: u16, keys: str) -> Screen
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { sql.Error, std.json.Bad, std.sys.IoError, sqlite.OpenFailed, botel.store.WrongDatabase, botel.InvalidConfig }
+{
+    let dir = std.test.TempDir.with_prefix("botel-tui")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let config = botel.Config { database_path: dir.join("t.sqlite")?, ..botel.Config.load("/")? }
+    let start = std.sys.Clock.wall().ns / botel.NS_PER_MS - 1000
+    let spans: Vec<str> = []
+    for (id, parent, name, from, to) in SPANS {
+        spans.push("{\"traceId\":\"trace\",\"spanId\":\"$id\",\"parentSpanId\":\"$parent\",\"name\":\"$name\",\"startTimeUnixNano\":\"${start + from}000000\",\"endTimeUnixNano\":\"${start + to}000000\"}")
+    }
+    store_spans(config.database_path, "shop", spans)?
+    let screen = open_screen(columns, 40)
+    load_all(mut screen, config)
+    send(mut screen, keys)
+    screen
+}
+
+/// The waterfall without what is beside it.
+priv fn waterfall_body(screen: Screen) -> str {
+    let pane = screen.app.layout().trace ?? Pane { x: 0, y: 0, width: 0, height: 0 }
+    let lines: Vec<str> = []
+    for y in pane.y + pane.head()..pane.y + pane.height {
+        let (text, cells): (str, u64) = ("", 0)
+        for code in screen.terminal_app.row(y).chars() {
+            if cells < pane.width { text.push_char(std.text.Char(code)) }
+            cells += 1
+        }
+        lines.push(text)
+    }
+    std.text.join(lines, "\n")
+}
+
+test "collapse → expand cycle preserves the visible span list" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = open_waterfall(160, "\rjj")?
+        let before = waterfall_body(screen)
+        for (_, _, name, _, _) in SPANS { assert before.contains(name) }
+        send(mut screen, "h")
+        let collapsed = waterfall_body(screen)
+        for letter in ["A", "B", "C", "D", "E", "F"] { assert !collapsed.contains("child$letter.op") }
+        for name in ["▸ parent.op", "siblingBefore.op", "siblingAfter.op", "tailGrandchild.op"] { assert collapsed.contains(name) }
+        send(mut screen, "l")
+        assert waterfall_body(screen) == before
+    }
+}
+
+test "a SINGLE collapse/expand cycle does not drift the visible list" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = open_waterfall(160, "\rjjhl\x1b[27u\x1b[27u\rjj")?
+        let before = waterfall_body(screen)
+        send(mut screen, "hl")
+        assert waterfall_body(screen) == before && selected_id(screen) == "3333"
+    }
+}
+
+test "repeated h/l cycles do not drift the visible list" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = open_waterfall(160, "\rjj")?
+        let before = waterfall_body(screen)
+        send(mut screen, "hlhlhlhlhl")
+        assert waterfall_body(screen) == before
+    }
+}
+
+test "fills the full-width trace details pane in narrow mode" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = open_waterfall(96, "\r")?
+        assert screen.terminal_app.row(5) == "─".repeat(96)
+        let root = screen.terminal_app.row(6)
+        assert root.starts_with(" ▾ root.op") && root.ends_with("100ms") && root.str_width() == 95
+    }
+}

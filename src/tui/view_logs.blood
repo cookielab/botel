@@ -1,0 +1,69 @@
+namespace botel.tui
+
+/// The logs of the service, with the selected one above them.
+priv fn draw_logs(app: App, pane: Pane, theme: Theme, zone: i64, mut v: tui.View<Msg>) {
+    let shown = app.logs
+    let layout = log_layout(pane.height)
+    v.col(width: .fixed(pane.width.to_u16()), height: .fixed(pane.height.to_u16()), clip: true) { v =>
+        draw_ends("SERVICE LOGS", theme.accent, if shown.service is .None { "" } else { "${shown.logs.len()} logs" }, theme.count, true, mut v)
+        if shown.error is .Some(message) {
+            draw_note(message, theme.error, mut v)
+            return
+        }
+        if shown.service is .None {
+            draw_note("Loading recent service logs...", theme.count, mut v)
+            return
+        }
+        let .Some(selected) = shown.selected_log() else {
+            draw_note("No logs captured yet for service ${app.service}.", theme.muted, mut v)
+            return
+        }
+        if layout.detail > 0 {
+            v.col(width: .Fill, height: .fixed(layout.detail.to_u16()), padding: .x(1), clip: true) { v => draw_log(selected, pane.inner(), layout.detail, theme, zone, mut v) }
+            divider(mut v, theme)
+        }
+        v.col(width: .Fill, height: .Fill, padding: .x(1), clip: true) { v =>
+            if layout.has_names { draw_log_row(["time", "lvl", "trace", "message"], [theme.muted, theme.muted, theme.muted, theme.muted], mut v) }
+            for i in shown.scroll.offset..std.num.min(shown.scroll.offset + layout.rows, shown.logs.len()) {
+                let log = shown.logs[i]
+                let is_selected = i == shown.selected
+                let text = if is_selected { theme.selected_text } else { theme.text }
+                v.row(width: .Fill, height: .fixed(1), selected: is_selected, background: if is_selected { theme.selected_row } else { theme.screen }) { v =>
+                    let trace = if log.trace_id is .Some(id) { short_id(id) } else { "-" }
+                    let texts = [format_time(parse_ms(log.timestamp), zone), std.text.lower(log.severity_text), trace, log.body.clone()]
+                    draw_log_row(texts, [theme.muted, severity_color(log.severity_text, theme), theme.count, text], mut v)
+                }
+                v.on_click(.SelectLog(i))
+            }
+        }
+    }
+}
+
+/// A time, a severity, the end of a trace ID and a text.
+priv fn draw_log_row(texts: [str; 4], colors: [tui.Color; 4], mut v: tui.View<Msg>) {
+    let widths: [tui.Sizing; 4] = [.fixed(8), .fixed(5), .fixed(8), .Fill]
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        for i in 0..4 { v.text(one_line(texts[i]), width: widths[i], height: .fixed(1), foreground: colors[i]) }
+    }
+}
+
+/// The selected log in `lines` lines: when and from where, its text, and up to three attributes if there is room.
+priv fn draw_log(log: botel.Log, width: u64, lines: u64, theme: Theme, zone: i64, mut v: tui.View<Msg>) {
+    let parts: Vec<(str, tui.Color)> = [
+        (std.text.lower(log.severity_text), severity_color(log.severity_text, theme)),
+        (format_date(parse_ms(log.timestamp), zone), theme.muted),
+        ((log.scope_name ?? log.service_name).clone(), theme.service),
+        (if log.trace_id is .Some(id) { short_id(id) } else { "no trace" }, theme.count),
+    ]
+    if log.span_id is .Some(id) { parts.push((short_id(id), theme.muted)) }
+    draw_parts(parts, theme, mut v)
+    let body = wrap(log.body, std.num.max(width, 1), lines - 1)
+    for text in body { v.text(text, width: .Fill, height: .fixed(1), foreground: theme.text) }
+    let attributes = own_attributes(log)
+    for i in 0..std.num.min(std.num.min(attributes.len(), 3), lines - 1 - body.len()) {
+        v.rich(width: .Fill, height: .fixed(1)) { v =>
+            v.span("${one_line(attributes[i].0)}  ", foreground: theme.count)
+            v.span(one_line(attributes[i].1), foreground: theme.muted)
+        }
+    }
+}

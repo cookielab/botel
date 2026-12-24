@@ -1,0 +1,141 @@
+namespace botel.tui
+
+/// The title of the trace, and its waterfall or why there is none.
+priv fn draw_trace(app: App, pane: Pane, theme: Theme, zone: i64, mut v: tui.View<Msg>) {
+    let open = app.trace
+    v.col(width: .fixed(pane.width.to_u16()), height: .fixed(pane.height.to_u16()), clip: true) { v =>
+        let .Some(row) = open.row else {
+            draw_ends("TRACE DETAILS", theme.accent, "", theme.muted, true, mut v)
+            draw_note("No trace selected.", theme.muted, mut v)
+            return
+        }
+        draw_trace_head(open, row, pane.head() > 1, theme, zone, mut v)
+        if app.has_span_filter() { draw_span_filter(open, app.is_filter_open, pane.inner(), theme, mut v) }
+        if open.loaded is .Some(loaded) {
+            draw_waterfall(open, loaded, app.span_page(), pane.inner(), theme, mut v)
+        } else if open.error is .Some(message) {
+            draw_note(message, theme.error, mut v)
+        } else {
+            draw_note("Loading trace details...", theme.count, mut v)
+        }
+    }
+}
+
+/// A text in place of what isn't there.
+priv fn draw_note(text: str, color: tui.Color, mut v: tui.View<Msg>) {
+    v.box(width: .Fill, padding: .x(1)) { v => v.text_untrusted(text, width: .Fill, foreground: color, wrap: true) }
+}
+
+priv fn draw_trace_head(open: OpenTrace, row: Row, is_full: bool, theme: Theme, zone: i64, mut v: tui.View<Msg>) {
+    // What was loaded can be newer than the list, or older.
+    let (is_running, errors, duration_ms) = match open.loaded {
+        .Some(loaded) => (loaded.trace.is_running, loaded.trace.error_count, loaded.trace.duration_ms),
+        .None => (row.is_running, row.error_count.to_u64(), row.duration_ms),
+    }
+    let (state, color): (str, tui.Color) = if open.is_gone { ("no longer stored", theme.error) }
+        else if errors > 0 { ("$errors error${if errors == 1 { "" } else { "s" }}", theme.error) }
+        else if is_running { ("running", theme.warning) }
+        else if open.loaded is .None { ("loading", theme.count) }
+        else { ("healthy", theme.passing) }
+    let count = open.logs.len()
+    let logs = if count == 0 { "" } else { "${DOT}$count${if count == TRACE_LOG_LIMIT { "+" } else { "" }} logs" }
+    let status = "$state$DOT${format_duration(duration_ms)}$logs"
+    if !is_full {
+        draw_ends(row.name, theme.text, status, color, false, mut v)
+        return
+    }
+    draw_ends("TRACE DETAILS", theme.accent, status, color, true, mut v)
+    draw_ends(row.name, theme.text, format_date(row.started_ms, zone), theme.muted, false, mut v)
+    let parts: Vec<(str, tui.Color)> = [("${row.span_count} span${if row.span_count == 1 { "" } else { "s" }}", theme.count)]
+    if open.loaded is .Some(loaded) && !loaded.trace.warnings.is_empty() {
+        let warnings = loaded.trace.warnings.len()
+        parts.push(("$warnings warning${if warnings == 1 { "" } else { "s" }}", theme.error))
+    }
+    parts.push((row.trace_id.clone(), theme.muted))
+    v.box(width: .Fill, height: .fixed(1), padding: .x(1)) { v => draw_parts(parts, theme, mut v) }
+    divider(mut v, theme)
+}
+
+/// The filter of the waterfall, and how many spans have it.
+priv fn draw_span_filter(open: OpenTrace, is_typing: bool, width: u64, theme: Theme, mut v: tui.View<Msg>) {
+    let count = "${open.match_count} match${if open.match_count == 1 { "" } else { "es" }}"
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+        let right = if open.filter_text.is_empty() { "" } else if is_typing { "  $count" } else { "  $count${DOT}n/N${DOT}esc clear" }
+        v.box(width: .Fill) { v =>
+            if is_typing { draw_filter(open.filter_text, "  name or attribute value", theme, width.saturating_sub(right.str_width()), mut v) }
+            else { line(mut v, "/${open.filter_text}", theme.text) }
+        }
+        v.text(right, foreground: theme.count)
+    }
+}
+
+priv fn draw_waterfall(open: OpenTrace, loaded: LoadedTrace, page: u64, width: u64, theme: Theme, mut v: tui.View<Msg>) {
+    let rows = open.rows.view_of()
+    let shown = rows[std.num.min(open.scroll.offset, rows.len())..std.num.min(open.scroll.offset + page, rows.len())]
+    let durations: Vec<i64> = [loaded.trace.spans[at].duration_ms for at in shown]
+    let columns = columns_of(width, duration_width(durations))
+    v.col(width: .Fill, height: .Fill, padding: .x(1), clip: true) { v =>
+        for at in shown {
+            draw_span_row(open, loaded, at, columns, theme, mut v)
+            v.on_click(.SelectSpan(at))
+        }
+    }
+}
+
+/// The color of a text in a row of the waterfall. A selected row keeps its own under a filter, so that it can be found.
+priv fn ink(color: tui.Color, is_selected: bool, is_dim: bool, theme: Theme) -> tui.Color {
+    if is_selected { theme.selected_text } else if is_dim { theme.separator } else { color }
+}
+
+/// Slow spans stand out.
+priv fn duration_color(ms: i64, theme: Theme) -> tui.Color {
+    if ms >= 10_000 { theme.warning } else if ms >= 1000 { theme.accent } else if ms >= 100 { theme.count } else { theme.muted }
+}
+
+priv fn draw_span_row(open: OpenTrace, loaded: LoadedTrace, at: u64, columns: Columns, theme: Theme, mut v: tui.View<Msg>) {
+    let span = loaded.trace.spans[at]
+    let node = loaded.nodes[at]
+    let is_selected = open.is_entered && at == open.selected
+    let is_dim = at < open.matches.len() && !open.matches[at]
+    let is_error = span.status == "error"
+    let is_ai = loaded.is_ai[at]
+    let has_children = first_child(loaded.nodes, at) is .Some(_)
+    let (mark, mark_color): (str, tui.Color) = if is_error { ("!", theme.error) }
+        else if has_children { (if open.collapsed.contains(span.span_id) { "▸" } else { "▾" }, if is_ai { theme.accent } else { theme.muted }) }
+        else if is_ai { ("✦", theme.accent) }
+        else { ("·", theme.passing) }
+    let prefix = tree_prefix(loaded.nodes, at, columns.label / 4)
+    let background = if is_selected { theme.selected_row } else { theme.screen }
+    v.row(width: .Fill, height: .fixed(1), selected: is_selected, background: background) { v =>
+        v.row(width: .fixed(columns.label.to_u16()), height: .fixed(1), clip: true) { v =>
+            if !prefix.is_empty() { v.text(prefix, foreground: if is_selected || is_dim { theme.separator } else { theme.tree }) }
+            v.text("$mark ", foreground: ink(mark_color, is_selected, is_dim, theme))
+            let color = ink(if span.is_running { theme.warning } else { theme.text }, is_selected, is_dim, theme)
+            v.text_with_suffix(one_line(span.operation_name), if span.is_running { " [open]" } else { "" }, width: .Fill, height: .fixed(1), foreground: color)
+        }
+        v.text(" ")
+        draw_bar(bar_of(node.start_ms, span.duration_ms, loaded.trace.duration_ms, columns.bar), columns.bar, is_selected, is_error, background, theme, mut v)
+        let duration = format_duration(span.duration_ms)
+        let unit: u64 = if duration.ends_with("ms") { 2 } else { 1 }
+        v.rich(width: .fixed(columns.duration.to_u16() + 1), height: .fixed(1), align: .End) { v =>
+            v.span(duration[..duration.len() - unit].clone(), foreground: ink(duration_color(span.duration_ms, theme), is_selected, is_dim, theme))
+            v.span(duration[duration.len() - unit..].clone(), foreground: if is_dim && !is_selected { theme.separator } else { theme.muted })
+        }
+    }
+}
+
+priv fn draw_bar(bar: Bar, width: u64, is_selected: bool, is_error: bool, background: tui.Color, theme: Theme, mut v: tui.View<Msg>) {
+    let color = if is_selected { if is_error { theme.bar_selected_error } else { theme.bar_selected } } else if is_error { theme.bar_error } else { theme.bar }
+    let lane = if is_selected { theme.lane_selected } else { theme.lane }
+    v.rich(width: .fixed(width.to_u16()), height: .fixed(1)) { v =>
+        for (kind, text) in bar_parts(bar, width, !is_low_color(v.color_depth())) {
+            let (front, back) = match kind {
+                .Lane => (lane, lane),
+                .Bar | .BarEnd => (color, background),
+                .BarStart => (lane, color),
+                .Row => (background, background),
+            }
+            v.span(text, foreground: front, background: back)
+        }
+    }
+}

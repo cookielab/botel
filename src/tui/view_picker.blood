@@ -1,0 +1,49 @@
+namespace botel.tui
+
+/// The attributes or values to filter by, over the rest of the screen.
+priv fn draw_picker(picker: Picker, theme: Theme, columns: u64, lines: u64, mut v: tui.View<Msg>) {
+    // A low screen has no room for empty lines.
+    let is_low = lines < 16
+    let rows = if is_low { std.num.max(lines.saturating_sub(5), 1) } else { std.num.min(lines - 11, 18) }
+    let (padding, border): (tui.Insets, tui.Border) = if is_low_color(v.color_depth()) { (.x(1), .Single) } else { (.xy(2, if is_low { 0 } else { 1 }), .None) }
+    v.overlay("picker", width: panel_width(columns, 92), background: theme.panel, padding: padding, border: border, backdrop_alpha: 110) { v =>
+        let title = match picker.key { .Some(key) => "Filter · $key", .None => "Filter traces by attribute key" }
+        v.text(one_line(title), width: .Fill, height: .fixed(1), foreground: theme.count, bold: true)
+        let hint = if columns < 80 { "enter select · esc cancel" }
+            else if picker.key is .None { "type to narrow · ↑↓ move · enter select · esc cancel" }
+            else { "type to narrow · ↑↓ move · enter apply · backspace keys · esc cancel" }
+        line(mut v, hint, theme.muted)
+        if !is_low { v.spacer(.Fill, .fixed(1)) }
+        v.row(width: .Fill, height: .fixed(1)) { v =>
+            v.text("› ", foreground: theme.muted)
+            v.text(ui.tokens.fit(picker.input, columns.saturating_sub(18), .Left), foreground: theme.text)
+            v.text("█", foreground: theme.accent)
+        }
+        if !is_low { v.spacer(.Fill, .fixed(1)) }
+        draw_facets(picker, rows, theme, mut v)
+        v.on_backdrop_click(.ClosePicker)
+    }
+}
+
+/// `rows` lines with the selected one in the middle.
+priv fn draw_facets(picker: Picker, rows: u64, theme: Theme, mut v: tui.View<Msg>) {
+    let count = picker.found.len()
+    let first = std.num.min(picker.selected.saturating_sub(rows / 2), count.saturating_sub(rows))
+    v.col(width: .Fill, height: .fixed(rows.to_u16()), clip: true) { v =>
+        if picker.error is .Some(message) {
+            v.text_untrusted(message, width: .Fill, foreground: theme.error, wrap: true)
+        } else if picker.facets is .None {
+            line(mut v, if picker.key is .None { "Loading attributes..." } else { "Loading values..." }, theme.count)
+        } else if count == 0 {
+            line(mut v, "no matches", theme.muted)
+        }
+        for i in first..std.num.min(first + rows, count) {
+            let facet = picker.found[i]
+            let is_selected = i == picker.selected
+            v.row(width: .Fill, height: .fixed(1), selected: is_selected, background: if is_selected { theme.selected_row } else { theme.panel }) { v =>
+                line(mut v, facet.value, if is_selected { theme.selected_text } else { theme.text })
+                v.text("${facet.count}", width: .fixed(7), align: .End, foreground: if is_selected { theme.selected_text } else { theme.count })
+            }
+        }
+    }
+}

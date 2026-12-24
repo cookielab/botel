@@ -18,7 +18,18 @@ pub struct Theme {
     pub selected_text: tui.Color,
     pub count: tui.Color,
     pub passing: tui.Color,
-    /// Behind the help.
+    /// The name of a service or a scope.
+    pub service: tui.Color,
+    /// The lines of the tree in the waterfall.
+    pub tree: tui.Color,
+    pub bar: tui.Color,
+    pub bar_error: tui.Color,
+    pub bar_selected: tui.Color,
+    pub bar_selected_error: tui.Color,
+    /// Before a bar, from the start of the trace.
+    pub lane: tui.Color,
+    pub lane_selected: tui.Color,
+    /// Behind the help and the picker.
     pub panel: tui.Color = tui.Color.rgb(20, 20, 28),
 }
 
@@ -40,6 +51,14 @@ pub fn Theme.plain(theme: Theme) -> Theme {
         selected_text: normal,
         count: normal,
         passing: tui.Color.ansi(2),
+        service: normal,
+        tree: normal,
+        bar: normal,
+        bar_error: tui.Color.ansi(1),
+        bar_selected: normal,
+        bar_selected_error: normal,
+        lane: normal,
+        lane_selected: normal,
         panel: normal,
     }
 }
@@ -64,6 +83,14 @@ pub fn ThemeName.theme(name: ThemeName) -> Theme {
             selected_text: tui.Color.hex(0xf8fbff),
             count: tui.Color.hex(0xbb9af7),
             passing: tui.Color.hex(0x9ece6a),
+            service: tui.Color.hex(0x73daca),
+            tree: tui.Color.hex(0x414868),
+            bar: tui.Color.hex(0x7aa2f7),
+            bar_error: tui.Color.hex(0xf7768e),
+            bar_selected: tui.Color.hex(0xbb9af7),
+            bar_selected_error: tui.Color.hex(0xff9eaf),
+            lane: tui.Color.hex(0x1f2335),
+            lane_selected: tui.Color.hex(0x2a3050),
         },
         .Catppuccin => Theme {
             label: "Catppuccin Mocha",
@@ -79,6 +106,14 @@ pub fn ThemeName.theme(name: ThemeName) -> Theme {
             selected_text: tui.Color.hex(0xf5f7ff),
             count: tui.Color.hex(0xfab387),
             passing: tui.Color.hex(0xa6e3a1),
+            service: tui.Color.hex(0x89dceb),
+            tree: tui.Color.hex(0x585b70),
+            bar: tui.Color.hex(0xf5c2e7),
+            bar_error: tui.Color.hex(0xf38ba8),
+            bar_selected: tui.Color.hex(0xfab387),
+            bar_selected_error: tui.Color.hex(0xeba0ac),
+            lane: tui.Color.hex(0x1e1e2e),
+            lane_selected: tui.Color.hex(0x313244),
         },
         .BotelDefault => Theme {
             label: "Botel Default",
@@ -94,6 +129,14 @@ pub fn ThemeName.theme(name: ThemeName) -> Theme {
             selected_text: tui.Color.hex(0xf8fafc),
             count: tui.Color.hex(0xd7c5a1),
             passing: tui.Color.hex(0x7ed5a4),
+            service: tui.Color.hex(0x93c5fe),
+            tree: tui.Color.hex(0x48433b),
+            bar: tui.Color.hex(0xf5a41a),
+            bar_error: tui.Color.hex(0xf97312),
+            bar_selected: tui.Color.hex(0xf3c048),
+            bar_selected_error: tui.Color.hex(0xff8c42),
+            lane: tui.Color.hex(0x1f1f34),
+            lane_selected: tui.Color.hex(0x3d3e5b),
         },
     }
 }

@@ -182,7 +182,7 @@ test "rows that the wheel moved stay when the list is loaded again, and come bac
 priv fn take_choices(mut app: App) -> str {
     let found: Vec<str> = []
     for effect in std.mem.take(mut app.effects) {
-        match effect { .RememberService(service) => found.push("remember $service"), .Load(query) => found.push("load ${query.service}"), _ => () }
+        match effect { .RememberService(service) => found.push("remember $service"), .Load(.Traces(query)) => found.push("load ${query.service}"), _ => () }
     }
     std.text.join(found, ", ")
 }

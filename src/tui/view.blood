@@ -10,8 +10,9 @@ priv fn line(mut v: tui.View<Msg>, text: str, color: tui.Color) { v.text(one_lin
 
 priv fn divider(mut v: tui.View<Msg>, theme: Theme) { v.divider(foreground: theme.separator) }
 
-/// Draws the whole screen. `now_ms` is the time of day, for the age of the traces.
-pub fn draw(mut app: App, now_ms: i64, mut v: tui.View<Msg>) {
+/// Draws the whole screen. `now_ms` is the time of day, for the age of the traces, and `zone` the seconds between UTC and the
+/// time zone.
+pub fn draw(mut app: App, now_ms: i64, zone: i64, mut v: tui.View<Msg>) {
     let (columns, lines) = (v.width().to_u64(), v.height().to_u64())
     app.resize(columns, lines)
     let full = app.theme.theme()
@@ -20,9 +21,10 @@ pub fn draw(mut app: App, now_ms: i64, mut v: tui.View<Msg>) {
         match app.stage {
             .Starting(text) => draw_start(text, theme, columns, mut v),
             .Failed(failure) => draw_failure(failure, app.choice, theme, columns, lines, mut v),
-            .Ready => draw_list(app, theme, now_ms, columns, mut v),
+            .Ready => draw_place(mut app, theme, now_ms, zone, columns, mut v),
         }
     }
+    if app.stage is .Ready && app.picker.is_open { draw_picker(app.picker, theme, columns, lines, mut v) }
     if app.stage is .Ready && app.is_help_open { draw_help(mut app, theme, columns, lines, mut v) }
 }
 
@@ -90,31 +92,101 @@ priv fn draw_failure(failure: Failure, choice: u64, theme: Theme, columns: u64, 
     }
 }
 
-priv fn draw_list(app: App, theme: Theme, now_ms: i64, columns: u64, mut v: tui.View<Msg>) {
+/// A line across the screen. `joint` is where the line between two panes meets it.
+priv fn draw_edge(split: Option<u64>, joint: str, theme: Theme, mut v: tui.View<Msg>) {
+    let .Some(at) = split else {
+        divider(mut v, theme)
+        return
+    }
+    v.row(width: .Fill, height: .fixed(1)) { v =>
+        v.box(width: .fixed(at.to_u16())) { v => divider(mut v, theme) }
+        v.text(joint, foreground: theme.separator)
+        v.box(width: .Fill) { v => divider(mut v, theme) }
+    }
+}
+
+priv fn draw_header(app: App, theme: Theme, mut v: tui.View<Msg>) {
     v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
         v.text(NAME, foreground: theme.muted, bold: true)
         v.text(DOT, foreground: theme.separator)
-        line(mut v, app.service, theme.muted)
+        if app.attribute is .Some((key, value)) {
+            v.text(ui.tokens.fit(one_line(app.service), 24, .Right), foreground: theme.muted)
+            v.text("  [${one_line("$key=$value")}]", width: .Fill, height: .fixed(1), foreground: theme.accent, bold: true)
+        } else {
+            line(mut v, app.service, theme.muted)
+        }
         let state = match app.list {
             .Some(list) => "${if app.is_live { "● live" } else { "○ paused" }}  ${list.loaded_at}",
             .None => if app.error is .Some(_) { "" } else { "loading traces..." },
         }
         v.text("  $state", foreground: theme.muted, bold: true)
     }
-    divider(mut v, theme)
-    v.col(width: .Fill, height: .Fill, padding: .x(1), clip: true) { v =>
-        draw_counts(app, theme, mut v)
-        if app.is_filter_open { draw_filter(app.filter_text, theme, columns, mut v) }
-        draw_rows(app, theme, now_ms, mut v)
+}
+
+/// The header, the panes of the place and the footer.
+priv fn draw_place(mut app: App, theme: Theme, now_ms: i64, zone: i64, columns: u64, mut v: tui.View<Msg>) {
+    let layout = app.layout()
+    if app.place == .Span && layout.span is .Some(pane) {
+        let page = app.content_page()
+        app.trace.content.lay_out(pane.inner(), page, zone)
     }
-    divider(mut v, theme)
+    draw_header(app, theme, mut v)
+    draw_edge(layout.split, "┬", theme, mut v)
+    if layout.split is .Some(_) {
+        v.row(width: .Fill, height: .Fill, clip: true) { v => draw_panes(app, layout, theme, now_ms, zone, mut v) }
+    } else {
+        v.col(width: .Fill, height: .Fill, clip: true) { v => draw_panes(app, layout, theme, now_ms, zone, mut v) }
+    }
+    draw_edge(layout.split, "┴", theme, mut v)
     v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
-        if app.notice is .Some(notice) { line(mut v, notice, theme.count) } else { draw_hints(app.is_live, theme, columns.saturating_sub(2), mut v) }
+        if app.notice is .Some(notice) { line(mut v, notice, theme.count) } else { draw_hints(app, theme, columns.saturating_sub(2), mut v) }
+    }
+}
+
+priv fn draw_panes(app: App, layout: Layout, theme: Theme, now_ms: i64, zone: i64, mut v: tui.View<Msg>) {
+    if layout.list is .Some(pane) {
+        v.col(width: .fixed(pane.width.to_u16()), height: .fixed(pane.height.to_u16()), padding: .x(1), clip: true) { v =>
+            draw_counts(app, theme, pane.inner(), mut v)
+            if app.is_filter_open { draw_filter(app.filter_text, "  name · :error · :ai <words>", theme, pane.inner(), mut v) }
+            draw_rows(app, theme, now_ms, mut v)
+        }
+        if layout.trace is .Some(below) {
+            if layout.split is .Some(_) { draw_split(below, "├", theme, mut v) } else { divider(mut v, theme) }
+        }
+    }
+    if layout.trace is .Some(pane) { draw_trace(app, pane, theme, zone, mut v) }
+    if layout.trace is .Some(_) && layout.span is .Some(beside) { draw_split(beside, "┼", theme, mut v) }
+    if layout.span is .Some(pane) { draw_span(app, pane, theme, zone, mut v) }
+    if layout.logs is .Some(pane) { draw_logs(app, pane, theme, zone, mut v) }
+}
+
+/// The line before `pane`. `joint` is where the line below its title meets it.
+priv fn draw_split(pane: Pane, joint: str, theme: Theme, mut v: tui.View<Msg>) {
+    v.col(width: .fixed(1), height: .fixed(pane.height.to_u16()), clip: true) { v =>
+        for y in 0..pane.height { v.text(if pane.head() > 1 && y == pane.head() - 1 { joint } else { "│" }, foreground: theme.separator) }
+    }
+}
+
+/// A line with a text at each end. The left one is cut first.
+priv fn draw_ends(left: str, color: tui.Color, right: str, right_color: tui.Color, is_title: bool, mut v: tui.View<Msg>) {
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+        v.text(one_line(left), width: .Fill, height: .fixed(1), foreground: color, bold: is_title)
+        v.text("  ${one_line(right)}", foreground: right_color)
+    }
+}
+
+/// A line of texts with dots between them.
+priv fn draw_parts(parts: [(str, tui.Color)], theme: Theme, mut v: tui.View<Msg>) {
+    v.rich(width: .Fill, height: .fixed(1)) { v =>
+        for i in 0..parts.len() {
+            if i > 0 { v.span(DOT, foreground: theme.separator) }
+            v.span(one_line(parts[i].0), foreground: parts[i].1)
+        }
     }
 }
 
 /// `TRACES 12/100 · filter: x · sort: slowest`, and the number of services.
-priv fn draw_counts(app: App, theme: Theme, mut v: tui.View<Msg>) {
+priv fn draw_counts(app: App, theme: Theme, width: u64, mut v: tui.View<Msg>) {
     v.row(width: .Fill, height: .fixed(1)) { v =>
         v.text("TRACES", foreground: theme.accent, bold: true)
         let (all, services): (u64, u64) = match app.list { .Some(list) => (list.rows.len(), list.services.len()), .None => (0, 0) }
@@ -122,18 +194,21 @@ priv fn draw_counts(app: App, theme: Theme, mut v: tui.View<Msg>) {
         let count = if shown != all { " $shown/$all" } else if all > 0 { " $all" } else { "" }
         let filter = if app.filter_text.is_empty() { "" } else { "${DOT}filter: ${app.filter_text}" }
         let sort = if app.sort == .Recent { "" } else { "${DOT}sort: ${app.sort.label()}" }
-        line(mut v, "$count$sort$filter", theme.muted)
-        if services > 1 { v.text("  $services services", foreground: theme.muted) }
+        let text = "$count$sort$filter"
+        line(mut v, text, theme.muted)
+        let others = "  $services services"
+        if services > 1 && "TRACES".len() + text.str_width() + others.len() <= width { v.text(others, foreground: theme.muted) }
     }
 }
 
-priv fn draw_filter(text: str, theme: Theme, columns: u64, mut v: tui.View<Msg>) {
+/// The line that somebody types a filter in, with a hint while it is empty.
+priv fn draw_filter(text: str, hint: str, theme: Theme, width: u64, mut v: tui.View<Msg>) {
     v.row(width: .Fill, height: .fixed(1)) { v =>
         v.text("/", foreground: theme.muted)
-        // The end is where somebody types. Two cells are padding, one the slash and one the cursor.
-        v.text(ui.tokens.fit(text, columns.saturating_sub(4), .Left), foreground: theme.text)
+        // The end is where somebody types. The slash and the cursor take a cell each.
+        v.text(ui.tokens.fit(text, width.saturating_sub(2), .Left), foreground: theme.text)
         v.text("█", foreground: theme.accent)
-        if text.is_empty() { line(mut v, "  name · :error · :ai <words>", theme.muted) }
+        if text.is_empty() { line(mut v, hint, theme.muted) }
     }
 }
 
@@ -151,7 +226,7 @@ priv fn draw_rows(app: App, theme: Theme, now_ms: i64, mut v: tui.View<Msg>) {
         return
     }
     if list.rows.is_empty() {
-        line(mut v, "No traces in the current lookback window.", theme.muted)
+        line(mut v, if app.attribute is .Some(_) { "No traces have this attribute. Esc removes the filter." } else { "No traces in the current lookback window." }, theme.muted)
         return
     }
     let last = std.num.min(app.scroll.offset + app.page(), app.shown.len())
@@ -175,26 +250,43 @@ priv fn draw_row(row: Row, is_selected: bool, theme: Theme, now_ms: i64, mut v: 
             v.text(row.title, width: .Fill, height: .fixed(1), foreground: title)
         }
         v.text(format_duration(row.duration_ms), width: .fixed(8), align: .End, foreground: theme.muted)
-        v.text("${row.span_count}sp", width: .fixed(7), align: .End, foreground: theme.muted)
+        v.text("${format_count(row.span_count)}sp", width: .fixed(7), align: .End, foreground: theme.muted)
         v.text(relative_time(row.started_ms, now_ms), width: .fixed(5), align: .End, foreground: theme.muted)
     }
 }
 
-/// The most important keys. If they don't fit, those before the last two go first.
-priv fn draw_hints(is_live: bool, theme: Theme, width: u64, mut v: tui.View<Msg>) {
-    let hints = [("j/k", "move"), ("[ ]", "service"), ("t", "theme"), ("/", "filter"), ("s", "sort"), ("a", if is_live { "live" } else { "paused" }), ("?", "help"), ("q", "quit")]
-    let total: u64 = 0
-    for (key, name) in hints { total += key.len() + 1 + name.len() + 3 }
-    let left_out: u64 = 0
-    while total > width + 3 && left_out < hints.len() - 2 {
-        let (key, name) = hints[hints.len() - 3 - left_out]
-        total -= key.len() + 1 + name.len() + 3
-        left_out += 1
+/// What the keys do here. If they don't fit, those with the highest number go first.
+priv fn draw_hints(app: App, theme: Theme, width: u64, mut v: tui.View<Msg>) {
+    let hints: Vec<(u64, str, str)> = [(4, "j/k", "move")]
+    match app.place {
+        .Traces => hints.push((1, "enter", "open")),
+        .Waterfall => hints.push((1, "enter", "span")),
+        .Span => hints.push((3, "y", "copy")),
+        .Logs => hints.push((1, "enter", "trace")),
+    }
+    if app.place != .Traces { hints.push((2, "esc", "back")) }
+    if app.place == .Waterfall { hints.push((5, "h/l", "fold")) }
+    if app.place != .Span { hints.push((9, "[ ]", "service")) }
+    hints.push((11, "t", "theme"))
+    hints.push((6, "tab", if app.place == .Logs { "traces" } else { "logs" }))
+    if app.place is .Traces | .Waterfall { hints.push((8, "/", "filter")) }
+    hints.push((10, "f", "attr"))
+    if app.place == .Traces { hints.push((12, "s", "sort")) }
+    hints.push((13, "a", if app.is_live { "live" } else { "paused" }))
+    hints.push((0, "?", "help"))
+    hints.push((if app.place == .Traces { 0 } else { 7 }, "q", "quit"))
+    loop {
+        let (total, last): (u64, u64) = (0, 0)
+        for (rank, key, name) in hints {
+            total += key.len() + 1 + name.len() + 3
+            last = std.num.max(last, rank)
+        }
+        if last == 0 || total <= width + 3 { break }
+        hints.retain { hint => hint.0 != last }
     }
     v.rich(width: .Fill, height: .fixed(1)) { v =>
         for i in 0..hints.len() {
-            if i >= hints.len() - 2 - left_out && i < hints.len() - 2 { continue }
-            let (key, name) = hints[i]
+            let (_, key, name) = hints[i]
             if i > 0 { v.span(DOT, foreground: theme.separator) }
             v.span(key, foreground: theme.count, bold: true)
             v.span(" $name", foreground: theme.muted)
@@ -206,15 +298,22 @@ priv fn draw_hints(is_live: bool, theme: Theme, width: u64, mut v: tui.View<Msg>
 priv fn draw_help(mut app: App, theme: Theme, columns: u64, lines: u64, mut v: tui.View<Msg>) {
     let rows = [
         ("j k  ↑ ↓", "move selection"),
+        ("enter", "open trace / open span / jump from logs"),
+        ("esc", "back, or remove the attribute filter"),
         ("gg / G", "jump to first / last"),
         ("^d / ^u", "page down / up"),
+        ("^n / ^p", "next / previous trace"),
+        ("h l  ← →", "collapse / expand span"),
+        ("tab", "service logs"),
         ("[ ]", "switch service"),
-        ("/", "filter by root operation (:error, :ai <words>)"),
+        ("/", "filter by root operation (:error, :ai <words>), or spans"),
+        ("n / N", "next / previous span that the filter finds"),
+        ("f", "filter traces by span attribute"),
         ("s", "cycle sort mode"),
         ("t", "cycle theme (${theme.label})"),
         ("a", "auto refresh ${if app.is_live { "on" } else { "off" }}"),
         ("r", "refresh traces"),
-        ("y", "copy selected trace id"),
+        ("y", "copy ids, or the value in a span"),
         ("c", "copy instructions for agents"),
         ("o / O", "open trace / open web UI"),
         ("^z", "suspend"),

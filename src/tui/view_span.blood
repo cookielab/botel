@@ -1,0 +1,145 @@
+namespace botel.tui
+
+/// The selected span: all of it, or beside the waterfall what fits.
+priv fn draw_span(app: App, pane: Pane, theme: Theme, zone: i64, mut v: tui.View<Msg>) {
+    let content = app.trace.content
+    let is_open = app.place == .Span
+    v.col(width: .fixed(pane.width.to_u16()), height: .fixed(pane.height.to_u16()), clip: true) { v =>
+        let .Some(span) = app.trace.selected_span() else {
+            draw_ends("SPAN", theme.accent, "no span selected", theme.muted, true, mut v)
+            return
+        }
+        let color = if span.is_running { theme.warning } else if span.status == "error" { theme.error } else { theme.passing }
+        let position = if is_open { "${content.selected + 1}/${content.entries.len()}$DOT" } else { "" }
+        let status = "$position${span.status}$DOT${format_duration(span.duration_ms)}"
+        if pane.head() > 1 {
+            draw_ends(if is_open { "SPAN CONTENT" } else { "SPAN" }, theme.accent, status, color, true, mut v)
+            draw_ends(span.operation_name, theme.text, "", theme.muted, false, mut v)
+            let parts: Vec<(str, tui.Color)> = [
+                (span.service_name.clone(), theme.service),
+                ((span.scope_name ?? "no scope").clone(), theme.muted),
+                (if span.is_running { "open" } else { "closed" }, if span.is_running { theme.warning } else { theme.muted }),
+                (span.span_id.clone(), theme.muted),
+            ]
+            v.box(width: .Fill, height: .fixed(1), padding: .x(1)) { v => draw_parts(parts, theme, mut v) }
+            divider(mut v, theme)
+        } else {
+            draw_ends(span.operation_name, theme.text, status, color, false, mut v)
+        }
+        v.col(width: .Fill, height: .Fill, padding: .x(1), clip: true) { v =>
+            if is_open {
+                draw_content(content, app.content_page(), theme, mut v)
+            } else {
+                draw_preview(content.entries, pane.inner(), pane.height.saturating_sub(pane.head()), theme, zone, mut v)
+            }
+        }
+    }
+}
+
+/// The lines of the span that are on the screen, with a mark at the selected entry.
+priv fn draw_content(content: SpanContent, page: u64, theme: Theme, mut v: tui.View<Msg>) {
+    for i in content.offset..std.num.min(content.offset + page, content.lines.len()) {
+        let shown = content.lines[i]
+        let is_selected = shown.entry == .Some(content.selected)
+        let is_first = is_selected && (i == 0 || content.lines[i - 1].entry != shown.entry)
+        let color = match shown.kind {
+            .Empty => theme.text,
+            .Title => theme.accent,
+            .Key => if content.entries.get_view(shown.entry ?? 0) is .Some(entry) && entry.section == .Logs { severity_color(entry.severity, theme) } else if is_selected { theme.accent } else { theme.count },
+            .Value => if content.entries.get_view(shown.entry ?? 0) is .Some(entry) && entry.section == .Warnings { theme.error } else if is_selected { theme.text } else { theme.muted },
+            .Attribute => theme.muted,
+        }
+        v.row(width: .Fill, height: .fixed(1)) { v =>
+            if shown.kind != .Title { v.text(if is_first { "▸ " } else if shown.kind == .Attribute { "    " } else { "  " }, foreground: theme.accent) }
+            v.text(shown.text, width: .Fill, height: .fixed(1), foreground: color, bold: shown.kind == .Title || is_selected && shown.kind == .Key)
+        }
+    }
+}
+
+priv fn severity_color(severity: str, theme: Theme) -> tui.Color {
+    let name = std.text.lower(severity)
+    if name.starts_with("error") || name.starts_with("fatal") { theme.error } else if name.starts_with("warn") { theme.warning } else { theme.count }
+}
+
+/// A line of texts with their colors.
+priv struct Inked {
+    parts: Vec<(str, tui.Color)>,
+}
+
+/// The longest key that has its value on the same line.
+priv const INLINE_KEY: u64 = 24
+
+/// An attribute on one line if it fits, or else its key above at most four lines of its value.
+priv fn tag_lines(entry: Entry, key_width: u64, width: u64, theme: Theme) -> Vec<Inked> {
+    let key = one_line(entry.key)
+    let room = width.saturating_sub(key_width + 2)
+    if key.str_width() <= INLINE_KEY && !entry.value.contains("\n") && entry.value.len() <= room * 4 && one_line(entry.value).str_width() <= room {
+        let gap = " ".repeat(key_width - key.str_width() + 2)
+        return [Inked { parts: [(key, theme.count), (gap, theme.muted), (one_line(entry.value), theme.text)] }]
+    }
+    let lines: Vec<Inked> = [Inked { parts: [(key, theme.count)] }]
+    for text in wrap(entry.value, std.num.max(width.saturating_sub(2), 1), 4) { lines.push(Inked { parts: [("  ", theme.muted), (text.clone(), theme.text)] }) }
+    lines
+}
+
+/// What matters besides the attributes: up to two warnings, two events and four logs.
+priv fn other_lines(entries: [Entry], width: u64, page: u64, theme: Theme, zone: i64) -> Vec<Inked> {
+    let lines: Vec<Inked> = []
+    let sections: [(Section, u64); 3] = [(.Warnings, 2), (.Events, 2), (.Logs, std.num.clamp(page * 3 / 10, 1, 4))]
+    for (section, most) in sections {
+        let count: u64 = 0
+        for entry in entries {
+            if entry.section != section { continue }
+            count += 1
+            if count > most { continue }
+            if count == 1 {
+                lines.push(Inked { parts: [] })
+                lines.push(Inked { parts: [(section.title(), theme.accent)] })
+            }
+            if section == .Warnings {
+                lines.push(Inked { parts: [(one_line(entry.value), theme.error)] })
+                continue
+            }
+            lines.push(Inked { parts: [(one_line(entry.heading(zone)), if section == .Logs { severity_color(entry.severity, theme) } else { theme.text })] })
+            if section == .Logs { for text in wrap(entry.value, width, 3) { lines.push(Inked { parts: [(text.clone(), theme.text)] }) } }
+            if !entry.attributes.is_empty() { lines.push(Inked { parts: [("${one_line(entry.attributes[0].0)}  ", theme.count), (one_line(entry.attributes[0].1), theme.muted)] }) }
+        }
+        if count > most { lines.push(Inked { parts: [("  … ${count - most} more", theme.muted)] }) }
+    }
+    lines
+}
+
+/// The span beside the waterfall. The attributes get the lines that the rest leaves, but at least half if they need them.
+priv fn draw_preview(entries: [Entry], width: u64, page: u64, theme: Theme, zone: i64, mut v: tui.View<Msg>) {
+    let (count, key_width): (u64, u64) = (0, 0)
+    for entry in entries {
+        if entry.section != .Tags { continue }
+        count += 1
+        let cells = one_line(entry.key).str_width()
+        if cells <= INLINE_KEY { key_width = std.num.max(key_width, cells) }
+    }
+    let others = other_lines(entries, width, page, theme, zone)
+    // The title, and then as many attributes as could fit.
+    let wanted: u64 = 1
+    for i in 0..count { if wanted < page { wanted += tag_lines(entries[i], key_width, width, theme).len() } }
+    let room = page.saturating_sub(std.num.min(wanted, page / 2))
+    if others.len() > room {
+        others.truncate(room.saturating_sub(1))
+        others.push(Inked { parts: [("  …", theme.muted)] })
+    }
+    let lines: Vec<Inked> = [Inked { parts: [(if count == 0 { "No tags on this span." } else { Section.Tags.title() }, if count == 0 { theme.muted } else { theme.accent })] }]
+    for i in 0..count {
+        let tag = tag_lines(entries[i], key_width, width, theme)
+        // The last line says how many are left, unless this is the last one.
+        let left = page.saturating_sub(others.len() + lines.len())
+        if tag.len() + if i + 1 < count { 1 } else { 0 } > left {
+            lines.push(Inked { parts: [("  … ${count - i} more", theme.muted)] })
+            break
+        }
+        lines.append_move(tag)
+    }
+    lines.append_move(others)
+    for shown in lines {
+        v.rich(width: .Fill, height: .fixed(1)) { v => for (text, color) in shown.parts { v.span(text, foreground: color) } }
+    }
+}

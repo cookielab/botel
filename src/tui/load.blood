@@ -19,7 +19,8 @@ priv fn to_row(summary: botel.TraceSummary) -> Row {
 priv fn list_traces(query: Query, config: botel.Config) -> TraceList needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
     let since_ms = now_ms - config.trace_lookback_minutes.to_i64() * 60_000
-    let filter = botel.store.TraceFilter { since_ms, service: .Some(query.service.clone()), ai_text: query.ai_text.clone() }
+    let attributes = botel.AttributeFilters { exact: if query.attribute is .Some(wanted) { [wanted.clone()] } else { [] } }
+    let filter = botel.store.TraceFilter { since_ms, service: .Some(query.service.clone()), ai_text: query.ai_text.clone(), attributes }
     TraceList {
         services: botel.store.list_services(since_ms)?,
         rows: [to_row(summary) for summary in botel.store.search_traces(filter, config.trace_limit, now_ms)?],
@@ -27,22 +28,75 @@ priv fn list_traces(query: Query, config: botel.Config) -> TraceList needs { sql
     }
 }
 
-/// Reads the list from the database file, or says why that isn't possible.
-pub fn load_traces(query: Query, config: botel.Config) -> Result<TraceList, str> needs { sqlite.Sys, std.sys.Clock } {
+/// The newest logs of a trace that are loaded with it.
+pub const TRACE_LOG_LIMIT: u64 = 1000
+/// How many attributes or values the picker has.
+priv const FACET_LIMIT: u64 = 200
+
+/// Any age, as in Motel.
+priv const ALL_LOGS: i64 = std.i64.MIN
+
+priv fn read_trace(row: Row, with_spans: bool) -> Msg needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let spans: Spans = if with_spans {
+        match move botel.store.find_trace(row.trace_id, std.sys.Clock.wall().ns / botel.NS_PER_MS)? {
+            .Some(trace) => .Loaded(LoadedTrace.new(trace)),
+            .None => .Gone,
+        }
+    } else if botel.store.has_trace(row.trace_id)? {
+        .Known
+    } else {
+        .Gone
+    }
+    let logs = botel.store.search_logs(botel.store.LogFilter { since_ms: ALL_LOGS, trace_id: .Some(row.trace_id.clone()) }, TRACE_LOG_LIMIT)?
+    logs.reverse()
+    .TraceLoaded { row: row.clone(), spans, logs }
+}
+
+priv fn list_facets(query: FacetQuery, config: botel.Config) -> Vec<botel.Facet> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
+    let since_ms = now_ms - config.trace_lookback_minutes.to_i64() * 60_000
+    let field = if query.key is .None { "attribute_keys" } else { "attribute_values" }
+    botel.store.list_facets(.Traces, field, query.key, .Some(query.service.clone()), since_ms, FACET_LIMIT, now_ms)?
+}
+
+priv fn read(wanted: Wanted, config: botel.Config) -> Msg needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    match wanted {
+        .Traces(query) => .Loaded { query: query.clone(), result: .Ok(list_traces(query, config)?) },
+        .Trace { row, with_spans } => read_trace(row, with_spans)?,
+        .Logs(service) => .LogsLoaded {
+            service: service.clone(),
+            result: .Ok(botel.store.search_logs(botel.store.LogFilter { since_ms: ALL_LOGS, service: .Some(service.clone()) }, config.log_limit)?),
+        },
+        .Facets(query) => .FacetsLoaded { query: query.clone(), result: .Ok(list_facets(query, config)?) },
+    }
+}
+
+/// What `App` learns if reading isn't possible.
+priv fn failed(wanted: Wanted, message: str) -> Msg {
+    match wanted {
+        .Traces(query) => .Loaded { query: query.clone(), result: .Err(message.clone()) },
+        .Trace { row, .. } => .TraceFailed { row: row.clone(), message: message.clone() },
+        .Logs(service) => .LogsLoaded { service: service.clone(), result: .Err(message.clone()) },
+        .Facets(query) => .FacetsLoaded { query: query.clone(), result: .Err(message.clone()) },
+    }
+}
+
+/// Reads `wanted` from the database file.
+pub fn load(wanted: Wanted, config: botel.Config) -> Msg needs { sqlite.Sys, std.sys.Clock, std.sys.Random } {
     let path = config.database_path
     try {
         provide { sqlite.File.Open(path, read_only: true, readers: 1, deadline: DEADLINE) } {
             provide { sqlite.Connection(.Reader) } {
                 botel.check_version(path)?
-                .Ok(list_traces(query, config)?)
+                read(wanted, config)?
             }
         }
     } catch {
-        botel.QueryFailed { message } => .Err(message),
-        botel.store.WrongDatabase { message } => .Err("cannot use $path: $message"),
-        sqlite.OpenFailed { message } => .Err("cannot open $path: $message"),
-        sql.Error.Busy => .Err("$path is locked by another program"),
-        sql.Error.Timeout => .Err("the query took longer than ${DEADLINE.ns / 1_000_000_000} s"),
-        error => .Err("cannot read $path: $error"),
+        botel.QueryFailed { message } => failed(wanted, message),
+        botel.store.WrongDatabase { message } => failed(wanted, "cannot use $path: $message"),
+        sqlite.OpenFailed { message } => failed(wanted, "cannot open $path: $message"),
+        sql.Error.Busy => failed(wanted, "$path is locked by another program"),
+        sql.Error.Timeout => failed(wanted, "the query took longer than ${DEADLINE.ns / 1_000_000_000} s"),
+        error => failed(wanted, "cannot read $path: $error"),
     }
 }

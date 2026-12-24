@@ -1,0 +1,63 @@
+namespace botel.tui
+
+// `waterfallFilter.test.ts` in Motel.
+
+priv fn matches_filter(name: str, values: [str], wanted: str) -> bool { search_text(name, values).contains(wanted) }
+
+test "matches operation name case-insensitively" {
+    assert matches_filter("ai.StreamText", [], "stream") && !matches_filter("ai.StreamText", [], "nope")
+}
+
+test "matches tag values but not keys" {
+    let screen = show_trace([span_of("a", 0, .None, "{\"ai.model.id\":\"Claude\"}")])
+    send(mut screen, "\r/claude")
+    assert screen.app.trace.match_count == 1
+    send(mut screen, "\x03model.id")
+    assert screen.app.trace.filter_text == "model.id" && screen.app.trace.match_count == 0
+}
+
+test "returns true when the needle is empty" { assert matches_filter("op", [], "") }
+
+test "returns null for empty/whitespace filter" {
+    let screen = show_trace([span_of("a", 0)])
+    send(mut screen, "\r/")
+    assert screen.app.trace.matches.is_empty()
+    send(mut screen, "   ")
+    assert screen.app.trace.matches.is_empty()
+}
+
+test "returns only matching span ids" {
+    let screen = show_trace([span_of("ai.streamText", 0), span_of("Agent.get", 1), span_of("ai.toolCall", 1)])
+    send(mut screen, "\r/ai")
+    assert screen.app.trace.matches == [true, false, true] && screen.terminal_app.contains("2 matches")
+}
+
+priv const ROWS: [u64; 4] = [0, 1, 2, 3]
+priv const SECOND_AND_LAST: [bool; 4] = [false, true, false, true]
+
+test "finds next from current selection" {
+    assert adjacent_match(ROWS, SECOND_AND_LAST, 0, true) == .Some(1) && adjacent_match(ROWS, SECOND_AND_LAST, 1, true) == .Some(3)
+}
+
+test "wraps forward past the end" { assert adjacent_match(ROWS, SECOND_AND_LAST, 3, true) == .Some(1) }
+
+test "finds previous from current selection" {
+    assert adjacent_match(ROWS, SECOND_AND_LAST, 3, false) == .Some(1) && adjacent_match(ROWS, SECOND_AND_LAST, 1, false) == .Some(3)
+}
+
+test "starts from beginning/end when nothing is selected" {
+    // The waterfall always has a selected span, and opens with the first one.
+    let screen = show_trace([span_of("one", 0), span_of("two", 1), span_of("three", 1), span_of("two b", 1)])
+    send(mut screen, "\r/two\rn")
+    assert selected_id(screen) == "two"
+    send(mut screen, "ggN")
+    assert selected_id(screen) == "two b"
+}
+
+test "returns null when there are no matches" {
+    assert adjacent_match(ROWS, [false, false, false, false], 0, true) is .None && adjacent_match([], [], 0, true) is .None
+}
+
+test "handles a single match by returning it regardless of direction" {
+    for is_forward in [true, false] { assert adjacent_match(ROWS, [false, false, true, false], 0, is_forward) == .Some(2) }
+}

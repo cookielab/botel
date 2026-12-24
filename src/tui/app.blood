@@ -5,6 +5,8 @@ namespace botel.tui
 pub struct Query {
     pub service: str,
     pub ai_text: Option<str>,
+    /// An attribute and the value that a span must have.
+    pub attribute: Option<(str, str)> = .None,
 }
 
 pub struct Row {
@@ -61,6 +63,24 @@ pub enum Stage {
     Ready,
 }
 
+/// What a task read about a trace that the interface may know already.
+pub enum Spans {
+    /// They weren't asked for.
+    Known,
+    Loaded(LoadedTrace),
+    /// The database doesn't have the trace.
+    Gone,
+}
+
+/// What a task can read from the database.
+pub enum Wanted {
+    Traces(Query),
+    /// The logs of a trace, and its spans too if they aren't known.
+    Trace { row: Row, with_spans: bool },
+    Logs(str),
+    Facets(FacetQuery),
+}
+
 /// What `App` learns from a task or from a click.
 pub enum Msg {
     /// The daemon still isn't ready.
@@ -68,18 +88,26 @@ pub enum Msg {
     Started,
     Failed(Failure),
     Loaded { query: Query, result: Result<TraceList, str> },
+    /// The spans and the logs of a trace, and the row that they were asked for with.
+    TraceLoaded { row: Row, spans: Spans, logs: Vec<botel.Log> },
+    TraceFailed { row: Row, message: str },
+    LogsLoaded { service: str, result: Result<Vec<botel.Log>, str> },
+    FacetsLoaded { query: FacetQuery, result: Result<Vec<botel.Facet>, str> },
     Notice(str),
     /// A deadline has passed.
     Due,
     SelectRow(u64),
+    SelectSpan(u64),
+    SelectLog(u64),
     CloseHelp,
+    ClosePicker,
 }
 
 /// What `App` wants to happen outside of it.
 pub enum Effect {
     Start,
     Stop(OtherDaemon),
-    Load(Query),
+    Load(Wanted),
     /// Copy the text, and say `done` if it worked.
     Copy { text: str, done: str },
     CopyInstructions,
@@ -97,8 +125,8 @@ priv const NOTICE_TIME: u64 = 5 * SECOND / 2
 priv const AI_TEXT_DELAY: u64 = SECOND / 4
 /// How soon the second `g` must follow the first.
 priv const SECOND_G_WAIT: u64 = SECOND / 2
-/// The lines around the rows: the header, two dividers, the line with the counts and the footer.
-priv const FRAME_ROWS: u64 = 5
+/// With two, one large trace doesn't hold up the next one. With more, a key that stays down would start one for each row.
+priv const MAX_TRACE_LOADS: u64 = 2
 
 /// The whole state of the interface. `now` is always the monotonic time.
 pub struct App {
@@ -107,6 +135,7 @@ pub struct App {
     pub url: str,
     pub service: str,
     pub theme: ThemeName,
+    pub place: Place = .Traces,
     pub list: Option<TraceList> = .None,
     /// Why the last loading failed.
     pub error: Option<str> = .None,
@@ -118,7 +147,13 @@ pub struct App {
     pub sort: Sort = .Recent,
     pub is_live: bool = true,
     pub filter_text: str = "",
+    /// Whether somebody types a filter, for the list or for the waterfall.
     pub is_filter_open: bool = false,
+    /// The attribute and the value that the traces must have.
+    pub attribute: Option<(str, str)> = .None,
+    pub trace: OpenTrace = OpenTrace {},
+    pub logs: ServiceLogs = ServiceLogs {},
+    pub picker: Picker = Picker {},
     pub is_help_open: bool = false,
     /// The first line of the help on the screen.
     pub help_offset: u64 = 0,
@@ -132,6 +167,12 @@ pub struct App {
     priv columns: u64 = 80,
     priv lines: u64 = 24,
     priv loader: CachedLoader<Query, TraceList> = CachedLoader {},
+    priv log_loader: CachedLoader<str, Vec<botel.Log>> = CachedLoader {},
+    priv facet_loader: CachedLoader<FacetQuery, Vec<botel.Facet>> = CachedLoader {},
+    /// The IDs of the traces that are being loaded.
+    priv loading_traces: Vec<str> = [],
+    /// Where `Tab` was pressed.
+    priv before_logs: Place = .Traces,
     /// The service that `list` is of.
     priv listed_service: str = "",
     /// The words after `:ai` that the query has. Those in `filter_text` follow after a pause.
@@ -168,15 +209,43 @@ priv fn App.say(mut app: App, text: str, now: u64) {
     app.notice_until = .Some(now + NOTICE_TIME)
 }
 
-priv fn App.query(app: App) -> Query { Query { service: app.service.clone(), ai_text: app.ai_text.clone() } }
+priv fn App.query(app: App) -> Query { Query { service: app.service.clone(), ai_text: app.ai_text.clone(), attribute: app.attribute.clone() } }
 
 pub fn App.selected_row(app: App) -> Option<Row> {
     match app.list { .Some(list) => list.rows.get_cloned(app.selected), .None => .None }
 }
 
-/// How many rows fit on the screen.
+/// The panes of `place`, which need not be on the screen.
+priv fn App.layout_of(app: App, place: Place) -> Layout { layout_of(place, app.columns, app.lines) }
+
+pub fn App.layout(app: App) -> Layout { app.layout_of(app.place) }
+
+/// How many traces fit in the list, below the line with the counts and the filter.
 pub fn App.page(app: App) -> u64 {
-    std.num.max(app.lines.saturating_sub(if app.is_filter_open { FRAME_ROWS + 1 } else { FRAME_ROWS }), 1)
+    let height = match app.layout_of(.Traces).list { .Some(pane) => pane.height, .None => 1 }
+    std.num.max(height.saturating_sub(if app.is_filter_open && !app.trace.is_entered { 2 } else { 1 }), 1)
+}
+
+/// Whether the waterfall has a line with its filter.
+pub fn App.has_span_filter(app: App) -> bool { app.trace.is_entered && (app.is_filter_open || !app.trace.filter_text.is_empty()) }
+
+/// How many spans fit in the waterfall.
+pub fn App.span_page(app: App) -> u64 {
+    let lines = match app.layout_of(if app.trace.is_entered { .Waterfall } else { .Traces }).trace {
+        .Some(pane) => pane.height.saturating_sub(pane.head()),
+        .None => 1,
+    }
+    std.num.max(lines.saturating_sub(if app.has_span_filter() { 1 } else { 0 }), 1)
+}
+
+/// How many lines fit of all that is known about a span.
+pub fn App.content_page(app: App) -> u64 {
+    match app.layout_of(.Span).span { .Some(pane) => std.num.max(pane.height.saturating_sub(pane.head()), 1), .None => 1 }
+}
+
+/// How many logs fit in their list.
+pub fn App.log_page(app: App) -> u64 {
+    match app.layout_of(.Logs).logs { .Some(pane) => log_layout(pane.height).rows, .None => 1 }
 }
 
 /// Takes the size of the terminal in cells.
@@ -185,6 +254,15 @@ pub fn App.resize(mut app: App, columns: u64, lines: u64) {
     app.columns = columns
     app.lines = lines
     app.reveal()
+    app.reveal_span()
+    let log_page = app.log_page()
+    app.logs.move_by(0, log_page)
+}
+
+/// Brings the selected span back to the screen.
+priv fn App.reveal_span(mut app: App) {
+    let page = app.span_page()
+    app.trace.reveal(page)
 }
 
 /// The place of the selected trace in `shown`.
@@ -239,6 +317,58 @@ priv fn App.show(mut app: App, list: TraceList) {
     if !is_same_service { app.scroll = Scroll {} }
     app.list = .Some(list.clone())
     app.arrange()
+    app.follow_list(true)
+}
+
+/// The selected row, unless the filter hides it.
+priv fn App.visible_row(app: App) -> Option<Row> { if app.selected_place() is .Some(_) { app.selected_row() } else { .None } }
+
+/// Shows the trace that the list has selected, or what the list knows now about the open one.
+priv fn App.follow_list(mut app: App, is_refresh: bool) {
+    let row = if app.trace.is_entered {
+        let id = app.trace.id()
+        let listed: Option<Row> = match app.list { .Some(list) => list.rows.find({ row => id == .Some(row.trace_id.clone()) }), .None => .None }
+        if listed is .None { app.trace.row.clone() } else { listed }
+    } else {
+        app.visible_row()
+    }
+    app.trace.open(row)
+    app.load_trace(is_refresh)
+}
+
+/// Asks for the shown trace if nothing is known about it, or after a refresh for what may have changed.
+priv fn App.load_trace(mut app: App, is_refresh: bool) {
+    let .Some(row) = app.trace.row.clone() else { return }
+    if app.trace.loaded is .Some(_) && !is_refresh { return }
+    if app.loading_traces.contains(row.trace_id) || app.loading_traces.len() == MAX_TRACE_LOADS { return }
+    app.loading_traces.push(row.trace_id.clone())
+    let with_spans = app.trace.is_old()
+    app.effects.push(.Load(.Trace { row, with_spans }))
+}
+
+/// Ends the loading of the trace of `row`, and says whether it is still the shown one.
+priv fn App.finish_trace(mut app: App, row: Row) -> bool {
+    app.loading_traces.retain { id => id != row.trace_id }
+    if app.trace.id() == .Some(row.trace_id.clone()) { return true }
+    app.load_trace(false)
+    false
+}
+
+/// Shows the logs of the service, at once if they are known, and asks for the latest.
+priv fn App.load_logs(mut app: App) {
+    let (service, page) = (app.service.clone(), app.log_page())
+    match app.log_loader.get(service) {
+        .Some(logs) => app.logs.show(service, logs, page),
+        .None => if app.logs.service != .Some(service.clone()) { app.logs = ServiceLogs {} },
+    }
+    if app.log_loader.refresh(service) { app.effects.push(.Load(.Logs(service))) }
+}
+
+/// Lists what the picker is about, at once if it is known, and asks for the latest.
+priv fn App.load_facets(mut app: App) {
+    let query = FacetQuery { service: app.service.clone(), key: app.picker.key.clone() }
+    app.picker.show(app.facet_loader.get(query))
+    if app.facet_loader.refresh(query) { app.effects.push(.Load(.Facets(query))) }
 }
 
 /// Shows the list for the service and words that were just chosen, at once if it is known.
@@ -246,7 +376,7 @@ priv fn App.open_query(mut app: App) {
     app.error = .None
     let query = app.query()
     if app.loader.ensure(query) {
-        app.effects.push(.Load(query))
+        app.effects.push(.Load(.Traces(query)))
     } else if app.loader.get(query) is .Some(list) {
         app.show(list)
     }
@@ -266,12 +396,13 @@ priv fn App.name_service(mut app: App, services: [str]) {
 priv fn App.refresh(mut app: App, now: u64) {
     app.loader.invalidate()
     let query = app.query()
-    if app.loader.refresh(query) { app.effects.push(.Load(query)) }
+    if app.loader.refresh(query) { app.effects.push(.Load(.Traces(query))) }
+    if app.place == .Logs { app.load_logs() }
     app.refresh_at = if app.is_live { .Some(now + REFRESH_INTERVAL) } else { .None }
 }
 
-pub fn App.on_message(mut app: App, msg: Msg, now: u64) {
-    match msg {
+pub fn App.on_message(mut app: App, move msg: Msg, now: u64) {
+    match move msg {
         .Starting(text) => if app.stage is .Starting(_) { app.stage = .Starting(text.clone()) },
         .Started => {
             app.stage = .Ready
@@ -298,10 +429,65 @@ pub fn App.on_message(mut app: App, msg: Msg, now: u64) {
                 },
             }
         },
+        .TraceLoaded { row, spans, logs } => {
+            if !app.finish_trace(row) { return }
+            let page = app.span_page()
+            match move spans {
+                .Known => {
+                    app.trace.take(.None, logs, row, page)
+                    // Somebody can have left it and come back since then.
+                    app.load_trace(false)
+                },
+                .Loaded(loaded) => app.trace.take(.Some(loaded), logs, row, page),
+                .Gone => app.trace.lose(),
+            }
+        },
+        .TraceFailed { row, message } => {
+            if !app.finish_trace(row) { return }
+            // What is there is better than an error.
+            if app.trace.loaded is .Some(_) { app.say(message, now) } else { app.trace.error = .Some(message) }
+        },
+        .LogsLoaded { service, result } => {
+            let is_wanted = service == app.service && app.place == .Logs
+            let page = app.log_page()
+            match result {
+                .Ok(logs) => {
+                    app.log_loader.finish(service, .Some(logs.clone()))
+                    if is_wanted { app.logs.show(service, logs.clone(), page) }
+                },
+                .Err(message) => {
+                    app.log_loader.finish(service, .None)
+                    if is_wanted { app.logs.error = .Some(message.clone()) }
+                },
+            }
+        },
+        .FacetsLoaded { query, result } => {
+            let is_wanted = app.picker.is_open && query == FacetQuery { service: app.service.clone(), key: app.picker.key.clone() }
+            match result {
+                .Ok(facets) => {
+                    app.facet_loader.finish(query, .Some(facets.clone()))
+                    if is_wanted { app.picker.show(.Some(facets.clone())) }
+                },
+                .Err(message) => {
+                    app.facet_loader.finish(query, .None)
+                    if is_wanted { app.picker.error = .Some(message.clone()) }
+                },
+            }
+        },
         .Notice(text) => app.say(text, now),
         .Due => app.on_due(now),
         .SelectRow(index) => app.select(index),
+        .SelectSpan(index) => {
+            if app.place == .Traces { app.enter_trace() }
+            let page = app.span_page()
+            app.trace.select(index, page)
+        },
+        .SelectLog(index) => {
+            let page = app.log_page()
+            app.logs.select(index, page)
+        },
         .CloseHelp => app.is_help_open = false,
+        .ClosePicker => app.picker = Picker {},
     }
 }
 
@@ -322,10 +508,11 @@ priv fn App.on_due(mut app: App, now: u64) {
 priv fn App.select(mut app: App, index: u64) {
     app.selected = index
     app.reveal()
+    app.follow_list(false)
 }
 
 /// Moves the selection down by `by`, or up. If the filter hides the selected trace, it goes to the first one.
-priv fn App.move_by(mut app: App, by: i64) {
+priv fn App.move_in_list(mut app: App, by: i64) {
     if app.shown.is_empty() { return }
     let last = app.shown.len().to_i64() - 1
     let place = match app.selected_place() {
@@ -344,19 +531,110 @@ priv fn App.move_service(mut app: App, is_forward: bool) {
     for i in 0..count { if list.services[i] == app.service { next = (i + if is_forward { 1 } else { count - 1 }) % count } }
     app.service = list.services[next].clone()
     app.effects.push(.RememberService(app.service.clone()))
+    app.before_logs = .Traces
+    if app.place == .Logs { app.load_logs() }
+    app.leave_trace()
     app.open_query()
 }
 
 priv fn App.set_filter(mut app: App, text: str, now: u64) {
+    if app.trace.is_entered {
+        app.trace.set_filter(text)
+        return
+    }
     app.filter_text = text.clone()
     app.ai_text_at = if Filter.parse(text).ai_text == app.ai_text { .None } else { .Some(now + AI_TEXT_DELAY) }
     app.arrange()
     app.reveal()
+    app.follow_list(false)
 }
 
 priv fn App.open_filter(mut app: App, is_open: bool) {
     app.is_filter_open = is_open
     app.reveal()
+    app.reveal_span()
+}
+
+priv fn App.enter_trace(mut app: App) {
+    app.place = .Waterfall
+    app.is_filter_open = false
+    app.trace.enter()
+    app.reveal_span()
+}
+
+/// Goes from the waterfall or a span back to the list. In the logs it only closes what is behind them.
+priv fn App.leave_trace(mut app: App) {
+    if !app.trace.is_entered { return }
+    app.trace.leave()
+    app.reveal_span()
+    if app.place != .Logs { app.place = .Traces }
+    app.follow_list(false)
+}
+
+priv fn App.toggle_logs(mut app: App) {
+    if app.place == .Logs {
+        app.place = app.before_logs
+        return
+    }
+    app.before_logs = app.place
+    app.place = .Logs
+    app.load_logs()
+}
+
+/// Opens the next trace of the list, or the one before.
+priv fn App.move_trace(mut app: App, is_forward: bool) {
+    if app.shown.is_empty() { return }
+    // If the list lost the open trace, the selected one is already the next.
+    let is_listed = app.visible_row() is .Some(row) && app.trace.id() == .Some(row.trace_id.clone())
+    let before = app.selected
+    app.trace.is_entered = false
+    app.move_in_list(if !is_forward { -1 } else if is_listed { 1 } else { 0 })
+    app.trace.is_entered = true
+    if is_listed && app.selected == before { return }
+    app.enter_trace()
+}
+
+/// Goes from the selected log to its trace in the list.
+priv fn App.follow_log(mut app: App, now: u64) {
+    let id: Option<str> = match app.logs.selected_log() { .Some(log) => log.trace_id.clone(), .None => .None }
+    let found: Option<u64> = .None
+    if id is .Some(wanted) && app.list is .Some(list) { found = list.rows.find_index { row => row.trace_id == wanted } }
+    let .Some(index) = found else {
+        app.say(if id is .None { "This log has no trace" } else { "The trace of this log is not in the list" }, now)
+        return
+    }
+    app.leave_trace()
+    app.place = .Traces
+    if !app.shown.contains(index) { app.set_filter("", now) }
+    app.select(index)
+    app.say("Jumped to trace ${short_id(id ?? "")}", now)
+}
+
+priv fn App.go_in(mut app: App, now: u64) {
+    match app.place {
+        .Traces => if app.visible_row() is .Some(_) { app.enter_trace() },
+        .Waterfall => if app.trace.selected_span() is .Some(_) { app.place = .Span },
+        .Span => (),
+        .Logs => app.follow_log(now),
+    }
+}
+
+priv fn App.go_out(mut app: App, now: u64) {
+    match app.place {
+        .Traces => if app.attribute is .Some(_) {
+            app.attribute = .None
+            app.open_query()
+            app.say("Cleared attribute filter", now)
+        },
+        .Waterfall => if app.trace.filter_text.is_empty() {
+            app.leave_trace()
+        } else {
+            app.trace.set_filter("")
+            app.reveal_span()
+        },
+        .Span => app.place = .Waterfall,
+        .Logs => app.toggle_logs(),
+    }
 }
 
 /// Whether `code` is a character that somebody typed, and safe to show.
@@ -374,16 +652,35 @@ priv fn is_ctrl(code: u32, mods: u8, letter: u32) -> bool { code == letter && mo
 pub fn App.on_event(mut app: App, event: terminal.Event, input: [u8], now: u64) -> bool {
     match event {
         .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE => app.on_key(code, mods, now),
-        // Only the filter wants a text.
-        .Paste { span } if app.is_filter_open => {
+        // Only a text that somebody is typing wants one.
+        .Paste { span } if app.is_filter_open || app.picker.is_open => {
             let text = one_line(std.text.from_utf8_lossy(input[span.off..span.off + span.len]))
-            app.set_filter("${app.filter_text}$text", now)
+            app.set_typed("${app.typed()}$text", now)
         },
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => app.scroll.move_by(-1, app.shown.len(), app.page()),
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => app.scroll.move_by(1, app.shown.len(), app.page()),
+        .Mouse { kind, col, row, .. } if kind == terminal.MOUSE_SCROLL_UP => app.scroll_at(col.to_u64(), row.to_u64(), -1),
+        .Mouse { kind, col, row, .. } if kind == terminal.MOUSE_SCROLL_DOWN => app.scroll_at(col.to_u64(), row.to_u64(), 1),
         _ => return false,
     }
     true
+}
+
+/// Moves the rows under the mouse without the selection.
+priv fn App.scroll_at(mut app: App, x: u64, y: u64, by: i64) {
+    let layout = app.layout()
+    if app.picker.is_open {
+        app.picker.move_by(by)
+    } else if layout.list is .Some(pane) && pane.contains(x, y) {
+        app.scroll.move_by(by, app.shown.len(), app.page())
+    } else if layout.trace is .Some(pane) && pane.contains(x, y) {
+        let (count, page) = (app.trace.rows.len(), app.span_page())
+        app.trace.scroll.move_by(by, count, page)
+    } else if app.place == .Span {
+        let page = app.content_page()
+        app.trace.content.scroll_by(by, page)
+    } else if app.place == .Logs {
+        let (count, page) = (app.logs.logs.len(), app.log_page())
+        app.logs.scroll.move_by(by, count, page)
+    }
 }
 
 priv fn App.on_key(mut app: App, code: u32, mods: u8, now: u64) {
@@ -393,12 +690,14 @@ priv fn App.on_key(mut app: App, code: u32, mods: u8, now: u64) {
     }
     if !(app.stage is .Ready) {
         app.on_start_key(code, mods)
+    } else if app.picker.is_open {
+        app.on_picker_key(code, mods, now)
     } else if app.is_filter_open {
         app.on_filter_key(code, mods, now)
     } else if app.is_help_open {
         app.on_help_key(code, mods)
     } else {
-        app.on_list_key(code, mods, now)
+        app.on_place_key(code, mods, now)
     }
 }
 
@@ -433,22 +732,80 @@ priv fn App.on_start_key(mut app: App, code: u32, mods: u8) {
     }
 }
 
+/// The text that somebody is typing.
+priv fn App.typed(app: App) -> str {
+    (if app.picker.is_open { app.picker.input } else if app.trace.is_entered { app.trace.filter_text } else { app.filter_text }).clone()
+}
+
+priv fn App.set_typed(mut app: App, text: str, now: u64) {
+    if app.picker.is_open { app.picker.narrow(text) } else { app.set_filter(text, now) }
+}
+
+/// Adds or removes a character of the text that somebody is typing.
+priv fn App.on_typed_key(mut app: App, code: u32, mods: u8, now: u64) {
+    let text = app.typed()
+    if code == terminal.KEY_BACKSPACE {
+        app.set_typed(text[..std.text.floor_char_boundary(text, text.len().saturating_sub(1))].clone(), now)
+    } else if mods & COMMAND_MODS == 0 && is_printable(code) {
+        text.push_char(std.text.Char(code))
+        app.set_typed(text, now)
+    }
+}
+
 priv fn App.on_filter_key(mut app: App, code: u32, mods: u8, now: u64) {
     if code == terminal.KEY_ESCAPE {
         app.set_filter("", now)
         app.open_filter(false)
-    } else if code == terminal.KEY_ENTER || is_ctrl(code, mods, 'c') && app.filter_text.is_empty() {
+    } else if code == terminal.KEY_ENTER || is_ctrl(code, mods, 'c') && app.typed().is_empty() {
         app.open_filter(false)
     } else if is_ctrl(code, mods, 'c') {
         app.set_filter("", now)
-    } else if code == terminal.KEY_BACKSPACE {
-        let end = app.filter_text.len()
-        app.set_filter(app.filter_text[..std.text.floor_char_boundary(app.filter_text, end.saturating_sub(1))].clone(), now)
-    } else if mods & COMMAND_MODS == 0 && is_printable(code) {
-        let text = app.filter_text.clone()
-        text.push_char(std.text.Char(code))
-        app.set_filter(text, now)
+    } else {
+        app.on_typed_key(code, mods, now)
     }
+}
+
+priv fn App.on_picker_key(mut app: App, code: u32, mods: u8, now: u64) {
+    if code == terminal.KEY_ESCAPE || is_ctrl(code, mods, 'c') && app.picker.input.is_empty() {
+        app.picker = Picker {}
+    } else if is_ctrl(code, mods, 'c') {
+        app.picker.narrow("")
+    } else if code == terminal.KEY_UP || is_ctrl(code, mods, 'p') {
+        app.picker.move_by(-1)
+    } else if code == terminal.KEY_DOWN || is_ctrl(code, mods, 'n') {
+        app.picker.move_by(1)
+    } else if code == terminal.KEY_PAGE_UP {
+        app.picker.move_by(-10)
+    } else if code == terminal.KEY_PAGE_DOWN {
+        app.picker.move_by(10)
+    } else if code == terminal.KEY_ENTER {
+        app.choose_facet(now)
+    } else if code == terminal.KEY_BACKSPACE && app.picker.input.is_empty() {
+        if app.picker.key is .Some(_) { app.open_picker(.None) }
+    } else {
+        app.on_typed_key(code, mods, now)
+    }
+}
+
+/// Lists the attributes, or the values of `key`.
+priv fn App.open_picker(mut app: App, key: Option<str>) {
+    app.picker = Picker { is_open: true, key: key.clone() }
+    app.load_facets()
+}
+
+/// Goes on with the values of the selected attribute, or filters the traces by the selected value.
+priv fn App.choose_facet(mut app: App, now: u64) {
+    let .Some(facet) = app.picker.found.get_cloned(app.picker.selected) else { return }
+    let .Some(key) = app.picker.key.clone() else {
+        app.open_picker(.Some(facet.value))
+        return
+    }
+    app.say("Filter: $key=${facet.value}", now)
+    app.attribute = .Some((key, facet.value))
+    app.picker = Picker {}
+    app.leave_trace()
+    app.place = .Traces
+    app.open_query()
 }
 
 priv fn App.on_help_key(mut app: App, code: u32, mods: u8) {
@@ -461,18 +818,52 @@ priv fn App.on_help_key(mut app: App, code: u32, mods: u8) {
     }
 }
 
-priv fn App.on_list_key(mut app: App, code: u32, mods: u8, now: u64) {
+/// Moves the selection of the place by `by`.
+priv fn App.move_by(mut app: App, by: i64) {
+    match app.place {
+        .Traces => app.move_in_list(by),
+        .Waterfall => {
+            let page = app.span_page()
+            app.trace.move_by(by, page)
+        },
+        .Span => {
+            let page = app.content_page()
+            app.trace.content.move_by(by, page)
+        },
+        .Logs => {
+            let page = app.log_page()
+            app.logs.move_by(by, page)
+        },
+    }
+}
+
+/// Moves by a page.
+priv fn App.page_by(mut app: App, is_down: bool) {
+    let page = match app.place { .Traces => app.page(), .Waterfall => app.span_page(), .Span => app.content_page(), .Logs => app.log_page() }
+    let step = std.num.max(page.to_i64() - 1, 1)
+    let by = if is_down { step } else { -step }
+    // An attribute can be longer than the screen.
+    if app.place == .Span { app.trace.content.scroll_by(by, page) } else { app.move_by(by) }
+}
+
+/// Goes to the first or the last one.
+priv fn App.jump(mut app: App, is_end: bool) {
+    // Not a move, which starts at the first one if the filter hides the selected one.
+    if app.place == .Traces && is_end { if !app.shown.is_empty() { app.select(app.shown[app.shown.len() - 1]) } }
+    else { app.move_by(if is_end { std.i32.MAX.to_i64() } else { -std.i32.MAX.to_i64() }) }
+}
+
+/// Keys that work everywhere, and those that move.
+priv fn App.on_place_key(mut app: App, code: u32, mods: u8, now: u64) {
     let is_second_g = app.first_g_at is .Some(at) && now - at < SECOND_G_WAIT
     app.first_g_at = .None
-    let page = app.page().to_i64()
-    let step = std.num.max(page - 1, 1)
-    let all = app.shown.len().to_i64()
     if mods & COMMAND_MODS != 0 {
         if is_ctrl(code, mods, 'c') { app.effects.push(.Quit) }
-        else if is_ctrl(code, mods, 'n') { app.move_by(1) }
-        else if is_ctrl(code, mods, 'p') { app.move_by(-1) }
-        else if is_ctrl(code, mods, 'd') { app.move_by(step) }
-        else if is_ctrl(code, mods, 'u') { app.move_by(-step) }
+        else if is_ctrl(code, mods, 'n') || is_ctrl(code, mods, 'p') {
+            if app.place is .Waterfall | .Span { app.move_trace(code == 'n') } else { app.move_by(if code == 'n' { 1 } else { -1 }) }
+        }
+        else if is_ctrl(code, mods, 'd') { app.page_by(true) }
+        else if is_ctrl(code, mods, 'u') { app.page_by(false) }
         return
     }
     if code == 'q' { app.effects.push(.Quit) }
@@ -480,17 +871,19 @@ priv fn App.on_list_key(mut app: App, code: u32, mods: u8, now: u64) {
         app.is_help_open = true
         app.help_offset = 0
     }
+    else if code == terminal.KEY_ENTER { app.go_in(now) }
+    else if code == terminal.KEY_ESCAPE { app.go_out(now) }
+    else if code == terminal.KEY_TAB { app.toggle_logs() }
     else if code == 'j' || code == terminal.KEY_DOWN { app.move_by(1) }
     else if code == 'k' || code == terminal.KEY_UP { app.move_by(-1) }
-    else if code == terminal.KEY_PAGE_DOWN { app.move_by(step) }
-    else if code == terminal.KEY_PAGE_UP { app.move_by(-step) }
-    // Not a move, which starts at the first one if the filter hides the selected one.
-    else if code == 'G' || code == terminal.KEY_END { if !app.shown.is_empty() { app.select(app.shown[app.shown.len() - 1]) } }
-    else if code == terminal.KEY_HOME || code == 'g' && is_second_g { app.move_by(-all) }
+    else if code == terminal.KEY_PAGE_DOWN { app.page_by(true) }
+    else if code == terminal.KEY_PAGE_UP { app.page_by(false) }
+    else if code == 'G' || code == terminal.KEY_END { app.jump(true) }
+    else if code == terminal.KEY_HOME || code == 'g' && is_second_g { app.jump(false) }
     else if code == 'g' { app.first_g_at = .Some(now) }
     else if code == '[' { app.move_service(false) }
     else if code == ']' { app.move_service(true) }
-    else if code == '/' { app.open_filter(true) }
+    else if code == 'f' { app.open_picker(.None) }
     else if code == 's' {
         app.sort = match app.sort { .Recent => .Slowest, .Slowest => .Errors, .Errors => .Recent }
         app.arrange()
@@ -508,26 +901,78 @@ priv fn App.on_list_key(mut app: App, code: u32, mods: u8, now: u64) {
         app.say(if app.is_live { "Auto-refresh resumed" } else { "Auto-refresh paused" }, now)
     }
     else if code == 'r' {
+        app.trace.expire()
         app.refresh(now)
         app.say("Refreshing traces...", now)
     }
     else if code == 'c' { app.effects.push(.CopyInstructions) }
     else if code == 'O' { app.effects.push(.Open { url: "${app.url}/traces", done: "Opened web UI" }) }
-    else if code == 'y' || code == 'o' {
-        // The filter can hide the selected one.
-        let visible: Option<Row> = if app.selected_place() is .Some(_) { app.selected_row() } else { .None }
-        let .Some(row) = visible else {
-            app.say("No trace selected", now)
-            return
-        }
-        if code == 'y' {
-            // An ID is whatever somebody sent, and a shell runs what is pasted before a line break.
-            app.effects.push(.Copy { text: "traceId=${one_line(row.trace_id)}", done: "Copied trace id" })
-        } else {
+    else if code == 'y' { app.copy_selected(now) }
+    else if code == 'o' { app.open_in_browser(now) }
+    else if app.place is .Waterfall | .Span { app.on_trace_key(code, now) }
+    else if app.place == .Traces {
+        if code == '/' { app.open_filter(true) }
+        else if code == 'l' || code == terminal.KEY_RIGHT { app.toggle_logs() }
+    }
+}
+
+/// Keys for the waterfall. From a span they lead back to it.
+priv fn App.on_trace_key(mut app: App, code: u32, now: u64) {
+    if code == '/' {
+        app.place = .Waterfall
+        app.open_filter(true)
+    } else if code == 'n' || code == 'N' {
+        let page = app.span_page()
+        if !app.trace.filter_text.is_empty() && !app.trace.move_to_match(code == 'n', page) { app.say("No matches", now) }
+    } else if app.place == .Waterfall {
+        let page = app.span_page()
+        if code == 'h' || code == terminal.KEY_LEFT { app.trace.step(false, page) }
+        else if code == 'l' || code == terminal.KEY_RIGHT { app.trace.step(true, page) }
+    }
+}
+
+/// The last characters of an ID, for a message.
+priv fn short_id(id: str) -> str { id[std.text.floor_char_boundary(id, id.len().saturating_sub(8))..].clone() }
+
+/// The IDs of the trace and the span that `y` and `o` are for, or `.None` and why there are none.
+priv fn App.target(app: App) -> Result<(str, Option<str>), str> {
+    if app.place == .Logs {
+        let .Some(log) = app.logs.selected_log() else { return .Err("No log selected") }
+        return match log.trace_id { .Some(id) => .Ok((id.clone(), log.span_id.clone())), .None => .Err("This log has no trace") }
+    }
+    // The filter of the list can hide the selected one.
+    let id: Option<str> = if app.trace.is_entered { app.trace.id() } else if app.visible_row() is .Some(row) { .Some(row.trace_id.clone()) } else { .None }
+    let span: Option<str> = if app.trace.is_entered && app.trace.selected_span() is .Some(span) { .Some(span.span_id.clone()) } else { .None }
+    match id { .Some(trace) => .Ok((trace, span)), .None => .Err("No trace selected") }
+}
+
+priv fn App.copy_selected(mut app: App, now: u64) {
+    if app.place == .Span {
+        let .Some(entry) = app.trace.content.entries.get_cloned(app.trace.content.selected) else { return }
+        let text = copied(entry.text())
+        let shown = ui.tokens.fit(one_line(text), 40, .Right)
+        app.effects.push(.Copy { text, done: if entry.key.is_empty() { "Copied $shown" } else { "Copied ${entry.key}: $shown" } })
+        return
+    }
+    // An ID is whatever somebody sent, and a shell runs what is pasted before a line break. So both are on one line.
+    match app.target() {
+        .Ok((trace, .Some(span))) => app.effects.push(.Copy { text: "traceId=${one_line(trace)} spanId=${one_line(span)}", done: "Copied trace and span ids" }),
+        .Ok((trace, .None)) => app.effects.push(.Copy { text: "traceId=${one_line(trace)}", done: "Copied trace id" }),
+        .Err(why) => app.say(why, now),
+    }
+}
+
+priv fn App.open_in_browser(mut app: App, now: u64) {
+    match app.target() {
+        .Ok((trace, span)) => {
             let url = "${app.url}/trace/"
-            std.url.encode_component(mut url, row.trace_id)
-            let short: view str = row.trace_id[std.text.floor_char_boundary(row.trace_id, row.trace_id.len().saturating_sub(8))..]
-            app.effects.push(.Open { url, done: "Opened trace $short" })
-        }
+            std.url.encode_component(mut url, trace)
+            if span is .Some(id) {
+                url.push("?span=")
+                std.url.encode_component(mut url, id)
+            }
+            app.effects.push(.Open { url, done: "Opened trace ${short_id(trace)}" })
+        },
+        .Err(why) => app.say(why, now),
     }
 }
