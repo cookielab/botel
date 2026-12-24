@@ -64,7 +64,7 @@ export const MetricsPageNoDeps = Html.component({
 			SelectedGroup: ({ by }) => $.run(show({ by: by || undefined })),
 			SelectedKey: ({ key }) => $.evolve({ key }),
 			SelectedValue: ({ value }) => $.evolve({ key: "" }).run(show({ attr: [...(search.attr ?? []), filterText($.model.key, value.slice(1))] })),
-			SelectedView: ({ show: view }) => $.run(show({ show: view })),
+			SelectedView: ({ show: view }) => $.run(show({ show: view || undefined })),
 			ClickedRefresh: () => $.run(Refresh.make()),
 			Ticked: ({ now }) => $.evolve({ now }),
 		})
@@ -179,7 +179,9 @@ export const MetricsPageNoDeps = Html.component({
 			const viewSelect = (metrics: ReadonlyArray<MetricSeriesItem>) => {
 				// Metrics with the same name can have other types. Each chart takes the view that it has.
 				const views = new Map(metrics.flatMap((metric) => viewsOf(metric, by !== undefined)).map((view) => [view.id, view]))
-				return views.size > 0 && select("Show", viewOf(metrics[0]!, by !== undefined, search.show).id, [...views.values()], (show) => MetricsPageMessage.SelectedView({ show }))
+				const first = new Set(metrics.map((metric) => viewOf(metric, by !== undefined, undefined).id))
+				const selected = search.show !== undefined && views.has(search.show) ? search.show : first.size > 1 ? "" : [...first][0]!
+				return select("Show", selected, [...(first.size > 1 ? [{ id: "", label: "What fits each" }] : []), ...views.values()], (show) => MetricsPageMessage.SelectedView({ show }))
 			}
 
 			const wider = RANGE_NAMES[RANGE_NAMES.indexOf(range) + 1]
@@ -204,12 +206,13 @@ export const MetricsPageNoDeps = Html.component({
 					meta.truncated && h.p.class("border-b border-line px-4 py-2 text-ink-2 md:px-6").children("There are more metrics with this name than these. Choose a service to see its own."),
 					metrics.map((metric) => {
 						const fact = (name: string, value: string) => h.div.key(name).class("flex min-w-0 gap-1.5").children(h.dt.class("text-ink-3").children(name), h.dd.class("min-w-0 truncate").children(clip(value)))
-						return h.section.key(identityOf(metric)).attr("aria-label", `${clip(metric.serviceName)}, ${typeOf(metric)}${metric.unit === null ? "" : `, ${clip(metric.unit)}`}`).class("border-b border-line px-4 py-4 last:border-b-0 md:px-6").children(
+						return h.section.key(identityOf(metric)).attr("aria-label", `${clip(metric.serviceName)}, ${typeOf(metric)}${metric.unit === null ? "" : `, ${clip(metric.unit)}`}${metric.temporality === null ? "" : `, ${metric.temporality}`}`).class("border-b border-line px-4 py-4 last:border-b-0 md:px-6").children(
 							metric.description !== null && h.p.class("mb-1 max-w-prose wrap-anywhere text-ink-2").children(clip(metric.description)),
 							h.dl.class("mb-4 flex flex-wrap gap-x-5 gap-y-0.5").children(
 								(service === undefined || metrics.length > 1) && fact("Service", metric.serviceName),
 								fact("Type", typeOf(metric)),
 								metric.unit !== null && fact("Unit", metric.unit),
+								metrics.length > 1 && metric.temporality !== null && fact("Temporality", metric.temporality),
 								// The number is that of all series, also with a filter.
 								filters.length === 0 && fact("Series", metric.seriesCount.toLocaleString("en-US")),
 							),

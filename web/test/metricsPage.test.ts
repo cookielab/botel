@@ -130,9 +130,26 @@ test("metrics with one name have a chart each", () => {
 	const metrics = [series([group(null, [1, 2, 3, 4])]), series([group(null, [1, 2, 3, 4])], { serviceName: "mail", unit: "By" })]
 	return open("/metrics?name=requests", fakeServer({ [PATH]: () => answer(metrics) }), (play) =>
 		Effect.gen(function* () {
-			yield* play.expect(HtmlLocator.role("region", text("shop, Counter, {request}"))).toExist()
-			yield* play.expect(HtmlLocator.role("region", text("mail, Counter, By"))).toExist()
+			yield* play.expect(HtmlLocator.role("region", text("shop, Counter, {request}, cumulative"))).toExist()
+			yield* play.expect(HtmlLocator.role("region", text("mail, Counter, By, cumulative"))).toExist()
 			expect(HtmlLocator.queryAllByRole(play.root.container, "slider")).toHaveLength(2)
+		}))
+})
+
+test("metrics with one name share the select, and their temporality tells them apart", () => {
+	const stats = { count: 5, average: 3, p50: 2, p95: 10, p99: 10 }
+	const metrics = [
+		series([{ group: null, seriesCount: 1, total: { last: 1 }, completeUntil: at(4), points: [{ time: at(0), last: 1 }] }], { type: "gauge", temporality: null }),
+		series([{ group: null, seriesCount: 1, total: stats, completeUntil: at(4), points: [{ time: at(0), ...stats }] }], { type: "histogram", temporality: "delta" }),
+	]
+	return open("/metrics?name=requests&show=p95", fakeServer({ [PATH]: () => answer(metrics) }), (play, address) =>
+		Effect.gen(function* () {
+			yield* play.expect(select("Show")).toHaveValue("p95")
+			yield* play.expect(HtmlLocator.role("region", text("shop, Histogram, {request}, delta"))).toHaveText(/Temporality\s*delta/)
+			// Each has a first view of its own.
+			yield* play.change(select("Show"), "")
+			expect(address()).toBe("/metrics?name=requests")
+			yield* play.expect(select("Show")).toHaveValue("")
 		}))
 })
 
@@ -148,6 +165,8 @@ test("a refresh brings new numbers, and each group keeps its color", () => {
 			yield* play.expect(slider).toHaveAttribute("aria-valuetext", /\/pay 5\/s/)
 			expect(numbers()).toEqual(["1/cart", "2/pay", "3/new"])
 			expect(server.refreshed.filter((path) => path === PATH)).toHaveLength(1)
+			yield* play.click(HtmlLocator.role("button", text("Show all values")))
+			expect(namesOf(play, "row", /^Time/)).toEqual(["Time /cart /pay /new"])
 		}))
 })
 

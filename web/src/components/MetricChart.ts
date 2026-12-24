@@ -65,6 +65,12 @@ const timeOf = ({ from, stepMs }: Drawing, step: number) => {
 	return `${stepMs >= 3_600_000 ? `${formatDay(start)}, ` : ""}${format(start)} to ${format(end)}`
 }
 
+/** Those with a color first, in the order of the colors, and then the others by their totals. */
+const inOrder = (lines: ReadonlyArray<Line>, slots: ReadonlyArray<string | null>) => [
+	...slots.flatMap((key) => lines.filter((line) => line.key === key)),
+	...lines.filter(({ key }) => !slots.includes(key)),
+]
+
 /** The value of a line in a step, as text. */
 const valueOf = (props: Props, { view }: Drawing, line: Line, step: number) => {
 	const value = line.values[step]
@@ -74,7 +80,7 @@ const valueOf = (props: Props, { view }: Drawing, line: Line, step: number) => {
 /** All numbers of a chart. By itself, because it can have thousands, and the chart is drawn for every move of the pointer. */
 const MetricValues = Html.component({
 	name: "MetricValues",
-	props: MetricChartProps,
+	props: Schema.Struct({ ...MetricChartProps.fields, slots: Schema.Array(Schema.NullOr(Schema.String)) }),
 	model: Schema.Struct({}),
 	message: UiSchema.TaggedEnum({ Nothing: {} }),
 }).make({
@@ -82,7 +88,8 @@ const MetricValues = Html.component({
 	update: ($) => $.model,
 	view: (h) => {
 		const { drawing } = drawingOf(h.props)
-		const { lines, steps, pending } = drawing
+		const { steps, pending } = drawing
+		const lines = inOrder(drawing.lines, h.props.slots)
 		const head = "sticky top-0 bg-panel border-b border-line px-3 py-1.5 font-normal text-ink-3"
 		const shown = Array.from({ length: steps }, (_, index) => steps - 1 - index).filter((step) => lines.some(({ values }) => values[step] !== undefined))
 		return h.div.attrs({ tabindex: "0", role: "region", "aria-label": "All values" }).class("mt-2 max-h-96 overflow-auto border border-line bg-panel").children(
@@ -251,8 +258,6 @@ export const MetricChart = Html.component({
 		const legend = () => {
 			const head = "border-b border-line px-2 py-1.5 font-normal whitespace-nowrap text-ink-3"
 			const cell = "border-b border-line/50 px-2 py-1 whitespace-nowrap tabular-nums"
-			// Those with a number first, then the others by their totals.
-			const rows = [...lines.filter((line) => slotOf(line) >= 0).sort((a, b) => slotOf(a) - slotOf(b)), ...lines.filter((line) => slotOf(line) < 0)]
 			const canFilter = by !== undefined && lines.length > 1
 			return h.table.class("mt-1 w-full max-w-2xl border-separate border-spacing-0").children(
 				h.caption.class("sr-only").children("The lines of the chart with their values at one time"),
@@ -263,7 +268,7 @@ export const MetricChart = Html.component({
 					hasGaps && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children("In gaps"),
 					canFilter && h.th.attr("scope", "col").class(head, "pr-0").children(h.span.class("sr-only").children("Filter")),
 				)),
-				h.tbody(rows.map((line) => {
+				h.tbody(inOrder(lines, model.slots).map((line) => {
 					const slot = slotOf(line)
 					const { group } = line.group
 					const isStrong = line === strong
@@ -314,7 +319,7 @@ export const MetricChart = Html.component({
 			notes.length > 0 && h.ul.class("mt-3 max-w-prose space-y-1 text-ink-2").children(notes.map((note) => h.li.key(note.replace(/\d/g, "")).children(note))),
 			h.div.class("mt-3").children(
 				TextButton(h).attr("aria-expanded", `${model.hasTable}`).on("click", MetricChartMessage.ToggledTable()).children(model.hasTable ? "Hide the values" : "Show all values"),
-				model.hasTable && MetricValues(h, { props: h.props }),
+				model.hasTable && MetricValues(h, { props: { ...h.props, slots: model.slots } }),
 			),
 		)
 	},
