@@ -79,14 +79,17 @@ pub fn metrics_bytes(resources: [ResourceMetrics]) -> u64 {
     bytes
 }
 
-// About what the rows take in the database with their part of the indexes, measured. `maintenance` has the sum, so ingest and
-// deletion must count the same, and a new value here needs a new schema version that counts again.
-priv const METRIC_SIZE: i64 = 300
-priv const SERIES_SIZE: i64 = 80
-priv const POINT_SIZE: i64 = 44
-priv const METRIC_BYTES: str = "$METRIC_SIZE + octet_length(resource_json)"
-priv const SERIES_BYTES: str = "$SERIES_SIZE + octet_length(attributes_json)"
-priv const POINT_BYTES: str = "$POINT_SIZE + coalesce(octet_length(distribution_json), 0) * 6 / 5"
+// About what the rows take in the database with their part of the indexes, measured. The spec has the ratios. `maintenance` has
+// the sum, which `recount_metrics` corrects.
+
+/// The same for a row with texts of `length` bytes. Those that don't share a page with another row take all of it.
+priv fn with_texts(size: u64, length: str) -> str { "$size + CASE WHEN $length < 1300 THEN $length WHEN $length < 2000 THEN 2048 WHEN $length < 4000 THEN 4096 ELSE $length * 6 / 5 END" }
+
+/// Names are in two indexes as well.
+priv const METRIC_BYTES: str = with_texts(120, "(3 * octet_length(service_name) + 3 * octet_length(name) + octet_length(concat(unit, description, scope_name, scope_version, scope_attributes_json)) + octet_length(resource_json))")
+priv const SERIES_BYTES: str = with_texts(80, "octet_length(attributes_json)")
+/// From about 930 bytes on, SQLite moves most of a distribution to overflow pages, each for one point only.
+priv const POINT_BYTES: str = "CASE WHEN distribution_json IS NULL THEN 44 WHEN octet_length(distribution_json) < 930 THEN 70 + octet_length(distribution_json) * 6 / 5 ELSE 620 + (octet_length(distribution_json) + 3162) / 4092 * 4096 END"
 
 /// Adds to the count of what metrics take in the database.
 priv fn count_metrics(tx: sql.Tx, bytes: i64) needs { sql.Db } fails { sql.Error } {
@@ -104,6 +107,18 @@ priv fn identity_of(hash: std.hash.Blake3) -> sql.Val {
     sql.bytes(bytes[0..16])
 }
 
+@derive(sql.Row, Copy)
+priv struct Size {
+    pub bytes: i64,
+}
+
+/// A row and what it takes.
+@derive(sql.Row, Copy)
+priv struct SizedRow {
+    pub id: i64,
+    pub bytes: i64,
+}
+
 /// The ID of the metric, which is stored if it is new. Adds what it takes to `bytes`.
 priv fn write_metric(tx: sql.Tx, metric: MetricRecord, scope: ScopeMetrics, resource: ResourceMetrics, last_ms: i64, mut bytes: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let type = metric.type.text()
@@ -119,20 +134,25 @@ priv fn write_metric(tx: sql.Tx, metric: MetricRecord, scope: ScopeMetrics, reso
     add_text(mut hash, metric.temporality ?? "")
     add_text(mut hash, "$type $is_monotonic")
     let key = identity_of(hash)
-    if tx.scalar_opt<i64>(sql"SELECT id FROM metrics WHERE identity = $key")? is .Some(id) {
-        let _ = tx.exec(sql"UPDATE metrics SET last_time_ms = max(last_time_ms, $last_ms), description = coalesce(${metric.description}, description) WHERE id = $id")?
-        return id
+    if tx.query_opt<SizedRow>(sql"SELECT id, ${sql.frag(METRIC_BYTES)} AS bytes FROM metrics WHERE identity = $key")? is .Some(old) {
+        // Another description can have another length.
+        let changed = tx.returning_one<Size>(sql"
+            UPDATE metrics SET last_time_ms = max(last_time_ms, $last_ms), description = coalesce(${metric.description}, description) WHERE id = ${old.id}
+            RETURNING ${sql.frag(METRIC_BYTES)} AS bytes
+        ")?
+        bytes += changed.bytes - old.bytes
+        return old.id
     }
-    let _ = tx.exec(sql"
+    let new = tx.returning_one<SizedRow>(sql"
         INSERT INTO metrics (
             identity, service_name, scope_name, scope_version, scope_attributes_json, name, type, unit, description, temporality, is_monotonic, resource_json, last_time_ms
         ) VALUES (
             $key, ${resource.service_name}, ${scope.name}, ${scope.version}, ${scope.attributes}, ${metric.name}, $type, ${metric.unit}, ${metric.description},
             ${metric.temporality}, ${metric.is_monotonic}, ${resource.attributes}, $last_ms
-        )
+        ) RETURNING id, ${sql.frag(METRIC_BYTES)} AS bytes
     ")?
-    bytes += METRIC_SIZE + resource.attributes.len().to_i64()
-    tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
+    bytes += new.bytes
+    new.id
 }
 
 @derive(sql.Row, Copy)
@@ -153,36 +173,40 @@ priv fn write_series(tx: sql.Tx, metric_id: i64, attributes: str, period: i64, m
         }
         return series.id
     }
-    let _ = tx.exec(sql"INSERT INTO metric_series (metric_id, identity, attributes_json, first_period, last_period) VALUES ($metric_id, $key, $attributes, $period, $period)")?
-    bytes += SERIES_SIZE + attributes.len().to_i64()
-    tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
+    let new = tx.returning_one<SizedRow>(sql"
+        INSERT INTO metric_series (metric_id, identity, attributes_json, first_period, last_period) VALUES ($metric_id, $key, $attributes, $period, $period)
+        RETURNING id, ${sql.frag(SERIES_BYTES)} AS bytes
+    ")?
+    bytes += new.bytes
+    new.id
 }
 
-/// Returns false if there is such a point already.
-priv fn insert_point(tx: sql.Tx, series_id: i64, point: PointRecord, variant: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    tx.exec(sql"
+/// What the point takes, or `.None` if there is such a point already.
+priv fn insert_point(tx: sql.Tx, series_id: i64, point: PointRecord, variant: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let row = tx.returning_opt<Size>(sql"
         INSERT OR IGNORE INTO metric_points (period, series_id, time_ms, variant, start_time_ms, value, count, sum, min, max, distribution_json)
         VALUES (
             ${period_of(point.time_ms)}, $series_id, ${point.time_ms}, $variant, ${point.start_ms},
             ${point.value}, ${point.count}, ${point.sum}, ${point.min}, ${point.max}, ${point.distribution}
-        )
-    ")? > 0
+        ) RETURNING ${sql.frag(POINT_BYTES)} AS bytes
+    ")?
+    if row is .Some(size) { .Some(size.bytes) } else { .None }
 }
 
-/// Stores the point, unless the same one is there. Returns whether it did.
-priv fn write_point(tx: sql.Tx, series_id: i64, point: PointRecord) -> bool needs { sql.Db } fails { sql.Error } {
-    if insert_point(tx, series_id, point, 0)? { return true }
+/// Stores the point, unless the same one is there. Returns what it takes.
+priv fn write_point(tx: sql.Tx, series_id: i64, point: PointRecord) -> i64 needs { sql.Db } fails { sql.Error } {
+    if insert_point(tx, series_id, point, 0)? is .Some(bytes) { return bytes }
     let same = tx.scalar_opt<i64>(sql"
         SELECT 1 FROM metric_points
         WHERE period = ${period_of(point.time_ms)} AND series_id = $series_id AND time_ms = ${point.time_ms} AND variant = 0
             AND start_time_ms IS ${point.start_ms} AND value IS ${point.value} AND count IS ${point.count} AND sum IS ${point.sum}
             AND min IS ${point.min} AND max IS ${point.max} AND distribution_json IS ${point.distribution}
     ")?
-    if same is .Some(_) { return false }
+    if same is .Some(_) { return 0 }
     // From its content, so the same one gets the same variant. Looking through all points of the millisecond could take hours.
     let content = "${point.start_ms ?? 0} ${point.value} ${point.count} ${point.sum} ${point.min} ${point.max} ${point.distribution ?? ""}"
     let variant = std.hash.xxh64(content, 0) % 0xffff_ffff + 1
-    insert_point(tx, series_id, point, variant.to_i64())?
+    insert_point(tx, series_id, point, variant.to_i64())? ?? 0
 }
 
 /// Stores the metrics, all or nothing. Returns how many points they have. One that is stored already counts too.
@@ -198,12 +222,12 @@ pub fn ingest_metrics(resources: [ResourceMetrics]) -> u64 needs { sql.Db } fail
                     let metric_id = write_metric(tx, metric, scope, resource, last_ms, mut bytes)?
                     for point in metric.points {
                         let series_id = write_series(tx, metric_id, point.attributes, period_of(point.time_ms), mut bytes)?
-                        if write_point(tx, series_id, point)? { bytes += POINT_SIZE + (point.distribution ?? "").len().to_i64() * 6 / 5 }
+                        bytes += write_point(tx, series_id, point)?
                     }
                 }
             }
         }
-        if bytes > 0 { count_metrics(tx, bytes)? }
+        if bytes != 0 { count_metrics(tx, bytes)? }
     }?
     for resource in resources {
         for scope in resource.scopes { for metric in scope.metrics { count += metric.points.len() } }

@@ -726,3 +726,22 @@ test "series whose points were dated ahead go with their last one, also while ot
         }
     }
 }
+
+test "histograms with many buckets push out no logs, although SQLite gives each point a page of its own" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = store_logs("api", [ log(NOW - 3_600_000, "kept", .None, .None)? for _ in 0..1000 ])?
+                let numbers = std.text.join([ "${100_000 + i}" for i in 0..80 ], ",")
+                let points = [ "{\"timeUnixNano\":\"${(NOW - 1_200_000 + i.to_i64() * 1000) * 1_000_000}\",\"bucketCounts\":[1,$numbers],\"explicitBounds\":[$numbers]}" for i in 0..1200 ]
+                let _ = store_metrics("", "", "{\"name\":\"h\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[${std.text.join(points, ",")}]}}")?
+            }
+            maintain_now(Retention { max_size_mb: 4, ..default_retention() })?
+            assert number(sql"SELECT count(*) FROM logs")? == 1000
+            assert number(sql"SELECT count(*) FROM metric_points")? > 200
+        }
+    }
+}
