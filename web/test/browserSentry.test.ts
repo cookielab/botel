@@ -25,8 +25,10 @@ test("pages of another origin report their errors with both versions of the SDK,
 	const builds = [["v11", "@sentry/browser", false], ["v11min", "@sentry/browser", true], ["v10", "@sentry/browser-10", false], ["v10min", "@sentry/browser-10", true]] as const
 	/** The errors of a build, newest first. */
 	const errorsOfBuild = async (build: string) => (await errorsOf(botel)).filter(({ release }) => release === build)
-	await Promise.all(builds.map(async ([build, sdk, minify]) => {
-		const site = await startSite(await bundle(program(botel.url, build), sdk, minify))
+	const sites: Array<readonly [build: string, site: string]> = []
+	// One after the other, because a build takes all cores, and tests beside this one measure time.
+	for (const [build, sdk, minify] of builds) sites.push([build, await startSite(await bundle(program(botel.url, build), sdk, minify))])
+	await Promise.all(sites.map(async ([build, site]) => {
 		const { page, errors } = await openPage()
 		const statuses: Array<number> = []
 		page.on("response", (response) => response.url().includes("/envelope/") && statuses.push(response.status()))
