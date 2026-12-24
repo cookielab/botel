@@ -59,10 +59,14 @@ priv fn span_record(span: std.json.Cursor, event: std.json.Cursor, name: Option<
     let .Some(trace_id) = hex_text(span, "trace_id", 32) else { fail Unusable { reason: "it has no trace ID of 32 hex digits" } }
     let .Some(span_id) = hex_text(span, "span_id", 16) else { fail Unusable { reason: "it has no ID of 16 hex digits" } }
     let .Some(start_ms) = time_ms(event, "start_timestamp") else { fail Unusable { reason: "it has no start" } }
-    for key in ["op", "origin"] { if text(span, key) is .Some(value) { attributes.insert("sentry.$key", value) } }
-    add_measurements(mut attributes, field(event, "measurements"))
-    add_attributes(mut attributes, field(span, "attributes"))
-    add_attributes(mut attributes, field(span, "data"))
+    if field(span, "attributes") is .Some(typed) {
+        add_attributes(mut attributes, .Some(typed))
+    } else {
+        // Version 2 has these as attributes.
+        for key in ["op", "origin"] { if text(span, key) is .Some(value) { attributes.insert("sentry.$key", value) } }
+        add_measurements(mut attributes, field(event, "measurements"))
+        add_attributes(mut attributes, field(span, "data"))
+    }
     let status = text(span, "status") ?? "ok"
     let failed = !(status is "ok" | "cancelled" | "unset" | "unknown")
     if failed && status != "error" { attributes.insert("sentry.status.message", status) }

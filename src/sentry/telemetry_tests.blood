@@ -134,7 +134,7 @@ test "a payload that is cut at any byte or has fields of a wrong type does no ha
         let odd = "[{\"trace_id\":[],\"items\":7,\"spans\":{\"a\":1},\"contexts\":{\"trace\":[1]},\"tags\":[[1],[],\"x\",[\"a\"]],\"user\":7},{\"a\":{\"value\":{\"value\":[[[1]]]}}},[{}],\"\\ud83d\",-1e400,null]"
         let bodies = [
             "{\"items\":[${streamed("a", typed("a", odd))}]}",
-            "{\"contexts\":{\"trace\":{\"trace_id\":\"$TRACE\",\"span_id\":\"00000000000000b1\",\"data\":$odd},\"os\":$odd},\"start_timestamp\":-1e300,\"timestamp\":1,\"tags\":$odd,\"measurements\":$odd,\"spans\":$odd,\"user\":$odd,\"request\":$odd}",
+            "{\"contexts\":{\"trace\":{\"trace_id\":\"$TRACE\",\"span_id\":\"00000000000000b1\",\"data\":$odd},\"os\":$odd},\"start_timestamp\":1,\"timestamp\":-1e300,\"tags\":$odd,\"measurements\":$odd,\"spans\":$odd,\"user\":$odd,\"request\":$odd}",
             "{\"items\":[${metric("distribution", "1e-320", ",\"unit\":$odd,\"attributes\":$odd")},$odd]}",
         ]
         for body in bodies {

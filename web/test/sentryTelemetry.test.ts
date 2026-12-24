@@ -178,7 +178,7 @@ test("what an envelope may store is limited, and what is too much is refused by 
 	expect(await sendEnvelope(botel.url, body)).toEqual([200, { id }])
 	expect((await errorsOf(botel)).map(({ value }) => value)).toEqual(["kept"])
 	expect((await spansOf(botel)).flat().map(({ span }) => span.operationName)).toEqual(["kept"])
-	expect(botel.output.stderr).toContain("refused 1 spans of an envelope: the envelope would store over 320 MB")
+	expect(botel.output.stderr).toContain("refused 401 spans of an envelope: the envelope would store over 320 MB")
 	expect(botel.output.stderr).toContain("refused 1 logs of an envelope: the envelope holds over 1000000 objects")
 	const probe = new DatabaseSync(database, { readOnly: true })
 	expect(probe.prepare("SELECT count(*) AS count FROM logs").get()).toEqual({ count: 0 })
