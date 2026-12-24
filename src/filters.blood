@@ -58,6 +58,38 @@ pub fn AttributeFilters.from_params(params: [(str, str)]) -> AttributeFilters fa
 /// Whether the argument of a command is a filter for an attribute, and not a name or a text.
 priv fn is_filter(arg: str) -> bool { (arg.starts_with("attr.") || arg.starts_with("attrContains.")) && arg.contains("=") }
 
+/// The name of a filter like `status=error`, or `.None` for any other text. `GET /a?b=c` is a text.
+priv fn filter_name(arg: str) -> Option<str> {
+    let at = arg.find("=") catch { NotFound => return .None }
+    if at == 0 { return .None }
+    for c in arg[..at].chars() { if !std.text.is_alphanumeric(c) && !(c is '.' | '_' | '-') { return .None } }
+    .Some(arg[..at].clone())
+}
+
+/// The filters with these names, besides those for attributes. Fails for any other, which would find nothing or everything.
+priv fn named_filters(args: [str], names: Vec<str>) -> Vec<(str, str)> fails { BadFilter } {
+    let found: Vec<(str, str)> = []
+    for arg in args {
+        if is_filter(arg) { continue }
+        let .Some(name) = filter_name(arg) else { continue }
+        if !names.contains(name) {
+            let known: Vec<str> = [ "$known=<value>" for known in names ]
+            known.push("attr.<key>=<value>")
+            known.push("attrContains.<key>=<text>")
+            fail BadFilter { message: "${std.json.encode(arg)} is not a filter here. There are ${std.text.join(known, ", ")}. To search for the text, write a space instead of =" }
+        }
+        found.push((name.clone(), arg[name.len() + 1..].clone()))
+    }
+    found
+}
+
+/// The value of the last filter with this name, or `.None` if it is absent or empty.
+priv fn filter_value(filters: [(str, str)], name: str) -> Option<str> {
+    let value: Option<str> = .None
+    for filter in filters { if filter.0 == name { value = if filter.1.is_empty() { .None } else { .Some(filter.1.clone()) } } }
+    value
+}
+
 /// Picks `attr.<key>=<value>` and `attrContains.<key>=<text>` out of the arguments of a command.
 priv fn filters_from_args(args: [str]) -> AttributeFilters fails { BadFilter } {
     let params: Vec<(str, str)> = []

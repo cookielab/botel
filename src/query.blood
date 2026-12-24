@@ -40,7 +40,7 @@ priv fn service_or_default(name: Option<str>, config: Config) -> Option<str> {
 
 /// The first of `args` if it isn't a filter.
 priv fn leading(args: [str]) -> Option<str> {
-    if args.len() > 0 && !args[0].is_empty() && !is_filter(args[0]) { .Some(args[0].clone()) } else { .None }
+    if args.len() > 0 && !args[0].is_empty() && !is_filter(args[0]) && filter_name(args[0]) is .None { .Some(args[0].clone()) } else { .None }
 }
 
 /// The answer of the server for one span, which can be an error. As in Motel, the only one that isn't in the file.
@@ -71,6 +71,12 @@ priv fn check_required(command: Command) fails { QueryFailed } {
     if is_empty { fail QueryFailed { message: "a required argument is empty" } }
 }
 
+/// `status=ok` or `status=error`.
+priv fn status_filter(filters: [(str, str)]) -> Option<store.Status> fails { BadFilter } {
+    let .Some(text) = filter_value(filters, "status") else { return .None }
+    .Some(store.Status.parse(text) ?? fail BadFilter { message: "status must be ok or error" })
+}
+
 /// Answers `command` as JSON from the open database.
 priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, store.TooLarge, BadFilter, QueryFailed } {
     let now = std.sys.Clock.wall().ns / NS_PER_MS
@@ -86,15 +92,13 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
         .Trace { trace_id } => std.json.encode(store.find_trace(trace_id, now, store.MAX_READ)?),
         .TraceSpans { trace_id } => std.json.encode(store.list_trace_spans(trace_id, now, store.MAX_READ)?),
         .SearchSpans { service, filters } => {
-            let parent: Option<str> = .None
-            for arg in filters { if parent is .None && arg.starts_with("parent=") { parent = .Some(arg["parent=".len()..].clone()) } }
-            let operation = leading(filters)
-            if operation is .Some(name) && name.starts_with("parent=") { operation = .None }
+            let named = named_filters(filters, ["parent", "status"])?
             let filter = store.SpanFilter {
                 since_ms,
                 service: service_or_default(service, config),
-                operation: words("operation", operation)?,
-                parent_operation: substring("parent", parent)?,
+                operation: words("operation", leading(filters))?,
+                parent_operation: substring("parent", filter_value(named, "parent"))?,
+                status: status_filter(named)?,
                 attributes: filters_from_args(filters)?,
             }
             std.json.encode(store.search_spans(filter, config.log_limit, now)?)
@@ -104,6 +108,7 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
                 since_ms,
                 service: service_or_default(service, config),
                 operation: words("operation", leading(filters))?,
+                status: status_filter(named_filters(filters, ["status"])?)?,
                 attributes: filters_from_args(filters)?,
             }
             std.json.encode(store.search_whole_traces(filter, config.trace_limit, now)?)
@@ -112,11 +117,13 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
             let .Some(aggregate) = store.TraceAggregate.parse(agg) else {
                 fail QueryFailed { message: "the aggregate must be count, avg_duration, p95_duration or error_rate" }
             }
-            let filter = store.TraceFilter { since_ms, service: leading(filters), attributes: filters_from_args(filters)? }
+            let status = status_filter(named_filters(filters, ["status"])?)?
+            let filter = store.TraceFilter { since_ms, service: leading(filters), status, attributes: filters_from_args(filters)? }
             std.json.encode(store.trace_stats(filter, group_by, aggregate, GROUP_LIMIT, now)?)
         },
         .Logs { service } => std.json.encode(store.search_logs(store.LogFilter { service: service_or_default(service, config), ..all_logs }, config.log_limit)?),
         .SearchLogs { service, filters } => {
+            let _ = named_filters(filters, [])?
             let filter = store.LogFilter {
                 service: service_or_default(service, config),
                 body: words("body", leading(filters))?,
@@ -126,6 +133,7 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
             std.json.encode(store.search_logs(filter, config.log_limit)?)
         },
         .LogStats { group_by, filters } => {
+            let _ = named_filters(filters, [])?
             let filter = store.LogFilter { service: leading(filters), attributes: filters_from_args(filters)?, ..all_logs }
             std.json.encode(store.log_stats(filter, group_by, GROUP_LIMIT)?)
         },

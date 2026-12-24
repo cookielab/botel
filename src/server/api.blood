@@ -129,11 +129,7 @@ priv fn get_services(lookback_minutes: u64, max_bytes: u64) -> http.Response nee
 
 priv fn parse_status(value: Option<str>) -> Option<botel.store.Status> fails { BadParameter } {
     let .Some(text) = value else { return .None }
-    match text {
-        "ok" => .Some(.Ok),
-        "error" => .Some(.Error),
-        _ => fail BadParameter { message: "status must be ok or error" },
-    }
+    .Some(botel.store.Status.parse(text) ?? fail BadParameter { message: "status must be ok or error" })
 }
 
 priv fn parse_ai_group(value: Option<str>) -> Option<botel.store.AiGroup> {

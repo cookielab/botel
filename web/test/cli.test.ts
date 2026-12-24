@@ -49,9 +49,13 @@ test("every query command answers from the file, with a server and without one",
 		expect(ids(await query("search-spans", "shop", "parent=ORDER"))).toEqual(["s3"])
 		expect(ids(await query("search-spans", "shop", "db", "parent=order", "attrContains.sql=into ORDERS"))).toEqual(["s3"])
 		expect(ids(await query("search-spans", "shop", "attr.tenant=acme"))).toEqual(["s1"])
+		expect(ids(await query("search-spans", "shop", "status=error"))).toEqual(["s3"])
 		expect(ids(await query("search-traces", "shop", "db"))).toEqual(["t2"])
 		expect(ids(await query("search-traces", "", "attr.tenant=acme"))).toEqual(["t1"])
+		expect(ids(await query("search-traces", "shop", "status=error"))).toEqual(["t2"])
+		expect(ids(await query("search-traces", "shop", "POST", "status=ok"))).toEqual([])
 		expect(await query("trace-stats", "service", "error_rate")).toEqual([{ group: "shop", value: 0.5, count: 2 }])
+		expect(await query("trace-stats", "operation", "count", "status=error")).toEqual([{ group: "POST /order", value: 1, count: 1 }])
 		expect(await query("trace-stats", "operation", "count", "shop", "attr.tenant=acme")).toEqual([{ group: "GET /cart", value: 1, count: 1 }])
 		expect(ids(await query("logs"))).toEqual(["order of München failed", "cart is empty"])
 		expect(ids(await query("search-logs", "shop", "CART", "attr.tenant=acme"))).toEqual(["cart is empty"])
@@ -109,6 +113,15 @@ test("wrong arguments end with status 1 and nothing on stdout", async () => {
 		expect({ args, code, stdout }).toEqual({ args, code: 1, stdout: "" })
 		expect(stderr).not.toBe("")
 	}
+	for (const [args, known] of [
+		[["search-traces", "shop", "state=error"], "status=<value>, attr.<key>=<value>"],
+		[["search-traces", "shop", "status=bad"], "status must be ok or error"],
+		[["search-spans", "shop", "cart", "service=shop"], "parent=<value>, status=<value>"],
+		[["search-logs", "shop", "user_id=5"], "write a space instead of ="],
+		[["log-stats", "severity", "status=error"], "attr.<key>=<value>"],
+	] as const) expect(await runBotel(args, database)).toEqual({ code: 1, stdout: "", stderr: expect.stringContaining(known) })
+	// This is a text.
+	expect(await runBotel(["search-spans", "shop", "GET /cart?a=b"], database)).toEqual({ code: 0, stdout: "[]\n", stderr: "" })
 	const help = await runBotel(["help"], database)
 	expect(help).toEqual(await runBotel(["--help"], database))
 	expect(help).toMatchObject({ code: 0, stdout: expect.stringContaining("search-spans") })

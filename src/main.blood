@@ -40,18 +40,18 @@ pub enum Command {
     @cli.Command(help: "Search spans")
     SearchSpans {
         @cli.Command(positional: true, allow_hyphen_values: true) service: Option<str>,
-        @cli.Command(positional: true, allow_hyphen_values: true, help: "[operation] [parent=<operation>] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[operation] [parent=<operation>] [status=ok|error] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
     },
     @cli.Command(help: "Search traces")
     SearchTraces {
         @cli.Command(positional: true, allow_hyphen_values: true) service: Option<str>,
-        @cli.Command(positional: true, allow_hyphen_values: true, help: "[operation] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[operation] [status=ok|error] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
     },
     @cli.Command(help: "Print statistics about traces")
     TraceStats {
         @cli.Command(positional: true, help: "service, operation, status or attr.<key>") group_by: str,
         @cli.Command(positional: true, help: "count, avg_duration, p95_duration or error_rate") agg: str,
-        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [status=ok|error] [attr.<key>=<value> attrContains.<key>=<text> ...]") filters: Vec<str>,
     },
     @cli.Command(help: "Print the newest logs of a service")
     Logs {

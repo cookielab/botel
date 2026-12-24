@@ -3,6 +3,14 @@ namespace botel.store
 @derive(Copy, Eq)
 pub enum Status { Ok, Error }
 
+pub fn Status.parse(name: str) -> Option<Status> {
+    match name {
+        "ok" => .Some(.Ok),
+        "error" => .Some(.Error),
+        _ => .None,
+    }
+}
+
 /// Which traces to list or count. Conditions that are absent don't matter.
 pub struct TraceFilter {
     /// Traces that started at this time or later.
