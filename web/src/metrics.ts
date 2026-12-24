@@ -128,7 +128,9 @@ export interface Drawing {
 	readonly from: number
 	readonly stepMs: number
 	readonly steps: number
-	/** The newest step with a value that doesn't change any more, or else the newest one with a value. */
+	/** The first step that can still change in one of the lines. */
+	readonly pending: number
+	/** The newest step with a value before `pending`, or else the newest one with a value. */
 	readonly newest: number
 	readonly scale: Scale
 	readonly axis: Axis
@@ -169,11 +171,12 @@ export const draw = (metric: MetricSeriesItem, meta: Meta, by: string | undefine
 		? metric.groups.slice(0, 1).flatMap((group) => percentilesOf(metric).map((stat) => lineOf(group, stat, stat, stat)))
 		: groups.map((group) => lineOf(group, view.id, group.group === null ? "" : `=${group.group}`, by === undefined ? view.label : nameOf(group.group, by)))
 
+	const pending = Math.min(steps, ...lines.map(({ pending }) => pending))
 	let newest = -1
 	let latest = 0
 	let low = Infinity
 	let high = -Infinity
-	for (const { values, pending } of lines) {
+	for (const { values } of lines) {
 		values.forEach((value, step) => {
 			if (value === undefined) return
 			low = Math.min(low, value)
@@ -187,7 +190,7 @@ export const draw = (metric: MetricSeriesItem, meta: Meta, by: string | undefine
 	const isLevel = metric.type === "gauge" || view.id === "last"
 	const isFar = isLevel && low > high / 2 && high - low > high / 100
 	const scale = scaleOf(view.id === "count" ? null : metric.unit, view.id === "rate", Math.max(Math.abs(low), Math.abs(high)))
-	return { view, lines, rank: isRanked ? view.id : serverRank, serverRank, cut: metric.groups.length - groups.length + metric.leftOut, from, stepMs, steps, newest: newest < 0 ? latest : newest, scale, axis: axisOf(isFar ? low : Math.min(0, low), Math.max(0, high), scale.size) }
+	return { view, lines, rank: isRanked ? view.id : serverRank, serverRank, cut: metric.groups.length - groups.length + metric.leftOut, pending, from, stepMs, steps, newest: newest < 0 ? latest : newest, scale, axis: axisOf(isFar ? low : Math.min(0, low), Math.max(0, high), scale.size) }
 }
 
 // --- Units

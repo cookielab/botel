@@ -82,7 +82,7 @@ const MetricValues = Html.component({
 	update: ($) => $.model,
 	view: (h) => {
 		const { drawing } = drawingOf(h.props)
-		const { lines, steps } = drawing
+		const { lines, steps, pending } = drawing
 		const head = "sticky top-0 bg-panel border-b border-line px-3 py-1.5 font-normal text-ink-3"
 		const shown = Array.from({ length: steps }, (_, index) => steps - 1 - index).filter((step) => lines.some(({ values }) => values[step] !== undefined))
 		return h.div.attrs({ tabindex: "0", role: "region", "aria-label": "All values" }).class("mt-2 max-h-96 overflow-auto border border-line bg-panel").children(
@@ -94,7 +94,7 @@ const MetricValues = Html.component({
 				)),
 				h.tbody(shown.map((step) =>
 					h.tr.key(`${step}`).children(
-						h.th.attr("scope", "row").class("px-3 py-1 text-left font-normal whitespace-nowrap text-ink-2").children(timeOf(drawing, step), lines.some(({ pending }) => step >= pending) && " (can still change)"),
+						h.th.attr("scope", "row").class("px-3 py-1 text-left font-normal whitespace-nowrap text-ink-2").children(timeOf(drawing, step), step >= pending && " (can still change)"),
 						lines.map((line) => h.td.key(line.key).class("px-3 py-1 text-right whitespace-nowrap").children(valueOf(h.props, drawing, line, step) ?? "–")),
 					)
 				)),
@@ -170,7 +170,7 @@ export const MetricChart = Html.component({
 		const { metric, route } = h.props
 		const { by } = route.search
 		const { drawing, paths } = drawingOf(h.props)
-		const { lines, from, stepMs, steps, newest, axis, scale, view, rank, serverRank, cut } = drawing
+		const { lines, from, stepMs, steps, pending, newest, axis, scale, view, rank, serverRank, cut } = drawing
 		const step = model.at === null ? newest : stepAt(drawing, model.at)
 		const strong = lines.find(({ key }) => key === model.line)
 		const slotOf = ({ key }: Line) => model.slots.indexOf(key)
@@ -207,7 +207,7 @@ export const MetricChart = Html.component({
 				"aria-valuemin": "0",
 				"aria-valuemax": `${steps - 1}`,
 				"aria-valuenow": `${step}`,
-				"aria-valuetext": `${timeOf(drawing, step)}: ${read.map(reading).join(", ")}`,
+				"aria-valuetext": `${timeOf(drawing, step)}${read.some(({ pending }) => step >= pending) ? ", can still change" : ""}: ${read.map(reading).join(", ")}`,
 			})
 			.class("relative cursor-crosshair touch-pan-y")
 			.onMount(TrackPointer())
@@ -258,9 +258,9 @@ export const MetricChart = Html.component({
 				h.caption.class("sr-only").children("The lines of the chart with their values at one time"),
 				h.thead(h.tr(
 					h.th.attr("scope", "col").class(head, "w-full pl-0 text-left").children(by === undefined ? "Line" : h.span.class("block max-w-40 truncate sm:max-w-80").children(clip(by))),
-					h.th.attr("scope", "col").class(head, "text-right", model.at !== null && "text-ink").children(timeOf(drawing, step)),
-					hasTotal && h.th.attr("scope", "col").class(head, "text-right max-sm:hidden").children("Whole time"),
-					hasGaps && h.th.attr("scope", "col").class(head, "text-right max-sm:hidden").children("In gaps"),
+					h.th.attr("scope", "col").class(head, "text-right align-bottom", model.at !== null && "text-ink").children(timeOf(drawing, step), step >= pending && h.span.class("block text-xs").children("can still change")),
+					hasTotal && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children("Whole time"),
+					hasGaps && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children("In gaps"),
 					canFilter && h.th.attr("scope", "col").class(head, "pr-0").children(h.span.class("sr-only").children("Filter")),
 				)),
 				h.tbody(rows.map((line) => {

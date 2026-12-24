@@ -59,6 +59,10 @@ test("steps that can still change are a path of their own and aren't what the ch
 	expect(chart(counter(group({ 0: { rate: 1 }, 1: { rate: 2 } }, 0.5))).newest).toBe(1)
 })
 
+test("the chart reads out a step that is complete for all lines, not only for the fastest process", () => {
+	expect(chart(counter(group({ 0: { rate: 20 }, 1: { rate: 20 }, 2: { rate: 10 }, 3: { rate: 10 } }, 2, { group: "/cart" }), group({ 0: { rate: 1 }, 1: { rate: 1 }, 2: { rate: 1 }, 3: { rate: 1 } }, 4, { group: "/admin" })), "route").newest).toBe(1)
+})
+
 test("the groups with the highest values of what is shown are drawn first, and the others are counted", () => {
 	const route = (index: number) => group({ 0: { count: 100 - index, p95: index } }, 10, { group: `/${index}`, total: { count: 100 - index, p50: 1, p95: index, p99: index } })
 	const histogram = metric({ type: "histogram", groups: Array.from({ length: 30 }, (_, index) => route(index)), leftOut: 5 })
