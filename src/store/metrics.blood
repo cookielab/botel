@@ -270,14 +270,18 @@ priv struct MetricRow {
     pub last_time_ms: i64,
 }
 
-/// The metrics with a point at `since_ms` or later, by service and name. Those of several resources and scopes are one.
-pub fn list_metrics(since_ms: i64, service: Option<str>, limit: u64) -> Vec<botel.Metric> needs { sql.Db } fails { sql.Error } {
-    let of_service = if service is .Some(name) { sql"AND service_name = ${cut(name)}" } else { sql"" }
+/// The metrics with a point at `since_ms` or later, or those of them with this name, by service and name. Those of several resources and scopes are one.
+pub fn list_metrics(since_ms: i64, service: Option<str>, name: Option<str>, limit: u64) -> Vec<botel.Metric> needs { sql.Db } fails { sql.Error } {
+    let conditions = [
+        sql"last_time_ms >= $since_ms",
+        sql.opt(service) { text => sql"service_name = ${cut(text)}" },
+        sql.opt(name) { text => sql"name = ${cut(text)}" },
+    ]
     // SQLite takes the description from the row with the latest point.
     let rows = sql"
         SELECT service_name, name, type, unit, description, temporality, is_monotonic,
             sum((SELECT count(*) FROM metric_series WHERE metric_id = metrics.id)) AS series_count, max(last_time_ms) AS last_time_ms
-        FROM metrics WHERE last_time_ms >= $since_ms $of_service
+        FROM metrics ${sql.where_all(conditions)}
         GROUP BY service_name, name, type, unit, temporality, is_monotonic ORDER BY service_name, name, type, unit, temporality, is_monotonic LIMIT $limit
     ".query_as<MetricRow>()?
     [botel.Metric {

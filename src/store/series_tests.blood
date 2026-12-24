@@ -1,0 +1,414 @@
+namespace botel.store
+
+// The expected numbers are computed by hand. Times are in seconds after `ZERO`, where a step of a minute begins.
+
+priv const ZERO: i64 = 1_800_000_000_000
+
+/// For points that don't say when their series started.
+priv const UNKNOWN: i64 = -1
+
+priv fn point(start: i64, time: i64, body: str, attributes: str = "") -> str {
+    let started = if start == UNKNOWN { "" } else { "\"startTimeUnixNano\":\"${(ZERO + start * 1000) * 1_000_000}\"," }
+    "{$started\"timeUnixNano\":\"${(ZERO + time * 1000) * 1_000_000}\",$body,\"attributes\":[$attributes]}"
+}
+
+/// Points of a series with these times and integers.
+priv fn counter(start: i64, values: [(i64, i64)], attributes: str = "") -> str {
+    std.text.join([ point(start, time, "\"asInt\":\"$value\"", attributes) for (time, value) in values ], ",")
+}
+
+priv const CUMULATIVE: str = "\"aggregationTemporality\":2"
+priv const DELTA: str = "\"aggregationTemporality\":1"
+priv const MONOTONIC: str = "\"aggregationTemporality\":2,\"isMonotonic\":true"
+
+/// Stores a metric `m` with these points of the service `api`.
+priv fn send_points(type: str, fields: str, points: str, resource: str = "") needs { sql.Db, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError } {
+    let service = if resource.is_empty() { label("service.name", "api") } else { "${label("service.name", "api")},$resource" }
+    let _ = store_metrics(service, "", "{\"name\":\"m\",\"$type\":{$fields,\"dataPoints\":[$points]}}")?
+}
+
+/// Five steps of a minute.
+priv fn five_minutes() -> SeriesFilter {
+    SeriesFilter { name: "m", service: .Some("api"), since_ms: ZERO, now_ms: ZERO + 299_000, step_ms: 60_000, limit: 20, max_ms: 8000 }
+}
+
+priv fn stats_text(stats: botel.MetricStats) -> str { std.json.encode(stats).replace("\"", "").replace(".0,", ",").replace(".0}", "}") }
+
+/// One line for each group with its total, and one for each of its steps with the number of the step.
+priv fn series_text(filter: SeriesFilter) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
+    let lines: Vec<str> = []
+    for metric in metric_series(filter)? {
+        for group in metric.groups {
+            lines.push("${group.group ?? "-"} ${group.series_count} ${stats_text(group.total)}")
+            for i in 0..5 {
+                for point in group.points {
+                    if point.time == botel.iso_timestamp(ZERO + i.to_i64() * 60_000) { lines.push("$i ${stats_text(point.stats)}") }
+                }
+            }
+        }
+        if metric.left_out + metric.skipped_points > 0 { lines.push("left out ${metric.left_out}, skipped ${metric.skipped_points}") }
+    }
+    lines
+}
+
+/// Fails with both texts, which `assert` would cut.
+priv fn expect_lines(found: Vec<str>, expected: Vec<str>) needs { std.sys.Stdio } {
+    if found != expected { std.sys.Stdio.eprintln("found:\n${std.text.join(found, "\n")}\nexpected:\n${std.text.join(expected, "\n")}") }
+    assert found == expected
+}
+
+test "a counter counts between its points, also over a reset, and late and repeated points change nothing" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // 6 a minute, and 3 after the reset at 180 s.
+            send_points("sum", MONOTONIC, counter(0, [(240, 9), (60, 6)]))?
+            send_points("sum", MONOTONIC, counter(0, [(180, 3), (60, 6), (120, 12)]))?
+            expect_lines(series_text(five_minutes())?, [
+                "- 1 {increase:21,rate:0.0875}",
+                "0 {increase:6,rate:0.1}",
+                "1 {increase:6,rate:0.1}",
+                "2 {increase:3,rate:0.05}",
+                "3 {increase:6,rate:0.1}",
+            ])
+        }
+    }
+}
+
+test "the increase between two points is spread over the steps between them, and a step inside a gap is left out" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // The first pair begins before the window: 30 of its 40 seconds are in it. After 60 s, 210 s are over three times 30.
+            send_points("sum", MONOTONIC, counter(UNKNOWN, [(-10, 100), (30, 140), (60, 146), (270, 167)]))?
+            expect_lines(series_text(five_minutes())?, [
+                "- 1 {increase:57,rate:0.211111111111}",
+                "0 {increase:36,rate:0.6}",
+                "1 {increase:6,rate:0.1}",
+                "4 {increase:3,rate:0.1}",
+            ])
+        }
+        provide { sqlite.File.Open(dir.join("marked.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // The same distance each time, but a point without a value says that something is missing.
+            send_points("sum", MONOTONIC, "${counter(UNKNOWN, [(0, 0), (120, 12)])},${point(UNKNOWN, 130, "\"flags\":1")},${counter(UNKNOWN, [(240, 24)])}")?
+            send_points("gauge", "\"x\":0", "${counter(UNKNOWN, [(0, 1), (100, 3)])},${point(UNKNOWN, 130, "\"flags\":1")},${counter(UNKNOWN, [(250, 5)])}")?
+            expect_lines(series_text(five_minutes())?, [
+                "- 1 {last:5,average:3,min:1,max:5}",
+                "0 {last:1,average:1,min:1,max:1}",
+                "1 {last:3,average:3,min:3,max:3}",
+                "4 {last:5,average:5,min:5,max:5}",
+                "- 1 {increase:24,rate:0.1}",
+                "0 {increase:6,rate:0.1}",
+                "1 {increase:6,rate:0.1}",
+                "2 {increase:6,rate:0.1}",
+            ])
+        }
+    }
+}
+
+test "a delta series counts each point since its start" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // 30 before the window, 30 in it. A lower value is no reset. Nothing is sent for the time from 90 s to 200 s.
+            send_points("sum", "$DELTA,\"isMonotonic\":true", "${counter(-60, [(60, 60)])},${counter(60, [(90, 3)])},${counter(200, [(210, 5)])}")?
+            // Without a start, since the point before.
+            send_points("sum", "$DELTA,\"isMonotonic\":true", counter(UNKNOWN, [(240, 6), (270, 6)], label("user", "b")))?
+            expect_lines(series_text(five_minutes())?, [
+                "- 2 {increase:50,rate:0.185185185185}",
+                "0 {increase:30,rate:0.5}",
+                "1 {increase:3,rate:0.1}",
+                "3 {increase:5,rate:0.166666666667}",
+                "4 {increase:12,rate:0.4}",
+            ])
+        }
+    }
+}
+
+test "a sum that is not monotonic has its value, and can decrease" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("sum", CUMULATIVE, "${counter(0, [(30, 5), (90, 2)], label("user", "a"))},${counter(0, [(30, 10), (90, 10)], label("user", "b"))}")?
+            // The process with 5 ends, and another one begins at 40 s.
+            send_points("sum", CUMULATIVE, "${counter(0, [(30, 5)], label("user", "c"))},${counter(40, [(50, 3), (90, 3)], label("user", "c"))}")?
+            // From 30 s to 90 s: 3 fewer, half in each step.
+            expect_lines(series_text(five_minutes())?, [
+                "- 3 {increase:20,rate:0.222222222222,last:15}",
+                "0 {increase:21.5,rate:0.358333333333,last:18}",
+                "1 {increase:-1.5,rate:-0.05,last:15}",
+            ])
+        }
+    }
+}
+
+test "series that come, go and report at other times make no spikes in the rate of their group" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Both count 1 a second. One has two points in the steps 1 and 3, and none in step 2.
+            send_points("sum", MONOTONIC, counter(0, [(59, 59), (61, 61), (119, 119), (181, 181), (239, 239)]), label("process.pid", "1"))?
+            send_points("sum", MONOTONIC, counter(0, [(50, 50), (110, 110), (170, 170), (230, 230), (240, 240)]), label("process.pid", "2"))?
+            // 10 a second from 90 s to 96 s.
+            send_points("sum", MONOTONIC, counter(90, [(93, 30), (96, 60)]), label("process.pid", "3"))?
+            expect_lines(series_text(five_minutes())?, [
+                "- 3 {increase:539,rate:2.24583333333}",
+                "0 {increase:120,rate:2}",
+                "1 {increase:180,rate:3}",
+                "2 {increase:120,rate:2}",
+                "3 {increase:119,rate:1.98333333333}",
+            ])
+        }
+    }
+}
+
+test "two processes that send the same series are no resets of each other, and neither is a restart" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("sum", MONOTONIC, "${counter(0, [(30, 30), (60, 60), (90, 90)])},${counter(10, [(40, 300), (70, 600)])},${counter(100, [(120, 7)])}")?
+            expect_lines(series_text(five_minutes())?, ["- 1 {increase:697,rate:5.80833333333}", "0 {increase:560,rate:9.33333333333}", "1 {increase:137,rate:2.28333333333}"])
+        }
+    }
+}
+
+test "what the first point counts depends on what is known about the time before" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let by_user = SeriesFilter { group_by: .Some("user"), ..five_minutes() }
+            // Botel hears of both for the first time after an hour. Without a start, nobody knows since when `b` counts.
+            send_points("sum", MONOTONIC, "${counter(-3600, [(120, 3720), (180, 3780)], label("user", "a"))},${counter(UNKNOWN, [(120, 5000), (180, 5006)], label("user", "b"))}")?
+            // It would have sent these before if there had been something to count.
+            send_points("sum", MONOTONIC, "${counter(-3600, [(240, 12)], label("user", "c"))},${counter(UNKNOWN, [(240, 6)], label("user", "d"))}")?
+            expect_lines(series_text(by_user)?, [
+                "a 1 {increase:180,rate:1}",
+                "0 {increase:60,rate:1}",
+                "1 {increase:60,rate:1}",
+                "2 {increase:60,rate:1}",
+                "c 1 {increase:12,rate:0.05}",
+                "3 {increase:12,rate:0.2}",
+                "b 1 {increase:6,rate:0.1}",
+                "2 {increase:6,rate:0.1}",
+                "d 1 {increase:6,rate:0.025}",
+                "3 {increase:6,rate:0.1}",
+            ])
+        }
+    }
+}
+
+test "integers above 2^53 keep their difference, and NaN and infinity are counted apart" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("sum", MONOTONIC, counter(UNKNOWN, [(0, 9_007_199_254_740_992), (60, 9_007_199_254_740_993), (120, 9_007_199_254_741_053)]))?
+            // More than an integer holds.
+            send_points("sum", CUMULATIVE, counter(UNKNOWN, [(0, std.i64.MIN), (60, std.i64.MAX)]))?
+            send_points("sum", MONOTONIC, "${point(UNKNOWN, 90, "\"asDouble\":\"NaN\"")},${point(UNKNOWN, 100, "\"asDouble\":\"Infinity\"")}")?
+            let values: Vec<(i64, str)> = [(10, "1"), (20, "\"NaN\""), (30, "2"), (70, "\"-Infinity\"")]
+            send_points("gauge", "\"x\":0", std.text.join([ point(UNKNOWN, time, "\"asDouble\":$value") for (time, value) in values ], ","))?
+            expect_lines(series_text(five_minutes())?, [
+                "- 1 {last:2,average:1.5,min:1,max:2}",
+                "0 {last:2,average:1.5,min:1,max:2}",
+                "left out 0, skipped 2",
+                "- 1 {increase:1.8446744073709552e+19,rate:3.0744573456182586e+17,last:9.223372036854776e+18}",
+                "0 {increase:1.8446744073709552e+19,rate:3.0744573456182586e+17,last:-9.223372036854776e+18}",
+                "1 {last:9.223372036854776e+18}",
+                "- 1 {increase:61,rate:0.508333333333}",
+                "0 {increase:1,rate:0.0166666666667}",
+                "1 {increase:60,rate:1}",
+                "left out 0, skipped 2",
+            ])
+        }
+    }
+}
+
+/// A point of a histogram with the bounds 10, 20 and 40.
+priv fn histogram(start: i64, time: i64, count: i64, sum: str, counts: str, bounds: str = "10,20,40") -> str {
+    point(start, time, "\"count\":$count,\"sum\":$sum,\"bucketCounts\":[$counts],\"explicitBounds\":[$bounds]")
+}
+
+test "percentiles come from the increase of the buckets, and one in the last bucket is a lower bound" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let points: Vec<str> = [
+                // The 10 values are 5 up to 10 and 5 up to 20. The 95th percentile is 9.5 values up, 90% of the second bucket.
+                histogram(0, 60, 10, "100", "5,5,0,0"),
+                // 20 more up to 40.
+                histogram(0, 120, 30, "700", "5,5,20,0"),
+                // Nothing.
+                histogram(0, 180, 30, "700", "5,5,20,0"),
+                // It began again, with 4 values up to 10 and 1 over 40.
+                histogram(0, 240, 5, "90", "4,0,0,1"),
+            ]
+            send_points("histogram", CUMULATIVE, std.text.join(points, ","))?
+            expect_lines(series_text(five_minutes())?, [
+                // 9 up to 10, 5 up to 20, 20 up to 40 and 1 above.
+                "- 1 {count:35,average:22.5714285714,p50:23.5,p95:39.25,p99:40,atLeast:[p99]}",
+                "0 {count:10,average:10,p50:10,p95:19,p99:19.8}",
+                "1 {count:20,average:30,p50:30,p95:39,p99:39.8}",
+                "2 {count:0}",
+                "3 {count:5,average:18,p50:6.25,p95:40,p99:40,atLeast:[p95,p99]}",
+            ])
+        }
+    }
+}
+
+test "histograms go on when their bounds change, and mix with those that have others or none" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let changed: Vec<str> = [
+                histogram(0, 60, 10, "100", "10,0,0,0"),
+                histogram(0, 120, 20, "200", "20,0", "5"),
+                histogram(0, 180, 30, "300", "30,0", "5"),
+            ]
+            send_points("histogram", CUMULATIVE, std.text.join(changed, ","))?
+            // Twice as wide, so half of its values are where all others are.
+            send_points("histogram", CUMULATIVE, histogram(0, 60, 10, "\"NaN\"", "10,0", "20"), label("process.pid", "2"))?
+            send_points("histogram", CUMULATIVE, point(200, 240, "\"count\":3,\"sum\":6"), label("process.pid", "3"))?
+            // Below 0, the first bucket is a single value. The buckets don't add up to the count.
+            send_points("histogram", CUMULATIVE, histogram(240, 270, 100, "-500", "2,2", "-5"), label("process.pid", "4"))?
+            expect_lines(series_text(five_minutes())?.slice(1, 6), [
+                "0 {count:20,average:10,p50:6.66666666667,p95:18,p99:19.6}",
+                "1 {count:10,average:10}",
+                "2 {count:10,average:10,p50:2.5,p95:4.75,p99:4.95}",
+                "3 {count:3,average:2}",
+                "4 {count:100,average:-5,p50:-5,p95:-5,p99:-5,atLeast:[p95,p99]}",
+            ])
+        }
+    }
+}
+
+/// A point of a summary with its median, and a quantile that its application doesn't know.
+priv fn summary(time: i64, count: i64, sum: i64, median: i64) -> str {
+    point(0, time, "\"count\":$count,\"sum\":$sum,\"quantileValues\":[{\"quantile\":0.5,\"value\":$median},{\"quantile\":1,\"value\":\"NaN\"}]")
+}
+
+test "a summary has the quantiles that its application made, unless a step has several series" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("summary", "\"x\":0", "${summary(30, 4, 8, 2)},${summary(90, 6, 20, 3)},${summary(110, 6, 20, 4)}")?
+            send_points("summary", "\"x\":0", summary(30, 1, 2, 9), label("process.pid", "2"))?
+            // Of the two between 30 s and 90 s, one is in each step.
+            expect_lines(series_text(five_minutes())?, [
+                "- 2 {count:7,average:3.14285714286}",
+                "0 {count:6,average:2.66666666667}",
+                "1 {count:1,average:6,quantiles:[{quantile:0.5,value:4}]}",
+            ])
+        }
+    }
+}
+
+/// The groups with the number of their series and what they count in total.
+priv fn totals(filter: SeriesFilter) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
+    let texts: Vec<str> = []
+    for metric in metric_series(filter)? { for group in metric.groups { texts.push("${group.group ?? "-"} ${group.series_count} ${group.total.increase ?? -1.0}") } }
+    texts
+}
+
+test "attributes make groups and filters, and those of the resource count unless a point has the same key" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // A key as it is in JSON, and as it is.
+            let (escaped, odd) = ("a \\\"b\\\" $$.c%", "a \"b\" $$.c%")
+            let hosts_sent: Vec<(str, i64)> = [("one", 1), ("two", 10)]
+            for (host, factor) in hosts_sent {
+                let points: Vec<str> = [
+                    counter(0, [(60, factor)], "${label("route", "/a")},${label(escaped, "x")}"),
+                    counter(0, [(60, 2 * factor)], "${label("route", "/b")},${label(escaped, "x")}"),
+                    counter(0, [(60, 4 * factor)], label("route", "/a")),
+                    counter(0, [(60, 100 * factor)], "${label("route", "/a")},${label("host", "three")}"),
+                ]
+                send_points("sum", MONOTONIC, std.text.join(points, ","), label("host", host))?
+            }
+            let all = five_minutes()
+            assert totals(all)? == ["- 8 1177.0"]
+            assert totals(SeriesFilter { group_by: .Some("route"), ..all.clone() })? == ["/a 6 1155.0", "/b 2 22.0"]
+            assert totals(SeriesFilter { group_by: .Some("host"), ..all.clone() })? == ["three 2 1100.0", "two 3 70.0", "one 3 7.0"]
+            assert totals(SeriesFilter { group_by: .Some(odd.clone()), ..all.clone() })? == ["- 4 1144.0", "x 4 33.0"]
+            assert totals(SeriesFilter { attributes: [(odd.clone(), "x"), ("host", "two")], group_by: .Some("route"), ..all.clone() })? == ["/b 1 20.0", "/a 1 10.0"]
+            assert totals(SeriesFilter { attributes: [("route", "/A")], ..all.clone() })? == []
+            assert totals(SeriesFilter { service: .Some("web"), ..all.clone() })? == []
+
+            // The largest stay.
+            let cut = metric_series(SeriesFilter { group_by: .Some("host"), limit: 1, ..all.clone() })?
+            assert cut[0].left_out == 2 && cut[0].groups.len() == 1 && cut[0].groups[0].group == .Some("three")
+
+            let found = [ "${a.key} ${a.value_count} ${std.text.join([ "${v.value}:${v.count}" for v in a.values ], ",")}" for a in metric_attributes("m", .Some("api"), .None, ZERO, 2)? ]
+            assert found == ["host 3 one:4,two:4", "route 2 /a:6,/b:2", "$odd 1 x:4", "service.name 1 api:8"]
+            let hosts = metric_attributes("m", .None, .Some("host"), ZERO, 20)?
+            assert hosts.len() == 1 && hosts[0].values.len() == 3
+            assert metric_attributes("m", .Some("api"), .None, ZERO + 3_600_000, 20)?.is_empty()
+        }
+    }
+}
+
+test "metrics that share a name stay apart by service, type and unit" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("sum", MONOTONIC, counter(0, [(60, 1)]))?
+            send_points("gauge", "\"x\":0", counter(0, [(60, 2)]))?
+            let _ = store_metrics(label("service.name", "web"), "", "{\"name\":\"m\",\"unit\":\"s\",\"gauge\":{\"dataPoints\":[${counter(0, [(60, 3)])}]}}")?
+            let found = metric_series(SeriesFilter { service: .None, ..five_minutes() })?
+            assert [ "${s.metric.service_name} ${s.metric.type} ${s.metric.unit ?? "-"} ${s.groups.len()}" for s in found ] == ["api gauge - 1", "api sum - 1", "web gauge s 1"]
+        }
+    }
+}
+
+test "a query reads in chunks, by the number of points and by their size, and ends when its time is over" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, small_result: 200_000), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Two series with more points than a chunk, 10 ms apart, and one more behind them.
+            for user in ["a", "b"] {
+                send_points("sum", MONOTONIC, std.text.join([ "{\"timeUnixNano\":\"${(ZERO + i.to_i64() * 10) * 1_000_000}\",\"asInt\":$i,\"attributes\":[${label("user", user)}]}" for i in 0..25_001 ], ","))?
+            }
+            send_points("sum", MONOTONIC, counter(UNKNOWN, [(0, 0), (250, 7)], label("user", "c")))?
+            assert totals(SeriesFilter { group_by: .Some("user"), ..five_minutes() })? == ["a 1 25000.0", "b 1 25000.0", "c 1 7.0"]
+            // 4 KB for each point.
+            let bounds = std.text.join([ "$i" for i in 0..999 ], ",")
+            let points = [ histogram(0, i.to_i64(), i.to_i64(), "0", "$i${",0".repeat(999)}", bounds) for i in 1..=200 ]
+            send_points("histogram", CUMULATIVE, std.text.join(points, ","))?
+        }
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, read_only: true, small_result: 200_000), sqlite.Connection(.SmallReader) } {
+            let found = metric_series(five_minutes())?
+            assert [ metric.groups[0].total.count ?? 0.0 for metric in found ] == [200.0, 0.0]
+            let late: Option<Vec<botel.MetricSeries>> = try metric_series(SeriesFilter { max_ms: 0, ..five_minutes() })
+            assert late is .None
+        }
+    }
+}

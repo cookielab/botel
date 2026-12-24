@@ -77,7 +77,7 @@ pub struct Stat {
     pub count: i64,
 }
 
-/// A value of a field with the number of traces or logs that have it.
+/// A value of a field or an attribute with the number of traces, logs or series that have it.
 @derive(std.Json, sql.Row)
 pub struct Facet {
     pub value: str,
@@ -115,6 +115,79 @@ pub struct Metric {
     pub is_monotonic: Option<bool>,
     pub series_count: i64,
     pub last_point_at: str,
+}
+
+/// A key that the series of a metric have, with its most frequent values.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MetricAttribute {
+    pub key: str,
+    /// How many there are.
+    pub value_count: i64,
+    /// Each with the number of series that have it.
+    pub values: Vec<Facet>,
+}
+
+/// A metric over time. The spec of 3.1b says what the numbers mean.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MetricSeries {
+    @std.Json(flatten: true) pub metric: Metric,
+    /// The groups with the highest totals.
+    pub groups: Vec<MetricGroup>,
+    /// How many others there are.
+    pub left_out: u64,
+    /// Points with NaN or infinity, which count nowhere.
+    pub skipped_points: u64,
+}
+
+/// The series with the same value of an attribute, added up.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MetricGroup {
+    /// The value, or nothing if the series don't have the attribute or none was asked for.
+    pub group: Option<str>,
+    pub series_count: u64,
+    /// The percentiles come from buckets.
+    @std.Json(omit_empty: true) pub is_estimate: Option<bool>,
+    /// Over the whole time.
+    pub total: MetricStats,
+    /// The steps that have something, in the order of time.
+    pub points: Vec<MetricPoint>,
+}
+
+@derive(std.Json)
+pub struct MetricPoint {
+    /// The start of the step.
+    pub time: str,
+    @std.Json(flatten: true) pub stats: MetricStats,
+}
+
+/// What is known depends on the type of the metric.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MetricStats {
+    @std.Json(omit_empty: true) pub increase: Option<f64> = .None,
+    /// Per second.
+    @std.Json(omit_empty: true) pub rate: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub last: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub count: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub average: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub min: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub max: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub p50: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub p95: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub p99: Option<f64> = .None,
+    /// The percentiles that can be higher than given, because their bucket has no upper bound.
+    @std.Json(omit_empty: true) pub at_least: Vec<str> = [],
+    @std.Json(omit_empty: true) pub quantiles: Vec<Quantile> = [],
+}
+
+/// A quantile that the application made for a summary.
+@derive(std.Json, Copy)
+pub struct Quantile {
+    pub quantile: f64,
+    pub value: f64,
 }
 
 @derive(std.Json)

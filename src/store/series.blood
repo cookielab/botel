@@ -1,0 +1,733 @@
+namespace botel.store
+
+// A metric over time: counters by what they count between two points, each series by itself and then added up by group. The
+// spec of 3.1b says what each number means.
+
+pub struct SeriesFilter {
+    pub name: str,
+    pub service: Option<str>,
+    /// The key of the attribute whose values make the groups.
+    pub group_by: Option<str> = .None,
+    /// Pairs of a key and a value.
+    pub attributes: Vec<(str, str)> = [],
+    pub since_ms: i64,
+    pub now_ms: i64,
+    pub step_ms: i64,
+    /// The most groups of each metric.
+    pub limit: u64,
+    /// How long to read.
+    pub max_ms: u64,
+}
+
+/// When the first step begins.
+pub fn SeriesFilter.start_ms(filter: SeriesFilter) -> i64 { std.num.max(filter.since_ms, 0) / filter.step_ms * filter.step_ms }
+
+/// The lengths of steps to choose from, in seconds.
+priv const STEPS: [i64; 17] = [1, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10_800, 21_600, 43_200, 86_400]
+
+/// A step for this time: `wanted` if there is one, but longer if there would be over `MAX_STEPS`. Otherwise one that makes at most 24.
+pub fn choose_step(length_ms: i64, wanted: Option<i64>) -> i64 {
+    let least = if wanted is .Some(step) { std.num.max(step, length_ms / MAX_STEPS + 1) } else { std.num.max(length_ms / 24, 1) }
+    if wanted == .Some(least) { return least }
+    for seconds in STEPS { if seconds * 1000 >= least { return seconds * 1000 } }
+    // Whole days.
+    (least + 86_399_999) / 86_400_000 * 86_400_000
+}
+
+/// The most metrics with one name in an answer. They differ in their service, type or unit.
+pub const MAX_NAMESAKES: u64 = 10
+/// The most steps of each group.
+pub const MAX_STEPS: i64 = 1000
+/// The most points of all groups of one metric.
+priv const MAX_ANSWER_POINTS: u64 = 10_000
+/// The most series that are read. Their IDs and groups are in memory.
+priv const MAX_SERIES: u64 = 100_000
+/// The most points that are in memory.
+priv const CHUNK_ROWS: u64 = 20_000
+/// Pairs of a series and a period that one statement looks up, so that none runs long after the time is over.
+priv const CHUNK_LOOKUPS: u64 = 200_000
+/// The most counts of buckets in memory for one group, and for the streams of one series.
+priv const MAX_COUNTS: u64 = 2_000_000
+/// The most different bounds of histograms in one group.
+priv const MAX_BOUNDS: u64 = 1000
+/// The most processes that may send one series at the same time.
+priv const MAX_STREAMS: u64 = 64
+
+/// How long to read, and for whom.
+priv struct Budget {
+    end_ns: u64,
+    max_ms: u64,
+    /// Steps and buckets since the last look at the clock.
+    work: u64 = 0,
+}
+
+priv fn Budget.check(budget: Budget) needs { std.sys.Clock } fails { TooLarge } {
+    if std.sys.Clock.now() < budget.end_ns { return }
+    fail TooLarge { message: "Reading this takes over ${budget.max_ms / 1000} s. Ask for less time with lookback, for fewer series with a filter, or for a longer step." }
+}
+
+priv fn Budget.spend(mut budget: Budget, work: u64) needs { std.sys.Clock } fails { TooLarge } {
+    budget.work += work
+    if budget.work < 1_000_000 { return }
+    budget.work = 0
+    budget.check()?
+}
+
+/// The time of an answer, in steps.
+@derive(Copy)
+priv struct Window {
+    start_ms: i64,
+    step_ms: i64,
+    steps: i64,
+}
+
+/// The step with this time. It is negative before the window.
+priv fn Window.step(window: Window, time_ms: i64) -> i64 { std.i64.div_floor(time_ms - window.start_ms, window.step_ms) }
+
+/// A value as it is stored, because the difference between large integers must be exact.
+@derive(Copy)
+priv enum Amount { Absent, Int(i64), Real(f64) }
+
+impl sql.FromVal for Amount {
+    fn from_val(v: sql.Val) -> Amount fails { sql.Error } {
+        match v {
+            .Null => .Absent,
+            .Int(n) => .Int(n),
+            .Real(x) => .Real(x),
+            .Text(_) => .Real(std.f64.NAN),
+            _ => fail .Decode,
+        }
+    }
+}
+
+/// The number, unless it is absent, NaN or infinite.
+priv fn Amount.finite(amount: Amount) -> Option<f64> {
+    match amount {
+        .Absent => .None,
+        .Int(n) => .Some(n.to_f64()),
+        .Real(x) => if x.is_finite() { .Some(x) } else { .None },
+    }
+}
+
+/// The difference between two finite numbers.
+priv fn Amount.minus(amount: Amount, other: Amount) -> f64 {
+    if amount is .Int(a) && other is .Int(b) {
+        if (try a.checked_sub(b)) is .Ok(difference) { return difference.to_f64() }
+    }
+    (amount.finite() ?? 0.0) - (other.finite() ?? 0.0)
+}
+
+/// How the points of a metric are read.
+@derive(Copy)
+priv struct Reading {
+    type: MetricType,
+    is_delta: bool,
+    /// A lower value than before means that the count began again.
+    has_resets: bool,
+    /// The value itself says something, not only how it changes.
+    is_level: bool,
+}
+
+priv fn Reading.of(metric: botel.Metric) -> Reading {
+    let type: MetricType = match metric.type {
+        "gauge" => .Gauge,
+        "sum" => .Sum,
+        "histogram" => .Histogram,
+        _ => .Summary,
+    }
+    let is_delta = metric.temporality == .Some("delta")
+    let has_resets = !(type is .Gauge) && !(type is .Sum && metric.is_monotonic != .Some(true))
+    Reading { type, is_delta, has_resets, is_level: !has_resets && !is_delta }
+}
+
+@derive(sql.Row)
+priv struct SeriesRow {
+    pub id: i64,
+    pub metric_id: i64,
+    pub first_period: i64,
+    pub group_name: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct PointRow {
+    /// The place of the series in the list that was asked for.
+    pub at: u64,
+    pub time_ms: i64,
+    pub variant: i64,
+    pub start_time_ms: Option<i64>,
+    /// The count of histograms and summaries.
+    pub value: Amount,
+    pub sum: Amount,
+    pub distribution: Option<str>,
+}
+
+/// The last point of a series, or of one of the processes that send it.
+priv struct Stream {
+    start_ms: Option<i64>,
+    first_ms: i64,
+    time_ms: i64,
+    value: Amount,
+    sum: Amount,
+    buckets: Option<Buckets>,
+    /// The time between the last two points.
+    interval_ms: Option<i64>,
+    /// A point without a value came after it.
+    is_cut: bool,
+}
+
+/// What was counted between two moments.
+priv struct Flow {
+    from_ms: i64,
+    to_ms: i64,
+    amount: f64,
+    sum: Option<f64>,
+    buckets: Option<Buckets>,
+    /// Nothing was counted before `from_ms`.
+    is_first: bool,
+    is_gap: bool,
+}
+
+/// The part of the flow that is between two moments in it.
+priv fn Flow.share(flow: Flow, from_ms: i64, to_ms: i64) -> f64 {
+    if flow.to_ms == flow.from_ms { 1.0 } else { (to_ms - from_ms).to_f64() / (flow.to_ms - flow.from_ms).to_f64() }
+}
+
+/// What a group has in one step, or in the whole window.
+priv struct Cell {
+    /// Whether the answer has this step.
+    is_known: bool = false,
+    amount: f64 = 0.0,
+    /// The time that the group covers.
+    from_ms: i64 = std.i64.MAX,
+    to_ms: i64 = std.i64.MIN,
+    /// The values that a histogram counted, and how many of them are in the sum.
+    sum: f64 = 0.0,
+    summed: f64 = 0.0,
+    buckets: Vec<Buckets> = [],
+    /// The quantiles of the last of `quantile_series` series.
+    quantiles: Vec<botel.Quantile> = [],
+    quantile_series: u64 = 0,
+    quantile_owner: u64 = 0,
+    /// The points of a gauge.
+    values: u64 = 0,
+    value_sum: f64 = 0.0,
+    min: f64 = 0.0,
+    max: f64 = 0.0,
+    /// The last values of the series.
+    last_sum: f64 = 0.0,
+    last_count: u64 = 0,
+}
+
+priv fn Cell.add_value(mut cell: Cell, value: f64) {
+    cell.is_known = true
+    cell.min = if cell.values == 0 { value } else { std.num.min(cell.min, value) }
+    cell.max = if cell.values == 0 { value } else { std.num.max(cell.max, value) }
+    cell.values += 1
+    cell.value_sum += value
+}
+
+priv fn Cell.add_last(mut cell: Cell, value: f64) {
+    cell.is_known = true
+    cell.last_sum += value
+    cell.last_count += 1
+}
+
+/// Keeps the quantiles in `distribution`, `{"quantiles":[..],"values":[..]}`, for the last point of the series `owner`.
+priv fn Cell.set_quantiles(mut cell: Cell, distribution: str, owner: u64) {
+    if cell.quantile_series == 0 || cell.quantile_owner != owner { cell.quantile_series += 1 }
+    cell.quantile_owner = owner
+    let at = "{\"quantiles\":[".len()
+    let quantiles = read_numbers(distribution, mut at)
+    at += "],\"values\":[".len()
+    let values = read_numbers(distribution, mut at)
+    cell.quantiles.clear()
+    for i in 0..std.num.min(quantiles.len(), values.len()) {
+        if quantiles[i].is_finite() && values[i].is_finite() { cell.quantiles.push(botel.Quantile { quantile: quantiles[i], value: values[i] }) }
+    }
+}
+
+/// Adds the `share` of `flow` that is between the two times. Returns how many counts it holds in addition.
+priv fn Cell.add(mut cell: Cell, flow: Flow, share: f64, from_ms: i64, to_ms: i64) -> u64 {
+    cell.amount += flow.amount * share
+    cell.from_ms = std.num.min(cell.from_ms, from_ms)
+    cell.to_ms = std.num.max(cell.to_ms, to_ms)
+    if flow.sum is .Some(sum) {
+        cell.sum += sum * share
+        cell.summed += flow.amount * share
+    }
+    let .Some(buckets) = flow.buckets else { return 0 }
+    for held in mut cell.buckets {
+        if held.bounds != buckets.bounds { continue }
+        for i in 0..std.num.min(held.counts.len(), buckets.counts.len()) { held.counts[i] += buckets.counts[i] * share }
+        return 0
+    }
+    cell.buckets.push(Buckets { bounds: buckets.bounds, counts: [ count * share for count in buckets.counts ] })
+    buckets.counts.len()
+}
+
+/// A number for an answer with 12 digits, which hides that fractions are rounded, or `.None` for what JSON doesn't have.
+priv fn shown(x: f64) -> Option<f64> {
+    if !x.is_finite() { return .None }
+    if x.floor() == x { return .Some(x) }
+    let digits = 11.0 - x.abs().log10().floor()
+    if digits < 0.0 || digits > 300.0 { return .Some(x) }
+    let scale = std.f64.pow(10.0, digits)
+    .Some((x * scale).round() / scale)
+}
+
+priv fn Cell.stats(cell: Cell, reading: Reading, bounds: [Bounds]) -> botel.MetricStats {
+    let stats = botel.MetricStats {}
+    if reading.is_level && cell.last_count > 0 {
+        // The levels of a sum add up. Those of a gauge may not, such as temperatures.
+        stats.last = shown(if reading.type is .Gauge { cell.last_sum / cell.last_count.to_f64() } else { cell.last_sum })
+    }
+    if cell.values > 0 {
+        stats.average = shown(cell.value_sum / cell.values.to_f64())
+        stats.min = shown(cell.min)
+        stats.max = shown(cell.max)
+    }
+    if reading.type is .Gauge || cell.from_ms == std.i64.MAX { return stats }
+    if reading.type is .Sum {
+        stats.increase = shown(cell.amount)
+        if cell.to_ms > cell.from_ms { stats.rate = shown(cell.amount * 1000.0 / (cell.to_ms - cell.from_ms).to_f64()) }
+        return stats
+    }
+    stats.count = shown(cell.amount)
+    if cell.summed > 0.0 { stats.average = shown(cell.sum / cell.summed) }
+    if cell.quantile_series == 1 { stats.quantiles = cell.quantiles.clone() }
+    let spread = Spread.of(cell.buckets, bounds)
+    let (p50, p95, p99) = (spread.percentile(0.5), spread.percentile(0.95), spread.percentile(0.99))
+    for (name, found) in [("p50", p50), ("p95", p95), ("p99", p99)] {
+        if found is .Some(percentile) && percentile.is_lower_bound { stats.at_least.push(name.clone()) }
+    }
+    if p50 is .Some(found) { stats.p50 = shown(found.value) }
+    if p95 is .Some(found) { stats.p95 = shown(found.value) }
+    if p99 is .Some(found) { stats.p99 = shown(found.value) }
+    stats
+}
+
+/// The group that is being read.
+priv struct Group {
+    series_count: u64,
+    cells: Vec<Cell>,
+    whole: Cell,
+    /// The bounds of all its histograms.
+    bounds: Vec<Bounds>,
+    /// How many counts of buckets `cells` holds.
+    counts: u64,
+}
+
+priv fn Group.new(window: Window) -> Group {
+    Group { series_count: 0, cells: [ Cell {} for _ in 0..window.steps ], whole: Cell {}, bounds: [], counts: 0 }
+}
+
+/// Gives each step its share of `flow`.
+priv fn Group.add(mut group: Group, window: Window, flow: Flow, mut budget: Budget) needs { std.sys.Clock } fails { TooLarge } {
+    let length = flow.to_ms - flow.from_ms
+    if flow.to_ms < window.start_ms || length > 0 && flow.to_ms == window.start_ms { return }
+    let first = std.num.max(window.step(flow.from_ms), 0)
+    // A pair that ends where a step begins has nothing in it.
+    let last = window.step(if length > 0 { flow.to_ms - 1 } else { flow.to_ms })
+    budget.spend((last - first + 1).to_u64() * (1 + if flow.buckets is .Some(buckets) { buckets.counts.len() } else { 0 }))?
+    let from_ms = std.num.max(flow.from_ms, window.start_ms)
+    group.counts += group.whole.add(flow, flow.share(from_ms, flow.to_ms), if flow.is_first { window.start_ms } else { from_ms }, flow.to_ms)
+    for i in first..=last {
+        let step_ms = window.start_ms + i * window.step_ms
+        let (from_ms, to_ms) = (std.num.max(flow.from_ms, step_ms), std.num.min(flow.to_ms, step_ms + window.step_ms))
+        group.counts += group.cells[i.to_u64()].add(flow, flow.share(from_ms, to_ms), if flow.is_first { step_ms } else { from_ms }, to_ms)
+        if !flow.is_gap || i == window.step(flow.from_ms) || i == window.step(flow.to_ms) { group.cells[i.to_u64()].is_known = true }
+    }
+    if group.counts > MAX_COUNTS || group.bounds.len() > MAX_BOUNDS { fail TooLarge { message: "The histograms have too many buckets for so many steps. Ask for a longer step, or for fewer series with a filter." } }
+}
+
+/// Ends the point of a gauge or level, before one in the step `next` or for good. Its value holds until then, but not over a gap.
+priv fn Group.hold(mut group: Group, window: Window, point: Stream, next: Option<i64>, is_gap: bool, is_gauge: bool) {
+    let step = window.step(point.time_ms)
+    let .Some(value) = point.value.finite() else { return }
+    if next == .Some(step) { return }
+    if step >= 0 { group.cells[step.to_u64()].add_last(value) }
+    let .Some(end) = next else { return }
+    if is_gap { return }
+    for i in std.num.max(step + 1, 0)..std.num.max(end, 0) {
+        group.cells[i.to_u64()].add_last(value)
+        if is_gauge { group.cells[i.to_u64()].add_value(value) }
+    }
+}
+
+/// Whether another process has taken over from the one of `old` in the same step, so that only its value is the last one there.
+priv fn is_replaced(old: Stream, streams: [Stream], window: Window) -> bool {
+    for new in streams { if new.start_ms is .Some(start) && start >= old.time_ms && window.step(new.first_ms) == window.step(old.time_ms) { return true } }
+    false
+}
+
+/// Ends the series whose streams these are.
+priv fn Group.end_series(mut group: Group, window: Window, mut streams: Vec<Stream>, reading: Reading) {
+    let is_present = false
+    for stream in streams {
+        is_present = is_present || stream.time_ms >= window.start_ms
+        if reading.is_level && !is_replaced(stream, streams, window) { group.hold(window, stream, .None, false, reading.type is .Gauge) }
+    }
+    if is_present { group.series_count += 1 }
+    streams.clear()
+}
+
+priv fn Group.finish(move group: Group, name: Option<str>, window: Window, reading: Reading) -> Option<botel.MetricGroup> {
+    let total = group.whole.stats(reading, group.bounds)
+    let points: Vec<botel.MetricPoint> = []
+    for i in 0..group.cells.len() {
+        if !group.cells[i].is_known { continue }
+        let stats = group.cells[i].stats(reading, group.bounds)
+        total.last = stats.last
+        points.push(botel.MetricPoint { time: botel.iso_timestamp(window.start_ms + i.to_i64() * window.step_ms), stats })
+    }
+    if points.is_empty() { return .None }
+    .Some(botel.MetricGroup { group: name.clone(), series_count: group.series_count, is_estimate: if total.p50 is .Some(_) { .Some(true) } else { .None }, total, points })
+}
+
+/// When applications sent something, as far as it was asked for.
+priv struct Exports {
+    /// The series that tells for each metric.
+    witnesses: std.Map<i64, Option<i64>>,
+    /// The export before a time, for a metric. New series often begin together.
+    known: std.Map<(i64, i64), Option<i64>>,
+}
+
+/// When the application that sends `metric_id` sent something before `time_ms`, in the last ten to twenty minutes. Applications
+/// send all they have at once, so what was not there then had counted nothing.
+priv fn Exports.before(mut exports: Exports, metric_id: i64, time_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if exports.known.lookup((metric_id, time_ms)) is .Some(export) { return export }
+    if !exports.witnesses.contains(metric_id) {
+        // The series that has been there for the longest time.
+        let found = sql"
+            SELECT s.id FROM metrics m
+            CROSS JOIN metrics other ON other.service_name = m.service_name AND other.resource_json = m.resource_json
+            CROSS JOIN metric_series s ON s.metric_id = other.id
+            WHERE m.id = $metric_id ORDER BY s.first_period, s.last_period DESC LIMIT 1
+        ".scalar_opt<i64>()?
+        exports.witnesses.insert(metric_id, found)
+    }
+    let witness = exports.witnesses.lookup(metric_id) ?? .None
+    let period = period_of(time_ms)
+    // The metrics of one export can differ by some milliseconds.
+    let export = sql"
+        SELECT max(time_ms) FROM metric_points WHERE period IN (${period - 1}, $period) AND series_id = $witness AND time_ms <= ${time_ms - 500}
+    ".scalar<Option<i64>>()?
+    exports.known.insert((metric_id, time_ms), export)
+    export
+}
+
+/// Before the time and variant of any point.
+priv const BEFORE_ALL: (i64, i64) = (std.i64.MIN, std.i64.MIN)
+
+/// Reads the points of the series in the order in which `list_series` returns them.
+priv struct Reader {
+    series: Vec<SeriesRow>,
+    /// The periods with points in the time to read, as JSON.
+    periods: str,
+    /// How many series one statement may look up.
+    batch: u64,
+    /// How many points one statement may return.
+    rows: u64 = CHUNK_ROWS,
+    /// The series that comes next, and its last point that was read.
+    next: u64 = 0,
+    after: (i64, i64) = BEFORE_ALL,
+}
+
+/// The next points, with their place in `series`. There are none at the end.
+priv fn Reader.read(mut reader: Reader, reading: Reading, now_ms: i64, mut budget: Budget) -> Vec<PointRow> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
+    let is_number = reading.type is .Gauge | .Sum
+    let columns = if is_number { "p.value, NULL AS sum, NULL AS distribution" } else { "p.count AS value, p.sum, p.distribution_json AS distribution" }
+    while reader.next < reader.series.len() {
+        budget.check()?
+        let first = reader.next
+        let ids = [ reader.series[i].id for i in first..std.num.min(first + reader.batch, reader.series.len()) ]
+        let (time_ms, variant) = reader.after
+        // The order of the joins is that of the rows, by which nothing has to be sorted.
+        let result = try sql"
+            SELECT s.key AS at, p.time_ms, p.variant, p.start_time_ms, ${sql.frag(columns)}
+            FROM json_each(${std.json.encode(ids)}) s CROSS JOIN json_each(${reader.periods}) q
+            CROSS JOIN metric_points p ON p.period = q.value AND p.series_id = s.value AND p.time_ms >= iif(s.key = 0, $time_ms, ${std.i64.MIN}) AND p.time_ms <= $now_ms
+            WHERE s.key > 0 OR (p.time_ms, p.variant) > ($time_ms, $variant)
+            LIMIT ${reader.rows}
+        ".query_as<PointRow>()
+        // More than a statement may return.
+        if result is .Err(.Usage) && reader.rows > 1 {
+            reader.rows = std.num.max(reader.rows / 8, 1)
+            continue
+        }
+        let points = result?
+        if points.len() < reader.rows {
+            reader.next += ids.len()
+            reader.after = BEFORE_ALL
+        } else {
+            let last = points[points.len() - 1]
+            reader.next += last.at
+            reader.after = (last.time_ms, last.variant)
+        }
+        if points.is_empty() { continue }
+        for point in mut points { point.at += first }
+        return points
+    }
+    []
+}
+
+/// Whether some bucket has less than before, although the bounds are the same.
+priv fn has_fewer(new: Option<Buckets>, old: Option<Buckets>) -> bool {
+    let .Some(a) = new else { return false }
+    let .Some(b) = old else { return false }
+    if a.bounds != b.bounds { return false }
+    for i in 0..std.num.min(a.counts.len(), b.counts.len()) { if a.counts[i] < b.counts[i] { return true } }
+    false
+}
+
+/// What the buckets have more than before. Between other bounds nobody knows.
+priv fn more_buckets(new: Option<Buckets>, old: Option<Buckets>) -> Option<Buckets> {
+    let .Some(a) = new else { return .None }
+    let .Some(b) = old else { return .None }
+    if a.bounds != b.bounds || a.counts.len() != b.counts.len() { return .None }
+    .Some(Buckets { bounds: a.bounds, counts: [ a.counts[i] - b.counts[i] for i in 0..a.counts.len() ] })
+}
+
+/// What was counted until the first point of a stream, if that is known.
+priv fn first_flow(point: Stream, series: SeriesRow, mut exports: Exports) -> Option<Flow> needs { sql.Db } fails { sql.Error } {
+    let from_ms: Option<i64> = .None
+    if point.start_ms is .Some(start) && start < point.time_ms { from_ms = .Some(start) }
+    if series.first_period == period_of(point.time_ms) {
+        if exports.before(series.metric_id, point.time_ms)? is .Some(export) { from_ms = .Some(std.num.max(from_ms ?? export, export)) }
+    }
+    let .Some(from) = from_ms else { return .None }
+    .Some(Flow { from_ms: from, to_ms: point.time_ms, amount: point.value.finite() ?? 0.0, sum: point.sum.finite(), buckets: point.buckets.clone(), is_first: true, is_gap: false })
+}
+
+/// What was counted between two points of a stream.
+priv fn Stream.flow_to(old: Stream, new: Stream, has_resets: bool, is_gap: bool) -> Flow {
+    let is_reset = has_resets && (new.value.minus(old.value) < 0.0 || has_fewer(new.buckets, old.buckets))
+    let sum: Option<f64> = if new.sum.finite() is .Some(_) && old.sum.finite() is .Some(_) { .Some(new.sum.minus(old.sum)) } else { .None }
+    Flow {
+        from_ms: old.time_ms,
+        to_ms: new.time_ms,
+        amount: if is_reset { new.value.finite() ?? 0.0 } else { new.value.minus(old.value) },
+        sum: if is_reset { new.sum.finite() } else { sum },
+        buckets: if is_reset { new.buckets.clone() } else { more_buckets(new.buckets, old.buckets) },
+        is_first: false,
+        is_gap,
+    }
+}
+
+/// Adds what the next point of a series says. `streams` has the ones before it.
+priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: SeriesRow, place: u64, move row: PointRow, mut streams: Vec<Stream>, mut exports: Exports, mut budget: Budget)
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, TooLarge }
+{
+    let step = window.step(row.time_ms)
+    let new = Stream {
+        // Only counters begin somewhere.
+        start_ms: if reading.type is .Gauge || reading.is_delta { .None } else { row.start_time_ms },
+        first_ms: row.time_ms,
+        time_ms: row.time_ms,
+        value: row.value,
+        sum: row.sum,
+        buckets: if reading.type is .Histogram && row.distribution is .Some(text) { .Some(read_buckets(text, mut group.bounds)) } else { .None },
+        interval_ms: .None,
+        is_cut: false,
+    }
+    if reading.type is .Summary && step >= 0 && row.distribution is .Some(text) { group.cells[step.to_u64()].set_quantiles(text, place) }
+    if reading.type is .Gauge && step >= 0 && row.value.finite() is .Some(value) {
+        group.cells[step.to_u64()].add_value(value)
+        group.whole.add_value(value)
+    }
+    if reading.is_delta {
+        let before = if streams.is_empty() { row.time_ms } else { streams[0].time_ms }
+        let from_ms = std.num.min(row.start_time_ms ?? before, row.time_ms)
+        group.add(window, Flow { from_ms, to_ms: row.time_ms, amount: new.value.finite() ?? 0.0, sum: new.sum.finite(), buckets: new.buckets.clone(), is_first: true, is_gap: false }, mut budget)?
+    }
+    let .Some(at) = streams.find_index({ stream => stream.start_ms == new.start_ms }) else {
+        if !reading.is_delta && !(reading.type is .Gauge) && row.time_ms > window.start_ms {
+            if first_flow(new, series, mut exports)? is .Some(flow) { group.add(window, flow, mut budget)? }
+        }
+        let size = if new.buckets is .Some(buckets) { buckets.counts.len() } else { 0 }
+        if streams.len() >= std.num.clamp(MAX_COUNTS / std.num.max(size, 1), 1, MAX_STREAMS) { let _ = streams.try_remove(0) }
+        streams.push(new)
+        return
+    }
+    let interval_ms = new.time_ms - streams[at].time_ms
+    // Of two points in one millisecond, the higher one is the later.
+    if reading.has_resets && interval_ms == 0 && new.value.minus(streams[at].value) < 0.0 { return }
+    let is_gap = streams[at].is_cut || streams[at].interval_ms is .Some(before) && interval_ms > 3 * before
+    if reading.is_level { group.hold(window, streams[at], .Some(step), is_gap, reading.type is .Gauge) }
+    if !reading.is_delta && !(reading.type is .Gauge) { group.add(window, streams[at].flow_to(new, reading.has_resets, is_gap), mut budget)? }
+    new.first_ms = streams[at].first_ms
+    new.interval_ms = if interval_ms > 0 { .Some(interval_ms) } else { streams[at].interval_ms }
+    streams[at] = new
+}
+
+/// The value of the attribute `key` of the series `s`, or else of its resource, which `m` has in the column `of_resource`.
+priv fn attribute_of(key: str, of_resource: str) -> sql.Query {
+    sql"coalesce((SELECT value FROM json_each(s.attributes_json) WHERE key = $key), m.${sql.frag(of_resource)})"
+}
+
+/// A table `m` with the metrics that are listed as `metric`. `keys` are attributes to look up in the resource, for the columns
+/// `r0`, `r1` and so on. Reading it for every series would take most of the time.
+priv fn metrics_table(metric: botel.Metric, keys: [str]) -> sql.Query {
+    let columns: Vec<sql.Query> = [sql"id"]
+    for i in 0..keys.len { columns.push(sql"(SELECT value FROM json_each(resource_json) WHERE key = ${keys[i]}) AS ${sql.frag("r$i")}") }
+    sql"
+        m AS MATERIALIZED (
+            SELECT ${sql.join_queries(columns, ", ")} FROM metrics
+            WHERE name = ${metric.name} AND service_name = ${metric.service_name} AND type = ${metric.type}
+                AND unit IS ${metric.unit} AND temporality IS ${metric.temporality} AND is_monotonic IS ${metric.is_monotonic}
+        )
+    "
+}
+
+/// The series of `metric` that match, by group.
+priv fn list_series(metric: botel.Metric, filter: SeriesFilter, first_period: i64) -> Vec<SeriesRow> needs { sql.Db } fails { sql.Error, TooLarge } {
+    let keys: Vec<str> = [filter.group_by.clone() ?? ""]
+    let conditions: Vec<sql.Query> = [sql"s.last_period >= $first_period"]
+    for (key, value) in filter.attributes {
+        conditions.push(sql"${attribute_of(key, "r${keys.len()}")} = $value")
+        keys.push(key.clone())
+    }
+    let group = if filter.group_by is .Some(key) { sql"substr(${attribute_of(key, "r0")}, 1, 500)" } else { sql"NULL" }
+    let series = sql"
+        WITH ${metrics_table(metric, keys)}
+        SELECT s.id, s.metric_id, s.first_period, $group AS group_name FROM m CROSS JOIN metric_series s ON s.metric_id = m.id
+        ${sql.where_all(conditions)} ORDER BY group_name, s.id LIMIT ${MAX_SERIES + 1}
+    ".query_as<SeriesRow>()?
+    if series.len() > MAX_SERIES { fail TooLarge { message: "The metric has over $MAX_SERIES series in this time. Ask for fewer with a filter." } }
+    series
+}
+
+/// The periods from `first` to `last` that have points. Looking up the next one skips the points between.
+priv fn list_periods(first: i64, last: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    sql.column<i64>(sql"
+        WITH RECURSIVE found(period) AS (
+            SELECT (SELECT min(period) FROM metric_points WHERE period >= $first)
+            UNION ALL
+            SELECT (SELECT min(period) FROM metric_points WHERE period > found.period) FROM found WHERE found.period < $last
+        )
+        SELECT period FROM found WHERE period <= $last
+    ")?
+}
+
+/// Puts `group` into its place in `groups`, which holds the `limit` largest ones.
+priv fn keep_largest(mut groups: Vec<botel.MetricGroup>, move group: botel.MetricGroup, limit: u64) {
+    let size = group.size()
+    let at = groups.find_index({ other => other.size() < size }) ?? groups.len()
+    if at < limit { groups.insert(at, group) ?? () }
+    groups.truncate(limit)
+}
+
+/// What the groups of an answer are sorted by.
+priv fn botel.MetricGroup.size(group: botel.MetricGroup) -> f64 { group.total.last ?? group.total.increase ?? group.total.count ?? 0.0 }
+
+priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, window: Window, periods: Vec<i64>, mut budget: Budget) -> botel.MetricSeries
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, TooLarge }
+{
+    let reading = Reading.of(metric)
+    let first_period = if periods.is_empty() { std.i64.MAX } else { periods[0] }
+    let reader = Reader {
+        series: list_series(metric, filter, first_period)?,
+        periods: std.json.encode(periods),
+        batch: std.num.clamp(CHUNK_LOOKUPS / std.num.max(periods.len(), 1), 1, 5000),
+    }
+    let limit = std.num.max(std.num.min(filter.limit, MAX_ANSWER_POINTS / window.steps.to_u64()), 1)
+    let (groups, found, skipped): (Vec<botel.MetricGroup>, u64, u64) = ([], 0, 0)
+    let (group, streams): (Group, Vec<Stream>) = (Group.new(window), [])
+    let exports = Exports { witnesses: std.Map.new(), known: std.Map.new() }
+    let place: u64 = 0
+    loop {
+        let points = reader.read(reading, filter.now_ms, mut budget)?
+        let is_end = points.is_empty()
+        for point in move points {
+            while place < point.at {
+                next_series(mut group, mut streams, reader.series, mut place, window, reading, limit, mut groups, mut found)
+            }
+            match point.value {
+                .Absent => for stream in mut streams { stream.is_cut = true },
+                value if value.finite() is .None => if point.time_ms >= window.start_ms { skipped += 1 },
+                _ => group.take(window, reading, reader.series[place], place, point, mut streams, mut exports, mut budget)?,
+            }
+        }
+        if is_end { break }
+    }
+    while place < reader.series.len() { next_series(mut group, mut streams, reader.series, mut place, window, reading, limit, mut groups, mut found) }
+    botel.MetricSeries { metric, left_out: found - groups.len(), skipped_points: skipped, groups }
+}
+
+/// Goes from the series at `place` to the one after it, which can belong to another group.
+priv fn next_series(mut group: Group, mut streams: Vec<Stream>, series: [SeriesRow], mut place: u64, window: Window, reading: Reading, limit: u64, mut groups: Vec<botel.MetricGroup>, mut found: u64) {
+    group.end_series(window, mut streams, reading)
+    let name = series[place].group_name.clone()
+    place += 1
+    if place < series.len && series[place].group_name == name { return }
+    let done = std.mem.replace(mut group, Group.new(window))
+    if done.finish(name, window, reading) is .Some(finished) {
+        found += 1
+        keep_largest(mut groups, finished, limit)
+    }
+}
+
+/// The metrics with this name, at most one more than `MAX_NAMESAKES`, each with its groups over time.
+pub fn metric_series(filter: SeriesFilter) -> Vec<botel.MetricSeries> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
+    // Otherwise maintenance could delete points between the statements.
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { metric_series_in_tx(filter)? } }?
+}
+
+priv fn metric_series_in_tx(filter: SeriesFilter) -> Vec<botel.MetricSeries> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
+    let budget = Budget { end_ns: std.sys.Clock.now() + filter.max_ms * 1_000_000, max_ms: filter.max_ms }
+    let start_ms = filter.start_ms()
+    let window = Window { start_ms, step_ms: filter.step_ms, steps: (filter.now_ms - start_ms) / filter.step_ms + 1 }
+    let metrics = list_metrics(start_ms, filter.service, .Some(filter.name.clone()), MAX_NAMESAKES + 1)?
+    // One period more, for the points right before the window.
+    let periods = list_periods(period_of(start_ms) - 1, period_of(filter.now_ms))?
+    let answer: Vec<botel.MetricSeries> = []
+    for metric in move metrics { answer.push(read_metric(metric, filter, window, periods, mut budget)?) }
+    answer
+}
+
+/// The most keys in a list of attributes.
+pub const MAX_KEYS: u64 = 100
+
+@derive(sql.Row)
+priv struct ValueRow {
+    pub key: str,
+    pub value: str,
+    pub count: i64,
+    pub value_count: i64,
+}
+
+/// The attributes of the series of a metric and their resources, or only `key`, at most one more than `MAX_KEYS`. Each has at most
+/// `limit` values. Those with several values come first.
+pub fn metric_attributes(name: str, service: Option<str>, key: Option<str>, since_ms: i64, limit: u64) -> Vec<botel.MetricAttribute> needs { sql.Db } fails { sql.Error } {
+    let of_service = sql.opt(service) { text => sql"AND service_name = ${cut(text)}" }
+    let of_key = sql.opt(key) { text => sql"AND a.key = $text" }
+    let rows = sql"
+        WITH m AS MATERIALIZED (
+            SELECT id, resource_json FROM metrics WHERE name = ${cut(name)} AND last_time_ms >= $since_ms $of_service
+        ), counted(key, value, count) AS (
+            SELECT a.key, substr(a.value, 1, 500), count(*)
+            FROM m CROSS JOIN metric_series s ON s.metric_id = m.id CROSS JOIN json_each(s.attributes_json) a
+            WHERE s.last_period >= ${period_of(since_ms)} $of_key GROUP BY 1, 2
+            UNION ALL
+            SELECT a.key, substr(a.value, 1, 500), (SELECT count(*) FROM metric_series s WHERE s.metric_id = m.id AND s.last_period >= ${period_of(since_ms)})
+            FROM m CROSS JOIN json_each(m.resource_json) a WHERE true $of_key
+        ), ranked AS (
+            SELECT key, value, sum(count) AS count, count(*) OVER (PARTITION BY key) AS value_count, row_number() OVER (PARTITION BY key ORDER BY sum(count) DESC, value) AS place
+            FROM counted WHERE count > 0 GROUP BY key, value
+        ), keys AS (
+            SELECT key AS name FROM ranked WHERE place = 1 ORDER BY value_count = 1, key LIMIT ${MAX_KEYS + 1}
+        )
+        SELECT key, value, count, value_count FROM keys JOIN ranked ON key = name WHERE place <= $limit ORDER BY value_count = 1, key, place
+    ".query_as<ValueRow>()?
+    let attributes: Vec<botel.MetricAttribute> = []
+    for row in move rows {
+        if attributes.is_empty() || attributes[attributes.len() - 1].key != row.key {
+            attributes.push(botel.MetricAttribute { key: row.key, value_count: row.value_count, values: [] })
+        }
+        let last = attributes.len() - 1
+        attributes[last].values.push(botel.Facet { value: row.value, count: row.count })
+    }
+    attributes
+}

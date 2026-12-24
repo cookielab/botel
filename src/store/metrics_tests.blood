@@ -114,7 +114,7 @@ test "series are the same if everything but the description and the order of att
             for (resource, scope, metric) in requests { let _ = store_metrics(resource, scope, metric)? }
             assert sql"SELECT count(*) FROM metric_series".scalar<i64>()? == 9
             assert sql"SELECT count(*) FROM metric_points".scalar<i64>()? == 9
-            let listed = list_metrics(0, .Some("api"), 100)?
+            let listed = list_metrics(0, .Some("api"), .None, 100)?
             assert [ "${m.type} ${m.unit ?? ""} ${m.temporality ?? ""} ${m.is_monotonic ?? false} ${m.series_count}" for m in listed ] == [
                 "gauge ms  false 1", "sum ms cumulative false 1", "sum ms cumulative true 5", "sum ms delta true 1", "sum s cumulative true 1",
             ]
@@ -134,9 +134,9 @@ test "the list has the metrics of a time and a service, with the latest descript
             // The same application after a restart, with a new text.
             let _ = store_metrics("$api,${label("process.pid", "2")}", "", gauge("b", -1000, "1", "").replace("\"name\"", "\"description\":\"text\",\"name\""))?
             let _ = store_metrics(label("service.name", "web"), "", gauge("b", 0, "1", ""))?
-            assert [ "${m.service_name} ${m.name} ${m.series_count}" for m in list_metrics(NOW - 100_000, .None, 100)? ] == ["api a 1", "api b 3", "web b 1"]
-            assert [ m.name.clone() for m in list_metrics(NOW - 100_000, .None, 1)? ] == ["a"]
-            let recent = list_metrics(NOW - 10_000, .Some("api"), 100)?
+            assert [ "${m.service_name} ${m.name} ${m.series_count}" for m in list_metrics(NOW - 100_000, .None, .None, 100)? ] == ["api a 1", "api b 3", "web b 1"]
+            assert [ m.name.clone() for m in list_metrics(NOW - 100_000, .None, .None, 1)? ] == ["a"]
+            let recent = list_metrics(NOW - 10_000, .Some("api"), .None, 100)?
             assert recent.len() == 1 && recent[0].description == .Some("text") && recent[0].last_point_at == botel.iso_timestamp(NOW - 1000)
         }
     }
@@ -160,7 +160,7 @@ test "texts beside a metric are cut, and long ones still tell metrics apart" {
                 SELECT max(max(octet_length(service_name), octet_length(scope_name), octet_length(scope_version), octet_length(name), octet_length(unit), octet_length(description))) FROM metrics
             ".scalar<i64>()? == 400
             // Whoever asks for the whole name finds it.
-            let listed = list_metrics(0, .Some(service.clone()), 10)?
+            let listed = list_metrics(0, .Some(service.clone()), .None, 10)?
             assert listed.len() == 1 && listed[0].series_count == 2 && listed[0].name.len() == 400
             // Another description has another length.
             let _ = store_metrics(label("service.name", service), "\"name\":\"$long\",\"version\":\"$long\"", gauge("${long}a", 0, "1", "").replace("\"name\"", more.replace("\"description\":\"$long\"", "\"description\":\"short\"")))?

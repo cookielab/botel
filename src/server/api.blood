@@ -369,7 +369,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             // Like the services, those that `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` covers.
             let bounds = ListBounds { default_limit: 100, max_limit: botel.store.MAX_METRICS, default_lookback: trace_lookback_minutes, max_lookback: botel.MAX_AMOUNT }
             let params = list_params(bounds, limit, lookback, .None)?
-            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_metrics(params.since(now_ms()), wanted(service), params.limit + 1)? }
+            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_metrics(params.since(now_ms()), wanted(service), .None, params.limit + 1)? }
             http.Response.json(200, page(found, params) { _ => .None })
         } catch {
             BadParameter { message } => failure(400, message),

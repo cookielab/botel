@@ -144,7 +144,7 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
             let .Some(counted) = store.FacetType.parse(facet_type) else { fail QueryFailed { message: "the type must be traces or logs" } }
             std.json.encode(store.list_facets(counted, field, .None, .None, since_ms, GROUP_LIMIT, now)?)
         },
-        .Metrics { service } => std.json.encode(store.list_metrics(since_ms, if service == .Some("") { .None } else { service.clone() }, store.MAX_METRICS)?),
+        .Metrics { service } => std.json.encode(store.list_metrics(since_ms, if service == .Some("") { .None } else { service.clone() }, .None, store.MAX_METRICS)?),
         _ => fail QueryFailed { message: "this command doesn't read the database" },
     }
 }
