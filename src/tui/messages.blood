@@ -34,16 +34,20 @@ priv fn value_key(fields: std.json.Value, keys: [str]) -> Option<str> {
     .None
 }
 
+/// The fields that `is_wanted` says, as an object for somebody to read, or nothing if there are none.
+priv fn pick(fields: std.json.Value, is_wanted: |str, std.json.Value| -> bool) -> str {
+    let .Object { keys, values } = fields else { return "" }
+    let found: Vec<str> = []
+    for i in 0..keys.len() {
+        if is_wanted(keys.get(i), values.get(i)) { found.push("${std.json.encode(keys.get(i))}:${std.json.encode(values.get(i))}") }
+    }
+    if found.is_empty() { "" } else { pretty_json("{${std.text.join(found, ",")}}") }
+}
+
 /// The fields that were not read, as one more chunk, so that nothing disappears.
 priv fn unread(fields: std.json.Value, read: Vec<Option<str>>) -> Vec<Chunk> {
-    let .Object { keys, values } = fields else { return [] }
-    let rest: Vec<str> = []
-    for i in 0..keys.len() {
-        let key = keys.get(i)
-        if values.get(i).is_null() || has(METADATA, key) || read.contains(.Some(key.clone())) { continue }
-        rest.push("${std.json.encode(key)}:${std.json.encode(values.get(i))}")
-    }
-    if rest.is_empty() { [] } else { [Chunk { kind: .Other, name: "Other fields", body: pretty_json("{${std.text.join(rest, ",")}}") }] }
+    let rest = pick(fields) { key, value => !value.is_null() && !has(METADATA, key) && !read.contains(.Some(key.clone())) }
+    if rest.is_empty() { [] } else { [Chunk { kind: .Other, name: "Other fields", body: rest }] }
 }
 
 /// Whether `byte` can be in base64, in one of its two alphabets.
@@ -250,8 +254,7 @@ priv fn chunks_in(part: std.json.Value) -> Vec<Chunk> {
         return chunks
     }
     if has(FILE_TYPES, kind) && file_of(part, kind) is .Some(file) { return file.clone() }
-    let rest = unread(part, [])
-    [Chunk { kind: .Other, name: kind, body: if rest.is_empty() { "" } else { rest[0].body.clone() } }]
+    [Chunk { kind: .Other, name: kind, body: pick(part) { key, _ => key != "type" } }]
 }
 
 /// Fields that rarely say what a tool was asked for.

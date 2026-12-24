@@ -81,6 +81,10 @@ test "a prompt in any other form is shown as it is" {
         "user: IMAGE  | ",
         "user: TOOL CALL · tool { | {",
     ]
+    assert said(r#"[{"role":"user","content":[{"type":"step-start","providerOptions":{"a":"x"}},{"type":"x","a":null}]}]"#) == [
+        "user: STEP-START  | {\n  \"providerOptions\": {\n    \"a\": \"x\"\n  }\n}",
+        "user: X  | {\n  \"a\": null\n}",
+    ]
     assert said(r#"[{"role":"user","content":[{"type":"approval","approved":true}]}]"#) == ["user: APPROVAL  | {\n  \"approved\": true\n}"]
 }
 
