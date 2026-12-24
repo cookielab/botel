@@ -108,6 +108,15 @@ test("a rate has the amount beside it, because the time before the application s
 		}))
 })
 
+test("a sum that isn't monotonic has a change beside it, because a total would read like its value", () => {
+	const metric = series([group(null, [0, 0, 0.05, 0], { total: { last: 53, increase: 3, rate: 0.01 } })], { isMonotonic: false })
+	return open("/metrics?name=requests&show=rate", fakeServer({ [PATH]: () => answer([metric]) }), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("columnheader", text("Change"))).toExist()
+			yield* play.expect(HtmlLocator.role("row", text(/^Change per second/))).toHaveText(/\/s3$/)
+		}))
+})
+
 test("what the answer leaves out is said", () => {
 	const metric = series([group("/cart", [1, 2, 3, 4], { inGaps: 12 })], { leftOut: 30, skippedPoints: 1 })
 	return open("/metrics?name=requests&by=route", fakeServer({ [PATH]: () => answer([metric], { truncated: true, step: 300 }) }), (play) =>

@@ -270,7 +270,7 @@ export const MetricChart = Html.component({
 				h.thead(h.tr(
 					h.th.attr("scope", "col").class(head, "w-full max-w-0 truncate pl-0 text-left align-bottom").attr("title", clip(by ?? "")).children(clip(by ?? "Line")),
 					h.th.attr("scope", "col").class(head, "text-right align-bottom", model.at !== null && "text-ink").children(timeOf(drawing, step), step >= pending && h.span.class("block text-xs").children("can still change")),
-					hasTotal && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children(["rate", "increase", "count"].includes(view.id) ? "Total" : "Whole time"),
+					hasTotal && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children(!["rate", "increase", "count"].includes(view.id) ? "Whole time" : metric.type === "sum" && metric.isMonotonic !== true ? "Change" : "Total"),
 					hasGaps && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children("In gaps"),
 					canFilter && h.th.attr("scope", "col").class(head, "pr-0").children(h.span.class("sr-only").children("Filter")),
 				)),
