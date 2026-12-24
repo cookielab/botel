@@ -21,9 +21,12 @@ priv fn base64(r: proto.Reader, data: [u8], field: proto.Field) -> Text fails { 
 }
 
 priv fn time(r: proto.Reader, data: [u8], field: proto.Field) -> Number fails { proto.Error } {
-    let nanos = r.fixed64(data, field)?
-    if nanos <= std.i64.MAX.to_u64() { .Int(nanos.to_i64()) } else { .Real(nanos.to_f64()) }
+    whole(r.fixed64(data, field)?)
 }
+
+priv fn whole(n: u64) -> Number { if n <= std.i64.MAX.to_u64() { .Int(n.to_i64()) } else { .Real(n.to_f64()) } }
+
+priv fn real(r: proto.Reader, data: [u8], field: proto.Field) -> Number fails { proto.Error } { Number.from_f64(r.double(data, field)?) }
 
 priv fn read_values(move r: proto.Reader, data: [u8], mut left: u64) -> ArrayValue fails { proto.Error } {
     let values: Vec<AnyValue> = []
@@ -79,11 +82,18 @@ priv fn read_resource(move r: proto.Reader, data: [u8], mut left: u64) -> Resour
     Resource { attributes: .Some(attributes) }
 }
 
-priv fn read_scope(move r: proto.Reader, data: [u8]) -> Scope fails { proto.Error } {
-    let scope = Scope {}
+priv fn read_scope(move r: proto.Reader, data: [u8], mut left: u64) -> Scope fails { proto.Error } {
+    let scope = Scope { attributes: .None }
+    let attributes: Vec<KeyValue> = []
     while r.next(data)? is .Some(f) {
-        if f.number() == 1 { scope.name = text(r, data, f)? }
+        match f.number() {
+            1 => scope.name = text(r, data, f)?,
+            2 => scope.version = text(r, data, f)?,
+            3 => attributes.push(read_pair(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
     }
+    scope.attributes = .Some(attributes)
     scope
 }
 
@@ -139,7 +149,7 @@ priv fn read_scope_spans(move r: proto.Reader, data: [u8], mut left: u64) -> Sco
     let spans: Vec<Span> = []
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data)?),
+            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data, mut left)?),
             2 => spans.push(read_span(child(r, data, f, mut left)?, data, mut left)?),
             _ => (),
         }
@@ -184,7 +194,7 @@ priv fn read_scope_logs(move r: proto.Reader, data: [u8], mut left: u64) -> Scop
     let logs: Vec<LogRecord> = []
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data)?),
+            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data, mut left)?),
             2 => logs.push(read_log(child(r, data, f, mut left)?, data, mut left)?),
             _ => (),
         }
@@ -203,6 +213,155 @@ priv fn read_resource_logs(move r: proto.Reader, data: [u8], mut left: u64) -> R
         }
     }
     ResourceLogs { resource, scope_logs: .Some(scope_logs) }
+}
+
+priv fn read_number_point(move r: proto.Reader, data: [u8], mut left: u64) -> DataPoint fails { proto.Error } {
+    let point = DataPoint { attributes: .None, quantile_values: .None }
+    let attributes: Vec<KeyValue> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 => point.start_time_unix_nano = time(r, data, f)?,
+            3 => point.time_unix_nano = time(r, data, f)?,
+            // Only one of them can be set, so the last one replaces the other.
+            4 => {
+                point.as_double = real(r, data, f)?
+                point.as_int = .Absent
+            },
+            6 => point.as_int = .Int(r.sfixed64(data, f)?),
+            7 => attributes.push(read_pair(child(r, data, f, mut left)?, data, mut left)?),
+            8 => point.flags = .Int(r.int64(data, f)?),
+            _ => (),
+        }
+    }
+    point.attributes = .Some(attributes)
+    point
+}
+
+priv fn read_histogram_point(move r: proto.Reader, data: [u8], mut left: u64) -> DataPoint fails { proto.Error } {
+    let point = DataPoint { attributes: .None, quantile_values: .None }
+    let attributes: Vec<KeyValue> = []
+    let (counts, bounds): (Vec<u64>, Vec<f64>) = ([], [])
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 => point.start_time_unix_nano = time(r, data, f)?,
+            3 => point.time_unix_nano = time(r, data, f)?,
+            4 => point.count = whole(r.fixed64(data, f)?),
+            5 => point.sum = real(r, data, f)?,
+            6 => r.read_repeated_fixed64(data, f, mut counts)?,
+            7 => r.read_repeated_double(data, f, mut bounds)?,
+            9 => attributes.push(read_pair(child(r, data, f, mut left)?, data, mut left)?),
+            10 => point.flags = .Int(r.int64(data, f)?),
+            11 => point.min = real(r, data, f)?,
+            12 => point.max = real(r, data, f)?,
+            _ => (),
+        }
+    }
+    for count in counts { point.bucket_counts.push(whole(count)) }
+    for bound in bounds { point.explicit_bounds.push(Number.from_f64(bound)) }
+    point.attributes = .Some(attributes)
+    point
+}
+
+priv fn read_quantile(move r: proto.Reader, data: [u8]) -> Quantile fails { proto.Error } {
+    let quantile = Quantile {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => quantile.quantile = real(r, data, f)?,
+            2 => quantile.value = real(r, data, f)?,
+            _ => (),
+        }
+    }
+    quantile
+}
+
+priv fn read_summary_point(move r: proto.Reader, data: [u8], mut left: u64) -> DataPoint fails { proto.Error } {
+    let point = DataPoint { attributes: .None, quantile_values: .None }
+    let attributes: Vec<KeyValue> = []
+    let quantiles: Vec<Quantile> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 => point.start_time_unix_nano = time(r, data, f)?,
+            3 => point.time_unix_nano = time(r, data, f)?,
+            4 => point.count = whole(r.fixed64(data, f)?),
+            5 => point.sum = real(r, data, f)?,
+            6 => quantiles.push(read_quantile(child(r, data, f, mut left)?, data)?),
+            7 => attributes.push(read_pair(child(r, data, f, mut left)?, data, mut left)?),
+            8 => point.flags = .Int(r.int64(data, f)?),
+            _ => (),
+        }
+    }
+    point.attributes = .Some(attributes)
+    point.quantile_values = .Some(quantiles)
+    point
+}
+
+/// The points of the metric's field `kind`, which says their type.
+priv fn read_points(move r: proto.Reader, data: [u8], kind: u32, mut left: u64) -> Points fails { proto.Error } {
+    let points = Points { data_points: .None }
+    let list: Vec<DataPoint> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let point = child(r, data, f, mut left)?
+                list.push(match kind {
+                    9 => read_histogram_point(point, data, mut left)?,
+                    // Only their number matters.
+                    10 => DataPoint { attributes: .None, quantile_values: .None },
+                    11 => read_summary_point(point, data, mut left)?,
+                    _ => read_number_point(point, data, mut left)?,
+                })
+            },
+            2 => points.aggregation_temporality = .Int(r.int64(data, f)?),
+            3 => points.is_monotonic = Flag { value: .Some(r.bool(data, f)?) },
+            _ => (),
+        }
+    }
+    points.data_points = .Some(list)
+    points
+}
+
+priv fn read_metric(move r: proto.Reader, data: [u8], mut left: u64) -> Metric fails { proto.Error } {
+    let metric = Metric { gauge: .None, sum: .None, histogram: .None, exponential_histogram: .None, summary: .None }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => metric.name = text(r, data, f)?,
+            2 => metric.description = text(r, data, f)?,
+            3 => metric.unit = text(r, data, f)?,
+            5 => metric.gauge = .Some(read_points(child(r, data, f, mut left)?, data, 5, mut left)?),
+            7 => metric.sum = .Some(read_points(child(r, data, f, mut left)?, data, 7, mut left)?),
+            9 => metric.histogram = .Some(read_points(child(r, data, f, mut left)?, data, 9, mut left)?),
+            10 => metric.exponential_histogram = .Some(read_points(child(r, data, f, mut left)?, data, 10, mut left)?),
+            11 => metric.summary = .Some(read_points(child(r, data, f, mut left)?, data, 11, mut left)?),
+            _ => (),
+        }
+    }
+    metric
+}
+
+priv fn read_scope_metrics(move r: proto.Reader, data: [u8], mut left: u64) -> ScopeMetrics fails { proto.Error } {
+    let scope: Option<Scope> = .None
+    let metrics: Vec<Metric> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => scope = .Some(read_scope(child(r, data, f, mut left)?, data, mut left)?),
+            2 => metrics.push(read_metric(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
+    }
+    ScopeMetrics { scope, metrics: .Some(metrics) }
+}
+
+priv fn read_resource_metrics(move r: proto.Reader, data: [u8], mut left: u64) -> ResourceMetrics fails { proto.Error } {
+    let resource: Option<Resource> = .None
+    let scope_metrics: Vec<ScopeMetrics> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => resource = .Some(read_resource(child(r, data, f, mut left)?, data, mut left)?),
+            2 => scope_metrics.push(read_scope_metrics(child(r, data, f, mut left)?, data, mut left)?),
+            _ => (),
+        }
+    }
+    ResourceMetrics { resource, scope_metrics: .Some(scope_metrics) }
 }
 
 /// The server has already limited the size of `data`.
@@ -226,4 +385,14 @@ pub fn LogExport.from_protobuf(data: [u8]) -> LogExport fails { proto.Error } {
         if f.number() == 1 { resource_logs.push(read_resource_logs(child(r, data, f, mut left)?, data, mut left)?) }
     }
     LogExport { resource_logs: .Some(resource_logs) }
+}
+
+pub fn MetricExport.from_protobuf(data: [u8]) -> MetricExport fails { proto.Error } {
+    let r = reader(data)?
+    let left = MAX_MESSAGES
+    let resource_metrics: Vec<ResourceMetrics> = []
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 { resource_metrics.push(read_resource_metrics(child(r, data, f, mut left)?, data, mut left)?) }
+    }
+    MetricExport { resource_metrics: .Some(resource_metrics) }
 }

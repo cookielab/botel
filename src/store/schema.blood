@@ -2,7 +2,7 @@ namespace botel.store
 
 /// "Botl", in the header of every Botel database.
 priv const APPLICATION_ID: i64 = 0x426f_746c
-pub const SCHEMA_VERSION: i64 = 8
+pub const SCHEMA_VERSION: i64 = 9
 
 /// Version 1: Motel's tables for traces. `duration_ms` is there for the queries that sort and aggregate by it.
 priv const TRACES_SCHEMA: [str; 10] = [
@@ -167,6 +167,60 @@ priv const RETENTION_SCHEMA: [str; 3] = [
     "INSERT OR REPLACE INTO trace_summaries ($SUMMARY_COLUMNS) $SUMMARIES WHERE trace_id IN (SELECT trace_id FROM trace_summaries WHERE active_span_count > 0) GROUP BY trace_id",
 ]
 
+/// Version 9: metrics. A row of `metrics` has what the series of one metric share. `first_period` and `last_period` of a series
+/// are those of its points, which are stored by period first, see `PERIOD_MS`. Columns without a type keep integers and floats
+/// as they were sent.
+priv const METRICS_SCHEMA: [str; 6] = [
+    """
+    CREATE TABLE IF NOT EXISTS metrics (
+        id INTEGER PRIMARY KEY,
+        identity BLOB NOT NULL UNIQUE,
+        service_name TEXT NOT NULL,
+        scope_name TEXT,
+        scope_version TEXT,
+        scope_attributes_json TEXT NOT NULL,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL,
+        unit TEXT,
+        description TEXT,
+        temporality TEXT,
+        is_monotonic INTEGER,
+        resource_json TEXT NOT NULL,
+        last_time_ms INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_metrics_service_name ON metrics(service_name, name)",
+    "CREATE INDEX IF NOT EXISTS idx_metrics_name_service ON metrics(name, service_name)",
+    """
+    CREATE TABLE IF NOT EXISTS metric_series (
+        id INTEGER PRIMARY KEY,
+        metric_id INTEGER NOT NULL,
+        identity BLOB NOT NULL,
+        attributes_json TEXT NOT NULL,
+        first_period INTEGER NOT NULL,
+        last_period INTEGER NOT NULL,
+        UNIQUE (metric_id, identity)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_metric_series_last_period ON metric_series(last_period)",
+    """
+    CREATE TABLE IF NOT EXISTS metric_points (
+        period INTEGER NOT NULL,
+        series_id INTEGER NOT NULL,
+        time_ms INTEGER NOT NULL,
+        variant INTEGER NOT NULL,
+        start_time_ms INTEGER,
+        value,
+        count,
+        sum,
+        min,
+        max,
+        distribution_json TEXT,
+        PRIMARY KEY (period, series_id, time_ms, variant)
+    ) WITHOUT ROWID
+    """,
+]
+
 /// The database has content that this Botel cannot use.
 pub struct WrongDatabase {
     pub message: str,
@@ -226,6 +280,7 @@ priv fn upgrade() needs { sql.Db } fails { sql.Error, WrongDatabase } {
     if version < 5 { run_all(LOG_FILTER_SCHEMA)? }
     if version < 7 { run_all(AI_SCHEMA)? }
     if version < 8 { run_all(RETENTION_SCHEMA)? }
+    if version < 9 { run_all(METRICS_SCHEMA)? }
     run_all(["PRAGMA user_version = $SCHEMA_VERSION"])?
 }
 

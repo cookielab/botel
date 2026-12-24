@@ -51,6 +51,8 @@ pub struct ScopeSpans {
 @derive(std.Json)
 pub struct Scope {
     pub name: Text = Text {},
+    pub version: Text = Text {},
+    pub attributes: Option<Vec<KeyValue>>,
 }
 
 @derive(std.Json)

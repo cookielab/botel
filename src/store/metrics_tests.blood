@@ -1,0 +1,140 @@
+namespace botel.store
+
+/// Stores a request with these metrics of one resource and scope.
+priv fn store_metrics(resource: str, scope: str, metrics: str) -> u64 needs { sql.Db, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError } {
+    let body = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[$resource]},\"scopeMetrics\":[{\"scope\":{$scope},\"metrics\":[$metrics]}]}]}"
+    ingest_metrics(std.json.decode<botel.otlp.MetricExport>(body)?.records()?.resources)?
+}
+
+priv fn label(key: str, value: str) -> str { "{\"key\":\"$key\",\"value\":{\"stringValue\":\"$value\"}}" }
+
+/// A gauge with one point, `time` milliseconds from `NOW`.
+priv fn gauge(name: str, time: i64, value: str, attributes: str) -> str {
+    "{\"name\":\"$name\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"${(NOW + time) * 1_000_000}\",\"asDouble\":$value,\"attributes\":[$attributes]}]}}"
+}
+
+/// What SQLite holds for each point, in its own notation. `9.0e+999` is infinity.
+priv fn stored_points() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"
+        SELECT concat_ws(' ', time_ms - $NOW, quote(start_time_ms - $NOW), quote(value), quote(count), quote(sum), quote(min), quote(max), quote(distribution_json))
+        FROM metric_points JOIN metric_series ON id = series_id ORDER BY time_ms, quote(value)
+    ")?
+}
+
+/// What `maintenance` says that metrics take, and what their rows say.
+priv fn metric_bytes() -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    (
+        sql"SELECT coalesce((SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'metric_bytes'), 0)".scalar<i64>()?,
+        sql"
+            SELECT (SELECT coalesce(sum(${sql.frag(METRIC_BYTES)}), 0) FROM metrics)
+                + (SELECT coalesce(sum(${sql.frag(SERIES_BYTES)}), 0) FROM metric_series)
+                + (SELECT coalesce(sum(${sql.frag(POINT_BYTES)}), 0) FROM metric_points)
+        ".scalar<i64>()?,
+    )
+}
+
+test "the database holds the values that were sent" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let sent: Vec<(str, str, str)> = [
+            ("gauge", "\"asInt\":\"9007199254740993\"", "NULL 9007199254740993 NULL NULL NULL NULL NULL"),
+            ("gauge", "\"asInt\":-9223372036854775808", "NULL -9223372036854775808 NULL NULL NULL NULL NULL"),
+            ("gauge", "\"asDouble\":0.1", "NULL 0.1 NULL NULL NULL NULL NULL"),
+            ("gauge", "\"asDouble\":\"NaN\"", "NULL 'NaN' NULL NULL NULL NULL NULL"),
+            ("gauge", "\"asDouble\":\"-Infinity\"", "NULL -9.0e+999 NULL NULL NULL NULL NULL"),
+            ("gauge", "\"flags\":1", "NULL NULL NULL NULL NULL NULL NULL"),
+            ("sum", "\"startTimeUnixNano\":\"${NOW * 1_000_000}\",\"asDouble\":-2.5", "0 -2.5 NULL NULL NULL NULL NULL"),
+            ("histogram", "\"count\":\"0\",\"sum\":0,\"bucketCounts\":[0,0],\"explicitBounds\":[10]", "NULL NULL 0 0 NULL NULL '{\"bounds\":[10],\"counts\":[0,0]}'"),
+            ("histogram", "\"count\":2,\"sum\":3.5,\"min\":1,\"max\":2.5", "NULL NULL 2 3.5 1 2.5 NULL"),
+            ("histogram", "\"count\":2,\"bucketCounts\":[2]", "NULL NULL 2 NULL NULL NULL '{\"bounds\":[],\"counts\":[2]}'"),
+            ("histogram", "\"count\":2,\"flags\":1", "NULL NULL NULL NULL NULL NULL NULL"),
+            ("summary", "\"count\":4,\"sum\":9.5,\"quantileValues\":[{\"quantile\":0,\"value\":-1},{\"quantile\":1,\"value\":5e-324}]", "NULL NULL 4 9.5 NULL NULL '{\"quantiles\":[0,1],\"values\":[-1,5e-324]}'"),
+        ]
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let metrics: Vec<str> = []
+            let expected: Vec<str> = []
+            // From long ago to far ahead.
+            for i in 0..sent.len() {
+                let time = (i.to_i64() - 6) * 100_000_000_000
+                metrics.push("{\"name\":\"m$i\",\"${sent[i].0}\":{\"aggregationTemporality\":2,\"dataPoints\":[{\"timeUnixNano\":\"${(NOW + time) * 1_000_000}\",${sent[i].1}}]}}")
+                expected.push("$time ${sent[i].2}")
+            }
+            assert store_metrics("", "", std.text.join(metrics, ","))? == sent.len()
+            assert stored_points()? == expected
+        }
+    }
+}
+
+test "a point that is sent again is stored once, and another of the same millisecond beside it" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            for _ in 0..3 {
+                for value in ["1", "\"NaN\"", "2.5", "1"] { assert store_metrics("", "", gauge("m", 0, value, ""))? == 1 }
+            }
+            assert stored_points()? == ["0 NULL 'NaN' NULL NULL NULL NULL NULL", "0 NULL 1 NULL NULL NULL NULL NULL", "0 NULL 2.5 NULL NULL NULL NULL NULL"]
+            let (counted, there) = metric_bytes()?
+            assert counted == there
+        }
+    }
+}
+
+test "series are the same if everything but the description and the order of attributes is" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let (service, instance, scope) = (label("service.name", "api"), label("service.instance.id", "1"), "\"name\":\"lib\",\"version\":\"1\"")
+            let points = "{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[{\"timeUnixNano\":\"${NOW * 1_000_000}\",\"asInt\":1,\"attributes\":[${label("a", "1")},${label("b", "2")}]}]}"
+            let metric = "{\"name\":\"m\",\"unit\":\"ms\",\"description\":\"old\",\"sum\":$points}"
+            let swapped = "${label("b", "2")},${label("a", "1")}"
+            let requests: Vec<(str, str, str)> = [
+                ("$service,$instance", scope.clone(), metric.clone()),
+                // The same.
+                ("$instance,$service", scope.clone(), metric.replace("${label("a", "1")},${label("b", "2")}", swapped).replace("old", "new")),
+                ("$service,$instance", scope.clone(), metric.replace("old", "")),
+                // Each another one.
+                (service.clone(), scope.clone(), metric.clone()),
+                ("$service,$instance", "\"name\":\"lib\",\"version\":\"2\"", metric.clone()),
+                ("$service,$instance", "$scope,\"attributes\":[${label("s", "1")}]", metric.clone()),
+                ("$service,$instance", scope.clone(), metric.replace("\"ms\"", "\"s\"")),
+                ("$service,$instance", scope.clone(), metric.replace("Temporality\":2", "Temporality\":1")),
+                ("$service,$instance", scope.clone(), metric.replace("true", "false")),
+                ("$service,$instance", scope.clone(), metric.replace("\"sum\"", "\"gauge\"")),
+                ("$service,$instance", scope.clone(), metric.replace("\"b\"", "\"c\"").replace("old", "new")),
+            ]
+            for (resource, scope, metric) in requests { let _ = store_metrics(resource, scope, metric)? }
+            assert sql"SELECT count(*) FROM metric_series".scalar<i64>()? == 9
+            assert sql"SELECT count(*) FROM metric_points".scalar<i64>()? == 9
+            let listed = list_metrics(0, .Some("api"), 100)?
+            assert [ "${m.type} ${m.unit ?? ""} ${m.temporality ?? ""} ${m.is_monotonic ?? false} ${m.series_count}" for m in listed ] == [
+                "gauge ms  false 1", "sum ms cumulative false 1", "sum ms cumulative true 5", "sum ms delta true 1", "sum s cumulative true 1",
+            ]
+            assert sql"SELECT description FROM metrics ORDER BY id LIMIT 1".scalar<str>()? == "new"
+        }
+    }
+}
+
+test "the list has the metrics of a time and a service, with the latest description" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let api = label("service.name", "api")
+            let _ = store_metrics(api, "", "${gauge("b", -5000, "1", label("user", "1"))},${gauge("b", -9000, "1", label("user", "2"))},${gauge("a", -60_000, "1", "")}")?
+            // The same application after a restart, with a new text.
+            let _ = store_metrics("$api,${label("process.pid", "2")}", "", gauge("b", -1000, "1", "").replace("\"name\"", "\"description\":\"text\",\"name\""))?
+            let _ = store_metrics(label("service.name", "web"), "", gauge("b", 0, "1", ""))?
+            assert [ "${m.service_name} ${m.name} ${m.series_count}" for m in list_metrics(NOW - 100_000, .None, 100)? ] == ["api a 1", "api b 3", "web b 1"]
+            assert [ m.name.clone() for m in list_metrics(NOW - 100_000, .None, 1)? ] == ["a"]
+            let recent = list_metrics(NOW - 10_000, .Some("api"), 100)?
+            assert recent.len() == 1 && recent[0].description == .Some("text") && recent[0].last_point_at == botel.iso_timestamp(NOW - 1000)
+        }
+    }
+}

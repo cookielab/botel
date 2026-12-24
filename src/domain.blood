@@ -99,6 +99,24 @@ pub struct Log {
     @std.Json(raw: true) pub attributes: str,
 }
 
+/// A metric of a service, with all its series.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Metric {
+    pub name: str,
+    pub service_name: str,
+    /// `gauge`, `sum`, `histogram` or `summary`.
+    pub type: str,
+    pub unit: Option<str>,
+    pub description: Option<str>,
+    /// `delta` or `cumulative` for sums and histograms.
+    pub temporality: Option<str>,
+    /// Whether a sum only grows.
+    pub is_monotonic: Option<bool>,
+    pub series_count: i64,
+    pub last_point_at: str,
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct AiUsage {

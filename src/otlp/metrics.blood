@@ -1,0 +1,320 @@
+namespace botel.otlp
+
+// Metrics. What cannot be stored is left out and counted, because the answer has to say so.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MetricExport {
+    pub resource_metrics: Option<Vec<ResourceMetrics>>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResourceMetrics {
+    pub resource: Option<Resource>,
+    pub scope_metrics: Option<Vec<ScopeMetrics>>,
+}
+
+@derive(std.Json)
+pub struct ScopeMetrics {
+    pub scope: Option<Scope>,
+    pub metrics: Option<Vec<Metric>>,
+}
+
+/// At most one of the last five fields is set.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Metric {
+    pub name: Text = Text {},
+    pub description: Text = Text {},
+    pub unit: Text = Text {},
+    pub gauge: Option<Points>,
+    pub sum: Option<Points>,
+    pub histogram: Option<Points>,
+    pub exponential_histogram: Option<Points>,
+    pub summary: Option<Points>,
+}
+
+/// The points of a metric of any type. Gauges and summaries have no temporality, and only sums can be monotonic.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Points {
+    pub data_points: Option<Vec<DataPoint>>,
+    pub aggregation_temporality: Number = .Absent,
+    pub is_monotonic: Flag = Flag {},
+}
+
+/// A point of any type, with the fields of all of them.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DataPoint {
+    pub attributes: Option<Vec<KeyValue>>,
+    pub start_time_unix_nano: Number = .Absent,
+    pub time_unix_nano: Number = .Absent,
+    pub flags: Number = .Absent,
+    pub as_int: Number = .Absent,
+    pub as_double: Number = .Absent,
+    pub count: Number = .Absent,
+    pub sum: Number = .Absent,
+    pub min: Number = .Absent,
+    pub max: Number = .Absent,
+    pub bucket_counts: Numbers = Numbers {},
+    pub explicit_bounds: Numbers = Numbers {},
+    pub quantile_values: Option<Vec<Quantile>>,
+}
+
+@derive(Copy, std.Json)
+pub struct Quantile {
+    pub quantile: Number = .Absent,
+    pub value: Number = .Absent,
+}
+
+/// A list of numbers as the inside of a JSON list. As numbers they would take eight times what they have in a request.
+pub struct Numbers {
+    pub json: str = "",
+    pub count: u64 = 0,
+    /// Whether each is larger than the one before.
+    pub is_rising: bool = true,
+    pub are_counts: bool = true,
+    priv last: f64 = 0.0,
+}
+
+pub fn Numbers.push(mut list: Numbers, number: Number) {
+    let value = match number {
+        .Absent => std.f64.NAN,
+        .Int(n) => n.to_f64(),
+        .Real(x) => x,
+    }
+    // Nothing is larger than NaN, or smaller.
+    list.is_rising = list.is_rising && if list.count == 0 { !value.is_nan() } else { value > list.last }
+    list.are_counts = list.are_counts && number.is_count()
+    list.last = value
+    if list.count > 0 { list.json.push(",") }
+    list.json.push(if value.is_finite() { number.text() } else { std.json.encode(Number.from_f64(value).text()) })
+    list.count += 1
+}
+
+impl std.Json for Numbers {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.json, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Numbers fails { std.json.Bad } { std.Json.from_json_at<Numbers>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Numbers fails { std.json.Bad } {
+        let list = Numbers {}
+        at = std.json.skip_ws(bytes, at)
+        if at >= bytes.len || bytes[at] != '[' {
+            std.json.skip_value_at(bytes, mut at, depth)?
+            return list
+        }
+        at = std.json.skip_ws(bytes, at + 1)
+        if at < bytes.len && bytes[at] == ']' {
+            at += 1
+            return list
+        }
+        loop {
+            list.push(std.Json.from_json_at<Number>(bytes, mut at, depth + 1)?)
+            at = std.json.skip_ws(bytes, at)
+            if at >= bytes.len || !(bytes[at] is ',' | ']') { fail std.json.Bad { at, expected: "a comma or the end of the list", found: .Other } }
+            at += 1
+            if bytes[at - 1] == ']' { return list }
+        }
+    }
+    fn absent() -> Numbers fails { std.json.Bad } { Numbers {} }
+}
+
+/// Whether it is a whole number from 0 on. Above `i64` it is a float.
+priv fn Number.is_count(number: Number) -> bool {
+    match number {
+        .Absent => false,
+        .Int(n) => n >= 0,
+        .Real(x) => x >= 9.2e18 && x.is_finite(),
+    }
+}
+
+/// How many points were left out, by reason.
+@derive(Copy)
+pub struct Rejected {
+    pub exponential: u64 = 0,
+    pub timeless: u64 = 0,
+    pub without_temporality: u64 = 0,
+    pub misshapen: u64 = 0,
+}
+
+pub fn Rejected.count(rejected: Rejected) -> u64 { rejected.exponential + rejected.timeless + rejected.without_temporality + rejected.misshapen }
+
+/// The reasons, for whoever reads the log of the application.
+pub fn Rejected.message(rejected: Rejected) -> str {
+    let reasons: Vec<str> = []
+    for (count, reason) in [
+        (rejected.exponential, "of exponential histograms, which Botel doesn't store. Use explicit buckets"),
+        (rejected.timeless, "without a time"),
+        (rejected.without_temporality, "of sums or histograms without a temporality"),
+        (rejected.misshapen, "of histograms or summaries whose counts or bounds are invalid"),
+    ] {
+        if count > 0 { reasons.push("$count $reason") }
+    }
+    "Points left out: ${std.text.join(reasons, "; ")}"
+}
+
+pub struct MetricRecords {
+    pub resources: Vec<botel.store.ResourceMetrics>,
+    pub rejected: Rejected,
+}
+
+/// How many points the request has. They are counted before anything is made of them.
+pub fn MetricExport.count(export: MetricExport) -> u64 {
+    let count: u64 = 0
+    if export.resource_metrics is .Some(groups) {
+        for group in groups {
+            if group.scope_metrics is .Some(scopes) {
+                for scope in scopes {
+                    if scope.metrics is .Some(metrics) { for metric in metrics { count += metric.count() } }
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn Metric.count(metric: Metric) -> u64 {
+    point_count(metric.gauge) + point_count(metric.sum) + point_count(metric.histogram) + point_count(metric.exponential_histogram) + point_count(metric.summary)
+}
+
+priv fn point_count(points: Option<Points>) -> u64 { if points is .Some(found) && found.data_points is .Some(list) { list.len() } else { 0 } }
+
+/// The attributes as one JSON object, sorted by key, so that their order makes no other series. The last value wins for a key
+/// that appears twice.
+priv fn sorted_json(move attributes: Option<Vec<KeyValue>>) -> str {
+    let pairs = Option.unwrap_or(move attributes, [])
+    pairs.sort_by { a, b => std.Ord.cmp(a.key.value ?? "", b.key.value ?? "") }
+    let json = "{"
+    for i in 0..pairs.len() {
+        let key = pairs[i].key.value.clone() ?? ""
+        if i + 1 < pairs.len() && (pairs[i + 1].key.value ?? "") == key { continue }
+        if json.len() > 1 { json.push(",") }
+        json.push(std.json.encode(key))
+        json.push(":")
+        json.push(std.json.encode(if pairs[i].value is .Some(value) { value.text() } else { "" }))
+    }
+    json.push("}")
+    json
+}
+
+/// As it is stored. SQLite has no NaN, so that is a text.
+priv fn Number.stored(number: Number) -> sql.Val {
+    match number {
+        .Absent => .Null,
+        .Int(n) => .Int(n),
+        .Real(x) => if x.is_nan() { .Text("NaN") } else { .Real(x) },
+    }
+}
+
+/// Protobuf leaves out zeros.
+priv fn Number.or_zero(number: Number) -> Number { if number is .Absent { .Int(0) } else { number } }
+
+priv fn quantiles_json(quantiles: [Quantile]) -> Option<str> {
+    if quantiles.is_empty() { return .None }
+    let (levels, values) = (Numbers {}, Numbers {})
+    for q in quantiles {
+        levels.push(q.quantile.or_zero())
+        values.push(q.value.or_zero())
+    }
+    .Some("{\"quantiles\":[${levels.json}],\"values\":[${values.json}]}")
+}
+
+/// Whether the buckets can be read: one more count than bounds, or neither.
+priv fn DataPoint.has_buckets_that_fit(point: DataPoint) -> bool {
+    let (counts, bounds) = (point.bucket_counts.count, point.explicit_bounds.count)
+    point.count.or_zero().is_count() && point.bucket_counts.are_counts && point.explicit_bounds.is_rising && (counts == bounds + 1 || counts == 0 && bounds == 0)
+}
+
+/// The point, or `.None` if it cannot be stored, which `rejected` counts.
+priv fn point_record(move point: DataPoint, type: botel.store.MetricType, mut rejected: Rejected) -> Option<botel.store.PointRecord> {
+    if point.time_unix_nano is .Absent | .Int(0) {
+        rejected.timeless += 1
+        return .None
+    }
+    if type is .Histogram && !point.has_buckets_that_fit() || type is .Summary && !point.count.or_zero().is_count() {
+        rejected.misshapen += 1
+        return .None
+    }
+    let record = botel.store.PointRecord {
+        attributes: "",
+        start_ms: if point.start_time_unix_nano is .Absent | .Int(0) { .None } else { .Some(milliseconds(point.start_time_unix_nano)) },
+        time_ms: milliseconds(point.time_unix_nano),
+    }
+    let has_no_value = point.flags is .Int(flags) && flags & 1 == 1
+    if !has_no_value {
+        match type {
+            .Gauge | .Sum => record.value = (if point.as_int is .Absent { point.as_double } else { point.as_int }).stored(),
+            .Histogram => {
+                record.count = point.count.or_zero().stored()
+                record.sum = point.sum.stored()
+                record.min = point.min.stored()
+                record.max = point.max.stored()
+                if point.bucket_counts.count > 0 { record.distribution = .Some("{\"bounds\":[${point.explicit_bounds.json}],\"counts\":[${point.bucket_counts.json}]}") }
+            },
+            .Summary => {
+                record.count = point.count.or_zero().stored()
+                record.sum = point.sum.or_zero().stored()
+                record.distribution = quantiles_json(point.quantile_values ?? [])
+            },
+        }
+    }
+    record.attributes = sorted_json(point.attributes)
+    .Some(record)
+}
+
+priv fn temporality(points: Points) -> Option<str> {
+    match points.aggregation_temporality {
+        .Int(1) => .Some("delta"),
+        .Int(2) => .Some("cumulative"),
+        _ => .None,
+    }
+}
+
+/// The metric with the points that can be stored, if there are any.
+priv fn metric_records(move metric: Metric, mut rejected: Rejected, mut records: Vec<botel.store.MetricRecord>) {
+    rejected.exponential += point_count(metric.exponential_histogram)
+    let (name, unit, description) = (filled(metric.name.value) ?? "unknown", filled(metric.unit.value), filled(metric.description.value))
+    let sent: Vec<(botel.store.MetricType, Option<Points>)> = [(.Gauge, metric.gauge), (.Sum, metric.sum), (.Histogram, metric.histogram), (.Summary, metric.summary)]
+    for (type, found) in move sent {
+        let .Some(data) = found else { continue }
+        let temporality: Option<str> = if type is .Sum | .Histogram { temporality(data) } else { .None }
+        let is_monotonic: Option<bool> = if type is .Sum { .Some(data.is_monotonic.value ?? false) } else { .None }
+        let sent_points = Option.unwrap_or(move data.data_points, [])
+        if type is .Sum | .Histogram && temporality is .None {
+            rejected.without_temporality += sent_points.len()
+            continue
+        }
+        let points: Vec<botel.store.PointRecord> = []
+        for point in move sent_points {
+            if point_record(point, type, mut rejected) is .Some(record) { points.push(record) }
+        }
+        if points.is_empty() { continue }
+        records.push(botel.store.MetricRecord { name: name.clone(), type, unit: unit.clone(), description: description.clone(), temporality, is_monotonic, points })
+    }
+}
+
+/// The metrics in `export` by resource and scope, ready to store, and what cannot be stored. It takes `export` apart, as those of
+/// traces and logs do.
+pub fn MetricExport.records(move export: MetricExport) -> MetricRecords needs { std.sys.Random } fails { std.sys.IoError } {
+    let resources: Vec<botel.store.ResourceMetrics> = []
+    let rejected = Rejected {}
+    let groups = Option.unwrap_or(move export.resource_metrics, [])
+    for group in move groups {
+        let scopes: Vec<botel.store.ScopeMetrics> = []
+        let sent_scopes = Option.unwrap_or(move group.scope_metrics, [])
+        for scope_metrics in move sent_scopes {
+            let metrics: Vec<botel.store.MetricRecord> = []
+            let sent = Option.unwrap_or(move scope_metrics.metrics, [])
+            for metric in move sent { metric_records(metric, mut rejected, mut metrics) }
+            if metrics.is_empty() { continue }
+            let scope = scope_metrics.scope ?? Scope { attributes: .None }
+            scopes.push(botel.store.ScopeMetrics { name: filled(scope.name.value), version: filled(scope.version.value), attributes: sorted_json(scope.attributes), metrics })
+        }
+        if scopes.is_empty() { continue }
+        let resource = group.resource ?? Resource { attributes: .None }
+        let service_name = service_name(attribute_map(resource.attributes.clone())?)
+        resources.push(botel.store.ResourceMetrics { service_name, attributes: sorted_json(resource.attributes), scopes })
+    }
+    MetricRecords { resources, rejected }
+}
