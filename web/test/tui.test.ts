@@ -196,7 +196,7 @@ describe("terminal interface", () => {
 		mkdirSync(programs)
 		for (const name of ["xclip", "xdg-open"]) writeFileSync(join(programs, name), `#!/bin/sh\n{ echo "$@"; cat; } >"${directory}/${name}.txt"\n`, { mode: 0o755 })
 		const written = (name: string) => expect.poll(() => (existsSync(join(directory, `${name}.txt`)) ? readFileSync(join(directory, `${name}.txt`), "utf8") : ""))
-		const { press, shows, selected } = openTerminal(binary, database, { ...settings, DISPLAY: ":9", WAYLAND_DISPLAY: "", PATH: `${programs}:${process.env.PATH}` })
+		const { press, shows, selected } = openTerminal(`env -u WAYLAND_DISPLAY ${binary}`, database, { ...settings, DISPLAY: ":9", PATH: `${programs}:${process.env.PATH}` })
 
 		await shows(/checkout alice[^]*TRACE DETAILS|TRACE DETAILS[^]*checkout alice/)
 		press("\r")
