@@ -68,7 +68,7 @@ priv fn post_otlp(signal: Signal, req: http.Request) -> http.Response needs { sq
         std.json.Bad { at, expected, .. } => failure(400, "invalid OTLP JSON at byte $at: expected $expected"),
         proto.Error { fault: .FieldLimit { .. }, .. } => too_many_messages(),
         proto.Error { at, fault } => failure(400, "invalid OTLP protobuf at byte $at: $fault"),
-        TooMuch {} => failure(413, "the request would store over $MAX_STORED_MB MB. Every span and log stores the attributes of its resource"),
+        TooMuch {} => failure(413, "the request would store over $MAX_STORED_MB MB. Every span and log stores the attributes of its resource and the name of its scope"),
         std.sys.IoError { kind, .. } => failure(500, kind.message()),
         error => database_failure(error),
     }

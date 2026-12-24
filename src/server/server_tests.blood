@@ -57,3 +57,13 @@ test "the database directory is created, and a bare file name needs none" {
         assert std.sys.Fs.exists(parent)?
     }
 }
+
+test "80,000 plain logs, as many as a body holds, stay below the bound of one request" {
+    provide { std.sys.Host } {
+        let attributes = [ "{\"key\":\"http.attribute$i\",\"value\":{\"stringValue\":\"some value here\"}}" for i in 0..3 ]
+        let log = "{\"timeUnixNano\":\"1\",\"traceId\":\"${"ab".repeat(16)}\",\"spanId\":\"${"cd".repeat(8)}\",\"body\":{\"stringValue\":\"${"word ".repeat(12)}\"},\"attributes\":[${std.text.join(attributes, ",")}]}"
+        let body = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[${std.text.join(attributes, ",")}]},\"scopeLogs\":[{\"logRecords\":[$log]}]}]}"
+        assert log.len() * 80_000 > MAX_OTLP_BYTES * 9 / 10
+        check_stored(80_000 * botel.store.logs_bytes(std.json.decode<botel.otlp.LogExport>(body)?.records()?))?
+    }
+}

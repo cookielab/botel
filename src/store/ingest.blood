@@ -47,22 +47,32 @@ pub struct LogRecord {
     pub attributes: std.SecureMap<str, str>,
 }
 
-/// What an attribute takes besides its text, with its IDs and index entries, roughly.
-priv const ATTRIBUTE_BYTES: u64 = 200
+// What a request counts besides its texts. They follow the time that the rows take more than their space, because all
+// other writes wait meanwhile. That of a span includes the summary, as if each had a trace of its own.
+priv const SPAN_BYTES: u64 = 3072
+priv const LOG_ROW_BYTES: u64 = 512
+priv const ATTRIBUTE_BYTES: u64 = 350
 
-/// About how many bytes the attributes take for one span or log. Each is stored as JSON and as a row.
+/// About how many bytes the attributes take for one span or log, without its IDs. Each is stored as JSON and as a row,
+/// and those for or from a language model of a span also in a full-text index.
 priv fn attributes_bytes(attributes: std.SecureMap<str, str>) -> u64 {
-    attributes.len() * ATTRIBUTE_BYTES + 2 * std.json.encode_secure_map(attributes).len()
+    let bytes = attributes.len() * ATTRIBUTE_BYTES + 2 * std.json.encode_secure_map(attributes).len()
+    for key in botel.AI_KEYS { bytes += (attributes.get_view(key) ?? "").len() }
+    bytes
 }
 
-/// About how many bytes `ingest_spans` would write. Every span stores the attributes of its resource again, so it can be
-/// thousands of times the size of the request.
+/// About how many bytes `ingest_spans` would write. Every span stores the attributes of its resource and the name of its
+/// scope again, and every attribute the IDs of its span, so it can be thousands of times the size of the request. Texts
+/// count as often as the tables and their indexes hold them, those of the summary for each span.
 pub fn spans_bytes(resources: [ResourceSpans]) -> u64 {
     let bytes: u64 = 0
     for resource in resources {
         let shared = attributes_bytes(resource.attributes)
         for span in resource.spans {
-            bytes += shared + attributes_bytes(span.attributes) + span.operation_name.len()
+            let ids = span.trace_id.len() + span.span_id.len()
+            let rows = resource.attributes.len() + span.attributes.len()
+            bytes += SPAN_BYTES + shared + attributes_bytes(span.attributes) + (4 + 2 * rows) * ids
+            bytes += 2 * (span.parent_span_id ?? "").len() + (span.scope_name ?? "").len() + 4 * resource.service_name.len() + 3 * span.operation_name.len()
             for event in span.events { bytes += event.name.len() + event.attributes.len() }
         }
     }
@@ -74,7 +84,10 @@ pub fn logs_bytes(resources: [ResourceLogs]) -> u64 {
     let bytes: u64 = 0
     for resource in resources {
         let shared = attributes_bytes(resource.attributes)
-        for log in resource.logs { bytes += shared + attributes_bytes(log.attributes) + log.body.len() }
+        for log in resource.logs {
+            bytes += LOG_ROW_BYTES + shared + attributes_bytes(log.attributes) + 2 * ((log.trace_id ?? "").len() + (log.span_id ?? "").len())
+            bytes += (log.scope_name ?? "").len() + 3 * resource.service_name.len() + 2 * log.severity.len() + 2 * log.body.len()
+        }
     }
     bytes
 }

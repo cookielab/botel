@@ -53,6 +53,8 @@ priv fn set_up_writer(mut conn: Conn) -> bool needs { Sys, std.sys.Clock } fails
     run_script(conn, "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(NOOP)")?
     // Fewer checkpoints make ingest faster. The limit, 128 MiB, shrinks the log again after a very large transaction.
     run_script(conn, "PRAGMA wal_autocheckpoint = 4000; PRAGMA journal_size_limit = 134217728")?
+    // 16 MiB. With the default of 2, a request with many different attribute keys takes more than twice as long.
+    run_script(conn, "PRAGMA cache_size = -16384")?
     is_wal
 }
 

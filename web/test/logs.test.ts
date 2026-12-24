@@ -179,12 +179,22 @@ test("a request that would store far more than it holds is refused, and the larg
 	const attributes = (count: number, length: number) => Array.from({ length: count }, (_, i) => ({ key: `attribute.${i}`, value: { stringValue: "x".repeat(length) } }))
 	const traces = (count: number, resource: { attributes: unknown }) => JSON.stringify({ resourceSpans: [{ resource, scopeSpans: [{ spans: records(count) }] }] })
 	const logs = (count: number, resource: { attributes: unknown }) => JSON.stringify({ resourceLogs: [{ resource, scopeLogs: [{ logRecords: records(count) }] }] })
+	const refuse = async (path: string, body: string) => {
+		const refused = await post(botel, path, "application/json", body)
+		expect([refused.status, await refused.json()]).toEqual([413, { error: expect.stringContaining("would store over 256 MB") }])
+	}
 	for (const resource of [{ attributes: attributes(1, 1_000_000) }, { attributes: attributes(1000, 1) }]) {
 		for (const [path, body] of [["/v1/traces", traces(4000, resource)], ["/v1/logs", logs(4000, resource)]] as const) {
-			const refused = await post(botel, path, "application/json", body)
-			expect([refused.status, await refused.json()]).toEqual([413, { error: expect.stringContaining("would store over 256 MB") }])
+			await refuse(path, body)
 		}
 	}
+	// The name of the scope is stored for every record, both IDs for every attribute, and each row takes space of its own.
+	const scope = { name: "x".repeat(200_000) }
+	await refuse("/v1/traces", JSON.stringify({ resourceSpans: [{ scopeSpans: [{ scope, spans: records(4000) }] }] }))
+	await refuse("/v1/logs", JSON.stringify({ resourceLogs: [{ scopeLogs: [{ scope, logRecords: records(4000) }] }] }))
+	const longIds = records(1000).map((record) => ({ ...record, traceId: "x".repeat(10_000) }))
+	await refuse("/v1/traces", JSON.stringify({ resourceSpans: [{ resource: { attributes: attributes(100, 1) }, scopeSpans: [{ spans: longIds }] }] }))
+	await refuse("/v1/traces", JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: Array.from({ length: 250_000 }, (_, i) => ({ traceId: "t", spanId: `${i}` })) }] }] }))
 	expect((await run(botel.api.services())).data).toEqual([])
 	const stored = await post(botel, "/v1/traces", "application/json", traces(8192, { attributes: attributes(30, 50) }))
 	expect(await stored.json()).toEqual({ insertedSpans: 8192 })
