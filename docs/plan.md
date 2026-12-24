@@ -1,6 +1,6 @@
 # Delivery plan
 
-Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks in merge order. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
+Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks in merge order, and a few that were added on the way. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
 
 ## Rules for every chunk
 
@@ -55,6 +55,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks i
 | 3.1b | Queries for series over time, with filters and a key to group by, over HTTP, CLI and MCP | 3.1 | Queries return hand-computed values, including a counter reset and both temporalities |
 | 3.2 | Metrics page: the metrics of a service, and a chart of one over time with filters and a key to group by | 1.11, 3.1b | Playwright shows the request rate and the p95 of an application with the real SDK changing under load |
 | 3.2b | Botel's own metrics | 2.1, 3.2 | Playwright shows Botel's own ingest rate changing under load |
+| 3.3 | Corrections from the check on amd64: shorter waits for writers beside a slow query, percentiles within the known values, and tests that don't depend on how busy the machine is | 3.2b, 4.1 | Beside a constant metrics query, one log waits much shorter than the 1.4 to 2.0 s of before, and the spec says what remains and why |
 
 Types are gauge, sum, explicit histogram and summary. Effect's exporter emits summaries, so they are included. Exponential histograms are rejected through OTLP `partialSuccess`, so the sender can see it.
 
