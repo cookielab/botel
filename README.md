@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP, shows traces, logs and calls to language models in the browser and traces in the terminal, and answers queries over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
+A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP, shows traces, logs and calls to language models in the browser and traces and logs in the terminal, and answers queries over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
 
 ## Build and run
 
@@ -16,7 +16,7 @@ build/botel start
 
 Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Logs** searches the logs of all services, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
 
-`botel` without a command does the same in the terminal. It starts the server if necessary and lists the newest traces of a service. `[` and `]` change the service, `/` filters, `s` sorts, `t` changes the theme and `?` shows all keys. Details of a trace open in the browser with `o` for now.
+`botel` without a command does the same in the terminal. It starts the server if necessary and lists the newest traces of a service. `Enter` goes to the waterfall of a trace and to a span, and `Esc` back. `Tab` shows the logs of the service, `[` and `]` change the service, `/` and `f` filter, `y` copies, `o` opens the browser and `?` shows all keys.
 
 Programs read the same data over HTTP:
 

@@ -5,20 +5,20 @@ Motel 0.2.8 (`31186212`) has 192 test declarations in 14 files. Each one ends up
 | Motel file | Declarations | Ported | Adapted | Dropped | Open |
 |---|---|---|---|---|---|
 | `src/telemetry.test.ts` | 58 | 52 | 6 | 0 | 0 |
-| `src/ui/waterfallNav.test.ts` | 41 | 0 | 0 | 0 | 41 |
+| `src/ui/waterfallNav.test.ts` | 41 | 41 | 0 | 0 | 0 |
 | `src/ui/aiChatModel.test.ts` | 28 | 0 | 0 | 0 | 28 |
 | `src/daemon.test.ts` | 14 | 7 | 6 | 1 | 0 |
-| `src/ui/waterfallFilter.test.ts` | 11 | 0 | 0 | 0 | 11 |
+| `src/ui/waterfallFilter.test.ts` | 11 | 11 | 0 | 0 | 0 |
 | `src/ui/filterParser.test.ts` | 9 | 9 | 0 | 0 | 0 |
 | `src/domain.test.ts` | 8 | 8 | 0 | 0 | 0 |
 | `src/ui/traceSortNav.repro.test.ts` | 7 | 7 | 0 | 0 | 0 |
 | `src/otlp.test.ts` | 5 | 5 | 0 | 0 | 0 |
 | `src/httpListPolicy.test.ts` | 4 | 4 | 0 | 0 | 0 |
-| `src/ui/waterfallNav.repro.test.ts` | 3 | 0 | 0 | 0 | 3 |
+| `src/ui/waterfallNav.repro.test.ts` | 3 | 3 | 0 | 0 | 0 |
 | `src/ui/cachedLoader.test.ts` | 2 | 2 | 0 | 0 | 0 |
 | `src/ui/serviceSelection.test.ts` | 1 | 1 | 0 | 0 | 0 |
-| `src/ui/traceDetailsWidth.repro.test.ts` | 1 | 0 | 0 | 0 | 1 |
-| **Total** | **192** | **95** | **12** | **1** | **84** |
+| `src/ui/traceDetailsWidth.repro.test.ts` | 1 | 1 | 0 | 0 | 0 |
+| **Total** | **192** | **151** | **12** | **1** | **28** |
 
 ## Ported so far
 
@@ -36,7 +36,9 @@ From `otlp.test.ts`, in `src/otlp/`: all five.
 
 From `daemon.test.ts`, in `web/test/daemon.test.ts`: "does not report a registry-only daemon as healthy", "refuses to adopt a responsive but unmanaged motel server", "starts once, reuses the same daemon, and stops cleanly", "force-kills an identity-verified daemon that ignores graceful shutdown", "repeated ingest does not recursively create Motel telemetry", "cleans a stale registry pid identity without signaling it" and "uses the shared global state dir regardless of caller cwd".
 
-From `filterParser.test.ts`, `cachedLoader.test.ts` and `traceSortNav.repro.test.ts`, in `src/tui/`: all of them. The cache of Botel says what must be loaded instead of loading it. The tests of `traceSortNav` read the selected trace from its row, because the details come in 1.13.
+From `filterParser.test.ts`, `cachedLoader.test.ts` and `traceSortNav.repro.test.ts`, in `src/tui/`: all of them. The cache of Botel says what must be loaded instead of loading it. The tests of `traceSortNav` read the selected trace from its row, not from the details beside it.
+
+From `waterfallNav.test.ts`, `waterfallFilter.test.ts`, `waterfallNav.repro.test.ts` and `traceDetailsWidth.repro.test.ts`, in `src/tui/waterfall_*_tests.blood`: all of them. Names that Motel has several times start with their group. The tests of `resolveCollapseStep` press `h` and `l`. In Botel a span is always selected in the waterfall, so "when nothing is selected" is about the trace list, and "starts from beginning/end when nothing is selected" goes on from the first span.
 
 From `serviceSelection.test.ts`, in `src/tui/`: its 18 cases in one test, "the service in the environment wins over the remembered one, and blank texts count as none".
 
