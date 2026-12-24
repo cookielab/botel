@@ -6,13 +6,15 @@ priv const DAY_MS: i64 = 24 * 3_600_000
 
 priv fn default_retention() -> Retention { Retention { max_age_hours: 24, max_size_mb: 1024, trace_batch: 100, log_batch: 5000 } }
 
-/// One pass of maintenance at `NOW`.
-priv fn maintain_now(retention: Retention) needs { sqlite.File, sqlite.Sys } fails { sql.Error } {
+priv fn maintain_now(retention: Retention) needs { sqlite.File, sqlite.Sys } fails { sql.Error } { maintain_at(NOW, retention)? }
+
+/// One pass of maintenance at `now_ms`.
+priv fn maintain_at(now_ms: i64, retention: Retention) needs { sqlite.File, sqlite.Sys } fails { sql.Error } {
     let stop = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move stop)
     let progress = Progress {}
     provide { std.sys.Clock.Test } {
-        std.sys.Clock.Test.advance(std.time.Duration { ns: NOW * botel.NS_PER_MS })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: now_ms * botel.NS_PER_MS })
         maintain(retention, mut progress, stop)?
     }
 }
@@ -193,6 +195,42 @@ test "a trace that goes for the size limit leaves its newer logs" {
             assert number(sql"SELECT count(*) FROM spans")? < 8
             assert number(sql"SELECT count(*) FROM logs WHERE trace_id = 'job'")? == 20
             check_integrity()?
+        }
+    }
+}
+
+test "data that is dated ahead goes first if the database is too large, and by its age otherwise" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let filler = "x".repeat(250_000)
+        for kind in ["end", "start", "log"] {
+            let path = dir.join("$kind.sqlite")?
+            provide { sqlite.File.Open(path, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    if kind == "log" {
+                        let _ = store_logs("ahead", [ log(NOW + DAY_MS, "ahead $filler", .None, .None)? for _ in 0..12 ])?
+                    } else {
+                        let start = if kind == "start" { DAY_MS } else { -3_600_000 }
+                        let _ = ingest("ahead", [ span_json("ahead$i", "s", "", "op", start, DAY_MS + 1, with_attributes([("a", filler.clone())])) for i in 0..12 ])?
+                    }
+                    // A clock that is a little ahead is no reason.
+                    let _ = ingest("api", [ span_json("fresh$i", "s", "", "op", i.to_i64() * 60_000, i.to_i64() * 60_000 + 1, "") for i in 0..20 ])?
+                    let _ = store_logs("api", [ log(NOW + i.to_i64() * 60_000, "fresh", .None, .None)? for i in 0..20 ])?
+                }
+                let ahead = sql"SELECT (SELECT count(*) FROM spans WHERE service_name = 'ahead') + (SELECT count(*) FROM logs WHERE service_name = 'ahead')"
+                let fresh = sql"SELECT (SELECT count(*) FROM spans WHERE service_name = 'api') + (SELECT count(*) FROM logs WHERE service_name = 'api')"
+                maintain_now(default_retention())?
+                assert number(ahead)? == 12 && number(fresh)? == 40
+                maintain_now(Retention { max_size_mb: 2, ..default_retention() })?
+                assert number(ahead)? < 12 && number(fresh)? == 40
+                // Once that date has passed, the age limit counts from it.
+                assert number(ahead)? > 0
+                maintain_at(NOW + 2 * DAY_MS + 1000, default_retention())?
+                assert number(ahead)? == 0
+                check_integrity()?
+            }
         }
     }
 }
