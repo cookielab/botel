@@ -53,6 +53,8 @@ pub struct PointRecord {
     /// The buckets or quantiles as JSON.
     pub distribution: Option<str> = .None,
 }
+    /// Tells it from an equal point of the same millisecond. Without it, that is the same one, sent again.
+    pub tag: Option<u64> = .None,
 
 /// Points are stored by period, so that the oldest are next to each other and deleting them frees whole pages.
 pub const PERIOD_MS: i64 = 600_000
@@ -222,18 +224,23 @@ priv fn write_point(tx: sql.Tx, series_id: i64, point: PointRecord) -> bool need
             AND min IS ${point.min} AND max IS ${point.max} AND distribution_json IS ${point.distribution}
     ")?
     if same is .Some(_) { return false }
-    // From its content, so the same one gets the same variant. Looking through all points of the millisecond could take hours.
-    let content = "${point.start_ms ?? 0} ${point.value} ${point.count} ${point.sum} ${point.min} ${point.max} ${point.distribution ?? ""}"
-    let variant = std.hash.xxh64(content, 0) % std.i64.MAX.to_u64() + 1
-    insert_point(tx, series_id, point, variant.to_i64())?
+    insert_point(tx, series_id, point, variant_of(point))?
 }
 
 /// Stores the metrics, all or nothing. Returns how many points they have. One that is stored already counts too.
 pub fn ingest_metrics(resources: [ResourceMetrics]) -> u64 needs { sql.Db } fails { sql.Error } {
     let count: u64 = 0
     sql.tx_write { mut tx =>
+/// The variant of a point, made from its content, so the same one gets the same. Looking through all points of the millisecond
+/// could take hours.
+priv fn variant_of(point: PointRecord) -> i64 {
+    let content = "${point.start_ms ?? 0} ${point.value} ${point.count} ${point.sum} ${point.min} ${point.max} ${point.distribution ?? ""}"
+    (std.hash.xxh64(content, point.tag ?? 0) % std.i64.MAX.to_u64() + 1).to_i64()
+}
+
         let bytes: i64 = 0
         for resource in resources {
+    if point.tag is .Some(_) { return insert_point(tx, series_id, point, variant_of(point))? }
             for scope in resource.scopes {
                 for metric in scope.metrics {
                     let last_ms = std.i64.MIN
