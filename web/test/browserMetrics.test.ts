@@ -104,6 +104,23 @@ test("50 series are cut with a note, and the pointer and the keyboard read them"
 	await page.getByText("30 more groups are not shown").waitFor()
 })
 
+test("the selects stay what they are when the chart comes after them", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	await sendRoutes(url, "requests", ["/a", "/b"])
+	const { page } = await openPage()
+	const chart = Promise.withResolvers<void>()
+	await page.route("**/api/metrics/series?*", async (route) => {
+		await chart.promise
+		await route.continue()
+	})
+	await page.goto(`${url}/metrics?service=shop&name=requests`)
+	await page.getByLabel("Group by").locator("option", { hasText: "route" }).waitFor({ state: "attached" })
+	await page.getByLabel("Group by").focus()
+	chart.resolve()
+	await page.getByRole("slider").waitFor()
+	expect(await page.getByLabel("Group by").evaluate((select) => select === document.activeElement)).toBe(true)
+})
+
 test("10,000 points are drawn and read without a pause", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const { page } = await openPage()

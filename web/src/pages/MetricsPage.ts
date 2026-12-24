@@ -166,7 +166,8 @@ export const MetricsPageNoDeps = Html.component({
 			const series = AsyncResult.getOrElse(h.queries.series, () => undefined)
 
 			const select = (label: string, selected: string, options: ReadonlyArray<{ readonly id: string; readonly label: string }>, choose: (value: string) => typeof MetricsPageMessage.Type) =>
-				h.label.class("flex min-w-0 items-center gap-2 text-ink-2").children(
+				// With a key, because some come and go, and another one would take over the element and its focus.
+				h.label.key(label).class("flex min-w-0 items-center gap-2 text-ink-2").children(
 					label,
 					h.select.class("max-w-48 min-w-0 rounded border border-line bg-panel px-2 py-1 text-ink").value(selected).on("change", ({ value }) => choose(value)).children(
 						options.map(({ id, label }) => h.option.key(id).attr("value", id).children(clip(label))),
