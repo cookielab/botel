@@ -198,10 +198,14 @@ pub fn service_of(text: str) -> str {
     name.trim()
 }
 
-/// The tag `name` of an event.
+/// The tag `name` of an event. Tags are an object, or a list of pairs.
 priv fn tag(event: std.json.Cursor, name: str) -> Option<str> {
     let tags = field(event, "tags")?
-    text(tags, name)
+    if text(tags, name) is .Some(found) { return .Some(found) }
+    while next(mut tags) is .Some(pair) {
+        if (try { pair.index(0)?.as_str()? }.ok() ?? "") == name { return try { pair.index(1)?.as_str()? }.ok() }
+    }
+    .None
 }
 
 /// Makes the record of the event in `payload`. `event_id` is the one of its envelope, which wins, and `key` that of the DSN.

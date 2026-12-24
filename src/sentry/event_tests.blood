@@ -141,6 +141,8 @@ test "fields of a wrong type count as absent, and a time that can't be is now" {
         let odd = record(",\"level\":5,\"message\":[],\"release\":{},\"tags\":[7,[\"service.name\"],[8,\"y\"]],\"transaction\":\"GET /\",\"contexts\":[],\"exception\":{\"values\":[1,null,{\"type\":7,\"mechanism\":[],\"stacktrace\":{\"frames\":{}}}]}")?
         assert odd.level == "error" && odd.service_name == "shop" && odd.type is .None && odd.value is .None && odd.handled is .None && odd.culprit == .Some("GET /")
         assert record(",\"tags\":{\"service.name\":\"\\u001b[2Ja\\n\"}")?.service_name == "[2Ja" && record(",\"tags\":{\"service.name\":\"\\n\"}")?.service_name == "shop"
+        // Tags can be a list of pairs too.
+        assert record(",\"tags\":[[\"a\",\"b\"],[\"service.name\",\"web-shop\"]]")?.service_name == "web-shop"
         let ids = record(",\"contexts\":{\"trace\":{\"trace_id\":\"xyz\",\"span_id\":\"\\n\"}}")?
         assert ids.trace_id is .None && ids.span_id is .None
     }
