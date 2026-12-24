@@ -246,3 +246,46 @@ export const AiCallDetail = Schema.Struct({
 }).annotate({ identifier: "AiCallDetail" })
 
 export type AiCallDetail = typeof AiCallDetail.Type
+
+const errorFields = {
+	serviceName: Schema.String.pipe(Schema.annotateKey({ description: "The key of the DSN, or the tag service.name" })),
+	type: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "Type of the exception. A message has none" })),
+	value: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "The first 1,000 bytes of the message" })),
+	culprit: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "Where it was thrown, as function (file:line), or the name of the transaction" })),
+	level: Schema.String.pipe(Schema.annotateKey({ description: "fatal, error, warning, info or debug" })),
+}
+
+export const ErrorGroupItem = Schema.Struct({
+	groupId: Schema.String,
+	...errorFields,
+	count: Schema.Number.pipe(Schema.annotateKey({ description: "Errors in the time asked for" })),
+	unhandledCount: Schema.Number.pipe(Schema.annotateKey({ description: "How many of them the application did not catch" })),
+	firstSeenAt: DateFromString.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp of the oldest error stored, whatever time was asked for" })),
+	lastSeenAt: DateFromString.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp" })),
+	lastEventId: Schema.String.pipe(Schema.annotateKey({ description: "The latest error, for /api/errors/events/{eventId}" })),
+}).annotate({ identifier: "ErrorGroup" })
+
+export type ErrorGroupItem = typeof ErrorGroupItem.Type
+
+const eventFields = {
+	eventId: Schema.String,
+	groupId: Schema.String,
+	...errorFields,
+	timestamp: DateFromString.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp" })),
+	handled: Schema.NullOr(Schema.Boolean).pipe(Schema.annotateKey({ description: "Whether the application caught it, if the SDK says so" })),
+	environment: Schema.NullOr(Schema.String),
+	release: Schema.NullOr(Schema.String),
+	traceId: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "For /api/traces/{traceId}. SDKs send it also if they don't send the trace" })),
+	spanId: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "For /api/spans/{spanId}" })),
+}
+
+export const ErrorEventItem = Schema.Struct(eventFields).annotate({ identifier: "ErrorEvent" })
+
+export type ErrorEventItem = typeof ErrorEventItem.Type
+
+export const ErrorDetail = Schema.Struct({
+	...eventFields,
+	event: Schema.Record(Schema.String, Schema.Unknown).pipe(Schema.annotateKey({ description: "The event as the SDK sent it, with stack trace, breadcrumbs, tags, request, user and contexts. It can hold personal data" })),
+}).annotate({ identifier: "ErrorDetail" })
+
+export type ErrorDetail = typeof ErrorDetail.Type

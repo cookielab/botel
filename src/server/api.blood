@@ -80,6 +80,17 @@ pub service Api {
     @http.request(req)
     fn metric_series(name: Option<str>, service: Option<str>, group_by: Option<str>, step: Option<str>, limit: Option<str>, lookback: Option<str>, req: http.Request) -> http.Response
 
+    @http.get(path: "/api/errors", body_plan: .Worker)
+    @http.query_params(service, group_id: "groupId", limit, lookback)
+    fn errors(service: Option<str>, group_id: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
+
+    @http.get(path: "/api/errors/events", body_plan: .Worker)
+    @http.query_params(service, group_id: "groupId", trace_id: "traceId", span_id: "spanId", limit, lookback, cursor)
+    fn error_events(service: Option<str>, group_id: Option<str>, trace_id: Option<str>, span_id: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response
+
+    @http.get(path: "/api/errors/events/{event_id}", body_plan: .Worker)
+    fn error_event(event_id: str) -> http.Response
+
     @http.get(path: "/api/ai/calls", body_plan: .Worker)
     @http.query_params(service, trace_id: "traceId", session_id: "sessionId", function_id: "functionId", provider, model, operation, status, min_duration: "minDurationMs", text, lookback, limit)
     fn ai_calls(service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, text: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response
@@ -261,6 +272,18 @@ priv fn get_span(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.F
     }
 }
 
+priv fn get_error(event_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, botel.telemetry.Trace } {
+    try {
+        match provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.find_error(event_id, max_bytes)? } {
+            .Some(data) => http.Response.json(200, Data { data }),
+            .None => failure(404, "Error not found"),
+        }
+    } catch {
+        botel.store.TooLarge { message } => failure(TOO_LARGE, message),
+        error => database_failure(error),
+    }
+}
+
 /// Answers that need more than `max_bytes` are `TOO_LARGE`.
 pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     fn services() -> http.Response { get_services(trace_lookback_minutes, max_bytes) }
@@ -433,6 +456,37 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             error => database_failure(error),
         }
     }
+    fn errors(service: Option<str>, group_id: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response {
+        try {
+            let params = list_params(ERROR_LIST, limit, lookback, .None)?
+            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } {
+                botel.store.list_error_groups(params.since(now_ms()), wanted(service), wanted(group_id), params.limit + 1)?
+            }
+            http.Response.json(200, page(found, params) { _ => .None })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn error_events(service: Option<str>, group_id: Option<str>, trace_id: Option<str>, span_id: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response {
+        try {
+            let params = list_params(ERROR_LIST, limit, lookback, cursor)?
+            let filter = botel.store.ErrorFilter {
+                since_ms: params.since(now_ms()),
+                after: params.after("error"),
+                service: wanted(service),
+                group_id: wanted(group_id),
+                trace_id: wanted(trace_id),
+                span_id: wanted(span_id),
+            }
+            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_errors(filter, params.limit + 1)? }
+            http.Response.json(200, page(found, params) { error => .Some(Cursor { kind: "error", at: error.timestamp.clone(), id: error.event_id.clone() }) })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn error_event(event_id: str) -> http.Response { get_error(event_id, max_bytes) }
     fn ai_calls(service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, text: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response {
         try {
             let params = list_params(AI_LIST, limit, lookback, .None)?

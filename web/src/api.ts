@@ -1,6 +1,6 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
-import { AiCallDetail, AiCallSummary, FacetItem, LogItem, MetricAttributeItem, MetricItem, MetricSeriesItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
+import { AiCallDetail, AiCallSummary, ErrorDetail, ErrorEventItem, ErrorGroupItem, FacetItem, LogItem, MetricAttributeItem, MetricItem, MetricSeriesItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
 
 const ErrorResponse = Schema.Struct({ error: Schema.String })
 const NotFound = ErrorResponse.pipe(HttpApiSchema.status(404))
@@ -55,6 +55,9 @@ const MetricSeriesList = Schema.Struct({
 		truncated: Schema.Boolean.pipe(Schema.annotateKey({ description: "True if over 10 metrics have this name. Pass service" })),
 	}),
 })
+const ErrorGroupList = Schema.Struct({ data: Schema.Array(ErrorGroupItem), meta: Meta })
+const ErrorEventList = Schema.Struct({ data: Schema.Array(ErrorEventItem), meta: Meta })
+const ErrorResponseItem = Schema.Struct({ data: ErrorDetail })
 const AiCallList = Schema.Struct({ data: Schema.Array(AiCallSummary), meta: Meta })
 const AiCallDetailResponse = Schema.Struct({ data: AiCallDetail })
 const DocIndex = Schema.Struct({
@@ -72,6 +75,12 @@ const LookbackParam = Schema.optionalKey(Schema.String).pipe(
 )
 const AnyLookbackParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Time window to look back, of any length. Examples: 30m, 6h, 7d. Default: 1h" }),
+)
+const DayLookbackParam = Schema.optionalKey(Schema.String).pipe(
+	Schema.annotateKey({ description: "Time window to look back, of any length. Examples: 30m, 6h, 7d. Default: 1d" }),
+)
+const GroupParam = Schema.optionalKey(Schema.String).pipe(
+	Schema.annotateKey({ description: "Only this group, as in /api/errors" }),
 )
 const LimitParam = Schema.optionalKey(Schema.Number).pipe(
 	Schema.annotateKey({ description: "Maximum number of results to return" }),
@@ -414,6 +423,45 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				})
 					.annotate(OpenApi.Summary, "Read a metric over time")
 					.annotate(OpenApi.Description, "Returns one entry for each metric with this name, which can differ in service, type or unit, with its groups over time. Supports attr.<key>=<value> (exact match) in the query string. What a counter counted is computed for each series by itself, also over restarts, and then added up. Percentiles of histograms are estimates. Returns 422 if the points cannot be read in 8 seconds."),
+
+				HttpApiEndpoint.get("errors", "/api/errors", {
+					query: {
+						service: ServiceParam,
+						groupId: GroupParam,
+						lookback: DayLookbackParam,
+						limit: LimitParam,
+					},
+					success: ErrorGroupList,
+					error: [BadRequest, TooLarge],
+				})
+					.annotate(OpenApi.Summary, "List groups of errors")
+					.annotate(OpenApi.Description, "Returns the errors that Sentry SDKs have sent, grouped by the fingerprint that the application set, else by type and stack, else by message. The group with the latest error comes first, and shows what that one has. Groups belong to one service."),
+
+				HttpApiEndpoint.get("errorEvents", "/api/errors/events", {
+					query: {
+						service: ServiceParam,
+						groupId: GroupParam,
+						traceId: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Only errors of this trace" })),
+						spanId: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Only errors of this span" })),
+						lookback: DayLookbackParam,
+						limit: LimitParam,
+						cursor: CursorParam,
+					},
+					success: ErrorEventList,
+					error: [BadRequest, TooLarge],
+				})
+					.annotate(OpenApi.Summary, "List single errors")
+					.annotate(OpenApi.Description, "Returns errors, newest first, without their stack traces. Supports cursor pagination. Use /api/errors/events/{eventId} for all that was sent."),
+
+				HttpApiEndpoint.get("errorEvent", "/api/errors/events/:eventId", {
+					params: {
+						eventId: Schema.String.pipe(Schema.annotateKey({ description: "ID of the error, 32 hex characters" })),
+					},
+					success: ErrorResponseItem,
+					error: [BadRequest, NotFound, TooLarge],
+				})
+					.annotate(OpenApi.Summary, "Get a single error")
+					.annotate(OpenApi.Description, "Returns an error with the whole event as it was sent. Returns 404 if the ID is not found or has expired."),
 
 				HttpApiEndpoint.get("docs", "/api/docs", { success: DocIndex })
 					.annotate(OpenApi.Summary, "List available documentation")
