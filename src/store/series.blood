@@ -164,6 +164,32 @@ priv struct PointRow {
     pub distribution: Option<str>,
 }
 
+/// Points that are closer together say nothing about the pace, because an application can send more often for a moment.
+priv const LEAST_PACE_MS: i64 = 30_000
+
+/// How often something is sent.
+@derive(Copy)
+priv struct Pace {
+    /// The last time between two points, and the one before, without gaps. They are 0 at first.
+    interval_ms: i64 = 0,
+    earlier_ms: i64 = 0,
+    is_after_gap: bool = false,
+}
+
+/// Whether the next point should have come in this time.
+priv fn Pace.is_overdue(pace: Pace, waited_ms: i64) -> bool { waited_ms > 3 * std.num.max(std.num.max(pace.interval_ms, pace.earlier_ms), LEAST_PACE_MS) }
+
+/// The next point comes after `interval_ms`. Returns whether that is a gap. Two long pauses in a row are a slower pace.
+priv fn Pace.go_on(mut pace: Pace, interval_ms: i64) -> bool {
+    let is_gap = pace.interval_ms > 0 && pace.is_overdue(interval_ms) && !pace.is_after_gap
+    pace.is_after_gap = is_gap
+    if !is_gap && interval_ms > 0 {
+        pace.earlier_ms = pace.interval_ms
+        pace.interval_ms = interval_ms
+    }
+    is_gap
+}
+
 /// The last point of a series, or of one of the processes that send it.
 priv struct Stream {
     start_ms: Option<i64>,
@@ -172,21 +198,9 @@ priv struct Stream {
     value: Amount,
     sum: Amount,
     buckets: Option<Buckets>,
-    /// The time between the last two points, and between the two before, without gaps. They are 0 at first.
-    interval_ms: i64 = 0,
-    earlier_ms: i64 = 0,
-    is_after_gap: bool = false,
+    pace: Pace = Pace {},
     /// A point without a value came after it.
     is_cut: bool = false,
-}
-
-/// Points that are closer together say nothing about the pace, because an application can send more often for a moment.
-priv const LEAST_PACE_MS: i64 = 30_000
-
-/// Whether so much time after the point is longer than the pace of the stream lets expect, if that is known.
-priv fn Stream.is_overdue(point: Stream, interval_ms: i64) -> bool {
-    let pace = std.num.max(point.interval_ms, point.earlier_ms)
-    pace > 0 && interval_ms > 3 * std.num.max(pace, LEAST_PACE_MS)
 }
 
 /// What was counted between two moments.
@@ -331,12 +345,14 @@ priv struct Group {
     bounds: Vec<Bounds>,
     /// How many counts of buckets `cells` holds.
     counts: u64,
-    /// Up to here, no series is awaited.
+    /// Up to here, nobody is awaited.
     complete_ms: i64,
+    /// The applications of its series.
+    apps: std.Set<i64>,
 }
 
 priv fn Group.new(window: Window) -> Group {
-    Group { series_count: 0, cells: [ Cell {} for _ in 0..window.steps ], whole: Cell {}, bounds: [], counts: 0, complete_ms: window.now_ms }
+    Group { series_count: 0, cells: [ Cell {} for _ in 0..window.steps ], whole: Cell {}, bounds: [], counts: 0, complete_ms: window.now_ms, apps: Set.new() }
 }
 
 /// Gives each step its share of `flow`.
@@ -380,23 +396,23 @@ priv fn successor(old: Stream, streams: [Stream]) -> Option<i64> {
 }
 
 /// Ends the series whose streams these are.
-priv fn Group.end_series(mut group: Group, window: Window, mut streams: Vec<Stream>, reading: Reading) {
+priv fn Group.end_series(mut group: Group, window: Window, mut streams: Vec<Stream>, reading: Reading, app: App) {
     let is_present = false
     for stream in streams {
         let next = successor(stream, streams)
         // Its next point is still to come.
-        let is_awaited = next is .None && !stream.is_cut && stream.interval_ms > 0 && !stream.is_overdue(window.now_ms - stream.time_ms)
+        let is_awaited = next is .None && !stream.is_cut && !stream.pace.is_overdue(window.now_ms - stream.time_ms)
         is_present = is_present || is_awaited || stream.time_ms >= window.start_ms
-        if reading.is_delta {
-            group.complete_ms = window.last_ms
-        } else if is_awaited {
-            group.complete_ms = std.num.min(group.complete_ms, stream.time_ms)
-        }
+        // Several processes can share a resource. What isn't cumulative can be silent for other reasons.
+        if is_awaited && !reading.is_delta && !(reading.type is .Gauge) { group.complete_ms = std.num.min(group.complete_ms, stream.time_ms) }
         if !reading.is_level { continue }
         let until: Option<i64> = if next is .Some(first_ms) { .Some(window.step(first_ms)) } else if is_awaited { .Some(window.steps) } else { .None }
         group.hold(window, stream, until, !is_awaited, reading.type is .Gauge)
     }
-    if is_present { group.series_count += 1 }
+    if is_present {
+        group.series_count += 1
+        if group.apps.insert(app.id) && app.is_awaited { group.complete_ms = std.num.min(group.complete_ms, app.last_ms) }
+    }
     streams.clear()
 }
 
@@ -417,10 +433,33 @@ priv fn Group.finish(move group: Group, name: Option<str>, window: Window, readi
     .Some(botel.MetricGroup { group: name.clone(), series_count: group.series_count, is_estimate: if total.p50 is .Some(_) { .Some(true) } else { .None }, total, in_gaps: if in_gaps == 0.0 { .None } else { shown(in_gaps) }, complete_until: botel.iso_timestamp(group.complete_ms), points })
 }
 
+/// Points that are closer together are of one export, whose metrics can differ by some milliseconds.
+priv const SAME_EXPORT_MS: i64 = 500
+
 /// An application is a service with its resource.
 priv struct App {
+    /// The lowest one of its rows in `metrics`.
+    id: i64,
     /// When it sent something, with any of its metrics, in rising order.
     times: Vec<i64>,
+    /// The last time.
+    last_ms: i64,
+    /// Its next export is still to come.
+    is_awaited: bool,
+}
+
+/// The application that sent something at `times`, and last at `last_ms`.
+priv fn App.new(id: i64, move times: Vec<i64>, last_ms: i64, now_ms: i64) -> App {
+    // A point dated ahead is no export yet.
+    if last_ms <= now_ms && (times.is_empty() || times[times.len() - 1] < last_ms) { times.push(last_ms) }
+    if times.is_empty() { return App { id, times, last_ms: now_ms, is_awaited: false } }
+    let pace = Pace {}
+    for i in 1..times.len() {
+        // The metrics of one export can differ by some milliseconds.
+        if times[i] - times[i - 1] >= SAME_EXPORT_MS { let _ = pace.go_on(times[i] - times[i - 1]) }
+    }
+    let last_ms = times[times.len() - 1]
+    App { id, times, last_ms, is_awaited: !pace.is_overdue(now_ms - last_ms) }
 }
 
 /// The applications that send a metric.
@@ -439,8 +478,7 @@ priv fn Apps.of(apps: Apps, metric_id: i64) -> view App from { apps } {
 /// When the application sent something before `time_ms`, in the last 20 minutes. It sends all it has at once, so what was not
 /// there then had counted nothing.
 priv fn App.export_before(app: App, time_ms: i64) -> Option<i64> {
-    // The metrics of one export can differ by some milliseconds.
-    let count = std.slice.partition_point(app.times.view_of()) { time => time <= time_ms - 500 }
+    let count = std.slice.partition_point(app.times.view_of()) { time => time <= time_ms - SAME_EXPORT_MS }
     if count > 0 && time_ms - app.times[count - 1] <= 2 * PERIOD_MS { .Some(app.times[count - 1]) } else { .None }
 }
 
@@ -448,7 +486,8 @@ priv fn App.export_before(app: App, time_ms: i64) -> Option<i64> {
 priv fn apps_table(service: str, first_period: i64) -> sql.Query {
     sql"
         apps AS MATERIALIZED (
-            SELECT id, name, type, unit, temporality, is_monotonic, min(id) OVER (PARTITION BY resource_json) AS app
+            SELECT id, name, type, unit, temporality, is_monotonic, min(id) OVER (PARTITION BY resource_json) AS app,
+                max(last_time_ms) OVER (PARTITION BY resource_json) AS last_ms
             FROM metrics WHERE service_name = $service AND last_time_ms >= ${first_period * PERIOD_MS}
         )
     "
@@ -458,6 +497,7 @@ priv fn apps_table(service: str, first_period: i64) -> sql.Query {
 priv struct AppRow {
     pub id: i64,
     pub app: i64,
+    pub last_ms: i64,
 }
 
 @derive(sql.Row, Copy)
@@ -471,15 +511,14 @@ priv const MAX_TIMES: i64 = 200_000
 
 /// The applications that send `metric`, with the times in `periods`.
 priv fn list_apps(metric: botel.Metric, window: Window, periods: Vec<i64>) -> Apps needs { sql.Db } fails { sql.Error, TooLarge } {
-    let apps = Apps { all: std.Map.new(), of_metrics: std.Map.new(), unknown: App { times: [] } }
+    let apps = Apps { all: std.Map.new(), of_metrics: std.Map.new(), unknown: App.new(0, [], std.i64.MAX, window.now_ms) }
     if periods.is_empty() { return apps }
     let table = apps_table(metric.service_name, periods[0])
-    for row in sql"WITH $table SELECT id, app FROM apps WHERE ${is_metric(metric)}".query_as<AppRow>()? {
-        apps.of_metrics.insert(row.id, row.app)
-        apps.all.insert(row.app, App { times: [] })
-    }
+    let rows = sql"WITH $table SELECT id, app, last_ms FROM apps WHERE ${is_metric(metric)}".query_as<AppRow>()?
     let length_ms = (periods[periods.len() - 1] - periods[0] + 1) * PERIOD_MS
-    let grain_ms = std.num.clamp(length_ms * apps.all.len().to_i64() / MAX_TIMES, 1, window.step_ms)
+    let grain_ms = std.num.clamp(length_ms * rows.len().to_i64() / MAX_TIMES, 1, window.step_ms)
+    // The last hour says how often they send.
+    let (recent_ms, fine_ms) = (window.now_ms - 3_600_000, std.num.min(grain_ms, LEAST_PACE_MS))
     // Cumulative series are always sent.
     let times = sql"
         WITH $table, asked AS (
@@ -492,16 +531,19 @@ priv fn list_apps(metric: botel.Metric, window: Window, periods: Vec<i64>) -> Ap
         SELECT app, max(p.time_ms) AS time_ms FROM asked
         CROSS JOIN json_each(${std.json.encode(periods)}) q ON q.value BETWEEN first_period AND last_period
         CROSS JOIN metric_points p ON p.period = q.value AND p.series_id = asked.id AND p.time_ms <= ${window.now_ms}
-        WHERE min(lasting, oldest) <= iif(is_quiet, 100, 3) GROUP BY app, p.time_ms / ${window.step_ms}, p.time_ms % ${window.step_ms} / $grain_ms ORDER BY app, time_ms LIMIT ${2 * MAX_TIMES + 1}
+        WHERE min(lasting, oldest) <= iif(is_quiet, 100, 3) GROUP BY app, p.time_ms / ${window.step_ms}, p.time_ms % ${window.step_ms} / iif(p.time_ms > $recent_ms, $fine_ms, $grain_ms)
+        ORDER BY app, time_ms LIMIT ${2 * MAX_TIMES + 1}
     ".query_as<TimeRow>()?
     if times.len().to_i64() > 2 * MAX_TIMES { fail TooLarge { message: "Too many applications have sent this metric for so many steps. Ask for less time with lookback, or for a longer step." } }
-    let (id, sent): (i64, Vec<i64>) = (0, [])
-    for row in times {
-        if row.app != id && !sent.is_empty() { apps.all.insert(id, App { times: std.mem.take(mut sent) }) }
-        id = row.app
-        sent.push(row.time_ms)
+    let (sent, found): (std.Map<i64, Vec<i64>>, Vec<i64>) = (std.Map.new(), [])
+    for i in 0..times.len() {
+        found.push(times[i].time_ms)
+        if i + 1 == times.len() || times[i + 1].app != times[i].app { sent.insert(times[i].app, std.mem.take(mut found)) }
     }
-    if !sent.is_empty() { apps.all.insert(id, App { times: sent }) }
+    for row in rows {
+        apps.of_metrics.insert(row.id, row.app)
+        if !apps.all.contains(row.app) { apps.all.insert(row.app, App.new(row.app, sent.remove(row.app) ?? [], row.last_ms, window.now_ms)) }
+    }
     apps
 }
 
@@ -649,16 +691,11 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
     let interval_ms = new.time_ms - streams[at].time_ms
     // Of two points in one millisecond, the higher one is the later.
     if reading.has_resets && interval_ms == 0 && new.value.minus(streams[at].value) < 0.0 { return }
-    // Two long pauses in a row are a slower pace.
-    let is_pause = streams[at].is_overdue(interval_ms) && !streams[at].is_after_gap
-    let is_gap = streams[at].is_cut || is_pause
+    new.pace = streams[at].pace
+    let is_gap = new.pace.go_on(interval_ms) || streams[at].is_cut
     if reading.is_level { group.hold(window, streams[at], .Some(step), is_gap, reading.type is .Gauge) }
     if !reading.is_delta && !(reading.type is .Gauge) { group.add(window, streams[at].flow_to(new, reading.has_resets, is_gap), mut budget)? }
     new.first_ms = streams[at].first_ms
-    let is_pace = !is_gap && interval_ms > 0
-    new.interval_ms = if is_pace { interval_ms } else { streams[at].interval_ms }
-    new.earlier_ms = if is_pace { streams[at].interval_ms } else { streams[at].earlier_ms }
-    new.is_after_gap = is_pause
     // The last one is the latest, and the first one goes if there are too many.
     let _ = streams.try_remove(at)
     streams.push(new)
@@ -758,7 +795,7 @@ priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, move window
         let is_end = points.is_empty()
         for point in move points {
             while place < point.at {
-                next_series(mut group, mut streams, reader.series, mut place, window, reading, limit, mut groups, mut found)
+                next_series(mut group, mut streams, reader.series, apps, mut place, window, reading, limit, mut groups, mut found)
             }
             match point.value {
                 .Absent => for stream in mut streams { stream.is_cut = true },
@@ -768,13 +805,13 @@ priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, move window
         }
         if is_end { break }
     }
-    while place < reader.series.len() { next_series(mut group, mut streams, reader.series, mut place, window, reading, limit, mut groups, mut found) }
+    while place < reader.series.len() { next_series(mut group, mut streams, reader.series, apps, mut place, window, reading, limit, mut groups, mut found) }
     botel.MetricSeries { metric, left_out: found - groups.len(), skipped_points: skipped, groups }
 }
 
 /// Goes from the series at `place` to the one after it, which can belong to another group.
-priv fn next_series(mut group: Group, mut streams: Vec<Stream>, series: [SeriesRow], mut place: u64, window: Window, reading: Reading, limit: u64, mut groups: Vec<botel.MetricGroup>, mut found: u64) {
-    group.end_series(window, mut streams, reading)
+priv fn next_series(mut group: Group, mut streams: Vec<Stream>, series: [SeriesRow], apps: Apps, mut place: u64, window: Window, reading: Reading, limit: u64, mut groups: Vec<botel.MetricGroup>, mut found: u64) {
+    group.end_series(window, mut streams, reading, apps.of(series[place].metric_id))
     let name = series[place].group_name.clone()
     place += 1
     if place < series.len && series[place].group_name == name { return }

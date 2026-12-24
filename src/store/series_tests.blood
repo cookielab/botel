@@ -218,8 +218,8 @@ test "the last value of a series holds to the newest step, unless its next point
                 let name = label("process.pid", "$i")
                 let connections: Vec<(i64, i64)> = [ (time, 10) for time in times ]
                 let values: Vec<(i64, i64)> = [ (time, value) for time in times ]
-                send_points("sum", CUMULATIVE, counter(UNKNOWN, connections, name))?
-                send_points("gauge", "\"x\":0", counter(UNKNOWN, values, name))?
+                send_points("sum", CUMULATIVE, counter(UNKNOWN, connections), name)?
+                send_points("gauge", "\"x\":0", counter(UNKNOWN, values), name)?
             }
             let found = [ "${metric.metric.type} ${metric.groups[0].total.last ?? 0.0}: ${std.text.join([ "${point.stats.last ?? 0.0}" for point in metric.groups[0].points ], " ")}" for metric in metric_series(five_minutes())? ]
             for metric in metric_series(five_minutes())? { assert metric.groups[0].complete_until == botel.iso_timestamp(ZERO + 230_000) }
@@ -227,6 +227,55 @@ test "the last value of a series holds to the newest step, unless its next point
             let later = metric_series(SeriesFilter { now_ms: ZERO + 899_000, ..five_minutes() })?
             assert later[0].groups[0].complete_until == botel.iso_timestamp(ZERO + 899_000)
             expect_lines(found, ["gauge 200.0: 900.0 466.666666667 200.0 200.0 200.0", "sum 30.0: 10.0 30.0 30.0 30.0 30.0"])
+        }
+    }
+}
+
+/// Up to when the steps of the only group are complete, in seconds after `ZERO`, with the values of its steps.
+priv fn completeness(filter: SeriesFilter) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
+    let group = metric_series(filter)?[0].groups[0].clone()
+    let complete = std.time.parse_rfc3339(group.complete_until) catch { std.Malformed { .. } => fail .Decode }
+    "${(complete.ns / botel.NS_PER_MS - ZERO) / 1000}: ${std.text.join([ "${point.stats.last ?? point.stats.increase ?? 0.0}" for point in group.points ], " ")}"
+}
+
+test "steps are complete up to the earliest last export of the processes that are still awaited" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (one, other) = (label("process.pid", "1"), label("process.pid", "2"))
+        // Two processes count 1 a second each. One sends at :00 and one at :30.
+        let at_30 = SeriesFilter { now_ms: ZERO + 241_000, ..five_minutes() }
+        provide { sqlite.File.Open(dir.join("cumulative.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("sum", MONOTONIC, counter(-600, [(0, 600), (60, 660), (120, 720), (180, 780), (240, 840)]), one)?
+            send_points("sum", MONOTONIC, counter(-600, [(-30, 570), (30, 630), (90, 690), (150, 750), (210, 810)]), other)?
+            assert completeness(at_30)? == "210: 120.0 120.0 120.0 90.0"
+        }
+        provide { sqlite.File.Open(dir.join("delta.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            for i in 0..4 {
+                let time = i.to_i64() * 60
+                send_points("sum", "$DELTA,\"isMonotonic\":true", counter(time, [(time + 60, 60)]), one)?
+                send_points("sum", "$DELTA,\"isMonotonic\":true", counter(time - 30, [(time + 30, 60)]), other)?
+            }
+            // One that is quiet holds nothing back.
+            send_points("sum", "$DELTA,\"isMonotonic\":true", counter(0, [(5, 0)], label("status", "error")), one)?
+            assert completeness(at_30)? == "210: 120.0 120.0 120.0 90.0"
+        }
+        provide { sqlite.File.Open(dir.join("new.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("sum", MONOTONIC, counter(0, [(60, 60)]), one)?
+            send_points("sum", MONOTONIC, counter(0, [(60, 60), (120, 120)]), other)?
+            assert completeness(SeriesFilter { now_ms: ZERO + 134_000, ..five_minutes() })? == "60: 120.0 60.0"
+        }
+        provide { sqlite.File.Open(dir.join("levels.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Three processes with 10 connections each, which have sent one point.
+            let times: [i64; 3] = [160, 180, 200]
+            for time in times { send_points("sum", CUMULATIVE, counter(UNKNOWN, [(time, 10)]), label("process.pid", "$time"))? }
+            assert completeness(SeriesFilter { now_ms: ZERO + 200_000, ..five_minutes() })? == "160: 10.0 30.0"
+            // All of them are overdue.
+            assert completeness(five_minutes())? == "299: 10.0 20.0"
         }
     }
 }
