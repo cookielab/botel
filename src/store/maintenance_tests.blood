@@ -619,3 +619,62 @@ test "points that are dated ahead go first if the database is too large, and the
         }
     }
 }
+
+priv fn run_once(waits: std.sync.Mutex<bool>, path: str, script: str) needs { sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    if !waits.with({ mut waits => std.mem.replace(mut waits, false) }) { return }
+    try {
+        provide { sqlite.File.Open(path, readers: 1) } { provide { sqlite.Connection(.Writer) } { sql.exec_script(script)? } }
+    } catch {
+        sqlite.OpenFailed { .. } => fail .Connection,
+        error => fail error,
+    }
+}
+
+/// Another server on the same file, which runs `script` right before the first transaction here begins.
+layer OtherServer(waits: std.sync.Mutex<bool>, path: str, script: str): sql.Db needs { sql.Db, sqlite.Sys, std.sys.Clock } {
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        run_once(waits, path, script)?
+        sql.Db.begin(mode)?
+    }
+    ..
+}
+
+priv fn run_beside(step: Step, waits: std.sync.Mutex<bool>, path: str, script: str) needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    provide { sqlite.Connection(.Upkeep) } { provide { OtherServer(waits, path, script) } { let _ = run_step(step, default_retention(), NOW)? } }
+}
+
+test "what another server stores or deletes right before a step counts" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let old = NOW - 8 * DAY_MS
+        let cases: Vec<(str, Step, str, str)> = [
+            // A trace that looked expired gets a span.
+            (
+                "trace", .ExpireTraces,
+                "INSERT INTO spans SELECT trace_id, 'late', NULL, service_name, NULL, 'op', NULL, $NOW, $NOW, 0, 'ok', '{}', '{}', '[]' FROM spans; UPDATE trace_summaries SET ended_at_ms = $NOW",
+                "SELECT count(*) = 2 FROM spans",
+            ),
+            // The other server deleted the same.
+            ("logs", .ExpireLogs, "DELETE FROM logs; DELETE FROM log_attributes; INSERT INTO maintenance VALUES ('uncompacted_bytes', 7)", "SELECT value = 7 FROM maintenance WHERE key = 'uncompacted_bytes'"),
+        ]
+        let wrong: Vec<str> = []
+        for (name, step, script, expected) in cases {
+            let path = dir.join("$name.sqlite")?
+            provide { sqlite.File.Open(path, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    match name {
+                        "trace" => { let _ = ingest("api", [ai_span("t", "x", old - NOW)])? },
+                        _ => { let _ = store_logs("api", [log(old, "x", .None, .None)?])? },
+                    }
+                }
+                let waits = std.sync.Mutex.new(true)
+                defer { let _ = std.sync.Mutex.into_inner(move waits) }
+                run_beside(step, waits, path, script) catch { error => wrong.push("$name: $error") }
+                if number(sql.frag(expected))? != 1 { wrong.push(name.clone()) }
+            }
+        }
+        assert std.text.join(wrong, ", ") == ""
+    }
+}

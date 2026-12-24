@@ -259,7 +259,11 @@ priv fn evict_future(retention: Retention, now_ms: i64) -> bool needs { sql.Db }
     let max_bytes = std.num.min(excess, STEP_BYTES)
     delete_traces(sql"ended_at_ms > $latest ORDER BY ended_at_ms", retention.trace_batch, max_bytes)?
         || delete_logs(sql"timestamp_ms > $latest", retention.log_batch, max_bytes)?
-        || delete_points(sql"period > ${period_of(latest)}", max_bytes)?
+}
+
+priv fn evict_future_points(retention: Retention, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let excess = excess(retention)?
+    excess > 0 && delete_points(sql"period > ${period_of(now_ms + MAX_AHEAD_MS)}", std.num.min(excess, STEP_BYTES))?
 }
 
 /// While the database is too large, metrics that have more than their part lose their oldest points before all other live data.
@@ -302,6 +306,27 @@ priv fn evict_points(retention: Retention) -> bool needs { sql.Db } fails { sql.
     if excess == 0 { return false }
     let end_ms = sql"SELECT min(${traces_end(retention)}, ${logs_end(retention)})".scalar<i64>()?
     delete_points(sql"period <= ${period_of(end_ms)}", std.num.min(excess, STEP_BYTES))?
+}
+
+/// What a pass of maintenance deletes, one kind at a time.
+@derive(Copy)
+priv enum Step { ExpireTraces, ExpireLogs, EvictFuture, EvictTraces, EvictLogs }
+
+/// Runs `step` once. Returns whether it deleted anything. All that it reads and deletes is one transaction, because another
+/// server on the same file could store or delete the same rows in between. The transactions inside are savepoints of it.
+priv fn run_step(step: Step, retention: Retention, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let cutoff_ms = now_ms - retention.max_age_hours.to_i64() * 3_600_000
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            match step {
+                .ExpireTraces => expire_traces(retention, cutoff_ms)?,
+                .ExpireLogs => expire_logs(retention, cutoff_ms)?,
+                .EvictFuture => evict_future(retention, now_ms)?,
+                .EvictTraces => evict_traces(retention)?,
+                .EvictLogs => evict_logs(retention)?,
+            }
+        }
+    }?
 }
 
 /// Deletes attributes whose log is gone.
@@ -408,19 +433,18 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
         if stop.wait_timeout(PAUSE_NS) { return }
         // Read again each time, because under load a pass can take hours.
         let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
-        let cutoff_ms = now_ms - retention.max_age_hours.to_i64() * 3_600_000
-        let traces = provide { sqlite.Connection(.Upkeep) } { expire_traces(retention, cutoff_ms)? }
+        let traces = provide { sqlite.Connection(.Upkeep) } { run_step(.ExpireTraces, retention, now_ms)? }
         if stop.wait_timeout(PAUSE_NS) { return }
-        let logs = provide { sqlite.Connection(.Upkeep) } { expire_logs(retention, cutoff_ms)? }
+        let logs = provide { sqlite.Connection(.Upkeep) } { run_step(.ExpireLogs, retention, now_ms)? }
         if provide { sqlite.Connection(.Upkeep) } { needs_compacting(retention)? } && !compact(mut progress, stop)? { return }
         if stop.wait_timeout(PAUSE_NS) { return }
-        let points = provide { sqlite.Connection(.Upkeep) } { expire_points(cutoff_ms)? || delete_ended_series()? || end_future_series()? }
+        let points = provide { sqlite.Connection(.Upkeep) } { expire_points(now_ms - retention.max_age_hours.to_i64() * 3_600_000)? || delete_ended_series()? || end_future_series()? }
         // Live data goes only once nothing old is left, neither rows nor many of their entries in the indexes.
-        if !traces && !logs && !points { points = provide { sqlite.Connection(.Upkeep) } { evict_future(retention, now_ms)? || evict_excess_points(retention)? } }
+        if !traces && !logs && !points { points = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictFuture, retention, now_ms)? || evict_future_points(retention, now_ms)? || evict_excess_points(retention)? } }
         if !traces && !logs && !points {
-            traces = provide { sqlite.Connection(.Upkeep) } { evict_traces(retention)? }
+            traces = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictTraces, retention, now_ms)? }
             if stop.wait_timeout(PAUSE_NS) { return }
-            logs = provide { sqlite.Connection(.Upkeep) } { evict_logs(retention)? }
+            logs = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictLogs, retention, now_ms)? }
             if stop.wait_timeout(PAUSE_NS) { return }
             points = provide { sqlite.Connection(.Upkeep) } { evict_points(retention)? }
         }
