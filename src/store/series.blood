@@ -548,7 +548,7 @@ priv fn list_apps(metric: botel.Metric, window: Window, periods: Vec<i64>) -> Ap
         SELECT app, max(p.time_ms) AS time_ms FROM asked
         CROSS JOIN json_each(${std.json.encode(periods)}) q ON q.value BETWEEN first_period AND last_period
         CROSS JOIN metric_points p ON p.period = q.value AND p.series_id = asked.id AND p.time_ms <= ${window.now_ms}
-        WHERE min(lasting, oldest) <= iif(is_quiet, 100, 3) GROUP BY app, p.time_ms / ${window.step_ms}, p.time_ms % ${window.step_ms} / iif(p.time_ms > $recent_ms, $fine_ms, $grain_ms)
+        WHERE min(lasting, oldest) <= iif(is_quiet, ${std.num.max(20_000 / periods.len(), 100)}, 3) GROUP BY app, p.time_ms / ${window.step_ms}, p.time_ms % ${window.step_ms} / iif(p.time_ms > $recent_ms, $fine_ms, $grain_ms)
         ORDER BY app, time_ms LIMIT ${2 * MAX_TIMES + 1}
     ".query_as<TimeRow>()?
     if times.len().to_i64() > 2 * MAX_TIMES { fail TooLarge { message: "Too many applications have sent this metric for so many steps. Ask for less time with lookback, or for a longer step." } }

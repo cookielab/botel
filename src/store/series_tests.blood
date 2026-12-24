@@ -229,6 +229,21 @@ test "a delta step without a point is 0 while the application sends something, a
     }
 }
 
+test "a silent delta series has 0 also if the only busy one was stored behind a hundred others" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let fields = "$DELTA,\"isMonotonic\":true"
+            send_points("sum", fields, std.text.join([ counter(0, [(10, 1)], label("route", "$i")) for i in 0..120 ], ","))?
+            send_points("sum", fields, counter(10, [(60, 5), (120, 5), (180, 5), (240, 5)], label("route", "119")))?
+            let group = metric_series(SeriesFilter { attributes: [("route", "0")], ..five_minutes() })?[0].groups[0].clone()
+            assert [ point.stats.increase ?? -1.0 for point in group.points ] == [1.0, 0.0, 0.0, 0.0]
+        }
+    }
+}
+
 test "a sum that is not monotonic has its value, and can decrease" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
