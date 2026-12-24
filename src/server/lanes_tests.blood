@@ -63,7 +63,9 @@ test "the room of a body is given back whatever becomes of its request" {
 test "a request that waits too long for its worker is late" {
     let held = connected(1)
     held.submit(0, LARGE, 1000)
+    held.submit(1, 10, 1000)
     assert !held.is_late(0, 1000 + MAX_WAIT_MS) && held.is_late(0, 1001 + MAX_WAIT_MS)
+    assert !held.is_late(1, 1000 + MAX_SMALL_WAIT_MS) && held.is_late(1, 1001 + MAX_SMALL_WAIT_MS)
 }
 
 test "an answer counts until its client has read it or has left" {

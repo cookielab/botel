@@ -18,6 +18,8 @@ pub struct Options {
 pub enum Access {
     Reader,
     Writer,
+    /// The writer for work that is short, but worth waiting twice as long.
+    PatientWriter,
     /// The writer without a deadline, for work that isn't a request. It still waits no longer for locks.
     Upkeep,
 }
@@ -131,6 +133,7 @@ priv fn take_from(pool: Pool, access: Access) -> Conn fails { sql.Error } {
     let received = match access {
         .Reader => pool.readers.recv_timeout(pool.reader_wait.ns.to_u64()),
         .Writer | .Upkeep => pool.writer.recv_timeout(pool.writer_wait.ns.to_u64()),
+        .PatientWriter => pool.writer.recv_timeout(2 * pool.writer_wait.ns.to_u64()),
     }
     match move received {
         .Ok(conn) => {
@@ -145,7 +148,7 @@ priv fn take_from(pool: Pool, access: Access) -> Conn fails { sql.Error } {
 priv fn put_back(pool: Pool, access: Access, move conn: Conn) needs { Sys } {
     match access {
         .Reader => put(pool.readers, move conn),
-        .Writer | .Upkeep => put(pool.writer, move conn),
+        .Writer | .PatientWriter | .Upkeep => put(pool.writer, move conn),
     }
 }
 

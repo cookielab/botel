@@ -274,8 +274,10 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
             scope {
                 let maintenance = fork { run_maintenance(config.retention, config.retention_interval_seconds, stop) }
                 provide { Worker(config.trace_lookback_minutes, held, turn), http.SseHub.None } {
+                    let batches = fork { pools.batches.run() }
                     let telemetry = fork { pools.telemetry.run() }
                     pools.queries.run()
+                    batches.join_ok()
                     telemetry.join_ok()
                 }
                 stop.notify_all()
@@ -321,6 +323,7 @@ pub fn serve(move config: botel.Config)
     // As many as the readers of the database.
     let workers = std.num.min(4, http.WorkerPool.max_workers())
     let pools = Pools {
+        batches: http.WorkerPool.new(http.WorkerConfig { workers: 1 })?,
         telemetry: http.WorkerPool.new(http.WorkerConfig { workers: 1 })?,
         queries: http.WorkerPool.new(http.WorkerConfig { workers, max_response_bytes: MAX_RESPONSE_BYTES })?,
     }
