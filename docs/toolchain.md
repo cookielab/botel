@@ -32,7 +32,7 @@ blood test sqlite --asan
 Other packages need more:
 
 - `src/server` fails until `build/web` exists. `mise run assets` makes it.
-- `src/store` needs a library without `-DSQLITE_DEBUG`. With it, "live rows survive when only entries of deleted rows exceed the size limit" fails on the arm64 machine with an SQL error. We haven't looked for the reason.
+- `src/store` needs a library without `-DSQLITE_DEBUG` on a slow machine. With it, "live rows survive when only entries of deleted rows exceed the size limit" fails on the arm64 machine with `sql.Error.Timeout`, because a statement takes longer than its deadline of 8 s. It passes on the faster amd64 one, and here with a longer `deadline` in `sqlite/pool.blood`.
 - `src/store` always exits with 2, because two property tests run only in the VM. Nothing failed if the last line says `failed=0` and `refused=2`.
 
 ## Archive
