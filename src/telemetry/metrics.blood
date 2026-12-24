@@ -21,7 +21,7 @@ priv struct Items {
 
 /// A series of a histogram of seconds.
 priv struct Timing {
-    attributes: Vec<(str, str)>,
+    attributes: Vec<otel.Attribute>,
     counts: Vec<u64>,
     sum: f64 = 0.0,
 }
@@ -54,7 +54,7 @@ pub fn Meters.is_due(meters: Meters, now_ns: u64) -> bool {
 }
 
 /// Adds `ns` to the series with these attributes. All their values are chosen by the program, so there are few.
-priv fn observe(mut timings: Vec<Timing>, move attributes: Vec<(str, str)>, ns: u64) {
+priv fn observe(mut timings: Vec<Timing>, move attributes: Vec<otel.Attribute>, ns: u64) {
     let at = timings.find_index { timing => timing.attributes == attributes } ?? timings.len()
     if at == timings.len() { timings.push(Timing { attributes, counts: [ 0 for _ in 0..=BOUNDS.len ] }) }
     let seconds = ns.to_f64() / 1e9
@@ -82,15 +82,20 @@ pub fn Outbox.count_items(outbox: Outbox, signal: str, stored: u64, dropped: u64
 /// Counts how long a request has waited for its worker.
 pub fn Outbox.count_wait(outbox: Outbox, worker: str, ns: u64) {
     outbox.meters.with { mut meters =>
-        observe(mut meters.waits, [("botel.worker.name", worker.clone())], ns)
+        observe(mut meters.waits, [otel.Attribute.str("botel.worker.name", worker)], ns)
         meters.has_news = true
     }
 }
 
 /// Counts a request that was answered `ns` after it was complete.
 pub fn Outbox.count_request(outbox: Outbox, req: http.Request, status: u16, ns: u64) {
-    let attributes: Vec<(str, str)> = [("http.request.method", http.method_name(req.head.method)), ("http.route", req.pattern.clone()), ("http.response.status_code", "$status"), ("url.scheme", "http")]
-    if status >= 500 { attributes.push(("error.type", "$status")) }
+    let attributes: Vec<otel.Attribute> = [
+        otel.Attribute.str("http.request.method", http.method_name(req.head.method)),
+        otel.Attribute.str("http.route", req.pattern),
+        otel.Attribute.int("http.response.status_code", status.to_i64()),
+        otel.Attribute.str("url.scheme", "http"),
+    ]
+    if status >= 500 { attributes.push(otel.Attribute.str("error.type", "$status")) }
     outbox.meters.with { mut meters =>
         observe(mut meters.requests, attributes, ns)
         meters.has_news = true
@@ -112,11 +117,16 @@ priv fn resident_bytes(status: str) -> Option<i64> {
 
 // OTLP, field by field. The numbers are those of `metrics.proto`.
 
-priv fn write_attribute(mut to: proto.Writer, field: proto.FieldNumber, key: str, value: str) {
-    let (text, pair) = (proto.Writer.new(), proto.Writer.new())
-    text.present_string(1, value)
-    pair.string(1, key)
-    pair.message(2, text.finish())
+priv fn write_attribute(mut to: proto.Writer, field: proto.FieldNumber, attribute: otel.Attribute) {
+    let (value, pair) = (proto.Writer.new(), proto.Writer.new())
+    match attribute.value {
+        .Str(text) => value.present_string(1, text),
+        .Int(n) => value.present_int64(3, n),
+        // None of Botel's own has another type.
+        _ => (),
+    }
+    pair.string(1, attribute.key)
+    pair.message(2, value.finish())
     to.message(field, pair.finish())
 }
 
@@ -147,10 +157,10 @@ priv fn Export.point(export: Export) -> proto.Writer {
     point
 }
 
-priv fn Export.number(export: Export, value: i64, attributes: [(str, str)]) -> Vec<u8> {
+priv fn Export.number(export: Export, value: i64, attributes: [otel.Attribute]) -> Vec<u8> {
     let point = export.point()
     point.present_sfixed64(6, value)
-    for (key, text) in attributes { write_attribute(mut point, 7, key, text) }
+    for attribute in attributes { write_attribute(mut point, 7, attribute) }
     point.finish()
 }
 
@@ -162,17 +172,17 @@ priv fn Export.timing(export: Export, timing: Timing) -> Vec<u8> {
     point.present_double(5, timing.sum)
     point.packed_fixed64(6, timing.counts)
     point.packed_double(7, BOUNDS)
-    for (key, text) in timing.attributes { write_attribute(mut point, 9, key, text) }
+    for attribute in timing.attributes { write_attribute(mut point, 9, attribute) }
     point.finish()
 }
 
 /// All metrics as a request for `/v1/metrics`. What isn't known is left out.
-priv fn encode(meters: Meters, resource: [(str, str)], memory_bytes: Option<i64>, time_ns: u64) -> Vec<u8> {
+priv fn encode(meters: Meters, resource: [otel.Attribute], memory_bytes: Option<i64>, time_ns: u64) -> Vec<u8> {
     let export = Export { metrics: proto.Writer.new(), start_ns: meters.start_ns, time_ns }
     let (scope, sender) = (proto.Writer.new(), proto.Writer.new())
     scope.string(1, "botel")
     export.metrics.message(1, scope.finish())
-    let items = [ export.number(one.count, [("botel.signal", one.signal.clone()), ("botel.outcome", one.outcome.clone())]) for one in meters.items ]
+    let items = [ export.number(one.count, [otel.Attribute.str("botel.signal", one.signal), otel.Attribute.str("botel.outcome", one.outcome)]) for one in meters.items ]
     export.add("botel.ingest.items", "Spans, logs and points that were received", "{item}", 7, true, items)
     if !meters.waits.is_empty() {
         export.add("botel.worker.wait_time", "How long requests waited for their worker", "s", 9, false, [ export.timing(one) for one in meters.waits ])
@@ -182,7 +192,7 @@ priv fn encode(meters: Meters, resource: [(str, str)], memory_bytes: Option<i64>
     }
     if meters.database_bytes is .Some(bytes) { export.add("botel.database.size", "Size of the database without its free pages", "By", 5, false, [export.number(bytes, [])]) }
     if memory_bytes is .Some(bytes) { export.add("process.memory.usage", "The amount of physical memory in use", "By", 7, false, [export.number(bytes, [])]) }
-    for (key, value) in resource { write_attribute(mut sender, 1, key, value) }
+    for attribute in resource { write_attribute(mut sender, 1, attribute) }
     let (of_resource, request) = (proto.Writer.new(), proto.Writer.new())
     of_resource.message(1, sender.finish())
     of_resource.message(2, export.metrics.finish())

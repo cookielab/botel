@@ -11,8 +11,8 @@ test "metrics are due at first, every minute, and after ten seconds if something
 
 test "a time is counted in the first bucket whose bound it doesn't exceed, by its attributes" {
     let timings: Vec<Timing> = []
-    for ns in [0u64, 1_000_000, 1_000_001, 10_000_000_000, 10_000_000_001] { observe(mut timings, [("a", "1")], ns) }
-    observe(mut timings, [("a", "2")], 5)
+    for ns in [0u64, 1_000_000, 1_000_001, 10_000_000_000, 10_000_000_001] { observe(mut timings, [otel.Attribute.str("a", "1")], ns) }
+    observe(mut timings, [otel.Attribute.str("a", "2")], 5)
     assert timings.len() == 2
     assert timings[0].counts == [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
 }

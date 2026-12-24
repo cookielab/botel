@@ -20,7 +20,7 @@ pub struct Outbox {
     /// Botel observes itself. Nothing is recorded otherwise.
     pub is_on: bool,
     /// Who sends it, besides the logs, for which `log.otlp` takes only the name.
-    priv resource: Vec<(str, str)>,
+    priv resource: Vec<otel.Attribute>,
     priv tracer: std.sync.Mutex<otel.Tracer>,
     priv spans: otel.SharedBatchProcessor,
     pub logs: log.otlp.Queue,
@@ -30,8 +30,8 @@ pub struct Outbox {
 pub fn Outbox.new(is_on: bool, version: str) -> Outbox needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
     let limits = otel.SpanLimits { max_attribute_value_len: MAX_TEXT }
     // Two servers can send to one database, so each start has an ID of its own.
-    let resource: Vec<(str, str)> = [("service.name", SERVICE_NAME.clone()), ("service.version", version.clone()), ("service.instance.id", std.Uuid.v4()?.text())]
-    let sender = otel.Resource.new([ otel.Attribute.str(key, value) for (key, value) in resource ])
+    let resource: Vec<otel.Attribute> = [otel.Attribute.str("service.name", SERVICE_NAME), otel.Attribute.str("service.version", version), otel.Attribute.str("service.instance.id", std.Uuid.v4()?.text())]
+    let sender = otel.Resource.new(resource.clone())
     Outbox {
         is_on,
         resource,

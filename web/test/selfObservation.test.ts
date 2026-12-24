@@ -119,15 +119,20 @@ test("nothing is recorded by default", async () => {
 
 test("another server gets the telemetry, also that of the last second", async () => {
 	const got: Array<string> = []
-	const target = await listen(createHttpServer((request, response) => {
+	const bodies: Record<string, Buffer> = {}
+	const target = await listen(createHttpServer(async (request, response) => {
 		got.push(`${request.method} ${request.url} ${request.headers["x-botel-self"]} ${request.headers["content-type"]}`)
-		request.resume().on("end", () => response.end())
+		bodies[request.url!.split("/").at(-1)!] = Buffer.concat(await request.toArray())
+		response.end()
 	}))
 	// The slash at the end changes nothing, and neither does a path that looks like that of a signal.
 	const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: `${target}/v1/logstore/` })
 	await fetch(`${botel.url}/api/services`)
 	expect(await botel.stop()).toBe(0)
 	expect(got.sort()).toEqual(["logs", "metrics", "traces"].map((signal) => `POST /v1/logstore/v1/${signal} 1 application/x-protobuf`))
+	// The database makes texts of all attributes, but other servers tell the integer 200 (field 3) from the text "200" (field 1).
+	const status = Buffer.concat([Buffer.from("\n\x19http.response.status_code"), Buffer.of(0x12, 3, 0x18, 200, 1)])
+	expect([bodies.traces!.includes(status), bodies.metrics!.includes(status)]).toEqual([true, true])
 })
 
 test("a server that never answers slows neither requests nor the stop", async () => {
