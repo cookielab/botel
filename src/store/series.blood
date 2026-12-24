@@ -494,9 +494,10 @@ priv fn more_buckets(new: Option<Buckets>, old: Option<Buckets>) -> Option<Bucke
 }
 
 /// What was counted until the first point of a stream, if that is known.
-priv fn first_flow(point: Stream, series: SeriesRow, mut exports: Exports) -> Option<Flow> needs { sql.Db } fails { sql.Error } {
+priv fn first_flow(point: Stream, series: SeriesRow, window: Window, mut exports: Exports) -> Option<Flow> needs { sql.Db } fails { sql.Error } {
+    // From before the window, only the export right before the point says when it was counted.
     let from_ms: Option<i64> = .None
-    if point.start_ms is .Some(start) && start < point.time_ms { from_ms = .Some(start) }
+    if point.start_ms is .Some(start) && start >= window.start_ms && start < point.time_ms { from_ms = .Some(start) }
     if series.first_period == period_of(point.time_ms) {
         if exports.before(series.metric_id, point.time_ms)? is .Some(export) { from_ms = .Some(std.num.max(from_ms ?? export, export)) }
     }
@@ -549,7 +550,7 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
     }
     let .Some(at) = streams.find_index({ stream => stream.start_ms == new.start_ms }) else {
         if !reading.is_delta && !(reading.type is .Gauge) && row.time_ms > window.start_ms {
-            if first_flow(new, series, mut exports)? is .Some(flow) { group.add(window, flow, mut budget)? }
+            if first_flow(new, series, window, mut exports)? is .Some(flow) { group.add(window, flow, mut budget)? }
         }
         let size = if new.buckets is .Some(buckets) { buckets.counts.len() } else { 0 }
         if streams.len() >= std.num.clamp(MAX_COUNTS / std.num.max(size, 1), 1, MAX_STREAMS) { let _ = streams.try_remove(0) }

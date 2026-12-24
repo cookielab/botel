@@ -204,14 +204,12 @@ test "what the first point counts depends on what is known about the time before
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
             set_up()?
             let by_user = SeriesFilter { group_by: .Some("user"), ..five_minutes() }
-            // Botel hears of both for the first time after an hour. Without a start, nobody knows since when `b` counts.
+            // Botel hears of both for the first time after an hour. Nobody knows when they counted that.
             send_points("sum", MONOTONIC, "${counter(-3600, [(120, 3720), (180, 3780)], label("user", "a"))},${counter(UNKNOWN, [(120, 5000), (180, 5006)], label("user", "b"))}")?
             // It would have sent these before if there had been something to count.
             send_points("sum", MONOTONIC, "${counter(-3600, [(240, 12)], label("user", "c"))},${counter(UNKNOWN, [(240, 6)], label("user", "d"))}")?
             expect_lines(series_text(by_user)?, [
-                "a 1 {increase:180,rate:1}",
-                "0 {increase:60,rate:1}",
-                "1 {increase:60,rate:1}",
+                "a 1 {increase:60,rate:1}",
                 "2 {increase:60,rate:1}",
                 "c 1 {increase:12,rate:0.05}",
                 "3 {increase:12,rate:0.2}",
@@ -220,6 +218,19 @@ test "what the first point counts depends on what is known about the time before
                 "d 1 {increase:6,rate:0.025}",
                 "3 {increase:6,rate:0.1}",
             ])
+        }
+    }
+}
+
+test "a counter that has been idle since before the window counts nothing in it" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // 2 a second for an hour, and then nothing for two, in which no points came.
+            send_points("sum", MONOTONIC, counter(-10_800, [(-7260, 7080), (-7200, 7200), (30, 7200), (90, 7200)]))?
+            assert totals(five_minutes())? == ["- 1 0.0"]
         }
     }
 }
