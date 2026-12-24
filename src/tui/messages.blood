@@ -99,9 +99,11 @@ priv fn without_files(text: str) -> str {
     shown
 }
 
-/// `json` on many lines, with the size of each text that is only base64 instead of it.
-priv fn pretty_json(json: str) -> str {
-    let text = std.json.format_pretty(json) catch { std.json.Bad { .. } => json.clone() }
+/// `json` on many lines, without files.
+priv fn pretty_json(json: str) -> str { json_without_files(std.json.format_pretty(json) catch { std.json.Bad { .. } => json.clone() }) }
+
+/// `text`, which is JSON, with the size of each string that is only base64 instead of it.
+priv fn json_without_files(text: str) -> str {
     let shown = ""
     let (done, at): (u64, u64) = (0, 0)
     while (try text.find_from("\"", at)).ok() is .Some(quote) {
@@ -263,7 +265,7 @@ priv const NOISY_KEYS: [str; 6] = ["timeout", "workdir", "description", "filter"
 /// What matters of the arguments of a tool, on one line: how much there is to do, a path, a command or the like.
 priv fn summary_of(tool: str, input: std.json.Value) -> str {
     if input.as_str_view() is .Some(text) { return match json_in(text) { .Some(inner) => summary_of(tool, inner), .None => without_files(text) } }
-    let .Object { keys, values } = input else { return if input.is_null() { "" } else { std.json.encode(input) } }
+    let .Object { keys, values } = input else { return if input.is_null() { "" } else { json_without_files(std.json.encode(input)) } }
     if tool == "todowrite" && input.get_view("todos") is .Some(todos) && todos.is_array() { return "${todos.len()} todo${if todos.len() == 1 { "" } else { "s" }}" }
     if tool == "task" && text_in(input, ["description"]) is .Some(task) {
         return if text_in(input, ["subagent_type"]) is .Some(agent) { "$task [$agent]" } else { task.clone() }
@@ -274,13 +276,15 @@ priv fn summary_of(tool: str, input: std.json.Value) -> str {
         return "$path$offset$limit"
     }
     for key in ["command", "filePath", "file_path", "path", "url", "query", "pattern", "title", "name", "prompt"] {
-        if input.get_view(key) is .Some(value) && value.as_str() is .Some(text) && !text.is_empty() { return without_files(text) }
+        if input.get_view(key) is .Some(value) && value.as_str() is .Some(text) && !text.is_empty() {
+            return if text.len() >= 1000 && base64_end(text, 0) == text.len() { "[base64, ${format_bytes(bytes_of(text))}]" } else { without_files(text) }
+        }
     }
     let rest: Vec<str> = []
     for i in 0..keys.len() {
         if !has(NOISY_KEYS, keys.get(i)) { rest.push("${std.json.encode(keys.get(i))}:${std.json.encode(values.get(i))}") }
     }
-    if rest.is_empty() { "" } else { without_files("{${std.text.join(rest, ",")}}") }
+    if rest.is_empty() { "" } else { json_without_files("{${std.text.join(rest, ",")}}") }
 }
 
 /// The start of a text that is only shown on one line. Every part of a message has its role, and every answer the name and the

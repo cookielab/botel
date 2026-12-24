@@ -69,6 +69,12 @@ test "files in texts and in the answers of tools are not shown as base64" {
     ]
 }
 
+test "the line of a tool call has no base64 either" {
+    for (input, wanted) in [("{\"image\":\"${png()}\"}", "{\"image\":\"[base64, 3 kB]\"}"), ("{\"query\":\"${png()}\"}", "[base64, 3 kB]"), ("[\"${png()}\"]", "[\"[base64, 3 kB]\"]")] {
+        assert build("[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool-call\",\"toolName\":\"look\",\"input\":$input}]}]")[0].summary == wanted
+    }
+}
+
 test "a prompt in any other form is shown as it is" {
     assert said("null").is_empty() && said("[]").is_empty()
     for odd in ["7", "{\"a\":1}", "[null]", "[[1]]", "[{\"role\":1}]", "[{\"role\":\"user\",\"content\":7}]", "{\"messages\":7}", "${"[".repeat(400)}${"]".repeat(400)}"] { assert said(odd).len() == 1 }
