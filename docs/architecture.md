@@ -119,6 +119,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 
 - The routes that read the database are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
 - The two OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take over a hundred times their size in memory. What it would store, with the attributes of the resource for every span and log, may count 320 MB. That keeps it from holding the writer for much more than 5 s. More gets 413.
+- They accept gzip. The limits count the unpacked body, which needs room before it is unpacked.
 - JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
 - A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON, except those that the HTTP server makes by itself, such as the 413 for a body that is too long and the 400 for a URL with a broken escape.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
@@ -186,13 +187,14 @@ One Mise task, `ci`, runs everything. Forgejo runs it in one job on the `docker`
 
 ## 9. Self-observation
 
-Off by default, from 2.1. The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `log.otlp`. Metrics use our own OTLP encoder, from 3.2. A background task sends everything to the configured URL, by default Botel itself, through bounded queues that drop when full.
+Off by default, since [2.1](specs/2.1-self-observation.md). The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `log.otlp`. Metrics use our own OTLP encoder, from 3.2. A background task sends everything to the configured address, by default Botel itself, through bounded queues that drop when full. The address has no name to look up, because nothing can cancel that when the server stops.
 
 What stops loops:
 
 1. Ingest routes, health and maintenance never create spans or logs.
-2. Export requests carry an `X-Botel-Self` header, and the ingest counters skip them.
-3. Metrics are sent only when a value has changed.
-4. Exporter failures go to stderr, never to `std.Log`.
+2. What the web app asks for only to keep a page up to date carries `X-Botel-Refresh` and isn't recorded.
+3. Export requests carry an `X-Botel-Self` header, and the ingest counters of 3.2 skip them. Neither header gives any rights.
+4. Metrics are sent only when a value has changed.
+5. Exporter failures go to stderr, never to `std.Log`.
 
 Rejected: writing Botel's own telemetry straight into the store, because it would skip the path every other app uses.

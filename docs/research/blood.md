@@ -23,6 +23,8 @@ Researched 2026-12-22 against Blood 0.0.19 (`anomalyco/blood` at `dd1c870d`, rel
 - Probed: a C pointer declared as a handle struct stops the program with `assertion_failed` when C returns null, also through an out-parameter. Declare it as `Option` where null is possible.
 - Probed on 0.0.21: a forked task cannot use `std.sys.Env` or another service that isn't `shareable`, also through a function that it calls. Read the environment before.
 - Probed on 0.0.21: a layer for a `shareable` service can own a channel, as `File.Open` in `sqlite/pool.blood` does, but it cannot borrow one through a parameter. The layer of a service that isn't `shareable` can, and one task can use it.
+- Probed on 0.0.21: `match` on a borrowed enum copies its payload. In a layer around `sql.Db`, that copied all rows of each statement. `match move` doesn't.
+- Probed on 0.0.21: cancelling a task ends a request of `http.ClientFetch` that waits for its socket, but not `std.sys.Dns`, which is `getaddrinfo` and can take 10 s.
 - No way to embed files in a binary was found, so web assets ship beside it.
 - A package can compile and link C sources through its `ffi` field. (`docs/guide/ffi.md`)
 - `Map` is not safe against hostile keys. Use `std.SecureMap` for keys that come from telemetry.
@@ -35,12 +37,12 @@ Researched 2026-12-22 against Blood 0.0.19 (`anomalyco/blood` at `dd1c870d`, rel
 | HTTP server and client | `http` | `@derive(http.Api)` gives router, client and OpenAPI. The `App` handler runs on one reactor thread. `WorkerHandler` is a `shareable` service and `sql.Db` is not, so a worker handler cannot declare it. It can provide `sql.Db` itself from a `shareable` connection pool, which both prototypes did. Bodies are limited to 1 MiB by default and are not decompressed. |
 | SQL | `sql` | Typed queries over the `sql.Db` service. Botel provides that service from the SQLite C library, not from `sql.sqlite`. See [architecture](../architecture.md#1-sqlite-engine). |
 | Protobuf | `proto` | Wire codec, no `.proto` parser in the package. |
-| Tracing SDK | `otel` | Traces only. |
-| Log export | `log.otlp` | Sends `std.Log` records over OTLP. |
+| Tracing SDK | `otel` | Traces only. It has a bounded queue, and the program must run the task that sends. |
+| Log export | `log.otlp` | Sends `std.Log` records over OTLP. `drain_once` sends a batch from a task of ours. `with_worker` has its own, which can go on for 5 s after its end. |
 | Metrics primitives | `metrics` | Prometheus-style counters, gauges, histograms. There is no OTLP metrics exporter, so that one is ours to write. |
 | Terminal UI | `tui`, `terminal` | Has a headless `TestApp`. Needs `allow_ffi`. `tui.run` is the whole loop, and `terminal` restores the screen after signals, a suspension and traps. The rest is in the spec of [1.12](../specs/1.12-tui.md). |
 | JSON-RPC, for MCP | `jsonrpc` | |
-| gzip, zstd, deflate | `std.compress` | Sentry envelopes and OTLP bodies arrive compressed. |
+| gzip, zstd, deflate | `std.compress` | Sentry envelopes and OTLP bodies arrive compressed. `http.decode_content` unpacks with a limit. |
 
 ## What `bsqlite` cannot do that Motel does
 
