@@ -78,10 +78,15 @@ priv fn asset(text: Option<str>, name: str, content_type: str) -> http.Response 
 /// Lets the page load nothing from elsewhere, whatever telemetry holds.
 priv const PAGE_POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
+/// Takes a window away from the page that opened it. With one click, that page could move it to one name of this machine after the
+/// other, and each keeps connections.
+priv const OPENER_POLICY: str = "Cross-Origin-Opener-Policy"
+
 priv fn web_page(assets: Assets) -> http.Response {
     asset(assets.index, "index.html", "text/html; charset=utf-8")
         .with_header("Cache-Control", "no-cache")
         .with_header("Content-Security-Policy", PAGE_POLICY)
+        .with_header(OPENER_POLICY, "same-origin")
 }
 
 /// A file from `web/assets`. Its name has a hash of its content, so browsers may keep it.
@@ -123,7 +128,7 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, out
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        if refusal(meta, req, trusted_hosts) is .Some(reason) { return .Reply(failure(403, reason)) }
+        if refusal(meta, req, trusted_hosts) is .Some(reason) { return .Reply(failure(403, reason).with_header(OPENER_POLICY, "same-origin")) }
         // One that says more than this is refused.
         let most = if is_telemetry(meta) { MAX_OTLP_BYTES } else { MAX_BODY_BYTES }
         let bytes: Option<u64> = if req.head.chunked { .None } else { .Some(std.num.min(req.head.content_length, most)) }
@@ -133,9 +138,11 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, out
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        // Nothing that a page of another origin causes may keep a connection, or it could take all of them. Its links open pages, and
+        // a browser asks for `/favicon.ico` by itself after a refusal.
+        if is_envelope(meta) || meta.route_id >= PAGE_ROUTES || meta.match_status != 200 { head.headers.set("Connection", "close") ?? () }
         if !is_envelope(meta) { return }
-        // Pages that are open would take all connections otherwise, up to six for each site.
-        for (name, value) in [("Connection", "close"), ("Access-Control-Allow-Origin", "*"), ("Access-Control-Expose-Headers", "Retry-After")] {
+        for (name, value) in [("Access-Control-Allow-Origin", "*"), ("Access-Control-Expose-Headers", "Retry-After")] {
             head.headers.set(name, value) ?? ()
         }
     }

@@ -203,6 +203,14 @@ test("requests reach a route only from its own pages, programs and hosts that ar
 		if (status !== expected) wrong.push([status, expected, method, path, headers])
 	}))
 	expect(wrong).toEqual([])
+	// A page that has moved a window here loses it, and nothing that it causes keeps a connection. Each of these ends when the server closes.
+	const foreign = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document"
+	for (const [line, headers, status] of [["GET /traces", foreign, 200], ["GET /api/errors", foreign, 403], ["GET /favicon.ico", "Sec-Fetch-Site: same-origin", 404]] as const) {
+		expect([line, await keepOpen(botel.url, `${line} HTTP/1.1\r\nHost: h1.localhost:${port}\r\n${headers}`, "")]).toEqual([line, expect.stringContaining(`${status}`)])
+	}
+	for (const [path, headers] of [["/", {}], ["/traces", { "sec-fetch-site": "same-origin" }], ["/api/errors", { origin: "http://evil.example" }]] as const) {
+		expect([path, (await fetch(`${botel.url}${path}`, { headers })).headers.get("cross-origin-opener-policy")]).toEqual([path, "same-origin"])
+	}
 	// CORS is on the route for envelopes and nowhere else.
 	for (const path of [services, "/api/errors", "/api/health", "/", "/openapi.json", "/nothing"]) expect([path, (await fetch(`${botel.url}${path}`)).headers.get("access-control-allow-origin")]).toEqual([path, null])
 })

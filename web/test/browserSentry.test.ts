@@ -33,7 +33,7 @@ test("pages of another origin report their errors with both versions of the SDK,
 		await page.goto(site)
 		await expect.poll(async () => (await errorsOfBuild(build)).length).toBe(4)
 		// The page can read every answer, also that for the refused one.
-		expect(new Set(statuses)).toEqual(new Set([200]))
+		await expect.poll(() => new Set(statuses)).toEqual(new Set([200]))
 		await expect.poll(() => errors).toEqual(["nobody caught it"])
 		const [uncaught, saved, opened, openedBefore] = await errorsOfBuild(build)
 		expect([uncaught, saved, opened, openedBefore].map((error) => error!.value)).toEqual(["nobody caught it", "no user 3", "no user 2", "no user 1"])
@@ -114,6 +114,15 @@ test("a page that somebody opens by accident reads nothing and stores nothing, a
 		await other.goto(site)
 		const [answer] = await Promise.all([other.waitForResponse((response) => response.url().startsWith(botel.url)), other.evaluate(act)])
 		expect(answer.status()).toBe(403)
+	}
+	// A window that this page opens can be moved to Botel once. Then it is no longer the page's.
+	for (const path of ["/traces", "/api/errors"]) {
+		const opener = await browser.newPage()
+		await opener.goto(site)
+		await opener.evaluate("document.body.innerHTML = '<button>open</button>'; document.querySelector('button').onclick = () => { opened = window.open('about:blank') }")
+		const [opened] = await Promise.all([opener.waitForEvent("popup"), opener.click("button")])
+		await Promise.all([opened.waitForResponse((response) => response.url().includes(path)), opener.evaluate(`opened.location = "http://p1.localhost:${port}${path}"`)])
+		await expect.poll(() => opener.evaluate("opened.closed")).toBe(true)
 	}
 	// The web app itself works, and so does a link to it.
 	await page.goto(site)
