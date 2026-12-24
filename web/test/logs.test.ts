@@ -9,7 +9,7 @@ import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs
 import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace"
 import { Effect } from "effect"
 import { expect, test } from "vitest"
-import { startBotel, temporaryDatabase } from "./botel.ts"
+import { spawnServer, startBotel, temporaryDatabase } from "./botel.ts"
 
 const run = Effect.runPromise
 
@@ -202,6 +202,20 @@ test("a request that would store far more than it holds is refused, and a full b
 	const stored = await post(botel, "/v1/traces", "application/json", batch)
 	expect(await stored.json()).toEqual({ insertedSpans: 8192 })
 }, 30_000)
+
+test("a server whose output nobody reads any more refuses, answers and stops as usual", async () => {
+	const { child, output, exited } = spawnServer(temporaryDatabase())
+	await expect.poll(() => output.stderr, { timeout: 5_000 }).toContain("listening on")
+	const url = `http://${output.stderr.match(/127\.0\.0\.1:\d+/)![0]}`
+	child.stdout.destroy()
+	child.stderr.destroy()
+	const scope = { name: "x".repeat(200_000) }
+	const body = JSON.stringify({ resourceLogs: [{ scopeLogs: [{ scope, logRecords: Array(4000).fill({}) }] }] })
+	for (let i = 0; i < 3; i++) expect((await fetch(`${url}/v1/logs`, { method: "POST", headers: { "content-type": "application/json" }, body })).status).toBe(413)
+	expect((await fetch(`${url}/api/services`)).status).toBe(200)
+	child.kill("SIGTERM")
+	expect(await exited).toBe(0)
+})
 
 test("log lists have Motel's bounds", async () => {
 	const botel = await startBotel(temporaryDatabase())

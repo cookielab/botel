@@ -44,7 +44,7 @@ export const runBotel = (args: ReadonlyArray<string>, databasePath: string, sett
 export const spawnServer = (databasePath: string, settings: Record<string, string> = {}) => {
 	const child = spawn(binary, ["server"], {
 		env: environment(databasePath, settings),
-		stdio: ["ignore", "ignore", "pipe"],
+		stdio: ["ignore", "pipe", "pipe"],
 	})
 	onTestFinished(() => {
 		child.kill("SIGKILL")

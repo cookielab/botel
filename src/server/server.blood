@@ -316,6 +316,9 @@ pub fn serve(move config: botel.Config)
         },
     }
     defer botel.daemon.unregister(config.state_dir, entry)
+    // A line on stderr that nobody reads any more must not end the server. No process that it starts inherits this, because
+    // only the lines above start one, on macOS.
+    std.sys.Process.ignore_sigpipe()
     std.sys.Stdio.eprintln("botel: listening on ${config.host.text()}:${handle.port()}")
     scope {
         let database = fork { run_database(config, workers, pool, handle)? }
