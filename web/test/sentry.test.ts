@@ -176,10 +176,10 @@ test("requests reach a route only from its own pages, programs and hosts that ar
 		[200, "GET", services, { "Sec-Fetch-Site": "same-origin" }], [200, "GET", services, { "Sec-Fetch-Site": "none" }], [200, "POST", traces, { Origin: `http://127.0.0.1:${port}` }],
 		// Those of others, also on another port.
 		[403, "GET", services, { "Sec-Fetch-Site": "same-site" }], [403, "GET", services, { "Sec-Fetch-Site": "cross-site" }], [403, "GET", services, { Origin: "http://127.0.0.1:1" }], [403, "GET", services, { Origin: "null" }],
-		[403, "GET", services, { "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate" }], [403, "GET", "/api/health", { "Sec-Fetch-Site": "cross-site" }],
+		[403, "GET", services, { "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document" }], [403, "GET", "/api/health", { "Sec-Fetch-Site": "cross-site" }],
 		[403, "POST", traces, { Origin: "http://127.0.0.1:1" }], [403, "POST", "/v1/logs", { Origin: "null" }], [403, "POST", "/v1/metrics", { "Sec-Fetch-Site": "same-site" }],
-		// A link to a page of the web app, but not a frame's request for it.
-		[200, "GET", "/traces", { "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate" }], [403, "GET", "/traces", { "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors" }],
+		// A link to a page of the web app, but no frame with it.
+		[200, "GET", "/traces", { "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document" }], ...["iframe", "frame", "object", "embed", ""].map((dest) => [403, "GET", "/traces", { "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", ...(dest && { "Sec-Fetch-Dest": dest }) }] as const),
 		// Who may send errors.
 		...["http://localhost:3000", "https://shop.localhost", "http://127.0.0.1:1", "http://10.0.0.7", "http://172.16.0.1", "http://192.168.1.5:80", "http://169.254.0.1", "http://[::1]:3000", "https://shop.test", "http://devbox:8080"].map((Origin) => [200, "POST", envelopes, { Origin }] as const),
 		...["https://evil.example", "null", "", "http://8.8.8.8", "http://172.32.0.1", "http://192.169.0.1", "http://localhost.evil.example", "http://10.evil.example", "http://shop.test.evil.example", "http://[2001:db8::1]"].map((Origin) => [403, "POST", envelopes, { Origin }] as const),

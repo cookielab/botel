@@ -71,8 +71,10 @@ priv fn refusal(meta: http.RequestMeta, req: http.Request, trusted: Vec<str>) ->
             _ => .None,
         }
     }
-    // A link may open a page of the web app. It has no data in it.
-    let is_link = meta.route_id >= PAGE_ROUTES && meta.route_id != http.NO_ROUTE && req.header("sec-fetch-mode") == .Some("navigate")
+    // A link may open a page of the web app. It has no data in it. A frame navigates too, but its page may have hundreds of them,
+    // each with a connection.
+    let is_page = meta.route_id >= PAGE_ROUTES && meta.route_id != http.NO_ROUTE
+    let is_link = is_page && req.header("sec-fetch-mode") == .Some("navigate") && req.header("sec-fetch-dest") == .Some("document")
     if is_foreign(req) && !is_link { return .Some("pages of other origins may only send errors") }
     // Containers use names of their own to send telemetry, but no browser does.
     if is_telemetry(meta) && origin is .None { return .None }
