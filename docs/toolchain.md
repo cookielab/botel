@@ -14,6 +14,7 @@ mise doesn't install Blood's system dependencies: Xcode Command Line Tools on ma
 - **Pin an exact version.** Blood has no backward compatibility before 1.0.
 - **Don't set `toolchain:` in `package.blood` or `workspace.blood`.** If it differs from the mise version, Blood downloads that version into `~/.blood` and runs it instead.
 - **Don't use `blood update`.** It manages `~/.blood`, not the mise install.
+- **Set `BLOOD_QUERY_V2_COLD=1` when a result matters.** After a change that swaps two calls whose names have the same length, 0.0.21 can run the old code and pass its tests ([#2519](https://github.com/anomalyco/blood/issues/2519)). A fresh clone doesn't help, because `~/.cache/blood` keeps the old code too. CI starts without any cache of Blood.
 
 ## AddressSanitizer
 
