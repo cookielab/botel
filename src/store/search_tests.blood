@@ -64,7 +64,7 @@ test "aggregates trace stats by operation" {
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             seed()?
-            assert stats("operation", .AverageDuration, TraceFilter { since_ms: 0, service: .Some("test-api") })? == ["ai.generateText 35000.0 1", "SessionProcessor.stream 3000.0 2"]
+            assert stats("operation", .AverageDuration, TraceFilter { since_ms: 0, service: .Some("test-api") })? == ["ai.streamText 35000.0 1", "SessionProcessor.stream 3000.0 2"]
         }
     }
 }
