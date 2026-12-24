@@ -95,6 +95,14 @@ test "a source line keeps an error in its group when it moves" {
     }
 }
 
+test "the query of a module doesn't count, which the SDK for Node sends" {
+    provide { std.sys.Host } {
+        let of = ["cart.mjs", "cart.mjs?t=1", "cart.mjs?t=2"]
+        let groups = [ group(exception("Error", "", frame("/src/cart.mjs", "load", 7, ",\"module\":\"$module\"")))? for module in of ]
+        assert groups[0] == groups[1] && groups[1] == groups[2]
+    }
+}
+
 test "a message is the same with and without a stack, and from one template" {
     provide { std.sys.Host } {
         let alone = record(",\"message\":\"a\"")?.fingerprint

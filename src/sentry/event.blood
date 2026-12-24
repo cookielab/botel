@@ -101,7 +101,7 @@ priv fn add_frames(mut hash: std.hash.Blake3, exception: std.json.Cursor) -> boo
     while next(mut list) is .Some(frame) {
         let whose = is_app(frame)
         if whose == .Some(false) || needs_app && whose is .None { continue }
-        let parts = [text(frame, "module") ?? "", file_path(text(frame, "filename") ?? ""), text(frame, "function") ?? "", place_in_file(frame)]
+        let parts = [file_path(text(frame, "module") ?? ""), file_path(text(frame, "filename") ?? ""), text(frame, "function") ?? "", place_in_file(frame)]
         if parts[0].is_empty() && parts[1].is_empty() && parts[2].is_empty() && parts[3].is_empty() { continue }
         let own = std.hash.Blake3.new()
         for part in parts { add(mut own, part) }
