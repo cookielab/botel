@@ -73,3 +73,19 @@ test "80,000 plain logs, as many as a body holds, stay below the bound of one re
         check_stored(80_000 * botel.store.logs_bytes(std.json.decode<botel.otlp.LogExport>(body)?.records()?))?
     }
 }
+
+/// A copy for every log would need more.
+@budget(max_heap_allocs: 50)
+priv fn refuse_early(move export: botel.otlp.LogExport) -> bool needs { std.sys.Random } fails { std.sys.IoError } {
+    try { let _ = log_records(export)?; false } catch { TooMuch {} => true, error => fail error }
+}
+
+test "the name of a scope is counted for every record before it is copied" {
+    provide { std.sys.Host } {
+        let name = "x".repeat(4_000_000)
+        let logs = std.text.join([ "{}" for _ in 0..100 ], ",")
+        assert refuse_early(std.json.decode<botel.otlp.LogExport>("{\"resourceLogs\":[{\"scopeLogs\":[{\"scope\":{\"name\":\"$name\"},\"logRecords\":[$logs]}]}]}")?)?
+        let traces = std.json.decode<botel.otlp.TraceExport>("{\"resourceSpans\":[{\"scopeSpans\":[{\"scope\":{\"name\":\"$name\"},\"spans\":[$logs]}]}]}")?
+        assert (try { let _ = trace_records(traces)?; false } catch { TooMuch {} => true, error => fail error })
+    }
+}

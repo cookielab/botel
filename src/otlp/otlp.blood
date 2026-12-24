@@ -375,6 +375,38 @@ pub fn TraceExport.records(move export: TraceExport) -> Vec<botel.store.Resource
     records
 }
 
+/// How many bytes the names of the scopes take in `records`, which copies them for each span.
+pub fn TraceExport.scope_bytes(export: TraceExport) -> u64 {
+    let bytes: u64 = 0
+    if export.resource_spans is .Some(groups) {
+        for group in groups {
+            if group.scope_spans is .Some(scopes) {
+                for scope_spans in scopes {
+                    if scope_spans.spans is .Some(spans) { bytes += spans.len() * name_bytes(scope_spans.scope) }
+                }
+            }
+        }
+    }
+    bytes
+}
+
+/// The same for logs.
+pub fn LogExport.scope_bytes(export: LogExport) -> u64 {
+    let bytes: u64 = 0
+    if export.resource_logs is .Some(groups) {
+        for group in groups {
+            if group.scope_logs is .Some(scopes) {
+                for scope_logs in scopes {
+                    if scope_logs.log_records is .Some(logs) { bytes += logs.len() * name_bytes(scope_logs.scope) }
+                }
+            }
+        }
+    }
+    bytes
+}
+
+priv fn name_bytes(scope: Option<Scope>) -> u64 { if scope is .Some(found) && found.name.value is .Some(name) { name.len() } else { 0 } }
+
 priv fn log_record(move log: LogRecord, scope_name: Option<str>) -> botel.store.LogRecord needs { std.sys.Random } fails { std.sys.IoError } {
     let attributes = attribute_map(log.attributes)?
     let time = if log.time_unix_nano is .Absent | .Int(0) { log.observed_time_unix_nano } else { log.time_unix_nano }
