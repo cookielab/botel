@@ -174,6 +174,13 @@ describe("terminal interface", () => {
 		await third.shows("GET /posts")
 	}, 60_000)
 
+	test("remembers the service of the very first start, which has yet to create the directory", async () => {
+		const { database, settings } = await setUp()
+		const { shows } = openTerminal(binary, database, { ...settings, BOTEL_OTEL_SERVICE_NAME: "shop" })
+		await shows("No services reporting yet")
+		expect(readFileSync(join(dirname(database), "last-service.txt"), "utf8")).toBe("shop")
+	}, 60_000)
+
 	test("restart opens the interface with a new daemon", async () => {
 		const { database, settings, run } = await setUp()
 		const { pid } = JSON.parse((await run("start")).stdout) as { readonly pid: number }

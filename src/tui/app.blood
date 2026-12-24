@@ -149,7 +149,6 @@ priv const CHECKING: str = "Checking managed daemon..."
 pub fn App.new(url: str, service: str, theme: ThemeName) -> App {
     let app = App { url: url.clone(), service: service.clone(), theme }
     app.effects.push(.Start)
-    app.effects.push(.RememberService(service.clone()))
     app
 }
 
@@ -285,6 +284,8 @@ pub fn App.on_message(mut app: App, msg: Msg, now: u64) {
         .Starting(text) => if app.stage is .Starting(_) { app.stage = .Starting(text.clone()) },
         .Started => {
             app.stage = .Ready
+            // Not before, because only the daemon creates the directory.
+            app.effects.push(.RememberService(app.service.clone()))
             app.refresh(now)
         },
         .Failed(failure) => {
