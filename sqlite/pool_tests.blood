@@ -193,6 +193,19 @@ test "borrowing waits its time and then fails with Busy" {
     }
 }
 
+test "a statement that fails gives its connection back" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, writer_wait: std.time.millis(50)) } {
+            provide { Connection(.Writer) } { sql.exec_script("CREATE TABLE t(x UNIQUE); INSERT INTO t VALUES(1)")? }
+            for _ in 0..2 { assert (try insert_as_writer(1)) is .Err(sql.Error.UniqueViolation) }
+            insert_as_writer(2)?
+        }
+    }
+}
+
 test "parallel tasks share the pool" {
     provide { std.sys.Host, Sys, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
