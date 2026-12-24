@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP, and errors from Sentry's SDKs. Traces, logs and the calls to language models are shown in the browser and in the terminal, and metrics as charts in the browser. All but the errors can also be queried on the command line and through MCP, and everything over HTTP. Pages and commands for errors come next, as the [plan](docs/plan.md) says.
+A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP, and errors from Sentry's SDKs. Traces, logs and the calls to language models are shown in the browser and in the terminal, and metrics as charts in the browser. Everything can be queried over HTTP, and all but the errors through MCP and on the command line, which has only the spans of calls to language models. Pages and commands for errors come next, as the [plan](docs/plan.md) says.
 
 ## Build and run
 
