@@ -61,7 +61,7 @@ pub fn period_of(time_ms: i64) -> i64 { time_ms / PERIOD_MS }
 
 // What a request counts for each row besides its texts, as in `ingest.blood`. They follow the time that the rows take. Every
 // point counts as if its series were new.
-priv const METRIC_ROW_BYTES: u64 = 3072
+priv const METRIC_ROW_BYTES: u64 = 4096
 pub const POINT_ROW_BYTES: u64 = 1024
 
 /// About how many bytes `ingest_metrics` would write. Every metric stores the attributes of its resource and scope again.
