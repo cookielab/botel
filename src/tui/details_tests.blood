@@ -436,3 +436,10 @@ test "with one service ] leaves the waterfall open" {
     send(mut screen, "\r][")
     assert screen.app.place == .Waterfall
 }
+
+test "the wheel moves nothing behind the help" {
+    let screen = show_trace([span_of("s", 0, .None, "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\"}")], 80, 12)
+    send(mut screen, "\r\r?")
+    for _ in 0..4 { send(mut screen, "\x1b[<65;9;9M") }
+    assert screen.app.trace.content.offset == 0 && screen.app.trace.content.selected == 0
+}

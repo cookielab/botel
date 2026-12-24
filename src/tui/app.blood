@@ -677,6 +677,7 @@ pub fn App.on_event(mut app: App, event: terminal.Event, input: [u8], now: u64) 
 
 /// Moves the rows under the mouse without the selection.
 priv fn App.scroll_at(mut app: App, x: u64, y: u64, by: i64) {
+    if app.is_help_open { return }
     let layout = app.layout()
     if app.picker.is_open {
         app.picker.move_by(by)
