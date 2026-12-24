@@ -59,15 +59,20 @@ priv fn draw_failure(failure: Failure, choice: u64, theme: Theme, columns: u64, 
         ],
         .None => [],
     }
-    // The title, two empty lines, the hint, and what is always there. The message gets the rest.
-    let around = 5 + details.len() + actions.len()
+    // The title and the empty line above the actions. If there is no room for all, the actions come first, then the hint with
+    // an empty line, three lines of the message, the details, and the rest of the message.
+    let room = lines.saturating_sub(3 + actions.len())
+    let has_hint = room >= 3
+    if has_hint { room -= 2 }
+    let detail_count = std.num.min(room.saturating_sub(3), details.len())
+    let message_lines = std.num.max(room - detail_count, 1)
     v.row(width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
         v.col(width: panel_width(columns, 96)) { v =>
             draw_title(if failure.other is .Some(_) { "Daemon Configuration Conflict" } else { "Startup Error" }, theme.error, theme, mut v)
-            v.box(width: .Fill, max_height: std.num.max(lines.saturating_sub(around), 1).to_u16(), clip: true) { v =>
+            v.box(width: .Fill, max_height: message_lines.to_u16(), clip: true) { v =>
                 v.text_untrusted(failure.message, width: .Fill, foreground: theme.text, wrap: true)
             }
-            for detail in details { line(mut v, detail, theme.muted) }
+            for i in 0..detail_count { line(mut v, details[i], theme.muted) }
             v.spacer(.Fill, .fixed(1))
             for i in 0..actions.len() {
                 let name = actions[i].1
@@ -77,8 +82,10 @@ priv fn draw_failure(failure: Failure, choice: u64, theme: Theme, columns: u64, 
                     line(mut v, "$mark $name", if is_selected { theme.selected_text } else { theme.text })
                 }
             }
-            v.spacer(.Fill, .fixed(1))
-            line(mut v, "↑↓ select · enter run", theme.count)
+            if has_hint {
+                v.spacer(.Fill, .fixed(1))
+                line(mut v, "↑↓ select · enter run", theme.count)
+            }
         }
     }
 }

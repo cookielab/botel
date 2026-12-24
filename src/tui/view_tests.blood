@@ -54,8 +54,10 @@ test "every screen fits every size" {
             paint(mut screen)
             assert tui.lint_layout(screen.terminal_app.rt.view.decl, screen.terminal_app.rt.laid).is_empty()
         }
-        // What can be done must stay on the screen.
-        if lines >= 24 { assert screen.terminal_app.contains("[q] Quit") }
+        // What can be done must stay on the screen, and something of what happened.
+        if lines >= 8 {
+            for shown in ["the daemon stopped", "[r] Retry", "[k] Stop", "[q] Quit"] { assert screen.terminal_app.contains(shown) }
+        }
     }
 }
 
