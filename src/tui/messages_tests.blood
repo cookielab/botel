@@ -128,3 +128,14 @@ test "an answer belongs to the last call before it that has its ID" {
         assert [found[0].clone(), found[2].clone(), found[4].clone()] == ["tool: TOOL RESULT · tool  | early", "tool: TOOL RESULT · read a | A", "tool: TOOL RESULT · list b | B"]
     }
 }
+
+test "what every part of a message or every answer repeats is short, however long it was sent" {
+    let long = "word ".repeat(40_000)
+    let parts = std.text.join(["\"x\"" for _ in 0..50], ",")
+    for chunk in build("[{\"role\":\"$long\",\"content\":[$parts]}]") { assert chunk.role.starts_with("word word") && chunk.role.ends_with("…") && chunk.role.len() < 400 }
+    let answers = std.text.join(["{\"type\":\"tool_call_response\",\"id\":\"1\",\"response\":\"ok\"}" for _ in 0..50], ",")
+    let chunks = build("[{\"role\":\"assistant\",\"parts\":[{\"type\":\"tool_call\",\"id\":\"1\",\"name\":\"$long\",\"arguments\":{\"command\":\"$long\"}},$answers]}]")
+    for chunk in chunks { assert chunk.summary.starts_with("word word") && chunk.summary.len() < 400 && chunk.name.starts_with("word word") && chunk.name.len() < 400 }
+    // The arguments are all there.
+    assert chunks.len() == 51 && chunks[0].body.len() > long.len()
+}

@@ -231,7 +231,7 @@ priv fn chunks_in(part: std.json.Value) -> Vec<Chunk> {
         let input: view std.json.Value = if key is .Some(found) && part.get_view(found) is .Some(value) { value } else { nothing }
         let tool = text_in(part, NAME_KEYS) ?? ""
         let body = if input.is_null() || input.is_object() && input.len() == 0 { "" } else { pretty(input) }
-        let chunks: Vec<Chunk> = [Chunk { kind: .ToolCall, name: tool, summary: summary_of(tool, input), body, call_id }]
+        let chunks: Vec<Chunk> = [Chunk { kind: .ToolCall, name: label(tool), summary: label(summary_of(tool, input)), body, call_id }]
         chunks.append_move(unread(part, [key, name, id, other_id]))
         return chunks
     }
@@ -280,6 +280,13 @@ priv fn summary_of(tool: str, input: std.json.Value) -> str {
     if rest.is_empty() { "" } else { without_files("{${std.text.join(rest, ",")}}") }
 }
 
+/// The start of a text that is only shown on one line. Every part of a message has its role, and every answer the name and the
+/// summary of its call, so long ones would take gigabytes.
+priv fn label(text: str) -> str {
+    let line = one_line(text)
+    if line.len() <= 300 { line } else { "${line[..std.text.floor_char_boundary(line, 300)]}…" }
+}
+
 /// The chunks of a conversation while its messages are read.
 priv struct Reader {
     chunks: Vec<Chunk> = [],
@@ -289,9 +296,10 @@ priv struct Reader {
 /// Ends a message with `parts`. One without any still says that it was there.
 priv fn add_message(mut reader: Reader, role: str, move parts: Vec<Chunk>) {
     if parts.is_empty() { parts.push(Chunk { kind: .Empty }) }
+    let speaker = label(role)
     let at: u64 = 0
     for part in move parts {
-        reader.chunks.push(Chunk { id: "m${reader.messages}p$at", role: role.clone(), message: reader.messages, ..part })
+        reader.chunks.push(Chunk { id: "m${reader.messages}p$at", role: speaker.clone(), message: reader.messages, ..part })
         at += 1
     }
     reader.messages += 1
