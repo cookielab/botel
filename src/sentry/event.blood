@@ -62,19 +62,26 @@ priv fn file_path(filename: str) -> str {
     filename[start..end].clone()
 }
 
-priv fn is_app(frame: std.json.Cursor) -> bool {
-    (try frame.opt_bool("in_app")).ok() == .Some(.Some(true)) && !(text(frame, "filename") ?? "").contains("/node_modules/")
+/// Whether the frame is of the application, or `.None` if the SDK doesn't say so.
+priv fn is_app(frame: std.json.Cursor) -> Option<bool> {
+    if (text(frame, "filename") ?? "").contains("/node_modules/") { return .Some(false) }
+    (try frame.opt_bool("in_app")).ok() ?? .None
 }
 
-/// `line:column`, as far as they were sent.
-priv fn position(frame: std.json.Cursor) -> str {
-    let line = (try frame.opt_u64("lineno")).ok() ?? .None
+/// Whether there is a frame of the application.
+priv fn has_app(frames: std.json.Cursor) -> bool {
+    let list = frames
+    while next(mut list) is .Some(frame) { if is_app(frame) == .Some(true) { return true } }
+    false
+}
+
+/// The source line, which stays the same if it moves, or else its number and the column in it. As far as they were sent.
+priv fn place_in_file(frame: std.json.Cursor) -> str {
+    let number = (try frame.opt_u64("lineno")).ok() ?? .None
+    if text(frame, "context_line") is .Some(line) { return line }
     let column = (try frame.opt_u64("colno")).ok() ?? .None
-    match (line, column) {
-        (.Some(l), .Some(c)) => "$l:$c",
-        (.Some(l), .None) => "$l",
-        _ => "",
-    }
+    let line = if number is .Some(n) { "$n" } else { "" }
+    if column is .Some(c) { "$c $line" } else { line }
 }
 
 /// Adds a text to what makes two errors the same. Without its length, a letter could move from one text to the next.
@@ -83,22 +90,21 @@ priv fn add(mut hash: std.hash.Blake3, part: str) {
     hash.update(part)
 }
 
-/// Adds the way through the code of the application to where the exception was thrown. Returns whether it has any frame.
+/// Adds the way through the code of the application to where the exception was thrown. Returns whether any frame says something
+/// about it. Frames of others don't, and neither do those that only have an address in memory.
 priv fn add_frames(mut hash: std.hash.Blake3, exception: std.json.Cursor) -> bool {
     let .Some(stack) = field(exception, "stacktrace") else { return false }
     let .Some(frames) = field(stack, "frames") else { return false }
-    let has_app = false
-    let list = frames
-    while next(mut list) is .Some(frame) { if is_app(frame) { has_app = true; break } }
+    let needs_app = has_app(frames)
     let last: Option<[u8; 32]> = .None
-    list = frames
+    let list = frames
     while next(mut list) is .Some(frame) {
-        if has_app && !is_app(frame) { continue }
+        let whose = is_app(frame)
+        if whose == .Some(false) || needs_app && whose is .None { continue }
+        let parts = [text(frame, "module") ?? "", file_path(text(frame, "filename") ?? ""), text(frame, "function") ?? "", place_in_file(frame)]
+        if parts[0].is_empty() && parts[1].is_empty() && parts[2].is_empty() && parts[3].is_empty() { continue }
         let own = std.hash.Blake3.new()
-        add(mut own, text(frame, "module") ?? "")
-        add(mut own, file_path(text(frame, "filename") ?? ""))
-        add(mut own, text(frame, "function") ?? "")
-        add(mut own, text(frame, "context_line") ?? position(frame))
+        for part in parts { add(mut own, part) }
         let digest = own.finish()
         // A recursion has one frame for each round.
         if last != .Some(digest) { hash.update(digest) }
@@ -173,7 +179,7 @@ priv fn place(exception: std.json.Cursor) -> Option<str> {
     let list = frames
     while next(mut list) is .Some(frame) {
         count += 1
-        if is_app(frame) { last_app = count }
+        if is_app(frame) == .Some(true) { last_app = count }
     }
     let (at, wanted): (u64, u64) = (0, if last_app > 0 { last_app } else { count })
     list = frames
@@ -191,6 +197,12 @@ pub fn service_of(text: str) -> str {
     name.trim()
 }
 
+/// The tag `name` of an event.
+priv fn tag(event: std.json.Cursor, name: str) -> Option<str> {
+    let tags = field(event, "tags")?
+    text(tags, name)
+}
+
 /// Makes the record of the event in `payload`. `event_id` is the one of its envelope, which wins, and `key` that of the DSN.
 pub fn error_record(payload: [u8], event_id: Option<str>, key: str, now_ms: i64) -> botel.store.ErrorRecord fails { Unusable } {
     let json = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail Unusable { reason: "it is not UTF-8" } }
@@ -202,7 +214,7 @@ pub fn error_record(payload: [u8], event_id: Option<str>, key: str, now_ms: i64)
     let event = std.json.Cursor.new(payload[start..at])
     let .Some(id) = hex_id(if hex_id(event_id, 32) is .Some(id) { .Some(id) } else { text(event, "event_id") }, 32) else { fail Unusable { reason: "it has no ID of 32 hex digits" } }
 
-    let service_name = if field(event, "tags") is .Some(tags) { service_of(text(tags, "service.name") ?? "") } else { "" }
+    let service_name = service_of(tag(event, "service.name") ?? "")
     if service_name.is_empty() { service_name = key.clone() }
     // Some SDKs send the list without an object around it.
     let exception = field(event, "exception")

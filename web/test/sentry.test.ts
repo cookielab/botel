@@ -55,6 +55,18 @@ setTimeout(() => { throw new RangeError("nobody caught it") }, 100)`)
 	})
 })
 
+test("two services that are down are two errors, although no frame of the stack is of the application", async () => {
+	const botel = await startBotel(temporaryDatabase())
+	await runNode(botel.url, "", `
+import { connect } from "node:net"
+for (const port of [1, 2, 1]) await new Promise((done) => connect(port, "127.0.0.1").on("error", (error) => done(Sentry.captureException(error))))
+await Sentry.flush()
+await Promise.reject("wrong password")`)
+	const groups = await groupsOf(botel)
+	expect(groups.map(({ value }) => value).filter((value) => value!.startsWith("connect")).sort()).toEqual(["connect ECONNREFUSED 127.0.0.1:1", "connect ECONNREFUSED 127.0.0.1:2"])
+	expect(groups.length).toBe(3)
+})
+
 test("a body may be compressed in every way that SDKs do, and its limit counts unpacked", async () => {
 	const botel = await startBotel(temporaryDatabase())
 	const compress = { gzip: gzipSync, deflate: deflateSync, zstd: zstdCompressSync, br: brotliCompressSync }
