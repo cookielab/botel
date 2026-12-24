@@ -59,6 +59,19 @@ test("steps that can still change are a path of their own and aren't what the ch
 	expect(chart(counter(group({ 0: { rate: 1 }, 1: { rate: 2 } }, 0.5))).newest).toBe(1)
 })
 
+test("the groups with the highest values of what is shown are drawn first, and the others are counted", () => {
+	const route = (index: number) => group({ 0: { count: 100 - index, p95: index } }, 10, { group: `/${index}`, total: { count: 100 - index, p50: 1, p95: index, p99: index } })
+	const histogram = metric({ type: "histogram", groups: Array.from({ length: 30 }, (_, index) => route(index)), leftOut: 5 })
+	const names = (show?: string) => chart(histogram, "route", show).lines.map(({ name }) => name)
+	expect(names()).toHaveLength(20)
+	expect(names().slice(0, 2)).toEqual(["/29", "/28"])
+	expect(names("count").slice(0, 2)).toEqual(["/0", "/1"])
+	expect(chart(histogram, "route").cut).toBe(15)
+	// The totals of a summary have no percentiles, so those keep the order of the server.
+	const quantiles = [{ quantile: 0.5, value: 1 }]
+	expect(chart(metric({ type: "summary", groups: [group({ 0: { quantiles } }, 10, { group: "b" }), group({ 0: { quantiles } }, 10, { group: "a" })] }), "route").lines.map(({ name }) => name)).toEqual(["b", "a"])
+})
+
 test("rates and counts start at 0, and only a level that is far from it does not", () => {
 	const ends = (of: MetricSeriesItem, show?: string) => {
 		const { axis: { low, high } } = chart(of, undefined, show)

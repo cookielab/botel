@@ -48,7 +48,7 @@ test("time, group, filters and view go into the address, and all but the view to
 	return open("/metrics?service=shop&name=requests", server, (play, address) =>
 		Effect.gen(function* () {
 			yield* play.change(select("Group by"), "route")
-			expect(asked(server).at(-1)!.search).toBe("?name=requests&service=shop&groupBy=attr.route&lookback=1h&step=1m&limit=20")
+			expect(asked(server).at(-1)!.search).toBe("?name=requests&service=shop&groupBy=attr.route&lookback=1h&step=1m&limit=100")
 			yield* play.change(select("Filter by"), "route")
 			yield* play.change(select("is"), "=/pay=x")
 			expect(address()).toBe("/metrics?service=shop&name=requests&attr=route%3D%2Fpay%3Dx&by=route")
@@ -95,7 +95,7 @@ test("what the answer leaves out is said", () => {
 	const metric = series([group("/cart", [1, 2, 3, 4], { inGaps: 12 })], { leftOut: 30, skippedPoints: 1 })
 	return open("/metrics?name=requests&by=route", fakeServer({ [PATH]: () => answer([metric], { truncated: true, step: 300 }) }), (play) =>
 		Effect.gen(function* () {
-			for (const note of ["30 more groups are not shown", "12 of the increase was counted in gaps", "1 point had no finite number", "The dotted end can still change", "There are more metrics with this name", "One point for 5 minutes"]) {
+			for (const note of ["30 more groups are not shown", "The server chose them by their increase", "12 of the increase was counted in gaps", "1 point had no finite number", "The dotted end can still change", "There are more metrics with this name", "One point for 5 minutes"]) {
 				yield* play.expect(Locator.text(note)).toExist()
 			}
 		}))
@@ -134,6 +134,17 @@ test("a refresh brings new numbers, and each group keeps its color", () => {
 			yield* play.expect(slider).toHaveAttribute("aria-valuetext", /\/pay 5\/s/)
 			expect(numbers()).toEqual(["1/cart", "2/pay", "3/new"])
 			expect(server.refreshed.filter((path) => path === PATH)).toHaveLength(1)
+		}))
+})
+
+test("another view gives the colors anew, to its highest groups", () => {
+	const groups = [group("/cart", [9, 9, 9, 9], { total: { increase: 1, rate: 9 } }), group("/pay", [1, 1, 1, 1], { total: { increase: 60, rate: 1 } })]
+	return open("/metrics?name=requests&by=route", fakeServer({ [PATH]: () => answer([series(groups)]) }), (play) =>
+		Effect.gen(function* () {
+			const numbers = () => HtmlLocator.queryAllByRole(play.root.container, "button", { name: /^\// }).map((button) => Locator.textOf(button))
+			expect(numbers()).toEqual(["1/cart", "2/pay"])
+			yield* play.change(select("Show"), "increase")
+			expect(numbers()).toEqual(["1/pay", "2/cart"])
 		}))
 })
 

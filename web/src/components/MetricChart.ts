@@ -9,6 +9,7 @@ import { clip, TextButton } from "./shared.ts"
 
 /** Lines with a color and a number of their own. All others are grey, so no two that differ look alike by accident. */
 const SLOTS = 6
+const NO_SLOTS: ReadonlyArray<string | null> = Array(SLOTS).fill(null)
 const colorOf = (slot: number) => `var(--color-service-${slot < 0 ? "more" : slot})`
 
 const MetricChartMessage = UiSchema.TaggedEnum({
@@ -18,7 +19,7 @@ const MetricChartMessage = UiSchema.TaggedEnum({
 	PressedKey: { key: Schema.String },
 	ClickedLine: { key: Schema.String },
 	ToggledTable: {},
-	ChangedLines: {},
+	ChangedLines: { isOtherView: Schema.Boolean },
 })
 
 /** Follows the pointer. Its events say where it is in the window, and only the page knows where the plot is. */
@@ -102,6 +103,8 @@ const MetricValues = Html.component({
 	},
 })
 
+const RANKS: Record<string, string> = { rate: "rate", increase: "increase", last: "last value", average: "average", min: "minimum", max: "maximum", count: "count" }
+
 const KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", "Escape"])
 
 /** One metric over time. All groups share one scale. */
@@ -119,8 +122,8 @@ export const MetricChart = Html.component({
 	}),
 	message: MetricChartMessage,
 }).make({
-	init: ($) => ({ at: null, line: null, slots: assignSlots(Array(SLOTS).fill(null), drawingOf($.props).drawing.lines.map(({ key }) => key)), hasTable: false }),
-	onPropsChange: (props, previous) => (props === previous ? undefined : MetricChartMessage.ChangedLines()),
+	init: ($) => ({ at: null, line: null, slots: assignSlots(NO_SLOTS, drawingOf($.props).drawing.lines.map(({ key }) => key)), hasTable: false }),
+	onPropsChange: (props, previous) => MetricChartMessage.ChangedLines({ isOtherView: props.route.search.show !== previous.route.search.show }),
 	update: ($, message) => {
 		const { drawing } = drawingOf($.props)
 		const { lines, from, stepMs, steps, newest, axis } = drawing
@@ -159,14 +162,15 @@ export const MetricChart = Html.component({
 			},
 			ClickedLine: ({ key }) => $.evolve({ line: (line) => (line === key ? null : key) }),
 			ToggledTable: () => $.evolve({ hasTable: (shown) => !shown }),
-			ChangedLines: () => $.evolve({ slots: (slots) => assignSlots(slots, lines.map(({ key }) => key)) }),
+			// Other groups can be the highest in another view, and they should have the colors.
+			ChangedLines: ({ isOtherView }) => $.evolve({ slots: (slots) => assignSlots(isOtherView ? NO_SLOTS : slots, lines.map(({ key }) => key)) }),
 		})
 	},
 	view: (h, model) => {
 		const { metric, route } = h.props
 		const { by } = route.search
 		const { drawing, paths } = drawingOf(h.props)
-		const { lines, from, stepMs, steps, newest, axis, scale, view } = drawing
+		const { lines, from, stepMs, steps, newest, axis, scale, view, rank, serverRank, cut } = drawing
 		const step = model.at === null ? newest : stepAt(drawing, model.at)
 		const strong = lines.find(({ key }) => key === model.line)
 		const slotOf = ({ key }: Line) => model.slots.indexOf(key)
@@ -283,15 +287,17 @@ export const MetricChart = Html.component({
 			)
 		}
 
-		const gaps = metric.groups.reduce((sum, { inGaps = 0 }) => sum + inGaps, 0)
+		const drawn = [...new Set(lines.map(({ group }) => group))]
+		const gaps = drawn.reduce((sum, { inGaps = 0 }) => sum + inGaps, 0)
 		const notes = [
-			metric.leftOut > 0 && `${plural(metric.leftOut, "more group")} ${metric.leftOut === 1 ? "is" : "are"} not shown, because the chart has room for the ${metric.groups.length} with the highest totals. A filter leaves fewer.`,
+			cut > 0 && `${plural(cut, "more group")} ${cut === 1 ? "is" : "are"} not shown. These are the ${lines.length} with the highest ${RANKS[rank] ?? rank} over the whole time. A filter leaves fewer.`,
+			metric.leftOut > 0 && rank !== serverRank && `The server chose them by their ${RANKS[serverRank]} from ${plural(metric.groups.length + metric.leftOut, "group")}, so one with a higher ${RANKS[rank] ?? rank} can be missing.`,
 			lines.some(({ values, pending }) => values.some((value, step) => value !== undefined && step >= pending)) && "The dotted end can still change: its time isn't over, or not every process has reported yet.",
 			gaps > 0 && `${amountInGaps(metric, gaps)} ${metric.type === "sum" ? "of the increase was" : "of the values were"} counted in gaps, while nothing arrived. Nobody knows when, so no point of the chart has them.`,
 			metric.skippedPoints > 0 && `${plural(metric.skippedPoints, "point")} had no finite number as the value and ${metric.skippedPoints === 1 ? "is" : "are"} left out.`,
-			/^(p\d|percentiles)/.test(view.id) && metric.groups.some(({ isEstimate }) => isEstimate) && "Percentiles are estimates from the buckets of the histogram.",
+			/^(p\d|percentiles)/.test(view.id) && drawn.some(({ isEstimate }) => isEstimate) && "Percentiles are estimates from the buckets of the histogram.",
 			lines.some(({ atLeast, totalAtLeast }) => totalAtLeast || atLeast.includes(true)) && "Values with ≥ are in the last bucket, which has no upper bound. The real ones can be higher.",
-			metric.type === "summary" && metric.groups.some(({ seriesCount }) => seriesCount > 1) && "The percentiles of several series can't be combined. Group or filter by an attribute to see them.",
+			metric.type === "summary" && drawn.some(({ seriesCount }) => seriesCount > 1) && "The percentiles of several series can't be combined. Group or filter by an attribute to see them.",
 			axis.low > 0 && `The scale starts at ${formatValue(axis.low, unit, false)}, not at 0.`,
 		].filter((note) => note !== false)
 

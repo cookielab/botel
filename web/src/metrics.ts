@@ -1,4 +1,4 @@
-import type { MetricGroup, MetricItem, MetricPoint, MetricSeriesItem, MetricStats } from "./domain.ts"
+import type { MetricGroup, MetricItem, MetricSeriesItem, MetricStats } from "./domain.ts"
 
 // What a chart of a metric shows: which numbers, in which unit, and where. The chart itself is components/MetricChart.ts.
 
@@ -87,6 +87,12 @@ const readStat = (stats: MetricStats, stat: string): number | undefined => {
 	return stats.quantiles?.find(({ quantile }) => percentileName(quantile) === stat)?.value
 }
 
+/** What the server sorts groups by before it cuts them. */
+const serverRankOf = ({ type, isMonotonic, temporality }: MetricSeriesItem) => (type === "gauge" || (type === "sum" && isMonotonic !== true && temporality === "cumulative") ? "last" : type === "sum" ? "increase" : "count")
+
+/** The most groups in one chart. */
+const MAX_GROUPS = 20
+
 /** A line of a chart. All arrays have one entry for each step. */
 export interface Line {
 	readonly key: string
@@ -112,7 +118,13 @@ export interface Meta {
 
 export interface Drawing {
 	readonly view: View
+	/** Those with the highest totals of what is shown, highest first. */
 	readonly lines: ReadonlyArray<Line>
+	/** What the lines are sorted by, and what the server sorted them by before. */
+	readonly rank: string
+	readonly serverRank: string
+	/** How many groups have no line, here and in the answer. */
+	readonly cut: number
 	readonly from: number
 	readonly stepMs: number
 	readonly steps: number
@@ -147,9 +159,15 @@ export const draw = (metric: MetricSeriesItem, meta: Meta, by: string | undefine
 		const complete = Math.floor((Date.parse(group.completeUntil) - from) / stepMs)
 		return { key, name, group, values, atLeast, breaks, total: readStat(group.total, stat), totalAtLeast: isAtLeast(group.total), pending: Math.max(0, Math.min(steps, complete)) }
 	}
+	const serverRank = serverRankOf(metric)
+	// The totals of a summary have no percentiles.
+	const isRanked = metric.groups.some(({ total }) => readStat(total, view.id) !== undefined)
+	const totalOf = ({ total }: MetricGroup) => readStat(total, view.id) ?? -Infinity
+	// Two that have none are neither above nor below each other.
+	const groups = (isRanked ? metric.groups.toSorted((a, b) => (totalOf(a) === totalOf(b) ? 0 : totalOf(b) - totalOf(a))) : metric.groups).slice(0, MAX_GROUPS)
 	const lines = view.id === "percentiles"
 		? metric.groups.slice(0, 1).flatMap((group) => percentilesOf(metric).map((stat) => lineOf(group, stat, stat, stat)))
-		: metric.groups.map((group) => lineOf(group, view.id, group.group === null ? "" : `=${group.group}`, by === undefined ? view.label : nameOf(group.group, by)))
+		: groups.map((group) => lineOf(group, view.id, group.group === null ? "" : `=${group.group}`, by === undefined ? view.label : nameOf(group.group, by)))
 
 	let newest = -1
 	let latest = 0
@@ -169,7 +187,7 @@ export const draw = (metric: MetricSeriesItem, meta: Meta, by: string | undefine
 	const isLevel = metric.type === "gauge" || view.id === "last"
 	const isFar = isLevel && low > high / 2 && high - low > high / 100
 	const scale = scaleOf(view.id === "count" ? null : metric.unit, view.id === "rate", Math.max(Math.abs(low), Math.abs(high)))
-	return { view, lines, from, stepMs, steps, newest: newest < 0 ? latest : newest, scale, axis: axisOf(isFar ? low : Math.min(0, low), Math.max(0, high), scale.size) }
+	return { view, lines, rank: isRanked ? view.id : serverRank, serverRank, cut: metric.groups.length - groups.length + metric.leftOut, from, stepMs, steps, newest: newest < 0 ? latest : newest, scale, axis: axisOf(isFar ? low : Math.min(0, low), Math.max(0, high), scale.size) }
 }
 
 // --- Units

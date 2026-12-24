@@ -241,7 +241,8 @@ export class GetMetricSeries extends Query.Service<GetMetricSeries>()("GetMetric
 		Effect.map(BotelClient, ({ telemetry }) => {
 			const unlessRefused = rememberRefusals()
 			return ({ by, ...series }) => {
-				const query = { ...seriesQuery(series), ...(by === undefined ? {} : { groupBy: `attr.${by}` }), step: RANGES[series.range ?? DEFAULT_RANGE].step, limit: 20 }
+				// More groups than a chart shows, because the server sorts them by their count, and the slowest one can be rare.
+				const query = { ...seriesQuery(series), ...(by === undefined ? {} : { groupBy: `attr.${by}` }), step: RANGES[series.range ?? DEFAULT_RANGE].step, limit: 100 }
 				return unlessRefused(query, HttpApiClientError.wrap(telemetry.metricSeries({ query })))
 			}
 		}),
