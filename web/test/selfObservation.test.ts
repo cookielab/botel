@@ -137,6 +137,7 @@ test("a server that never answers slows neither requests nor the stop", async ()
 	const startedAt = performance.now()
 	for (let i = 0; i < 1500; i++) expect((await fetch(`${url}/api/services`)).status).toBe(200)
 	expect((performance.now() - startedAt) / 1500).toBeLessThan(20)
+	await expect.poll(() => botel.output.stderr, { timeout: 10_000 }).toContain("cannot send its own telemetry")
 	const stoppedAt = performance.now()
 	expect(await botel.stop()).toBe(0)
 	expect(performance.now() - stoppedAt).toBeLessThan(2500)
@@ -186,3 +187,18 @@ test("spans and logs that another server rejects are reported", async () => {
 		expect(botel.output.stderr).toContain(message)
 	}
 })
+
+test("a stop under load is not reported as a server that takes no telemetry", async () => {
+	await Promise.all(Array.from({ length: 6 }, async () => {
+		const botel = await startBotel(temporaryDatabase(), ON)
+		let isStopped = false
+		const clients = Promise.all(Array.from({ length: 4 }, async () => {
+			while (!isStopped) await fetch(`${botel.url}/api/services`).then((response) => response.text()).catch(() => sleep(5))
+		}))
+		await sleep(1500 + Math.random() * 1000)
+		expect(await botel.stop()).toBe(0)
+		isStopped = true
+		await clients
+		expect(botel.output.stderr).not.toContain("cannot send")
+	}))
+}, 30_000)

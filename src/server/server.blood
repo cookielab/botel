@@ -442,12 +442,12 @@ pub fn serve(move config: botel.Config)
     defer std.sync.WaitFlag.close(move stop)
     defer std.sync.WaitFlag.close(move sent)
     // This server stores nothing any more once it has stopped.
-    let is_other = config.export_endpoint is .Some(_)
+    let is_own = config.export_endpoint is .None
     scope {
         let sender = fork {
             defer sent.notify_all()
             provide { botel.telemetry.QuickConnect, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-                outbox.send(target, is_other, stop)
+                outbox.send(target, handle, is_own, stop)
             }
         }
         let served = try {

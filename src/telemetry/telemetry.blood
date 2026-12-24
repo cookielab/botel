@@ -163,10 +163,10 @@ pub layer QuickConnect: std.sys.Net needs { std.sys.Net } {
     ..
 }
 
-/// Sends what waits to the OTLP server at `endpoint` once a second until `stop` is set, and then a last time if `sends_last`.
-/// Nothing is sent twice, because a log that is stored twice stays twice. What fails goes to stderr, because a log would have
-/// to be sent too.
-pub fn Outbox.send(outbox: Outbox, endpoint: str, sends_last: bool, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+/// Sends what waits to the OTLP server at `endpoint` once a second until `stop` is set, and then a last time unless that is
+/// `own`, the server that observes itself. Nothing is sent twice, because a log that is stored twice stays twice. What fails goes
+/// to stderr, because a log would have to be sent too.
+pub fn Outbox.send(outbox: Outbox, endpoint: str, own: http.ServerHandle, is_own: bool, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint: log.otlp.traces_url(endpoint), headers: [("X-Botel-Self", "1")], timeout_ms: TIMEOUT_MS, max_retries: 0 })
     let logs = log.otlp.Config {
         endpoint: endpoint.clone(),
@@ -178,7 +178,7 @@ pub fn Outbox.send(outbox: Outbox, endpoint: str, sends_last: bool, stop: std.sy
     let is_failing = false
     loop {
         let is_last = stop.wait_timeout(PAUSE_NS)
-        if is_last && !sends_last { return }
+        if is_last && is_own { return }
         let (before, lost) = (outbox.spans.stats(), outbox.logs.failed())
         let count = log.otlp.drain_once(outbox.logs, logs)
         let problem: Option<str> = if outbox.logs.failed() > lost { outbox.logs.last_error() } else { .None }
@@ -187,6 +187,8 @@ pub fn Outbox.send(outbox: Outbox, endpoint: str, sends_last: bool, stop: std.sy
         }
         let after = outbox.spans.stats()
         if after.rejected > before.rejected { problem = .Some("it rejected ${after.rejected - before.rejected} spans") }
+        // What the stop has interrupted says nothing about the server.
+        if std.tasks.scope_cancelled() || is_own && own.is_stopping() { return }
         if problem is .Some(message) {
             if !is_failing { std.sys.Stdio.eprintln("botel: cannot send its own telemetry to $endpoint, so it is dropped: $message") }
             is_failing = true
