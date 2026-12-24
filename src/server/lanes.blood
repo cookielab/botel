@@ -27,10 +27,14 @@ priv const MAX_UNREAD: u64 = 128 * 1024 * 1024
 priv const BODY_MS: u64 = 60_000
 priv const BODY_PAUSE_MS: u64 = 10_000
 
-/// The system holds up to some megabytes of answers for each that nobody reads, and nothing here counts those. A browser has six
+/// The most connections that have sent something. The system holds up to some megabytes of answers for each that nobody reads, and nothing here counts those. A browser has six
 /// for all its pages, a command and an agent one each while they ask, and an application one for each signal. So two browsers
 /// and ten applications have about 40.
 priv const MAX_CONNECTIONS: u64 = 200
+
+/// Room for those that haven't sent anything yet, which cost next to nothing. Any page can make a browser connect to hundreds of
+/// names of this machine without a request (`preconnect`). Chromium 161 opened up to 478 at once, however many names it got, so others still get one.
+priv const MAX_SILENT: u64 = 600
 
 /// An open connection.
 @derive(Copy)
@@ -43,6 +47,7 @@ priv struct Client {
     is_chunked: bool,
     /// The answers that the client hasn't read to their end.
     unread: u64,
+    has_sent: bool,
 }
 
 /// A complete request that waits for its worker, or that a worker is at. It stays if the client leaves.
@@ -71,7 +76,7 @@ pub fn Held.open(mut held: Held, fd: i32, conn: u64) {
     // The reactor registers a connection again when it wants other events.
     for client in held.clients { if client.fd == fd && client.conn == conn { return } }
     held.close(fd)
-    held.clients.push(Client { fd, conn, body: 0, is_chunked: false, unread: 0 })
+    held.clients.push(Client { fd, conn, body: 0, is_chunked: false, unread: 0, has_sent: false })
 }
 
 pub fn Held.close(mut held: Held, fd: i32) { held.clients.retain { client => client.fd != fd } }
@@ -94,8 +99,17 @@ pub fn Held.set_body(mut held: Held, conn: u64, body: u64, is_chunked: bool) {
     }
 }
 
-/// `count` more bytes have arrived. Says whether there is room for them.
+/// `count` more bytes have arrived. Says whether there is room for them, and for the connection if they are its first.
 pub fn Held.receive(mut held: Held, fd: i32, count: u64) -> bool {
+    let (sending, is_new): (u64, bool) = (0, false)
+    for client in mut held.clients {
+        if client.fd == fd && count > 0 && !client.has_sent {
+            client.has_sent = true
+            is_new = true
+        }
+        if client.has_sent { sending += 1 }
+    }
+    if is_new && sending > MAX_CONNECTIONS { return false }
     let size: Option<u64> = .None
     for client in mut held.clients {
         if client.fd == fd && client.is_chunked {
@@ -152,8 +166,8 @@ pub layer CountedNet(held: std.sync.Mutex<Held>): std.sys.Net needs { std.sys.Ne
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
         let count = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
         let raw = fd.borrow().raw_fd()
-        // Only a body in chunks can grow over what its head said. It is too late for an answer, so the connection breaks, and
-        // exporters try that again too.
+        // Only a body in chunks can grow over what its head said. It is too late for an answer, and too early for one on a new
+        // connection, so it breaks, and exporters try that again too.
         if !held.with({ mut held => held.receive(raw, count) }) { fail std.sys.io_of(std.os.ECONNRESET, "") }
         count
     }

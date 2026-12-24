@@ -96,3 +96,13 @@ test "an answer counts until its client has read it or has left" {
     held.close(1)
     assert held.unread() == 0
 }
+
+test "only connections that have sent something count towards their limit" {
+    let held = connected(MAX_CONNECTIONS + 50)
+    for i in 50..MAX_CONNECTIONS + 50 { assert held.receive(i.to_i32(), 1) }
+    assert !held.receive(0, 1)
+    held.close(0)
+    held.close(99)
+    // One that counts goes on.
+    assert held.receive(1, 1) && held.receive(1, 1) && !held.receive(2, 1)
+}

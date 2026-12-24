@@ -456,7 +456,7 @@ pub fn serve(move config: botel.Config)
     }
     defer outbox.close()
     let limits = http.Config { max_body: MAX_BODY_BYTES, idle_ms: BODY_MS, read_progress_ms: BODY_PAUSE_MS }
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port: config.port, config: limits, max_conns: MAX_CONNECTIONS }) catch {
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port: config.port, config: limits, max_conns: MAX_CONNECTIONS + MAX_SILENT }) catch {
         std.sys.IoError { kind, .. } => fail std.sys.io(kind, "${config.host.text()}:${config.port}"),
     }
     defer handle.release()

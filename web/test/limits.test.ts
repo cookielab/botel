@@ -130,14 +130,28 @@ test("a body in chunks counts with what marks them while it waits", async () => 
 	lock.close()
 }, 15_000)
 
-test("more connections than the limit are closed at once, and work again when others leave", async () => {
-	const { url } = await startBotel(temporaryDatabase())
-	const sockets = await Promise.all(Array.from({ length: 220 }, async () => {
+/** Opens connections that send only `text`. */
+const connectAll = (url: string, count: number, text: string) =>
+	Promise.all(Array.from({ length: count }, async () => {
 		const socket = connect(Number(new URL(url).port), "127.0.0.1").on("error", () => {})
 		onTestFinished(() => void socket.destroy())
 		await once(socket, "connect")
+		if (text !== "") socket.write(text)
 		return socket.resume()
 	}))
+
+test("connections that send nothing take no room from others", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	// More than Chromium opens.
+	const silent = await connectAll(url, 512, "")
+	const statuses = await Promise.all(Array.from({ length: 50 }, () => fetch(`${url}/api/health`).then(({ status }) => status, String)))
+	expect(new Set(statuses)).toEqual(new Set([200]))
+	expect(silent.filter(({ closed }) => closed).length).toBe(0)
+})
+
+test("more connections than the limit are closed at once, and work again when others leave", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const sockets = await connectAll(url, 220, "GET")
 	await expect.poll(() => sockets.filter(({ closed }) => closed).length).toBeGreaterThanOrEqual(20)
 	await expect(fetch(`${url}/api/health`)).rejects.toThrow()
 	for (const socket of sockets) socket.destroy()

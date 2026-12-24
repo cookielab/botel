@@ -130,7 +130,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 - A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON, except those that the HTTP server makes by itself, such as the 413 for a body that is too long and the 400 for a URL with a broken escape.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
 - A substring has at most 200 characters and is searched in the first 300,000 of a value, because no deadline ends its comparison with one value. Words for the full-text index have no limit. Words in scripts without spaces, such as Japanese, are substrings.
-- CORS is enabled on the Sentry envelope route only, and only for pages on this machine, in private networks, or on hosts in `BOTEL_TRUSTED_HOSTS`. Every request is checked at its head: pages of other origins reach no other route, and neither does a name that isn't known, because DNS rebinding could make it point here. See [4.1](specs/4.1-sentry-errors.md#what-a-web-page-may-do).
+- CORS is enabled on the Sentry envelope route only, and only for pages on this machine, in private networks, or on hosts in `BOTEL_TRUSTED_HOSTS`. Every request is checked at its head: pages of other origins reach no other route, except that a link may open a page of the web app, and neither does a name that isn't known, because DNS rebinding could make it point here. See [4.1](specs/4.1-sentry-errors.md#what-a-web-page-may-do).
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
 - The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive that `mise run archive` packs, see [2.2](specs/2.2-blood-apps.md).
 
@@ -149,7 +149,7 @@ Since [1.15b](specs/1.15b-memory-limits.md). In one measurement the server staye
 | Spans and logs for one answer | 100 MB as JSON, which take 300 MB while the answer is made | 422 |
 | What one statement returns, such as names | 128 MB as JSON. Over 20 MB one at a time, and spans and logs over 16 MB | 422, or 503 after 2 s |
 | What SQLite sorts and groups for a reader | About 2 MB. The rest goes to files | |
-| Answers that clients haven't read | 128 MB together, and what the system holds for each of 200 connections | 503 for queries. More connections are closed |
+| Answers that clients haven't read | 128 MB together, and what the system holds for each of 200 connections that have sent something | 503 for queries. More connections are closed |
 | Points of a metric | 20,000 or 20 MB at a time, the steps of one group, and 100,000 series | 422 |
 | Values built from stored JSON | 250,000 for each text | It stays a text |
 
