@@ -63,7 +63,7 @@ priv struct Budget {
 
 priv fn Budget.check(budget: Budget) needs { std.sys.Clock } fails { TooLarge } {
     if std.sys.Clock.now() < budget.end_ns { return }
-    fail TooLarge { message: "Reading this takes over ${budget.max_ms / 1000} s. Ask for less time with lookback, for fewer series with a filter, or for a longer step." }
+    fail TooLarge { message: "Reading this takes over ${budget.max_ms / 1000} s. Ask for less time with lookback, or for fewer series with a filter." }
 }
 
 priv fn Budget.spend(mut budget: Budget, work: u64) needs { std.sys.Clock } fails { TooLarge } {
