@@ -88,3 +88,22 @@ test "IDs in the attributes of a log win over its own" {
         assert moved.trace_id == .Some("t") && moved.span_id == .Some("fedcba9876543210")
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn read_name(json: str) -> Span fails { std.json.Bad } { std.json.decode<Span>(json)? }
+
+test "a list or an object where a text belongs is skipped without building it" {
+    for odd in ["[[[[0]]],[[[0]]]]", " {\"a\":[1,{}]}"] { assert read_name("{\"name\":$odd}")?.name.value is .None }
+    for broken in ["[[0]", "[1,]", "{\"a\"}"] { assert (try read_name("{\"name\":$broken}")).is_err() }
+}
+
+/// A copy of the hundred spans below would need more.
+@budget(max_heap_allocs: 64)
+priv fn take_apart(move export: TraceExport) -> u64 needs { std.sys.Random } fails { std.sys.IoError } { export.records()?.len() }
+
+test "a request is taken apart without copying its messages" {
+    provide { std.sys.Host } {
+        let spans = std.text.join([ "{\"name\":\"${"x".repeat(100)}\",\"attributes\":[{\"key\":\"${"k".repeat(100)}\"}]}" for _ in 0..100 ], ",")
+        assert take_apart(std.json.decode<TraceExport>("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[$spans]}]}]}")?)? == 0
+    }
+}

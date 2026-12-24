@@ -147,8 +147,14 @@ pub const MAX_MESSAGES: u64 = 1_000_000
 priv const TRACE_ID_BYTES: u64 = 16
 priv const SPAN_ID_BYTES: u64 = 8
 
-/// Reads any JSON value. `.None` for `null`, a list or an object.
+/// Reads any JSON value. `.None` for `null`, a list or an object. Those are skipped, because their values can take a hundred
+/// times their size in memory.
 priv fn scalar(bytes: [u8], mut at: u64, depth: u64) -> Option<str> fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at < bytes.len && bytes[at] is '[' | '{' {
+        std.json.skip_value_at(bytes, mut at, depth)?
+        return .None
+    }
     match std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)? {
         .Str { value } => .Some(value.clone()),
         .Number { value } => .Some(value.text.clone()),
@@ -257,10 +263,10 @@ priv fn AnyValue.json(v: AnyValue) -> str {
 }
 
 /// The last value wins for a key that appears twice.
-priv fn attribute_map(attributes: Option<Vec<KeyValue>>) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+priv fn attribute_map(move attributes: Option<Vec<KeyValue>>) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
     let map: std.SecureMap<str, str> = std.SecureMap.new()?
-    if attributes is .Some(pairs) {
-        for pair in pairs {
+    if move attributes is .Some(pairs) {
+        for pair in move pairs {
             map.insert(pair.key.value.clone() ?? "", if pair.value is .Some(value) { value.text() } else { "" })
         }
     }
@@ -303,8 +309,9 @@ priv fn normalize_id(id: str, size: u64) -> Option<str> {
 
 priv fn scope_name(scope: Option<Scope>) -> Option<str> { if scope is .Some(found) { filled(found.name.value) } else { .None } }
 
-priv fn resource_attributes(resource: Option<Resource>) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
-    attribute_map(if resource is .Some(found) { found.attributes.clone() } else { .None })?
+priv fn resource_attributes(move resource: Option<Resource>) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let attributes: Option<Vec<KeyValue>> = match move resource { .Some(found) => found.attributes, .None => .None }
+    attribute_map(move attributes)?
 }
 
 /// The first of `keys` with a value that isn't empty.
@@ -319,11 +326,12 @@ priv fn service_name(attributes: std.SecureMap<str, str>) -> str {
     first_filled(attributes, ["service.name", "service_name"]) ?? "unknown"
 }
 
-priv fn span_record(span: Span, scope_name: Option<str>) -> Option<botel.store.SpanRecord> needs { std.sys.Random } fails { std.sys.IoError } {
+priv fn span_record(move span: Span, scope_name: Option<str>) -> Option<botel.store.SpanRecord> needs { std.sys.Random } fails { std.sys.IoError } {
     let .Some(trace_id) = normalize_id(span.trace_id.value ?? "", TRACE_ID_BYTES) else { return .None }
     let .Some(span_id) = normalize_id(span.span_id.value ?? "", SPAN_ID_BYTES) else { return .None }
     let events: Vec<botel.store.EventRecord> = []
-    for event in span.events ?? [] {
+    let sent_events = Option.unwrap_or(move span.events, [])
+    for event in move sent_events {
         events.push(botel.store.EventRecord {
             name: filled(event.name.value) ?? "event",
             timestamp: milliseconds(event.time_unix_nano),
@@ -346,14 +354,17 @@ priv fn span_record(span: Span, scope_name: Option<str>) -> Option<botel.store.S
 }
 
 /// The spans in `export` by resource, ready to store. A span without a trace or span ID is left out, and so is a
-/// resource without spans.
-pub fn TraceExport.records(export: TraceExport) -> Vec<botel.store.ResourceSpans> needs { std.sys.Random } fails { std.sys.IoError } {
+/// resource without spans. It takes `export` apart, because a copy of a million small messages has hundreds of megabytes.
+pub fn TraceExport.records(move export: TraceExport) -> Vec<botel.store.ResourceSpans> needs { std.sys.Random } fails { std.sys.IoError } {
     let records: Vec<botel.store.ResourceSpans> = []
-    for group in export.resource_spans ?? [] {
+    let groups = Option.unwrap_or(move export.resource_spans, [])
+    for group in move groups {
         let spans: Vec<botel.store.SpanRecord> = []
-        for scope_spans in group.scope_spans ?? [] {
+        let scopes = Option.unwrap_or(move group.scope_spans, [])
+        for scope_spans in move scopes {
             let scope = scope_name(scope_spans.scope)
-            for span in scope_spans.spans ?? [] {
+            let sent = Option.unwrap_or(move scope_spans.spans, [])
+            for span in move sent {
                 if span_record(span, scope)? is .Some(record) { spans.push(record) }
             }
         }
@@ -364,7 +375,7 @@ pub fn TraceExport.records(export: TraceExport) -> Vec<botel.store.ResourceSpans
     records
 }
 
-priv fn log_record(log: LogRecord, scope_name: Option<str>) -> botel.store.LogRecord needs { std.sys.Random } fails { std.sys.IoError } {
+priv fn log_record(move log: LogRecord, scope_name: Option<str>) -> botel.store.LogRecord needs { std.sys.Random } fails { std.sys.IoError } {
     let attributes = attribute_map(log.attributes)?
     let time = if log.time_unix_nano is .Absent | .Int(0) { log.observed_time_unix_nano } else { log.time_unix_nano }
     botel.store.LogRecord {
@@ -380,13 +391,16 @@ priv fn log_record(log: LogRecord, scope_name: Option<str>) -> botel.store.LogRe
 }
 
 /// The logs in `export` by resource, ready to store. A resource without logs is left out.
-pub fn LogExport.records(export: LogExport) -> Vec<botel.store.ResourceLogs> needs { std.sys.Random } fails { std.sys.IoError } {
+pub fn LogExport.records(move export: LogExport) -> Vec<botel.store.ResourceLogs> needs { std.sys.Random } fails { std.sys.IoError } {
     let records: Vec<botel.store.ResourceLogs> = []
-    for group in export.resource_logs ?? [] {
+    let groups = Option.unwrap_or(move export.resource_logs, [])
+    for group in move groups {
         let logs: Vec<botel.store.LogRecord> = []
-        for scope_logs in group.scope_logs ?? [] {
+        let scopes = Option.unwrap_or(move group.scope_logs, [])
+        for scope_logs in move scopes {
             let scope = scope_name(scope_logs.scope)
-            for log in scope_logs.log_records ?? [] { logs.push(log_record(log, scope)?) }
+            let sent = Option.unwrap_or(move scope_logs.log_records, [])
+            for log in move sent { logs.push(log_record(log, scope)?) }
         }
         if logs.is_empty() { continue }
         let attributes = resource_attributes(group.resource)?
