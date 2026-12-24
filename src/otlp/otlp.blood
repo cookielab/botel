@@ -377,6 +377,19 @@ pub fn TraceExport.records(move export: TraceExport) -> Vec<botel.store.Resource
     records
 }
 
+/// How many spans the request has, also those that `records` leaves out.
+pub fn TraceExport.count(export: TraceExport) -> u64 {
+    let count: u64 = 0
+    if export.resource_spans is .Some(groups) {
+        for group in groups {
+            if group.scope_spans is .Some(scopes) {
+                for scope in scopes { if scope.spans is .Some(sent) { count += sent.len() } }
+            }
+        }
+    }
+    count
+}
+
 /// How many bytes the names of the scopes take in `records`, which copies them for each span.
 pub fn TraceExport.scope_bytes(export: TraceExport) -> u64 {
     let bytes: u64 = 0
@@ -405,6 +418,19 @@ pub fn LogExport.scope_bytes(export: LogExport) -> u64 {
         }
     }
     bytes
+}
+
+/// How many logs the request has.
+pub fn LogExport.count(export: LogExport) -> u64 {
+    let count: u64 = 0
+    if export.resource_logs is .Some(groups) {
+        for group in groups {
+            if group.scope_logs is .Some(scopes) {
+                for scope in scopes { if scope.log_records is .Some(sent) { count += sent.len() } }
+            }
+        }
+    }
+    count
 }
 
 priv fn name_bytes(scope: Option<Scope>) -> u64 { if scope is .Some(found) && found.name.value is .Some(name) { name.len() } else { 0 } }
