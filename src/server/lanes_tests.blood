@@ -73,7 +73,7 @@ test "a compressed body counts what it is unpacked to until its worker is done" 
     assert held.expect(4, .Some(LARGE))
 }
 
-test "a request that waits too long for its worker is late" {
+test "a request waits for its worker since it was complete" {
     let held = connected(1)
     held.submit(0, LARGE, 1000)
     assert held.waited(0, 1000 + MAX_WAIT_NS) == MAX_WAIT_NS && held.waited(1, 5000) == 0
