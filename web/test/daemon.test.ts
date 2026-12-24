@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
-import { createServer } from "node:http"
+import { createServer, get, type IncomingMessage } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -518,8 +518,11 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		`)
 		fixture.close()
 		await succeed("start")
-		const querying = fetch(`${url}/api/traces/large`).then(async (response) => ({ status: response.status, length: (await response.text()).length }))
-		await sleep(50)
+		const query = get(`${url}/api/traces/large`)
+		const querying = once(query, "response").then(async ([response]: Array<IncomingMessage>) => ({ status: response!.statusCode, length: Buffer.concat(await response!.toArray()).length }))
+		// The server reads what has arrived in its order, so after this answer it has the query.
+		await once(query, "finish")
+		await fetch(`${url}/api/health`)
 		const { code, stderr } = await run("stop")
 		expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
 		const { status, length } = await querying

@@ -141,7 +141,6 @@ test("a conversation of 200 long messages opens without a pause, and Back leads 
 		await turns.nth(199).waitFor({ state: "attached" })
 		expect(await longestPause(page)).toBeLessThan(1000)
 		await turns.nth(120).evaluate((turn) => turn.scrollIntoView())
-		await page.waitForTimeout(100)
 		await page.getByRole("link", { name: "AI calls" }).evaluate((link: HTMLElement) => link.click())
 		await page.getByRole("heading", { name: "All services" }).waitFor()
 		await page.goBack()

@@ -172,6 +172,8 @@ test("a third request waits until one of the first two is answered", async () =>
 	const server = fakeServer({ "/api/traces": () => Effect.as(Deferred.await(gate), Response.json(list([]))) })
 	const steps = Effect.gen(function* () {
 		const answers = yield* Effect.all(["a", "b", "c"].map((service) => ListTraces.get({ service })), { concurrency: "unbounded" }).pipe(Effect.forkChild)
+		yield* Effect.promise(() => expect.poll(() => server.requests["/api/traces"]).toBe(2))
+		// Time for a third one, which must not come.
 		yield* Effect.sleep("20 millis")
 		expect(server.requests["/api/traces"]).toBe(2)
 		yield* Deferred.succeed(gate, undefined)
