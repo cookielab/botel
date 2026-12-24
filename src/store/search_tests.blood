@@ -226,8 +226,8 @@ test "words are found in every language" {
                 "user 42 が東京タワーに着いた",
                 "ยินดีต้อนรับสู่กรุงเทพ",
                 "deploy — “done” 🎉🎉",
-                // Unicode joins this letter to the character after it.
-                "\u{d4e}'quoted",
+                // Unicode joins these signs to the character after them.
+                "\u{d4e}'quoted \u{600}456",
             ]
             for i in 0..names.len() {
                 let id = "$i"
@@ -251,6 +251,7 @@ test "words are found in every language" {
                 ("“deploy”—done", ["7"]),
                 ("done — 🎉🎉", ["7"]),
                 ("\u{d4e}\"quoted", ["8"]),
+                ("\u{600}456", ["8"]),
             ]
             for (text, wanted) in cases {
                 std.test.assert_eq(text, span_ids(SpanFilter { since_ms: 0, operation: .Some(text.clone()) })?, wanted)

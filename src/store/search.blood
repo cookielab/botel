@@ -81,7 +81,7 @@ pub fn Words.of(text: str) -> Words {
             // be a quote too.
             if unspaced { parts.push(word) } else { indexed.push("\"${word.replace("\"", "\"\"")}\" *") }
         }
-        if at < text.len() { at = std.text.next_grapheme(text, at) }
+        if at < text.len() { at += std.text.decode_char(text, at).len }
     }
     let has_word = !indexed.is_empty() || !parts.is_empty()
     if !has_word { parts.push(text.clone()) }
