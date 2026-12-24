@@ -172,14 +172,14 @@ test("a link to a part of a page takes the focus along", async () => {
 
 test("the field shows the text that was searched for, also after Back and a reload", async () => {
 	const { url } = await startBotel(temporaryDatabase())
-	await send(url, [{ id: 1, name: "GET /cart" }], [{ span: 1, body: "first second" }])
+	await send(url, [{ id: 1, name: "GET /cart" }], [{ span: 1, body: "first München" }])
 	const { page } = await openPage()
 	await page.goto(`${url}/logs`)
 	const field = page.getByRole("searchbox")
-	for (const word of ["first", "second"]) {
+	for (const word of ["first", "München"]) {
 		await field.fill(word)
 		await field.press("Enter")
-		await page.waitForURL(`**/logs?body=${word}`)
+		await page.waitForURL(`**/logs?body=${encodeURIComponent(word)}`)
 	}
 	await page.getByRole("button", { name: /details/ }).click()
 	await page.goBack()

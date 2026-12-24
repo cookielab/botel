@@ -18,7 +18,7 @@ const seed = async (url: string) => {
 		span("t2", "s3", 1010, { name: "db insert", parentSpanId: "s2", status: { code: 2 }, attributes: attributes({ sql: "INSERT INTO orders" }) }),
 	] }] }] })
 	const log = (traceId: string, spanId: string, body: string, severityText: string) => ({ traceId, spanId, severityText, timeUnixNano: at(2000), body: { stringValue: body }, attributes: attributes({ tenant: "acme" }) })
-	await send("/v1/logs", { resourceLogs: [{ resource, scopeLogs: [{ logRecords: [log("t1", "s1", "cart is empty", "INFO"), log("t2", "s3", "order failed", "ERROR")] }] }] })
+	await send("/v1/logs", { resourceLogs: [{ resource, scopeLogs: [{ logRecords: [log("t1", "s1", "cart is empty", "INFO"), log("t2", "s3", "order of München failed", "ERROR")] }] }] })
 }
 
 const ids = (items: ReadonlyArray<{ traceId?: string; span?: { spanId: string }; body?: string }>) => items.map((item) => item.span?.spanId ?? item.body ?? item.traceId)
@@ -53,11 +53,12 @@ test("every query command answers from the file, with a server and without one",
 		expect(ids(await query("search-traces", "", "attr.tenant=acme"))).toEqual(["t1"])
 		expect(await query("trace-stats", "service", "error_rate")).toEqual([{ group: "shop", value: 0.5, count: 2 }])
 		expect(await query("trace-stats", "operation", "count", "shop", "attr.tenant=acme")).toEqual([{ group: "GET /cart", value: 1, count: 1 }])
-		expect(ids(await query("logs"))).toEqual(["order failed", "cart is empty"])
+		expect(ids(await query("logs"))).toEqual(["order of München failed", "cart is empty"])
 		expect(ids(await query("search-logs", "shop", "CART", "attr.tenant=acme"))).toEqual(["cart is empty"])
+		expect(ids(await query("search-logs", "shop", "München"))).toEqual(["order of München failed"])
 		expect(await query("log-stats", "severity", "shop")).toEqual([{ group: "ERROR", value: 1, count: 1 }, { group: "INFO", value: 1, count: 1 }])
 		expect(ids(await query("trace-logs", "t1"))).toEqual(["cart is empty"])
-		expect(ids(await query("span-logs", "s3"))).toEqual(["order failed"])
+		expect(ids(await query("span-logs", "s3"))).toEqual(["order of München failed"])
 		expect(await query("facets", "logs", "severity")).toEqual([{ value: "ERROR", count: 1 }, { value: "INFO", count: 1 }])
 		expect(await query("endpoints")).toMatchObject({ queryUrl: server.url, exporterUrl: `${server.url}/v1/traces`, databasePath: database })
 	}
@@ -103,7 +104,7 @@ test("a command refuses a database that it cannot read, says why and leaves it a
 test("wrong arguments end with status 1 and nothing on stdout", async () => {
 	const database = temporaryDatabase()
 	await (await startBotel(database)).stop()
-	for (const args of [["trace"], ["trace", ""], ["trace-spans", ""], ["trace-logs", ""], ["span", ""], ["span-logs", ""], ["log-stats", ""], ["trace-stats", "", "count"], ["facets", "traces", ""], ["trace-stats", "service"], ["trace-stats", "service", "median"], ["facets", "spans", "service"], ["traces", "shop", "many"], ["unknown"], ["search-logs", "shop", "é".repeat(201)]]) {
+	for (const args of [["trace"], ["trace", ""], ["trace-spans", ""], ["trace-logs", ""], ["span", ""], ["span-logs", ""], ["log-stats", ""], ["trace-stats", "", "count"], ["facets", "traces", ""], ["trace-stats", "service"], ["trace-stats", "service", "median"], ["facets", "spans", "service"], ["traces", "shop", "many"], ["unknown"], ["search-logs", "shop", "東".repeat(201)]]) {
 		const { code, stdout, stderr } = await runBotel(args, database)
 		expect({ args, code, stdout }).toEqual({ args, code: 1, stdout: "" })
 		expect(stderr).not.toBe("")

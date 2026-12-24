@@ -265,7 +265,8 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             let now = now_ms()
             let filter = trace_filter(params.since(now), service, operation, status, min_duration, req)?
             filter.after = params.after("trace")
-            filter.ai_text = wanted(ai_text)
+            // Without a word it has no effect, however long it is.
+            if botel.store.Words.of(ai_text ?? "").has_word { filter.ai_text = wanted_words("aiText", ai_text)? }
             let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.search_traces(filter, params.limit + 1, now)? }
             http.Response.json(200, trace_page(found, params))
         } catch {

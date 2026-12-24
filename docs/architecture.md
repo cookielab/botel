@@ -123,7 +123,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 - JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
 - A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON, except those that the HTTP server makes by itself, such as the 413 for a body that is too long and the 400 for a URL with a broken escape.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
-- A substring has at most 200 characters and is searched in the first 300,000 of a value, because no deadline ends its comparison with one value. Words for the full-text index have no limit.
+- A substring has at most 200 characters and is searched in the first 300,000 of a value, because no deadline ends its comparison with one value. Words for the full-text index have no limit. Words in scripts without spaces, such as Japanese, are substrings.
 - CORS is enabled on the Sentry envelope route only.
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
 - The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive of 2.2.

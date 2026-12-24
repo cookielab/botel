@@ -24,9 +24,9 @@ pub fn substring(name: str, text: Option<str>) -> Option<str> fails { BadFilter 
     if part.is_empty() { .None } else { .Some(part.clone()) }
 }
 
-/// The same for a text whose words are looked up in an index. It is a substring only if it has no word.
+/// The same for a text whose words are looked up in an index. The limit applies only if a part of it must be a substring.
 pub fn words(name: str, text: Option<str>) -> Option<str> fails { BadFilter } {
-    if text is .Some(wanted) && store.match_query(wanted) is .Some(_) { return .Some(wanted.clone()) }
+    if text is .Some(wanted) && store.Words.of(wanted).parts.is_empty() { return .Some(wanted.clone()) }
     substring(name, text)?
 }
 

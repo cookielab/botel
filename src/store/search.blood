@@ -49,30 +49,64 @@ priv fn contains(column: str, part: str) -> sql.Query {
     sql"substr(${sql.frag(column)}, 1, $MAX_SEARCHED) LIKE $pattern ESCAPE '\\'"
 }
 
-/// A full-text query for names in which each word of `text` begins a word, or `.None` if `text` has no word of two or
-/// more characters. The quotes keep words such as `OR` from being operators.
-pub fn match_query(text: str) -> Option<str> {
-    let words: Vec<str> = []
-    let start: u64 = 0
-    for i in 0..=text.len() {
-        if i < text.len() && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) == '_') { continue }
-        if i - start > 1 { words.push("\"${text[start..i]}\" *") }
-        start = i + 1
+/// How to find the words of a text.
+pub struct Words {
+    /// A full-text query in which each word begins a word.
+    pub query: Option<str> = .None,
+    /// Substrings: words that the index can't find, or the whole text if it has no word.
+    pub parts: Vec<str> = [],
+    pub has_word: bool = false,
+}
+
+/// Whether `c` is from a part of Unicode with scripts that have no spaces between words, such as Thai or Japanese. The index
+/// holds what is between two spaces as one word, and finds only its beginning.
+priv fn is_unspaced(c: std.text.Char) -> bool { c >= '\u{0e00}' && c <= '\u{109f}' || c >= '\u{1780}' && c <= '\u{1aaf}' || c >= '\u{2e80}' }
+
+/// Splits `text` into words of two or more letters, digits or `_`. A letter includes its accents.
+pub fn Words.of(text: str) -> Words {
+    let (indexed, parts): (Vec<str>, Vec<str>) = ([], [])
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let unspaced = false
+        while at < text.len() {
+            let c = std.text.decode_char(text, at).c
+            if c != '_' && !std.text.is_alphanumeric(c) { break }
+            unspaced = unspaced || is_unspaced(c)
+            at = std.text.next_grapheme(text, at)
+        }
+        if at > start && at > std.text.next_grapheme(text, start) {
+            // The quotes keep words such as `OR` from being operators.
+            if unspaced { parts.push(text[start..at].clone()) } else { indexed.push("\"${text[start..at]}\" *") }
+        }
+        if at < text.len() { at = std.text.next_grapheme(text, at) }
     }
-    if words.is_empty() { .None } else { .Some(std.text.join(words, " AND ")) }
+    let has_word = !indexed.is_empty() || !parts.is_empty()
+    if !has_word { parts.push(text.clone()) }
+    Words { query: if indexed.is_empty() { .None } else { .Some(std.text.join(indexed, " AND ")) }, parts, has_word }
+}
+
+/// Condition that `column` has the words. `index` is its full-text index, and `range` narrows the search in it.
+priv fn has_words(words: Words, column: str, rowid: str, index: str, range: sql.Query) -> sql.Query {
+    let found = sql.opt(words.query) { query => sql"${sql.frag(rowid)} IN (SELECT rowid FROM ${sql.frag(index)} WHERE ${sql.frag(index)} MATCH $query $range)" }
+    let conditions: Vec<sql.Query> = [found]
+    for part in words.parts { conditions.push(contains(column, part)) }
+    sql.and_all(conditions)
 }
 
 /// Condition on `spans` for an operation name.
-priv fn names_operation(text: str) -> sql.Query {
-    match match_query(text) {
-        .Some(query) => sql"spans.rowid IN (SELECT rowid FROM span_operation_fts WHERE span_operation_fts MATCH $query)",
-        .None => contains("spans.operation_name", text),
-    }
-}
+priv fn names_operation(text: str) -> sql.Query { has_words(Words.of(text), "spans.operation_name", "spans.rowid", "span_operation_fts", sql"") }
 
-/// Selects `ids` of the spans with a text for or from a language model that matches the full-text query.
-priv fn spans_saying(ids: str, query: str) -> sql.Query {
-    sql"SELECT ${sql.frag(ids)} FROM span_attributes WHERE rowid IN (SELECT rowid FROM span_attr_fts WHERE span_attr_fts MATCH $query)"
+/// Condition on the attributes `a` that hold texts for or from a language model.
+priv fn says(words: Words) -> sql.Query { has_words(words, "a.value", "a.rowid", "span_attr_fts", sql"") }
+
+/// Condition on `trace_summaries` that one text for or from a language model has the words.
+priv fn trace_says(words: Words) -> sql.Query {
+    let keys: Vec<sql.Query> = []
+    // The index has only these keys. Looking through all attributes of each trace takes ten times as long.
+    if words.query is .None { for key in botel.AI_KEYS { keys.push(sql"$key") } }
+    let of_model = if keys.is_empty() { sql"" } else { sql"a.key IN (${sql.join_queries(keys, ", ")})" }
+    sql"trace_id IN (SELECT a.trace_id FROM span_attributes a WHERE ${sql.and_all([of_model, says(words)])})"
 }
 
 /// Condition for the attributes `a` of the span in `spans`.
@@ -113,6 +147,7 @@ priv fn trace_duration(now_ms: i64) -> sql.Query {
 priv fn where_traces(filter: TraceFilter, now_ms: i64) -> sql.Query {
     let since_ms = filter.since_ms
     let attributes = ids_with(filter.attributes, "trace_id, span_id", "span_attributes")
+    let ai_words = Words.of(filter.ai_text ?? "")
     sql.where_all([
         sql"started_at_ms >= $since_ms",
         sql.opt(filter.after) { last => sql"(started_at_ms, trace_id) < (${last.0}, ${last.1})" },
@@ -123,7 +158,7 @@ priv fn where_traces(filter: TraceFilter, now_ms: i64) -> sql.Query {
         sql.opt(filter.operation) { text => sql"trace_id IN (SELECT trace_id FROM spans WHERE start_time_ms >= $since_ms AND ${names_operation(text)})" },
         if attributes.is_empty() { attributes } else { sql"trace_id IN (SELECT trace_id FROM ($attributes))" },
         // Without a word it has no effect, as in Motel. The TUI sends it letter by letter.
-        sql.opt(match_query(filter.ai_text ?? "")) { query => sql"trace_id IN (${spans_saying("trace_id", query)})" },
+        if ai_words.has_word { trace_says(ai_words) } else { sql"" },
     ])
 }
 

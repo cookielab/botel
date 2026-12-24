@@ -191,11 +191,10 @@ test "operations match by the start of their words, or by substring if there are
                 ("user_prof", ["a"]),
                 ("OR", ["b"]),
                 ("refund \" OR NEAR(", []),
-                // Only `caf` and `ber` are words by Motel's rules.
+                ("get* api:user/prof", ["a"]),
                 ("caf\u{e9}", ["c"]),
-                ("\u{fc}ber", []),
+                ("\u{fc}ber", ["c"]),
                 // One character is no word, so these are substrings.
-                ("\u{65e5}\u{672c}", ["e"]),
                 ("X", ["e"]),
                 ("%", ["d"]),
                 ("_", ["a"]),
@@ -206,6 +205,58 @@ test "operations match by the start of their words, or by substring if there are
                 let traces: Vec<str> = if wanted.is_empty() { [] } else { ["names"] }
                 std.test.assert_eq(operation, trace_ids(TraceFilter { since_ms: 0, service: .Some("api"), operation: .Some(operation.clone()) })?, traces)
             }
+        }
+    }
+}
+
+test "words are found in every language" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let names = [
+                "Příliš žluťoučký kůň",
+                // The accents are characters of their own.
+                "nai\u{308}ve Mu\u{308}nchen",
+                "Πού είναι η Αθήνα",
+                "Привет, Йошкар-Ола",
+                "مرحبا بالعالم",
+                "user 42 が東京タワーに着いた",
+                "ยินดีต้อนรับสู่กรุงเทพ",
+                "deploy — “done” 🎉🎉",
+            ]
+            for i in 0..names.len() {
+                let id = "$i"
+                let _ = ingest("api", [span_json(id, id, "", names[i], 0, 0, with_attributes([("ai.prompt", names[i].clone())]))])?
+            }
+            let cases: Vec<(str, Vec<str>)> = [
+                ("žluťoučký", ["0"]),
+                ("KU\u{30a}N\u{30c} zlut", ["0"]),
+                ("München", ["1"]),
+                ("naïve", ["1"]),
+                ("nchen", []),
+                ("αθήνα", ["2"]),
+                ("ПРИВЕТ ола", ["3"]),
+                ("بالعالم", ["4"]),
+                // Without spaces between words, every part of a name is found.
+                ("東京", ["5"]),
+                ("タワー use", ["5"]),
+                ("タワー deploy", []),
+                ("กรุงเทพ", ["6"]),
+                // What is no letter only separates words, as in the index.
+                ("“deploy”—done", ["7"]),
+                ("done — 🎉🎉", ["7"]),
+            ]
+            for (text, wanted) in cases {
+                std.test.assert_eq(text, span_ids(SpanFilter { since_ms: 0, operation: .Some(text.clone()) })?, wanted)
+                std.test.assert_eq(text, trace_ids(TraceFilter { since_ms: 0, operation: .Some(text.clone()) })?, wanted)
+                std.test.assert_eq(text, trace_ids(TraceFilter { since_ms: 0, ai_text: .Some(text.clone()) })?, wanted)
+            }
+            // One letter has no effect on the search for texts, also if its accent is a character of its own.
+            for text in ["é", "e\u{301}", "—", "東"] { assert trace_ids(TraceFilter { since_ms: 0, ai_text: .Some(text.clone()) })?.len() == names.len() }
+            assert span_ids(SpanFilter { since_ms: 0, operation: .Some("🎉🎉") })? == ["7"]
         }
     }
 }

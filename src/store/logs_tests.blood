@@ -292,9 +292,9 @@ test "bodies match by the start of their words, or by substring if there are non
                 ("line second", 1),
                 ("done OR missing", 9),
                 ("\" NEAR(", 9),
-                ("caf", 2),
+                ("\u{fc}ber CAFE\u{301}", 2),
+                ("\u{672c}\u{8a9e} caf", 2),
                 // One character is no word, so these are substrings.
-                ("\u{672c}\u{8a9e}", 2),
                 ("%", 1),
                 ("e\ns", 1),
                 ("/", 0),

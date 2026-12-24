@@ -255,7 +255,7 @@ describe("terminal interface", () => {
 				],
 			}),
 			instructions: "Answer in one sentence.",
-			prompt: "What is the weather in Brno?",
+			prompt: "What is the weather in München?",
 			stopWhen: stepCountIs(3),
 			tools: { weather: tool({ inputSchema: jsonSchema<{ path: string }>({ type: "object", properties: { path: { type: "string" } } }), execute: async () => ({ sky: "sunny" }) }) },
 			telemetry: { integrations: [new OpenTelemetry({ tracer: provider.getTracer("ai") })] },
@@ -267,7 +267,11 @@ describe("terminal interface", () => {
 		const { press, shows, selected } = openTerminal(`env -u WAYLAND_DISPLAY ${binary}`, database, { ...settings, DISPLAY: ":9", PATH: `${programs}:${process.env.PATH}` })
 
 		await shows("TRACES 1")
-		press("\r")
+		press("/:ai Berlin")
+		await shows("No traces in the current lookback")
+		press(`${"\x7f".repeat("Berlin".length)}München`)
+		await shows("TRACES 1 · filter: :ai München")
+		press("\r\r")
 		await shows("esc back")
 		// The last request has the whole conversation, the tool call before it only its attributes.
 		press("G")
@@ -277,7 +281,7 @@ describe("terminal interface", () => {
 		await shows("✦ mock-weather · mock-provider · finish=stop")
 		await shows("tokens in=20 cached=1 out=7")
 		await shows(/SYSTEM\s+▎ Answer in one sentence\. .* 23 chars ▸/)
-		await shows(/USER\s+What is the weather in Brno\?/)
+		await shows(/USER\s+What is the weather in München\?/)
 		press("jj")
 		await expect.poll(selected).toMatch(/→ weather {2}\/cities\/Brno .*▸/)
 		press("l")

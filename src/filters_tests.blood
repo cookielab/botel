@@ -19,17 +19,17 @@ test "attr filters exclude attrContains tokens" {
     assert filters.contains == [("key", "substring")]
 }
 
-test "only a text without words has a limit, because every value is searched for it" {
-    let longest = std.text.repeat("é", 200)
+test "only a text that the index cannot find has a limit, because every value is searched for it" {
+    let longest = std.text.repeat("東", 200)
     assert substring("body", .Some(longest.clone()))? == .Some(longest.clone())
     assert words("body", .Some(longest.clone()))? == .Some(longest.clone())
-    let long = "${longest}é"
+    let long = "${longest}京"
     for refused in [try words("body", .Some(long.clone())), try substring("body", .Some(long.clone()))] {
         assert refused is .Err(BadFilter { message: "body must have at most 200 characters" })
     }
     assert (try filters_from_args(["attrContains.key=$long"])) is .Err(_)
     assert filters_from_args(["attr.key=$long"])?.exact.len() == 1
-    let sentence = std.text.repeat("rate limit ", 100)
+    let sentence = std.text.repeat("překročen limit ", 100)
     assert words("body", .Some(sentence.clone()))? == .Some(sentence)
     assert words("body", .Some(""))? is .None && words("body", .None)? is .None
 }

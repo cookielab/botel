@@ -62,8 +62,10 @@ const LimitParam = Schema.optionalKey(Schema.Number).pipe(
 const CursorParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Opaque pagination cursor from a previous response" }),
 )
+/** What the words of a search don't find by the start of a word. */
+const SUBSTRINGS = "Without a word of two or more letters, digits or _, and for words in scripts without spaces, such as Japanese, it finds substrings of at most 200 characters in the first 300,000"
 const OperationParam = Schema.optionalKey(Schema.String).pipe(
-	Schema.annotateKey({ description: "Words that begin words in the operation name, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters in the first 300,000" }),
+	Schema.annotateKey({ description: `Words that begin words in the operation name, in any order and case. ${SUBSTRINGS}` }),
 )
 const MinDurationParam = Schema.optionalKey(Schema.Number).pipe(
 	Schema.annotateKey({ description: "Only traces that took at least this long (milliseconds). A running trace counts with its time so far" }),
@@ -81,7 +83,7 @@ const LogSpanParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter logs by span ID" }),
 )
 const BodyParam = Schema.optionalKey(Schema.String).pipe(
-	Schema.annotateKey({ description: "Words that begin words in the log body, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters in the first 300,000" }),
+	Schema.annotateKey({ description: `Words that begin words in the log body, in any order and case. ${SUBSTRINGS}` }),
 )
 const ServiceParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter by service name" }),
@@ -151,7 +153,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						status: TraceStatusParam,
 						minDurationMs: MinDurationParam,
 						aiText: Schema.optionalKey(Schema.String).pipe(
-							Schema.annotateKey({ description: "Words that begin words in one prompt, response or tool text of the trace, in any order and case. Without a word of two or more ASCII letters, digits or _, it has no effect" }),
+							Schema.annotateKey({ description: "Words that begin words in one prompt, response or tool text of the trace, in any order and case. Without a word of two or more letters, digits or _, it has no effect. Words in scripts without spaces, such as Japanese, are found as substrings of at most 200 characters in the first 300,000" }),
 						),
 						lookback: LookbackParam,
 						limit: LimitParam,
@@ -352,7 +354,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					query: {
 						...aiFilters,
 						text: Schema.optionalKey(Schema.String).pipe(
-							Schema.annotateKey({ description: "Words that begin words in one prompt, response or tool text of the call, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters in the first 300,000" }),
+							Schema.annotateKey({ description: `Words that begin words in one prompt, response or tool text of the call, in any order and case. ${SUBSTRINGS}` }),
 						),
 						lookback: LookbackParam,
 						limit: LimitParam,

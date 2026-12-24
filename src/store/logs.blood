@@ -64,7 +64,7 @@ priv fn in_log_text(filter: LogFilter) -> sql.Query {
     let attributes = ids_with(filter.attributes, "log_id", "log_attributes")
     sql.and_all([
         if attributes.is_empty() { attributes } else { sql"+id IN ($attributes)" },
-        sql.opt(filter.body) { text => has_words(text, sql"") },
+        sql.opt(filter.body) { text => in_body(text, sql"") },
     ])
 }
 
@@ -77,12 +77,7 @@ priv struct Newest {
 }
 
 /// Condition on `logs` for a body. `range` narrows the search in the full-text index.
-priv fn has_words(text: str, range: sql.Query) -> sql.Query {
-    match match_query(text) {
-        .Some(query) => sql"+id IN (SELECT rowid FROM log_body_fts WHERE log_body_fts MATCH $query $range)",
-        .None => contains("body", text),
-    }
-}
+priv fn in_body(text: str, range: sql.Query) -> sql.Query { has_words(Words.of(text), "body", "+id", "log_body_fts", range) }
 
 /// The bytes of a log, which SQLite knows without reading its texts.
 priv const LOG_BYTES_READ: str = "octet_length(body) + octet_length(attributes_json) + octet_length(resource_json) + octet_length(service_name) + octet_length(severity_text) + coalesce(octet_length(scope_name), 0) + coalesce(octet_length(trace_id), 0) + coalesce(octet_length(span_id), 0)"
@@ -141,7 +136,7 @@ priv fn search_logs_in_tx(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs
         rows = query_logs([
             sql"id IN ($newest)",
             has_attributes(filter.attributes, sql"SELECT 1 FROM log_attributes a WHERE a.log_id = logs.id"),
-            sql.opt(filter.body) { text => has_words(text, sql"AND rowid BETWEEN ${found.first_id} AND ${found.last_id}") },
+            sql.opt(filter.body) { text => in_body(text, sql"AND rowid BETWEEN ${found.first_id} AND ${found.last_id}") },
         ], limit, filter.max_bytes, advice)?
         is_complete = rows.len() == limit || found.count < most
     }

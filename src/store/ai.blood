@@ -136,9 +136,10 @@ priv fn matching_calls(filter: AiFilter) -> sql.Query {
         sql.opt(filter.provider) { name => sql"${either(PROVIDER)} = $name" },
         sql.opt(filter.model) { name => sql"${either(MODEL)} = $name" },
         sql.opt(filter.text) { text =>
-            match match_query(text) {
-                .Some(query) => sql"(spans.trace_id, spans.span_id) IN (${spans_saying("trace_id, span_id", query)})",
-                .None => sql"EXISTS (SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)} AND CASE a.key ${sql.frag(AI_KEYS)} END AND ${contains("a.value", text)})",
+            let words = Words.of(text)
+            match words.query {
+                .Some(_) => sql"(spans.trace_id, spans.span_id) IN (SELECT a.trace_id, a.span_id FROM span_attributes a WHERE ${says(words)})",
+                .None => sql"EXISTS (SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)} AND CASE a.key ${sql.frag(AI_KEYS)} END AND ${says(words)})",
             }
         },
         // Last, because it takes longer than the others.

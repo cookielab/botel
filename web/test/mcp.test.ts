@@ -27,7 +27,7 @@ const seed = async (url: string) => {
 	const span = { traceId: "t1", spanId: "s1", name: "ai.generateText", startTimeUnixNano: time, endTimeUnixNano: time, attributes: [{ key: "ai.model.id", value: { stringValue: "gpt" } }] }
 	const send = async (path: string, body: object) => expect((await fetch(`${url}${path}`, { method: "POST", body: JSON.stringify(body) })).status).toBe(200)
 	await send("/v1/traces", { resourceSpans: [{ resource: { attributes }, scopeSpans: [{ spans: [span] }] }] })
-	const logRecords = ["one", "two"].map((stringValue) => ({ traceId: "t1", spanId: "s1", severityText: "WARN", timeUnixNano: time, body: { stringValue } }))
+	const logRecords = ["one", "naïve"].map((stringValue) => ({ traceId: "t1", spanId: "s1", severityText: "WARN", timeUnixNano: time, body: { stringValue } }))
 	await send("/v1/logs", { resourceLogs: [{ resource: { attributes }, scopeLogs: [{ logRecords }] }] })
 }
 
@@ -50,7 +50,7 @@ test("the official client lists 19 tools and gets an answer from each", async ()
 		search_spans: [{ traceId: "t1", ...odd, attributeContains: { [`odd "k" &=%é`]: "B {" } }, expect.objectContaining({ data: one })],
 		get_span: [{ spanId: "s1" }, { data: one[0] }],
 		get_span_logs: [{ spanId: "s1" }, expect.objectContaining({ data: [...one, ...one] })],
-		search_logs: [{ service: "shop", severity: "warn", body: "two", ...odd }, expect.objectContaining({ data: one })],
+		search_logs: [{ service: "shop", severity: "warn", body: "naïve", ...odd }, expect.objectContaining({ data: one })],
 		search_ai_calls: [{ model: "gpt" }, expect.objectContaining({ data: one })],
 		get_ai_call: [{ spanId: "s1" }, { data: expect.objectContaining({ model: "gpt" }) }],
 		ai_stats: [{ groupBy: "model", agg: "count" }, group("gpt", 1)],

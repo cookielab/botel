@@ -244,7 +244,7 @@ test("logs are filtered, counted and paged by what the request asks for, which i
 	await post(botel, "/v1/logs", "application/json", logsJson(
 		{ severityText: "Error", body: { stringValue: "payment failed:\ncard declined" }, traceId: "t", spanId: "s", attributes: attributes({ [key]: "x' OR 1=1 --", tenant: "Acme" }) },
 		{ severityText: "error", body: { stringValue: "payment retried" }, traceId: "t", attributes: attributes({ tenant: "other" }) },
-		{ body: { stringValue: "100% café" } },
+		{ body: { stringValue: "100% München" } },
 	))
 	const bodies = async (path: string, params: Record<string, string>) => {
 		const response = await fetch(`${botel.url}/api/${path}?${new URLSearchParams(params)}`)
@@ -256,7 +256,8 @@ test("logs are filtered, counted and paged by what the request asks for, which i
 		[{ severity: "' OR 1=1 --" }, []],
 		[{ body: "declined PAY" }, ["payment failed"]],
 		[{ body: 'pay" OR body : "x' }, []],
-		[{ body: "é" }, ["100% café"]],
+		[{ body: "ü" }, ["100% München"]],
+		[{ body: "MÜNCHEN" }, ["100% München"]],
 		[{ traceId: "t", spanId: "s" }, ["payment failed"]],
 		[{ [`attr.${key}`]: "x' OR 1=1 --" }, ["payment failed"]],
 		[{ "attr.' OR 1=1 --": "x" }, []],

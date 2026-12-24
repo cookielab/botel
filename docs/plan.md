@@ -44,6 +44,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks i
 | ID | Delivers | Needs | Done when |
 |---|---|---|---|
 | 2.1 | Botel observes itself: spans through `otel`, logs through `log.otlp`, gzip request bodies. Off by default, as in Motel | 1.9 | A query to Botel shows up in Botel with its database span. Telemetry settles when activity stops. A dead exporter slows nothing |
+| 2.1b | Search finds words with accents and in every language | 2.1 | `München`, `žluťoučký` and `naïve` are found through the API, web app, CLI, MCP and terminal. ASCII searches return what they did |
 | 2.2 | Guide for Blood apps, installable archive with binary and web assets per architecture | 1.11, 1.14, 2.1 | A new Blood app that follows only the guide sends a trace and a log. The archive runs in a clean container on both architectures |
 
 ## Phase 3: metrics

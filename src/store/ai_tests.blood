@@ -136,6 +136,9 @@ test "matches AI calls via words in the response text" {
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             seed_calls()?
             assert call_ids(AiFilter { since_ms: 0, text: .Some("rate limited") })? == ["ai-stream-2"]
+            let _ = ingest("api", [span_json("cs", "cs", "", "ai.generateText", 0, 1, with_attributes([("ai.response.text", "Žluťoučký kůň v 東京都"), ("note", "München")]))])?
+            for text in ["žluťoučký", "京都", "京都 kůň"] { assert call_ids(AiFilter { since_ms: 0, text: .Some(text.clone()) })? == ["cs"] }
+            assert call_ids(AiFilter { since_ms: 0, text: .Some("München") })? == []
         }
     }
 }
