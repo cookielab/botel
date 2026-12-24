@@ -210,6 +210,26 @@ pub fn is_ai_span(keys: [str]) -> bool {
     false
 }
 
+/// The most values that are built from one JSON text. Each takes up to 300 bytes in memory, and a text of 1 MB can have 500,000.
+priv const MAX_JSON_VALUES: u64 = 250_000
+
+/// The value that `text` has as JSON, or `.None` if it isn't JSON or has too many values. It is a text for the reader then.
+pub fn parse_json(text: str) -> Option<std.json.Value> {
+    let values: u64 = 1
+    let (at, is_quoted): (u64, bool) = (0, false)
+    while at < text.len() {
+        match text.byte(at) {
+            '"' => is_quoted = !is_quoted,
+            '\\' => at += 1,
+            '[' | '{' | ',' => if !is_quoted { values += 1 },
+            _ => (),
+        }
+        at += 1
+    }
+    if values > MAX_JSON_VALUES { return .None }
+    (try std.json.decode<std.json.Value>(text)).ok()
+}
+
 pub const NS_PER_MS: i64 = 1_000_000
 
 /// `ms` since 1970 as JavaScript's `Date.toISOString` writes it, always with three decimals.

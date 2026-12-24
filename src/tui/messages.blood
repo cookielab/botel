@@ -128,7 +128,7 @@ priv fn pretty(value: std.json.Value) -> str {
 /// The object or list that a text holds.
 priv fn json_in(text: str) -> Option<std.json.Value> {
     let start = text.trim_start_view()
-    if start.starts_with("{") || start.starts_with("[") { (try std.json.decode<std.json.Value>(text)).ok() } else { .None }
+    if start.starts_with("{") || start.starts_with("[") { botel.parse_json(text) } else { .None }
 }
 
 /// What is known about the data of a file.

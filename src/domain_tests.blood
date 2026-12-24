@@ -35,3 +35,12 @@ test "ignores AI-adjacent keys that are not in the FTS set" {
 test "every documented key triggers detection" {
     for key in AI_KEYS { assert is_ai_span([key.clone()]) }
 }
+
+test "JSON with very many values stays a text" {
+    let many = "[${"0,".repeat(MAX_JSON_VALUES)}0]"
+    assert parse_json(many) is .None
+    assert parse_json("[${"[[0]],".repeat(MAX_JSON_VALUES / 3)}0]") is .None
+    // What is inside a text doesn't count.
+    assert parse_json(std.json.encode("\"\\$many")) is .Some(_)
+    assert parse_json("[${"0,".repeat(1000)}0]") is .Some(_) && parse_json("[0") is .None
+}

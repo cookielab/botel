@@ -197,7 +197,7 @@ pub fn Call.new(detail: botel.AiCallDetail) -> Call {
     }
     let used = if !tokens.is_empty() { "tokens ${std.text.join(tokens, " ")}" } else if detail.session_id is .Some(session) { "session $session" } else { "no usage reported" }
     // It can be nested too deeply, but it is a text in any case.
-    let prompt = std.json.decode<std.json.Value>(detail.prompt_messages) catch { std.json.Bad { .. } => std.json.Value.Str { value: detail.prompt_messages.clone() } }
+    let prompt = botel.parse_json(detail.prompt_messages) ?? std.json.Value.Str { value: detail.prompt_messages.clone() }
     Call {
         chunks: chunks_of(prompt, detail.response_text),
         operation: detail.operation.clone(),

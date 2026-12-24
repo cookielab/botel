@@ -327,14 +327,14 @@ priv struct AiContentRow {
     pub tokens_per_second: Option<str>,
 }
 
-/// The same JSON if the text is JSON, otherwise the text as a JSON string. Half of an emoji, which JavaScript leaves in a
-/// text that is cut there, becomes U+FFFD, because strict readers refuse it.
+/// The same JSON if the text is JSON, otherwise the text as a JSON string, also if it has too many values. Half of an emoji,
+/// which JavaScript leaves in a text that is cut there, becomes U+FFFD, because strict readers refuse it.
 priv fn as_json(value: Option<str>) -> str {
     let .Some(text) = value else { return "null" }
     if text.is_empty() { return "null" }
-    match (try std.json.decode<std.json.Value>(text)) {
-        .Ok(json) => std.json.encode(json),
-        .Err(_) => std.json.encode(text),
+    match botel.parse_json(text) {
+        .Some(json) => std.json.encode(json),
+        .None => std.json.encode(text),
     }
 }
 
