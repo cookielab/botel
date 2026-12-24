@@ -113,7 +113,9 @@ test "Botel observes itself only if it is told to, and tells no secrets about th
         }
         std.sys.Env.Test.set("BOTEL_OTEL_EXPORTER_ENDPOINT", "http://localhost:4318")
         assert Config.load("/work")?.export_endpoint == .Some("http://127.0.0.1:4318")
-        for endpoint in ["10.0.0.1:4318", "ftp://10.0.0.1", "https://10.0.0.1", "http://collector:4318", "http://localhost.example", "http://me:secret@10.0.0.1", "http://10.0.0.1?key=secret"] {
+        std.sys.Env.Test.set("BOTEL_OTEL_EXPORTER_ENDPOINT", "http://LocalHost:4318/")
+        assert Config.load("/work")?.export_endpoint == .Some("http://127.0.0.1:4318/")
+        for endpoint in ["http://localhost2:4318", "10.0.0.1:4318", "ftp://10.0.0.1", "https://10.0.0.1", "http://collector:4318", "http://localhost.example", "http://me:secret@10.0.0.1", "http://10.0.0.1?key=secret"] {
             std.sys.Env.Test.set("BOTEL_OTEL_EXPORTER_ENDPOINT", endpoint)
             let result = try Config.load("/work")
             assert result is .Err(InvalidConfig { message }) && message.contains("BOTEL_OTEL_EXPORTER_ENDPOINT") && !message.contains("secret")

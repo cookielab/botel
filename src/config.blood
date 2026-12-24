@@ -76,11 +76,13 @@ priv fn is_on(name: str) -> bool needs { std.sys.Env } {
 /// up, and nothing can end that when the server stops.
 priv fn export_endpoint() -> Option<str> needs { std.sys.Env } fails { InvalidConfig } {
     let .Some(value) = setting("BOTEL_OTEL_EXPORTER_ENDPOINT") else { return .None }
-    let endpoint = value.replace("//localhost", "//127.0.0.1")
-    let host = (try { std.url.parse(endpoint)?.host }).ok() ?? ""
+    let host = (try { std.url.parse(value)?.host }).ok() ?? ""
+    let local = "http://localhost"
+    let is_local = std.text.ascii_lower_str(host) == "localhost" && std.text.ascii_lower_str(value).starts_with(local)
+    let endpoint = if is_local { "http://127.0.0.1${value[local.len()..]}" } else { value }
     let is_valid = (try (log.otlp.Config { endpoint: endpoint.clone() }).validate()).is_ok()
         && std.text.ascii_lower_str(endpoint).starts_with("http://")
-        && (try std.sys.Ipv4Addr.parse(host)).is_ok()
+        && (is_local || (try std.sys.Ipv4Addr.parse(host)).is_ok())
     // The message doesn't repeat the address, which may hold a password.
     if !is_valid { fail InvalidConfig { message: "BOTEL_OTEL_EXPORTER_ENDPOINT must be like http://127.0.0.1:4318, with an IPv4 address or localhost" } }
     .Some(endpoint)
