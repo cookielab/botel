@@ -539,6 +539,7 @@ priv fn App.move_service(mut app: App, is_forward: bool) {
     // The first one if the current one isn't in the list.
     let next: u64 = 0
     for i in 0..count { if list.services[i] == app.service { next = (i + if is_forward { 1 } else { count - 1 }) % count } }
+    if list.services[next] == app.service { return }
     app.service = list.services[next].clone()
     app.effects.push(.RememberService(app.service.clone()))
     app.before_logs = .Traces

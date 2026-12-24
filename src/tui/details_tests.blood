@@ -429,3 +429,10 @@ test "a trace opens only from the list of the chosen service" {
     send(mut screen, "\r")
     assert screen.app.place == .Waterfall && screen.app.trace.id() == .Some("b")
 }
+
+test "with one service ] leaves the waterfall open" {
+    let screen = open_screen(120, 20)
+    answer(mut screen, shop_query(), TraceList { services: ["shop"], ..list_of([row("a", "one")]) })
+    send(mut screen, "\r][")
+    assert screen.app.place == .Waterfall
+}
