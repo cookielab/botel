@@ -828,24 +828,32 @@ test "a flood of errors keeps a quarter of a database that is too large, and pus
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
-        // Small events, those that just need pages of their own, and large ones.
-        for length in [500u64, 5000, 40_000] {
+        // Small events, those that just need pages of their own, and large ones. A message is stored twice.
+        let cases: [(u64, u64); 5] = [(500, 10), (1100, 1000), (1600, 1000), (5000, 10), (40_000, 1000)]
+        for (length, message) in cases {
             provide { sqlite.File.Open(dir.join("$length.sqlite")?, .{}) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     let _ = ingest("api", [ span_json("t$i", "s", "", "op", -9_000_000, -8_999_000, with_attributes([("a", "x".repeat(20_000))])) for i in 0..20 ])?
-                    let _ = store_logs("api", [ log(NOW - 9_000_000, "x".repeat(20_000), .None, .None)? for _ in 0..20 ])?
+                    // With these, the rest takes more than half of the limit. If errors kept twice their quarter, logs would go.
+                    let _ = store_logs("api", [ log(NOW - 9_000_000, "x".repeat(20_000), .None, .None)? for _ in 0..22 ])?
                     store_points("api", -2_400_000, 1000)?
                     let payload = "{\"a\":\"${"x".repeat(length)}\"}"
-                    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { store_errors([ error(i, "flood", i.to_i64() - 100_000, payload) for i in 0..6_000_000 / length ])? } }?
+                    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+                        for i in 0..6_000_000 / length {
+                            let one = error(i, "flood", i.to_i64() - 100_000, payload)
+                            one.value = .Some("m".repeat(message))
+                            let _ = ingest_error(one)?
+                        }
+                    } }?
                 }
                 maintain_now(Retention { max_size_mb: 4, ..default_retention() })?
-                assert number(sql"SELECT count(*) FROM trace_summaries")? == 20 && number(sql"SELECT count(*) FROM logs")? == 20 && points_of("api")? == 1000
+                assert number(sql"SELECT count(*) FROM trace_summaries")? == 20 && number(sql"SELECT count(*) FROM logs")? == 22 && points_of("api")? == 1000
                 assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 4 * 1024 * 1024
                 // The newest stay, and they have their quarter.
                 let left = number(sql"SELECT count(*) FROM error_events")?
                 assert number(sql"SELECT max(timestamp_ms) - min(timestamp_ms) + 1 FROM error_events")? == left
-                assert left * (length.to_i64() + 1000) > 700_000
+                assert left * (length + message).to_i64() > 350_000
             }
         }
     }

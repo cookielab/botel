@@ -25,24 +25,38 @@ pub struct ErrorRecord {
 /// The most bytes of a message in a list.
 priv const MAX_VALUE: u64 = 1000
 
-/// About what an error takes in the database with its part of the indexes, measured. From about 1,700 bytes on it has a page for
-/// itself, and from about 3,700 on SQLite moves most of it to overflow pages.
-priv fn error_bytes(payload: str) -> i64 {
-    let length = payload.len().to_i64()
-    if length < 1700 { 900 + length } else if length < 3700 { 4500 } else { 1000 + length }
+/// About what an error takes in the database with its part of the indexes. SQLite keeps up to 4,061 bytes of a row in a page with
+/// others. Of a longer one, most goes to pages of its own.
+priv fn error_bytes(error: ErrorRecord) -> i64 {
+    let names = error.level.len() + (error.type ?? "").len() + (error.culprit ?? "").len() + (error.environment ?? "").len() + (error.release ?? "").len()
+    // The IDs, the numbers, and the lengths of all columns take about 140.
+    let row = 140 + error.service_name.len() + names + (error.value ?? "").len() + error.payload.len()
+    let (kept, pages): (u64, u64) = (row, 0)
+    if row > 4061 {
+        kept = 489 + (row - 489) % 4092
+        if kept > 4061 { kept = 489 }
+        pages = (row - kept + 4091) / 4092
+    }
+    // Two indexes have the name of the service, and long names leave more of their pages empty.
+    (500 + 3 * error.service_name.len() + 4096 * pages + 4096 / (4088 / (kept + 6))).to_i64()
 }
 
 /// Stores the error, unless one with its ID is there. Returns whether it did.
-pub fn ingest_error(error: ErrorRecord) -> bool needs { sql.Db } fails { sql.Error } {
-    let value: Option<str> = if error.value is .Some(text) { .Some(text[..std.text.floor_char_boundary(text, MAX_VALUE)].clone()) } else { .None }
+pub fn ingest_error(move error: ErrorRecord) -> bool needs { sql.Db } fails { sql.Error } {
+    error.service_name = cut(error.service_name)
+    error.level = cut(error.level)
+    error.type = cut_some(error.type)
+    if error.value is .Some(text) { error.value = .Some(text[..std.text.floor_char_boundary(text, MAX_VALUE)].clone()) }
+    error.culprit = cut_some(error.culprit)
+    error.environment = cut_some(error.environment)
+    error.release = cut_some(error.release)
     sql.tx_write { mut tx =>
         tx.exec(sql"
             INSERT OR IGNORE INTO error_events (
                 event_id, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, payload_json
             ) VALUES (
-                ${error.event_id}, ${error.fingerprint}, ${error.trace_id}, ${error.span_id}, ${cut(error.service_name)}, ${error.time_ms}, ${cut(error.level)},
-                ${cut_some(error.type)}, $value, ${cut_some(error.culprit)}, ${error.handled}, ${cut_some(error.environment)}, ${cut_some(error.release)},
-                ${error_bytes(error.payload)}, ${error.payload}
+                ${error.event_id}, ${error.fingerprint}, ${error.trace_id}, ${error.span_id}, ${error.service_name}, ${error.time_ms}, ${error.level},
+                ${error.type}, ${error.value}, ${error.culprit}, ${error.handled}, ${error.environment}, ${error.release}, ${error_bytes(error)}, ${error.payload}
             )
         ")? > 0
     }?

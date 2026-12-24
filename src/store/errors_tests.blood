@@ -20,7 +20,7 @@ priv fn error(number: u64, group: str, at: i64, payload: str = "{}") -> ErrorRec
     }
 }
 
-priv fn store_errors(errors: Vec<ErrorRecord>) needs { sql.Db } fails { sql.Error } { for one in errors { let _ = ingest_error(one)? } }
+priv fn store_errors(move errors: Vec<ErrorRecord>) needs { sql.Db } fails { sql.Error } { for one in move errors { let _ = ingest_error(one)? } }
 
 test "groups count what is in the time asked for and show the latest error" {
     provide { std.sys.Host, sqlite.Sys } {
@@ -75,7 +75,7 @@ test "lists cut long texts, and one error has all that was sent, up to a limit" 
             let long = error(1, "a", 0, payload)
             long.value = .Some("é".repeat(500_001))
             long.service_name = "x".repeat(1000)
-            let _ = ingest_error(long)?
+            let _ = ingest_error(long.clone())?
             let listed = list_errors(ErrorFilter { since_ms: 0, service: .Some("x".repeat(1000)) }, 1)?
             assert (listed[0].value ?? "").len() == MAX_VALUE && listed[0].service_name.len() == MAX_TEXT
             assert find_error(long.event_id, MAX_READ)? is .Some(found) && found.event == payload
