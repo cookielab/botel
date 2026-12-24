@@ -719,7 +719,7 @@ test "what another server stores or deletes right before a step counts" {
             // A trace that looked expired gets a span.
             (
                 "trace", .ExpireTraces,
-                "INSERT INTO spans SELECT trace_id, 'late', NULL, service_name, NULL, 'op', NULL, $NOW, $NOW, 0, 'ok', '{}', '{}', '[]' FROM spans; UPDATE trace_summaries SET ended_at_ms = $NOW",
+                "INSERT INTO spans SELECT trace_id, 'late', NULL, service_name, NULL, 'op', NULL, $NOW, $NOW, 0, 'ok', '{}', '{}', '[]', 0 FROM spans; UPDATE trace_summaries SET ended_at_ms = $NOW",
                 "SELECT count(*) = 2 FROM spans",
             ),
             // The other server deleted the same.
@@ -768,7 +768,7 @@ test "deleting points reads no others, however many are left" {
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
             set_up()?
-            let (first, last) = (ChosenPoint { period: 1, series_id: 1, time_ms: 1, variant: 0, bytes: 0 }, ChosenPoint { period: 2, series_id: 1, time_ms: 1, variant: 0, bytes: 0 })
+            let (first, last) = (ChosenPoint { period: 1, series_id: 1, time_ms: 1, variant: 0, bytes: 0, page_bytes: 0 }, ChosenPoint { period: 2, series_id: 1, time_ms: 1, variant: 0, bytes: 0, page_bytes: 0 })
             let plan = sql"EXPLAIN QUERY PLAN DELETE FROM metric_points WHERE ${points_between(first, last)}".query_as<PlanStep>()?
             assert plan[0].detail == "SEARCH metric_points USING PRIMARY KEY ((period,series_id,time_ms,variant)>(?,?,?,?) AND (period,series_id,time_ms,variant)<(?,?,?,?))"
         }
@@ -832,7 +832,7 @@ test "a wrong count of what metrics take is corrected, and what is stored meanwh
             let stop = std.sync.WaitFlag.new()
             defer std.sync.WaitFlag.close(move stop)
             let .Some(error) = provide { sqlite.Connection(.Reader) } { metrics_error(stop)? } else { fail sql.Error.NotFound }
-            assert error.bytes == -1000
+            assert error.change.bytes == -1000
             provide { sqlite.Connection(.Writer) } {
                 store_points("later", 0, 5)?
                 correct_metrics(error)?
@@ -937,6 +937,83 @@ test "errors that have less than a quarter go by their age, like all other data"
                 maintain_now(Retention { max_size_mb: 8, log_batch: 2, ..default_retention() })?
                 let (errors, logs) = (number(sql"SELECT count(*) FROM error_events")?, number(sql"SELECT count(*) FROM logs")?)
                 assert if errors_first { errors < 30 && logs == 75 } else { errors == 30 && logs < 75 }
+            }
+        }
+    }
+}
+
+/// A span that a page or a service has sent, which started `at` milliseconds from `NOW` and has 4 KB of attributes.
+priv fn own_span(trace: str, at: i64, is_from_page: bool) -> ResourceSpans needs { std.sys.Random } fails { std.sys.IoError } {
+    let attributes: std.SecureMap<str, str> = std.SecureMap.new()?
+    for i in 0..4 { attributes.insert("key.$i", "${NOW + at} ".repeat(70)) }
+    let span = SpanRecord { trace_id: trace.clone(), span_id: "s$at", parent_span_id: .None, scope_name: .None, operation_name: "op", kind: .None, start_ms: NOW + at, end_ms: NOW + at + 1, failed: false, attributes, events: [] }
+    ResourceSpans { service_name: "shop", attributes: std.SecureMap.new()?, is_from_page, spans: [span] }
+}
+
+/// The same for a log.
+priv fn own_log(at: i64, is_from_page: bool) -> ResourceLogs needs { std.sys.Random } fails { std.sys.IoError } {
+    let span = own_span("t", at, is_from_page)?
+    let log = LogRecord { trace_id: .None, span_id: .None, scope_name: .None, severity: "INFO", time_ms: NOW + at, body: "message", attributes: span.spans[0].attributes.clone() }
+    ResourceLogs { service_name: "shop", attributes: std.SecureMap.new()?, is_from_page, logs: [log] }
+}
+
+/// A point of `series`, which only has this one.
+priv fn own_point(series: str, at: i64, is_from_page: bool) -> ResourceMetrics {
+    let points: Vec<PointRecord> = [PointRecord { attributes: "{\"a\":\"$series ${"x".repeat(1000)}\"}", start_ms: .None, time_ms: NOW + at, value: .Int(1) }]
+    let metric = MetricRecord { name: "m", type: .Gauge, unit: .None, description: .None, temporality: .None, is_monotonic: .None, points }
+    ResourceMetrics { service_name: "shop", attributes: "{\"from\":\"$is_from_page\"}", is_from_page, scopes: [ScopeMetrics { name: .None, version: .None, attributes: "{}", metrics: [metric] }] }
+}
+
+/// How many traces, logs, points, series and errors there are, of services and of pages.
+priv fn rows_left() -> [[i64; 2]; 4] needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    [
+        [number(sql"SELECT count(*) FROM trace_summaries WHERE page_bytes = 0")?, number(sql"SELECT count(*) FROM trace_summaries WHERE page_bytes > 0")?],
+        [number(sql"SELECT count(*) FROM logs WHERE page_bytes = 0")?, number(sql"SELECT count(*) FROM logs WHERE page_bytes > 0")?],
+        [number(sql"SELECT count(*) FROM metric_points WHERE series_id > 0")?, number(sql"SELECT count(*) FROM metric_points WHERE series_id < 0")?],
+        [number(sql"SELECT count(*) FROM metric_series WHERE id > 0")?, number(sql"SELECT count(*) FROM metric_series WHERE id < 0")?],
+    ]
+}
+
+test "what pages send keeps a quarter of a database that is too large, together with errors, and pushes out nothing else" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // One kind at a time, and all of them.
+        for flood in ["spans", "logs", "points", "all"] {
+            provide { sqlite.File.Open(dir.join("$flood.sqlite")?, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+                        // Services sent theirs before, and less than what is left for them.
+                        for i in 0..100 {
+                            let at = i.to_i64() * 1000 - 40_000_000
+                            let _ = ingest_spans([own_span("service$i", at, false)?])?
+                            let _ = ingest_logs([own_log(at, false)?])?
+                            let _ = ingest_metrics([own_point("$i", at, false)])?
+                        }
+                        for i in 0..500 {
+                            let at = (i.to_i64() - 500) * 10_000
+                            if flood is "spans" | "all" { let _ = ingest_spans([own_span("page$i", at, true)?])? }
+                            if flood is "logs" | "all" { let _ = ingest_logs([own_log(at, true)?])? }
+                            if flood is "points" | "all" { for j in 0..4 { let _ = ingest_metrics([own_point("$i $j", at, true)])? } }
+                            if flood == "all" { let _ = ingest_error(error(i, "flood", at, "{\"a\":\"${"x".repeat(4000)}\"}"))? }
+                        }
+                    } }?
+                }
+                maintain_now(Retention { max_size_mb: 4, trace_batch: 40, log_batch: 40, ..default_retention() })?
+                let left = rows_left()?
+                for kind in left { assert kind[0] == 100 }
+                assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 4 * 1024 * 1024
+                // The newest stay, and no series without a point.
+                assert left[2][1] == left[3][1]
+                let kept: [i64; 4] = [left[0][1], left[1][1], left[2][1] / 4, errors_of("flood")?]
+                if flood == "all" {
+                    // As much of each, because all began at the same time.
+                    for count in kept { assert count > 30 && count < 200 && (count - kept[0]).abs() <= 60 }
+                } else {
+                    assert kept[0] + kept[1] + kept[2] > 60 && kept[3] == 0
+                }
+                provide { sqlite.Connection(.Writer) } { assert metric_bytes()?.0 == metric_bytes()?.1 }
             }
         }
     }

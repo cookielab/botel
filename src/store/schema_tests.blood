@@ -22,6 +22,13 @@ priv fn create_old(steps: [[str]], version: i64) needs { sql.Db } fails { sql.Er
     sql.exec_script("PRAGMA user_version = $version")?
 }
 
+/// Lets the functions of today store something in a database from before version 11. `finish_old` makes it one again.
+priv fn begin_old() needs { sql.Db } fails { sql.Error } { run_all(PAGE_COLUMNS)? }
+
+priv fn finish_old() needs { sql.Db } fails { sql.Error } {
+    for table in ["spans", "trace_summaries", "logs"] { sql.exec_script("ALTER TABLE $table DROP COLUMN page_bytes")? }
+}
+
 /// How many operation names, log bodies and AI attributes contain `word`.
 priv fn found(word: str) -> [i64; 3] needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
     [
@@ -60,7 +67,7 @@ test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
             assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
             // Setting up again finds the tables and changes nothing.
             set_up()?
-            assert schema_version()? == 10
+            assert schema_version()? == 11
         }
     }
 }
@@ -79,7 +86,7 @@ test "incrementally backfills historical AI FTS content" {
             ")?
             assert schema_version()? == 2
             set_up()?
-            assert schema_version()? == 10
+            assert schema_version()? == 11
         }
         provide { sqlite.File.Open(path, .{}) } {
             assert found("historical")? == [1, 1, 1] && found("backfill")? == [0, 0, 1]
@@ -97,11 +104,17 @@ test "a database whose version was set back is repaired" {
             provide { sqlite.File.Open(path, .{}) } {
                 provide { sqlite.Connection(.Writer) } {
                     // The server that went on with version 1 or 2 could also meet one that had only come to version 4.
-                    if version == 1 { set_up()? } else { create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA], 4)? }
+                    create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA], 4)?
+                    if version == 1 {
+                        run_all(LOG_FILTER_SCHEMA)?
+                        run_all(AI_SCHEMA)?
+                    }
+                    begin_old()?
                     let _ = ingest("api", [ai_span("t", "kept", 1)])?
+                    finish_old()?
                     sql.exec_script("PRAGMA user_version = $version")?
                     set_up()?
-                    assert schema_version()? == 10
+                    assert schema_version()? == 11
                 }
                 assert found("kept")? == [1, 0, 1]
                 check_integrity()?
@@ -118,7 +131,9 @@ test "gen_ai spans from before version 7 are listed" {
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA], 6)?
             sql.exec_script("CREATE INDEX idx_spans_ai_calls ON spans(start_time_ms DESC) WHERE operation_name LIKE 'ai.%' AND operation_name NOT LIKE 'ai.%.do%'")?
+            begin_old()?
             let _ = ingest("api", [span_json("t", "chat", "", "chat m", 0, 1, doing("chat", [("gen_ai.output.messages", messages(text_part("Hello")))]))])?
+            finish_old()?
             set_up()?
             let calls = search_ai_calls(AiFilter { since_ms: 0 }, 20)?
             assert calls.len() == 1 && calls[0].response_preview == .Some("Hello")
@@ -134,6 +149,7 @@ test "traces that never finished before version 8 expire, and running ones stay"
         provide { sqlite.File.Open(path, .{}) } {
             provide { sqlite.Connection(.Writer) } {
                 create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA, AI_SCHEMA], 7)?
+                begin_old()?
                 // More than a pass of maintenance checks. The others come after it.
                 let _ = ingest("api", [ span_json("large", "$i", "", "op", 0, 1, "") for i in 0..=CHECK_ROWS ])?
                 let old = -3 * DAY_MS
@@ -144,6 +160,7 @@ test "traces that never finished before version 8 expire, and running ones stay"
                 ])?
                 // As version 7 wrote them.
                 sql.exec_script("UPDATE trace_summaries SET active_span_count = 1, ended_at_ms = (SELECT max(end_time_ms) FROM spans s WHERE s.trace_id = trace_summaries.trace_id) WHERE trace_id != 'large'")?
+                finish_old()?
                 set_up()?
             }
             maintain_now(default_retention())?
@@ -157,11 +174,15 @@ test "a database of version 8 keeps its data and stores metrics" {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
-            create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA, AI_SCHEMA, RETENTION_SCHEMA], 8)?
+            create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA, AI_SCHEMA], 7)?
+            begin_old()?
+            run_all(RETENTION_SCHEMA)?
             let _ = ingest("api", [span_json("t", "s", "", "op", 0, 1, "")])?
             let _ = store_logs("api", [log(NOW, "kept", .None, .None)?])?
+            finish_old()?
+            sql.exec_script("PRAGMA user_version = 8")?
             set_up()?
-            assert schema_version()? == 10
+            assert schema_version()? == 11
             let _ = store_metrics("", "", gauge("m", 0, "1", ""))?
             for table in ["spans", "span_attributes WHERE key = 'env'", "logs", "metric_points"] {
                 assert sql"SELECT count(*) FROM ${sql.frag(table)}".scalar<i64>()? == 1
@@ -175,12 +196,17 @@ test "a database of version 9 keeps its data and stores errors" {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
-            create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA, AI_SCHEMA, RETENTION_SCHEMA, METRICS_SCHEMA], 9)?
+            create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA, AI_SCHEMA], 7)?
+            begin_old()?
+            run_all(RETENTION_SCHEMA)?
+            run_all(METRICS_SCHEMA)?
             let _ = ingest("api", [span_json("t", "s", "", "op", 0, 1, "")])?
             let _ = store_logs("api", [log(NOW, "kept", .None, .None)?])?
             let _ = store_metrics("", "", gauge("m", 0, "1", ""))?
+            finish_old()?
+            sql.exec_script("PRAGMA user_version = 9")?
             set_up()?
-            assert schema_version()? == 10 && ingest_error(error(1, "a", 0))?
+            assert schema_version()? == 11 && ingest_error(error(1, "a", 0))?
             for table in ["spans", "logs", "metric_points", "error_events"] { assert sql"SELECT count(*) FROM ${sql.frag(table)}".scalar<i64>()? == 1 }
         }
     }
@@ -194,7 +220,7 @@ test "a database with other content is refused" {
             ("CREATE TABLE notes(x)", "it is not a Botel database"),
             ("PRAGMA user_version = 5", "it is not a Botel database"),
             ("PRAGMA application_id = 5", "it is not a Botel database"),
-            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 11", "it has schema version 11, but this Botel needs 10"),
+            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 12", "it has schema version 12, but this Botel needs 11"),
         ]
         for i in 0..cases.len() {
             let path = dir.join("$i.sqlite")?

@@ -25,20 +25,13 @@ pub struct ErrorRecord {
 /// The most bytes of a message in a list.
 priv const MAX_VALUE: u64 = 1000
 
-/// About what an error takes in the database with its part of the indexes. SQLite keeps up to 4,061 bytes of a row in a page with
-/// others. Of a longer one, most goes to pages of its own.
+/// About what an error takes in the database with its part of the indexes.
 priv fn error_bytes(error: ErrorRecord) -> i64 {
     let names = error.level.len() + (error.type ?? "").len() + (error.culprit ?? "").len() + (error.environment ?? "").len() + (error.release ?? "").len()
     // The IDs, the numbers, and the lengths of all columns take about 140.
     let row = 140 + error.service_name.len() + names + (error.value ?? "").len() + error.payload.len()
-    let (kept, pages): (u64, u64) = (row, 0)
-    if row > 4061 {
-        kept = 489 + (row - 489) % 4092
-        if kept > 4061 { kept = 489 }
-        pages = (row - kept + 4091) / 4092
-    }
     // Two indexes have the name of the service, and long names leave more of their pages empty.
-    (500 + 3 * error.service_name.len() + 4096 * pages + 4096 / (4088 / (kept + 6))).to_i64()
+    (500 + 3 * error.service_name.len() + row_space(row)).to_i64()
 }
 
 /// Stores the error, unless one with its ID is there. Returns whether it did.

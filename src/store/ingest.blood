@@ -4,6 +4,8 @@ namespace botel.store
 pub struct ResourceSpans {
     pub service_name: str,
     pub attributes: std.SecureMap<str, str>,
+    /// Whether a page in a browser has sent them. The same for logs and metrics.
+    pub is_from_page: bool = false,
     pub spans: Vec<SpanRecord>,
 }
 
@@ -34,6 +36,7 @@ pub struct EventRecord {
 pub struct ResourceLogs {
     pub service_name: str,
     pub attributes: std.SecureMap<str, str>,
+    pub is_from_page: bool = false,
     pub logs: Vec<LogRecord>,
 }
 
@@ -92,6 +95,36 @@ pub fn logs_bytes(resources: [ResourceLogs]) -> u64 {
     bytes
 }
 
+// About what a span or log of a page takes in the database, measured. The spec of 4.2 has the ratios.
+
+/// The part of the attributes: a row for each with `ids` bytes besides its texts, and two indexes. The second has only the start of
+/// the value. A third of the pages of an index is empty.
+priv fn attributes_space(attributes: std.SecureMap<str, str>, ids: u64) -> u64 {
+    let bytes: u64 = 0
+    let keys = attributes.keys_view()
+    let values = attributes.values_view()
+    for i in 0..keys.len() {
+        let in_indexes = ids + 20 + 2 * keys[i].len() + std.num.min(values[i].len(), 64)
+        bytes += row_space(ids + 8 + keys[i].len() + values[i].len()) + in_indexes * 4 / 3
+    }
+    bytes
+}
+
+/// `ids` are those of a trace and a span, which all indexes repeat.
+priv fn span_space(span: SpanRecord, resource: ResourceSpans, texts: u64) -> i64 {
+    let ids = span.trace_id.len() + span.span_id.len()
+    let row = 60 + ids + texts + span.operation_name.len() + resource.service_name.len() + (span.scope_name ?? "").len() + (span.parent_span_id ?? "").len()
+    let in_indexes = 100 + 3 * ids + 2 * span.operation_name.len() + 3 * resource.service_name.len()
+    (row_space(row) + in_indexes + attributes_space(span.attributes, ids) + attributes_space(resource.attributes, ids)).to_i64()
+}
+
+priv fn log_space(log: LogRecord, resource: ResourceLogs, texts: u64) -> i64 {
+    let ids = (log.trace_id ?? "").len() + (log.span_id ?? "").len()
+    let row = 30 + ids + texts + log.body.len() + resource.service_name.len() + (log.scope_name ?? "").len()
+    let in_indexes = 130 + 2 * ids + log.body.len() + 2 * resource.service_name.len()
+    (row_space(row) + in_indexes + attributes_space(log.attributes, 8) + attributes_space(resource.attributes, 8)).to_i64()
+}
+
 priv fn write_attributes(tx: sql.Tx, span: SpanRecord, attributes: std.SecureMap<str, str>) needs { sql.Db } fails { sql.Error } {
     let keys = attributes.keys_view()
     let values = attributes.values_view()
@@ -106,19 +139,23 @@ priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resour
     let status = if span.failed { "error" } else { "ok" }
     let attributes_json = std.json.encode_secure_map(span.attributes)
     let events_json = std.json.encode(span.events)
+    let page_bytes = if resource.is_from_page { span_space(span, resource, attributes_json.len() + resource_json.len() + events_json.len()) } else { 0 }
     let count = tx.exec(sql"
         INSERT OR IGNORE INTO spans (
             trace_id, span_id, parent_span_id, service_name, scope_name, operation_name, kind,
-            start_time_ms, end_time_ms, duration_ms, status, attributes_json, resource_json, events_json
+            start_time_ms, end_time_ms, duration_ms, status, attributes_json, resource_json, events_json, page_bytes
         ) VALUES (
             ${span.trace_id}, ${span.span_id}, ${span.parent_span_id}, ${resource.service_name}, ${span.scope_name}, ${span.operation_name}, ${span.kind},
-            ${span.start_ms}, ${span.end_ms}, $duration_ms, $status, $attributes_json, $resource_json, $events_json
+            ${span.start_ms}, ${span.end_ms}, $duration_ms, $status, $attributes_json, $resource_json, $events_json, $page_bytes
         )
     ")?
     if count == 0 { return }
     write_attributes(tx, span, span.attributes)?
     write_attributes(tx, span, resource.attributes)?
 }
+
+/// The column of the root of a trace. A page has one for each thing that happens on it, so the first one counts.
+priv fn of_root(column: str) -> str { "COALESCE(substr(MIN(CASE WHEN parent_span_id IS NULL THEN printf('%020d', start_time_ms) || $column END), 21), MIN($column))" }
 
 /// The summary of each trace, computed from its spans. Needs a `GROUP BY trace_id`. `ended_at_ms` is the last sign of
 /// life, also of a trace that is running.
@@ -132,10 +169,11 @@ priv const SUMMARIES: str = """
         SUM(CASE WHEN end_time_ms <= 0 THEN 1 ELSE 0 END) AS active_span_count,
         MAX(max(start_time_ms, end_time_ms)) - MIN(start_time_ms) AS duration_ms,
         COUNT(*) AS span_count,
-        SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_count
+        SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_count,
+        SUM(page_bytes) AS page_bytes
     FROM spans
     """
-priv const SUMMARY_COLUMNS: str = "trace_id, service_name, root_operation_name, started_at_ms, ended_at_ms, active_span_count, duration_ms, span_count, error_count"
+priv const SUMMARY_COLUMNS: str = "trace_id, service_name, root_operation_name, started_at_ms, ended_at_ms, active_span_count, duration_ms, span_count, error_count, page_bytes"
 
 priv fn write_summary(tx: sql.Tx, trace_id: str) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"
@@ -154,9 +192,6 @@ priv const INDEX_BODIES: str = "INSERT INTO log_body_fts(rowid, body) SELECT id,
 priv fn span_key(trace_id: str, span_id: str) -> str { "${trace_id.len()} $trace_id$span_id" }
 
 /// Removes the span if it is stored already, for a newer version. One without an end is older than one that has ended, also if
-/// The column of the root of a trace. A page has one for each thing that happens on it, so the first one counts.
-priv fn of_root(column: str) -> str { "COALESCE(substr(MIN(CASE WHEN parent_span_id IS NULL THEN printf('%020d', start_time_ms) || $column END), 21), MIN($column))" }
-
 /// it arrives later.
 priv fn delete_span(tx: sql.Tx, span: SpanRecord) needs { sql.Db } fails { sql.Error } {
     if tx.exec(sql"DELETE FROM spans WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id} AND (end_time_ms <= 0 OR ${span.end_ms} > 0)")? == 0 { return }
@@ -218,11 +253,12 @@ pub fn ingest_logs(resources: [ResourceLogs]) -> u64 needs { sql.Db } fails { sq
             let resource_json = std.json.encode_secure_map(resource.attributes)
             for log in resource.logs {
                 let attributes_json = std.json.encode_secure_map(log.attributes)
+                let page_bytes = if resource.is_from_page { log_space(log, resource, attributes_json.len() + resource_json.len()) } else { 0 }
                 let _ = tx.exec(sql"
-                    INSERT INTO logs (trace_id, span_id, service_name, scope_name, severity_text, timestamp_ms, body, attributes_json, resource_json)
+                    INSERT INTO logs (trace_id, span_id, service_name, scope_name, severity_text, timestamp_ms, body, attributes_json, resource_json, page_bytes)
                     VALUES (
                         ${log.trace_id}, ${log.span_id}, ${resource.service_name}, ${log.scope_name}, ${log.severity},
-                        ${log.time_ms}, ${log.body}, $attributes_json, $resource_json
+                        ${log.time_ms}, ${log.body}, $attributes_json, $resource_json, $page_bytes
                     )
                 ")?
                 // Faster than `RETURNING id`. Read before the attributes, whose inserts change it.

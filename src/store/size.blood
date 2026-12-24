@@ -8,6 +8,18 @@ pub const MAX_READ: u64 = 100_000_000
 /// What a span or log takes in memory beside its texts.
 priv const READ_ROW_BYTES: u64 = 500
 
+/// What a row with this many bytes takes in its table. SQLite keeps up to 4,061 bytes of a row in a page with others. Of a longer
+/// one, most goes to pages of its own.
+priv fn row_space(row: u64) -> u64 {
+    let (kept, pages): (u64, u64) = (row, 0)
+    if row > 4061 {
+        kept = 489 + (row - 489) % 4092
+        if kept > 4061 { kept = 489 }
+        pages = (row - kept + 4091) / 4092
+    }
+    4096 * pages + 4096 / (4088 / (kept + 6))
+}
+
 /// What was asked for has more bytes than may be read.
 pub struct TooLarge {
     pub message: str,

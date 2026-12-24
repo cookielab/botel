@@ -38,8 +38,8 @@ priv const POINT_BATCH: i64 = 20_000
 priv const METRICS_PART: i64 = 2
 /// The most errors that one step deletes.
 priv const ERROR_BATCH: i64 = 1000
-/// The same as `METRICS_PART` for errors. A page can send the same one without a pause.
-priv const ERRORS_PART: i64 = 4
+/// The same as `METRICS_PART` for errors and all that pages in a browser send, together. A page can send without a pause.
+priv const PAGES_PART: i64 = 4
 /// Rows that one step of a check reads.
 priv const CHECK_ROWS: i64 = 5000
 /// Pages that one step merges in a full-text index. It has to be more than requests add between two steps, or compacting
@@ -178,7 +178,7 @@ priv fn delete_errors(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db 
     true
 }
 
-/// The key of a point, and what all points up to it take.
+/// The key of a point, and what all points up to it take, with the part of those of pages.
 @derive(sql.Row, Copy)
 priv struct ChosenPoint {
     pub period: i64,
@@ -186,6 +186,7 @@ priv struct ChosenPoint {
     pub time_ms: i64,
     pub variant: i64,
     pub bytes: i64,
+    pub page_bytes: i64,
 }
 
 /// The points from `first` to `last`. With both ends of the key SQLite reads no others, however many there are.
@@ -200,13 +201,13 @@ priv fn points_between(first: ChosenPoint, last: ChosenPoint) -> sql.Query {
 /// than the point, so it counts for each point of its last period.
 priv fn delete_points(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let first = sql"
-        SELECT period, series_id, time_ms, variant, 0 AS bytes FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT 1
+        SELECT period, series_id, time_ms, variant, 0 AS bytes, 0 AS page_bytes FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT 1
     ".query_opt<ChosenPoint>()?
     let .Some(first) = first else { return false }
     // In the order of the key, all that go are next to each other.
     let last = sql"
-        SELECT period, series_id, time_ms, variant, bytes FROM (
-            SELECT *, sum(size) OVER (ROWS UNBOUNDED PRECEDING) AS bytes, sum(size + coalesce(series_size, 0)) OVER (ROWS UNBOUNDED PRECEDING) AS total FROM (
+        SELECT period, series_id, time_ms, variant, bytes, page_bytes FROM (
+            SELECT *, sum(size) OVER (ROWS UNBOUNDED PRECEDING) AS bytes, sum(iif(series_id < 0, size, 0)) OVER (ROWS UNBOUNDED PRECEDING) AS page_bytes, sum(size + coalesce(series_size, 0)) OVER (ROWS UNBOUNDED PRECEDING) AS total FROM (
                 SELECT period, series_id, time_ms, variant, ${sql.frag(POINT_BYTES)} AS size,
                     (SELECT iif(last_period > period, 0, ${sql.frag(SERIES_BYTES)}) FROM metric_series WHERE id = series_id) AS series_size
                 FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT $POINT_BATCH
@@ -215,9 +216,15 @@ priv fn delete_points(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db 
     ".query_one<ChosenPoint>()?
     sql.tx_write { mut tx =>
         let _ = tx.exec(sql"DELETE FROM metric_points WHERE ${points_between(first, last)}")?
-        count_metrics(tx, -last.bytes)?
+        count_metrics(tx, MetricBytes { bytes: -last.bytes, page_bytes: -last.page_bytes })?
     }?
     true
+}
+
+/// What the rows of `metrics` or `metric_series` that match take. Those of pages have negative IDs.
+priv fn row_bytes(table: str, size: str, matches: sql.Query) -> sql.Query {
+    let bytes = sql.frag(size)
+    sql"SELECT coalesce(sum($bytes), 0) AS bytes, coalesce(sum(iif(id < 0, $bytes, 0)), 0) AS page_bytes FROM ${sql.frag(table)} WHERE $matches"
 }
 
 /// Deletes the first series that match `doomed`, and metrics that have none left. Returns whether there were any.
@@ -227,12 +234,12 @@ priv fn delete_series(doomed: sql.Query) -> bool needs { sql.Db } fails { sql.Er
     let chosen = sql"id IN (SELECT value FROM json_each($ids))"
     sql.tx_write { mut tx =>
         let metrics = tx.scalar<str>(sql"SELECT json_group_array(DISTINCT metric_id) FROM metric_series WHERE $chosen")?
-        let bytes = tx.scalar<i64>(sql"SELECT coalesce(sum(${sql.frag(SERIES_BYTES)}), 0) FROM metric_series WHERE $chosen")?
+        let series = tx.query_one<MetricBytes>(row_bytes("metric_series", SERIES_BYTES, chosen))?
         let _ = tx.exec(sql"DELETE FROM metric_series WHERE $chosen")?
         let empty = sql"id IN (SELECT value FROM json_each($metrics)) AND NOT EXISTS (SELECT 1 FROM metric_series WHERE metric_id = metrics.id)"
-        bytes += tx.scalar<i64>(sql"SELECT coalesce(sum(${sql.frag(METRIC_BYTES)}), 0) FROM metrics WHERE $empty")?
+        let gone = tx.query_one<MetricBytes>(row_bytes("metrics", METRIC_BYTES, empty))?
         let _ = tx.exec(sql"DELETE FROM metrics WHERE $empty")?
-        count_metrics(tx, -bytes)?
+        count_metrics(tx, MetricBytes { bytes: -series.bytes - gone.bytes, page_bytes: -series.page_bytes - gone.page_bytes })?
     }?
     true
 }
@@ -325,13 +332,57 @@ priv fn evict_excess_points(retention: Retention) -> bool needs { sql.Db } fails
     delete_points(sql"1", std.num.min(std.num.min(excess, over), STEP_BYTES))?
 }
 
-/// The same for errors.
-priv fn evict_excess_errors(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
+/// The first point of a page that is left. There are at most some thousand periods, and each is one look at the key.
+priv fn first_page_point() -> Option<FirstPoint> needs { sql.Db } fails { sql.Error } {
+    sql"
+        WITH RECURSIVE periods(period) AS (
+            SELECT min(period) FROM metric_points
+            UNION ALL
+            SELECT (SELECT min(period) FROM metric_points WHERE period > periods.period) FROM periods WHERE period IS NOT NULL
+        ), firsts AS (SELECT period, (SELECT min(series_id) FROM metric_points p WHERE p.period = periods.period AND series_id < 0) AS series_id FROM periods)
+        SELECT period, series_id FROM firsts WHERE series_id IS NOT NULL LIMIT 1
+    ".query_opt<FirstPoint>()?
+}
+
+/// The same for errors and all that pages have sent, which share one part. The oldest of them goes first, whatever it is.
+priv fn evict_excess_pages(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    let over = sql"SELECT coalesce(sum(bytes), 0) FROM error_events".scalar<i64>()? - retention.max_size_mb.to_i64() * 1024 * 1024 / ERRORS_PART
+    let bytes = sql"
+        SELECT (SELECT coalesce(sum(bytes), 0) FROM error_events)
+            + (SELECT coalesce(sum(page_bytes), 0) FROM trace_summaries WHERE page_bytes > 0)
+            + (SELECT coalesce(sum(page_bytes), 0) FROM logs WHERE page_bytes > 0)
+            + coalesce((SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'page_metric_bytes'), 0)
+    ".scalar<i64>()?
+    let over = bytes - retention.max_size_mb.to_i64() * 1024 * 1024 / PAGES_PART
     if over <= 0 { return false }
-    delete_errors(sql"1", std.num.min(std.num.min(excess, over), STEP_BYTES))?
+    let max_bytes = std.num.min(std.num.min(excess, over), STEP_BYTES)
+    let first = first_page_point()? ?? FirstPoint { period: std.i64.MAX, series_id: 0 }
+    // Series without points take room too. Those of pages go in the order of their points, like all.
+    if delete_series(sql"id < 0 AND (last_period, id) < (${first.period}, ${first.series_id})")? { return true }
+    // As below, none of them gets more than a batch ahead of the others.
+    let ends = sql"
+        SELECT ${batch_end("trace_summaries WHERE page_bytes > 0", "ended_at_ms", "ended_at_ms", retention.trace_batch.to_i64())} AS traces,
+            ${batch_end("logs WHERE page_bytes > 0", "timestamp_ms", "timestamp_ms, id", retention.log_batch.to_i64())} AS logs,
+            ${first.period.saturating_mul(PERIOD_MS)} AS points, ${errors_end()} AS errors
+    ".query_one<Ends>()?
+    let of_traces = std.num.min(std.num.min(ends.logs, ends.points), ends.errors)
+    let of_logs = std.num.min(std.num.min(ends.traces, ends.points), ends.errors)
+    let of_points = std.num.min(std.num.min(ends.traces, ends.logs), ends.errors)
+    let of_errors = std.num.min(std.num.min(ends.traces, ends.logs), ends.points)
+    delete_traces(sql"page_bytes > 0 AND ended_at_ms <= $of_traces ORDER BY ended_at_ms", retention.trace_batch, max_bytes)?
+        || delete_logs(sql"page_bytes > 0 AND timestamp_ms <= $of_logs", retention.log_batch, max_bytes)?
+        || ends.points <= of_points && delete_points(sql"period = ${first.period} AND series_id < 0", max_bytes)?
+        || delete_errors(sql"timestamp_ms <= $of_errors", max_bytes)?
+}
+
+/// The times where the first batch of each kind ends.
+@derive(sql.Row, Copy)
+priv struct Ends {
+    pub traces: i64,
+    pub logs: i64,
+    pub points: i64,
+    pub errors: i64,
 }
 
 /// The time up to which the others may go: where the first `batch` rows of a table end, by `time`.
@@ -389,7 +440,7 @@ priv fn run_step(step: Step, retention: Retention, now_ms: i64) -> bool needs { 
                 .ExpireLogs => expire_logs(retention, cutoff_ms)?,
                 .ExpirePoints => expire_points(cutoff_ms)? || delete_ended_series(std.i64.MIN)? || delete_ahead_series(period_of(now_ms + MAX_AHEAD_MS))? || end_future_series()?,
                 .ExpireErrors => expire_errors(cutoff_ms)?,
-                .EvictFuture => evict_future(retention, now_ms)? || evict_excess_points(retention)? || evict_excess_errors(retention)?,
+                .EvictFuture => evict_future(retention, now_ms)? || evict_excess_pages(retention)? || evict_excess_points(retention)?,
                 .EvictTraces => evict_traces(retention)?,
                 .EvictLogs => evict_logs(retention)?,
                 .EvictPoints => evict_points(retention)?,
@@ -477,41 +528,51 @@ priv fn shorten_log(mut progress: Progress) needs { sql.Db } fails { sql.Error }
     progress.long_log = if checkpoint(wait_ms)? { LONG_LOG } else { pages + LONG_LOG }
 }
 
-/// By how much the count of what metrics take was wrong after `corrections` of it.
+/// By how much the counts of what metrics take were wrong after `corrections` of them.
 @derive(Copy)
 priv struct CountError {
-    bytes: i64,
+    change: MetricBytes,
     corrections: i64,
 }
 
-/// The error of the count of what metrics take, or `.None` if `stop` came first. It reads all points, which takes about
+/// A count that is kept in `maintenance`.
+priv fn counted(tx: sql.Tx, key: str) -> i64 needs { sql.Db } fails { sql.Error } { tx.scalar_opt<i64>(sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = $key")? ?? 0 }
+
+/// The error of the counts of what metrics take, or `.None` if `stop` came first. It reads all points, which takes about
 /// a second for ten million, but in the snapshot of a reader, so it holds nobody up.
 priv fn metrics_error(stop: std.sync.WaitFlag) -> Option<CountError> needs { sql.Db } fails { sql.Error } {
     sql.tx { mut tx =>
-        let counted = tx.scalar_opt<i64>(sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'metric_bytes'")? ?? 0
-        let corrections = tx.scalar_opt<i64>(sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'metric_corrections'")? ?? 0
-        let bytes = tx.scalar<i64>(sql"SELECT coalesce(sum(${sql.frag(METRIC_BYTES)}), 0) FROM metrics")?
-        bytes += tx.scalar<i64>(sql"SELECT coalesce(sum(${sql.frag(SERIES_BYTES)}), 0) FROM metric_series")?
+        let change = MetricBytes { bytes: -counted(tx, "metric_bytes")?, page_bytes: -counted(tx, "page_metric_bytes")? }
+        let corrections = counted(tx, "metric_corrections")?
+        let tables = [row_bytes("metrics", METRIC_BYTES, sql"1"), row_bytes("metric_series", SERIES_BYTES, sql"1")]
+        for query in tables {
+            let found = tx.query_one<MetricBytes>(query)?
+            change.bytes += found.bytes
+            change.page_bytes += found.page_bytes
+        }
         // By period, so that no statement meets the deadline.
         let next = tx.scalar<Option<i64>>(sql"SELECT min(period) FROM metric_points")?
         while next is .Some(period) && !stop.wait_timeout(0) {
-            bytes += tx.scalar<i64>(sql"SELECT sum(${sql.frag(POINT_BYTES)}) FROM metric_points WHERE period = $period")?
+            let size = sql.frag(POINT_BYTES)
+            let found = tx.query_one<MetricBytes>(sql"SELECT sum($size) AS bytes, sum(iif(series_id < 0, $size, 0)) AS page_bytes FROM metric_points WHERE period = $period")?
+            change.bytes += found.bytes
+            change.page_bytes += found.page_bytes
             next = tx.scalar<Option<i64>>(sql"SELECT min(period) FROM metric_points WHERE period > $period")?
         }
-        if next is .None { .Some(CountError { bytes: bytes - counted, corrections }) } else { .None }
+        if next is .None { .Some(CountError { change, corrections }) } else { .None }
     }?
 }
 
-/// Adds `error` to the count, unless another server has corrected it since. What was stored or deleted meanwhile is in both
+/// Adds `error` to the counts, unless another server has corrected it since. What was stored or deleted meanwhile is in both
 /// numbers, so it is still right.
 priv fn correct_metrics(error: CountError) needs { sql.Db } fails { sql.Error } {
-    if error.bytes == 0 { return }
+    if error.change.bytes == 0 && error.change.page_bytes == 0 { return }
     sql.tx_write { mut tx =>
         let count = tx.exec(sql"
             INSERT INTO maintenance VALUES ('metric_corrections', ${error.corrections + 1})
             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE CAST(value AS INTEGER) = ${error.corrections}
         ")?
-        if count > 0 { count_metrics(tx, error.bytes)? }
+        if count > 0 { count_metrics(tx, error.change)? }
     }?
 }
 

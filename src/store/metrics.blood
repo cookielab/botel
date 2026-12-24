@@ -5,6 +5,7 @@ pub struct ResourceMetrics {
     pub service_name: str,
     pub attributes: str,
     pub scopes: Vec<ScopeMetrics>,
+    pub is_from_page: bool = false,
 }
 
 pub struct ScopeMetrics {
@@ -52,9 +53,9 @@ pub struct PointRecord {
     pub max: sql.Val = .Null,
     /// The buckets or quantiles as JSON.
     pub distribution: Option<str> = .None,
-}
     /// Tells it from an equal point of the same millisecond. Without it, that is the same one, sent again.
     pub tag: Option<u64> = .None,
+}
 
 /// Points are stored by period, so that the oldest are next to each other and deleting them frees whole pages.
 pub const PERIOD_MS: i64 = 600_000
@@ -106,9 +107,28 @@ priv fn series_bytes(attributes: str) -> i64 {
     80 + if length < 1300 { length } else if length < 2000 { 2048 } else if length < 4000 { 4096 } else { length * 6 / 5 }
 }
 
-/// Adds to the count of what metrics take in the database.
-priv fn count_metrics(tx: sql.Tx, bytes: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"INSERT INTO maintenance VALUES ('metric_bytes', $bytes) ON CONFLICT(key) DO UPDATE SET value = value + excluded.value")?
+/// What metrics take, and which part of it those of pages do.
+@derive(sql.Row, Copy)
+priv struct MetricBytes {
+    pub bytes: i64 = 0,
+    pub page_bytes: i64 = 0,
+}
+
+/// Adds to the counts of what metrics take in the database.
+priv fn count_metrics(tx: sql.Tx, change: MetricBytes) needs { sql.Db } fails { sql.Error } {
+    for (key, bytes) in [("metric_bytes", change.bytes), ("page_metric_bytes", change.page_bytes)] {
+        if bytes != 0 { let _ = tx.exec(sql"INSERT INTO maintenance VALUES ($key, $bytes) ON CONFLICT(key) DO UPDATE SET value = value + excluded.value")? }
+    }
+}
+
+/// Metrics of pages and their series have negative IDs, which begin after this one. So their points are next to each other in each
+/// period, and deleting them frees whole pages. Counting down from -1 would leave the pages of SQLite half empty.
+priv const LOWEST_ID: i64 = -1_099_511_627_776
+
+/// The ID for a new row.
+priv fn new_id(table: str, is_from_page: bool) -> sql.Query {
+    let name = sql.frag(table)
+    if is_from_page { sql"(SELECT coalesce(max(id), $LOWEST_ID) + 1 FROM $name WHERE id < 0)" } else { sql"(SELECT max(coalesce(max(id), 0), 0) + 1 FROM $name)" }
 }
 
 /// The most bytes of a name, unit, description or version that are stored. The list of metrics returns hundreds of them at once,
@@ -170,9 +190,9 @@ priv fn write_metric(tx: sql.Tx, metric: MetricRecord, scope: ScopeMetrics, reso
     }
     let new = tx.returning_one<SizedRow>(sql"
         INSERT INTO metrics (
-            identity, service_name, scope_name, scope_version, scope_attributes_json, name, type, unit, description, temporality, is_monotonic, resource_json, last_time_ms
+            id, identity, service_name, scope_name, scope_version, scope_attributes_json, name, type, unit, description, temporality, is_monotonic, resource_json, last_time_ms
         ) VALUES (
-            $key, ${cut(resource.service_name)}, ${cut_some(scope.name)}, ${cut_some(scope.version)}, ${scope.attributes}, ${cut(metric.name)}, $type, ${cut_some(metric.unit)}, $description,
+            ${new_id("metrics", resource.is_from_page)}, $key, ${cut(resource.service_name)}, ${cut_some(scope.name)}, ${cut_some(scope.version)}, ${scope.attributes}, ${cut(metric.name)}, $type, ${cut_some(metric.unit)}, $description,
             ${metric.temporality}, ${metric.is_monotonic}, ${resource.attributes}, $last_ms
         ) RETURNING id, ${sql.frag(METRIC_BYTES)} AS bytes
     ")?
@@ -198,7 +218,7 @@ priv fn write_series(tx: sql.Tx, metric_id: i64, attributes: str, period: i64, m
         }
         return series.id
     }
-    let _ = tx.exec(sql"INSERT INTO metric_series (metric_id, identity, attributes_json, first_period, last_period) VALUES ($metric_id, $key, $attributes, $period, $period)")?
+    let _ = tx.exec(sql"INSERT INTO metric_series (id, metric_id, identity, attributes_json, first_period, last_period) VALUES (${new_id("metric_series", metric_id < 0)}, $metric_id, $key, $attributes, $period, $period)")?
     bytes += series_bytes(attributes)
     tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
 }
@@ -214,8 +234,16 @@ priv fn insert_point(tx: sql.Tx, series_id: i64, point: PointRecord, variant: i6
     ")? > 0
 }
 
+/// The variant of a point, made from its content, so the same one gets the same. Looking through all points of the millisecond
+/// could take hours.
+priv fn variant_of(point: PointRecord) -> i64 {
+    let content = "${point.start_ms ?? 0} ${point.value} ${point.count} ${point.sum} ${point.min} ${point.max} ${point.distribution ?? ""}"
+    (std.hash.xxh64(content, point.tag ?? 0) % std.i64.MAX.to_u64() + 1).to_i64()
+}
+
 /// Stores the point, unless the same one is there. Returns whether it did.
 priv fn write_point(tx: sql.Tx, series_id: i64, point: PointRecord) -> bool needs { sql.Db } fails { sql.Error } {
+    if point.tag is .Some(_) { return insert_point(tx, series_id, point, variant_of(point))? }
     if insert_point(tx, series_id, point, 0)? { return true }
     let same = tx.scalar_opt<i64>(sql"
         SELECT 1 FROM metric_points
@@ -231,16 +259,9 @@ priv fn write_point(tx: sql.Tx, series_id: i64, point: PointRecord) -> bool need
 pub fn ingest_metrics(resources: [ResourceMetrics]) -> u64 needs { sql.Db } fails { sql.Error } {
     let count: u64 = 0
     sql.tx_write { mut tx =>
-/// The variant of a point, made from its content, so the same one gets the same. Looking through all points of the millisecond
-/// could take hours.
-priv fn variant_of(point: PointRecord) -> i64 {
-    let content = "${point.start_ms ?? 0} ${point.value} ${point.count} ${point.sum} ${point.min} ${point.max} ${point.distribution ?? ""}"
-    (std.hash.xxh64(content, point.tag ?? 0) % std.i64.MAX.to_u64() + 1).to_i64()
-}
-
-        let bytes: i64 = 0
+        let change = MetricBytes {}
         for resource in resources {
-    if point.tag is .Some(_) { return insert_point(tx, series_id, point, variant_of(point))? }
+            let bytes: i64 = 0
             for scope in resource.scopes {
                 for metric in scope.metrics {
                     let last_ms = std.i64.MIN
@@ -252,8 +273,10 @@ priv fn variant_of(point: PointRecord) -> i64 {
                     }
                 }
             }
+            change.bytes += bytes
+            if resource.is_from_page { change.page_bytes += bytes }
         }
-        if bytes != 0 { count_metrics(tx, bytes)? }
+        count_metrics(tx, change)?
     }?
     for resource in resources {
         for scope in resource.scopes { for metric in scope.metrics { count += metric.points.len() } }
