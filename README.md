@@ -87,7 +87,7 @@ The state directory, `~/.local/state/botel` by default, holds the database, the 
 
 ### Botel in Botel
 
-With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements and its logs as the service `botel`. Run `botel restart` with it if a server already runs. The pages don't record what they ask for only to stay up to date.
+With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements and its logs as the service `botel`. Run `botel restart` with it if a server already runs. The pages don't record what they ask for only to stay up to date. If `BOTEL_OTEL_EXPORTER_ENDPOINT` names another server, it also gets the addresses of the requests, with the IDs and the texts that somebody searched for.
 
 ### Development
 
