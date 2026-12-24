@@ -157,8 +157,8 @@ test("queries wait until clients have read their large answers or have left", as
 	}
 	const services = () => fetch(`${botel.url}/api/services`).then(({ status }) => status)
 	const path = `/api/traces/${traceId}`
-	// What was read of an answer stays in memory until all of it is.
-	const sockets = [await readOnly(botel.url, path, 80_000_000), await readOnly(botel.url, path, 0)]
+	// What was read of an answer stays in memory until all of it is. The system can take over 10 MB, so much more is left unread.
+	const sockets = [await readOnly(botel.url, path, 50_000_000), await readOnly(botel.url, path, 0)]
 	await expect.poll(services, { timeout: 10_000 }).toBe(503)
 	sockets[0]!.destroy()
 	await expect.poll(services, { timeout: 2000 }).toBe(200)
