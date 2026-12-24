@@ -30,7 +30,7 @@ Bodies may be compressed with gzip. gRPC and exponential histograms are not supp
 
 ### In the browser
 
-Open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Logs** searches the logs of all services, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
+Open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Logs** searches the logs of all services, **Metrics** draws counters, gauges, histograms and summaries over time, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
 
 ### In the terminal
 

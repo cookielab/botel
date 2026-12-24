@@ -179,7 +179,7 @@ Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is d
 
 - CLI and TUI call `store` and share `domain` types. TUI queries run in forked tasks and drop results that arrive after the selection has changed. Its structure is in the spec of [1.12](specs/1.12-tui.md#structure).
 - MCP passes the server's JSON through, as tool text and as structured content.
-- The web app uses Effect UI queries over the contract in `api.ts`, and polls to refresh. At most two of its requests wait for the server at a time, and a 503 is tried again.
+- The web app uses Effect UI queries over the contract in `api.ts`, and polls to refresh. At most two of its requests wait for the server at a time, and a 503 is tried again. A query for a metric that got a 422 is not repeated by itself. Charts are plain SVG, see [3.2](specs/3.2-web-metrics.md).
 
 ## 8. Tests and CI
 
@@ -194,13 +194,13 @@ One Mise task, `ci`, runs everything. Forgejo runs it in one job on the `docker`
 
 ## 9. Self-observation
 
-Off by default, since [2.1](specs/2.1-self-observation.md). The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `log.otlp`. Metrics use our own OTLP encoder, from 3.2. A background task sends everything to the configured address, by default Botel itself, through bounded queues that drop when full. The address has no name to look up, because nothing can cancel that when the server stops.
+Off by default, since [2.1](specs/2.1-self-observation.md). The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `log.otlp`. Metrics use our own OTLP encoder, from 3.2b. A background task sends everything to the configured address, by default Botel itself, through bounded queues that drop when full. The address has no name to look up, because nothing can cancel that when the server stops.
 
 What stops loops:
 
 1. Ingest routes, health and maintenance never create spans or logs.
 2. What the web app asks for only to keep a page up to date carries `X-Botel-Refresh` and isn't recorded.
-3. Export requests carry an `X-Botel-Self` header, and the ingest counters of 3.2 skip them. Neither header gives any rights.
+3. Export requests carry an `X-Botel-Self` header, and the ingest counters of 3.2b skip them. Neither header gives any rights.
 4. Metrics are sent only when a value has changed.
 5. Exporter failures go to stderr, never to `std.Log`.
 

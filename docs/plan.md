@@ -53,7 +53,8 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks i
 |---|---|---|---|
 | 3.1 | `/v1/metrics` in JSON and protobuf, storage, retention, and a list of the metrics that exist | 1.9, 2.1 | OpenTelemetry JS and Effect export real metrics, and the database holds every value that was sent. A million series stay within bounded memory. Metrics don't push out traces and logs |
 | 3.1b | Queries for series over time, with filters and a key to group by, over HTTP, CLI and MCP | 3.1 | Queries return hand-computed values, including a counter reset and both temporalities |
-| 3.2 | Metrics page, and Botel's own metrics | 1.11, 3.1b | Playwright shows Botel's own ingest rate changing under load |
+| 3.2 | Metrics page: the metrics of a service, and a chart of one over time with filters and a key to group by | 1.11, 3.1b | Playwright shows the request rate and the p95 of an application with the real SDK changing under load |
+| 3.2b | Botel's own metrics | 2.1, 3.2 | Playwright shows Botel's own ingest rate changing under load |
 
 Types are gauge, sum, explicit histogram and summary. Effect's exporter emits summaries, so they are included. Exponential histograms are rejected through OTLP `partialSuccess`, so the sender can see it.
 
