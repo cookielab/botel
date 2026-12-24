@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import xterm from "@xterm/headless"
 import { describe, expect, onTestFinished, test } from "vitest"
@@ -91,7 +91,7 @@ describe("terminal interface", () => {
 		await shows("2 services")
 		press("]")
 		await shows(/TRACES 3 +2 services/)
-		expect(lines()[5]).toMatch(/^ · 日本語 .* 1s +1sp +\d+s$/)
+		expect(lines()[5]).toMatch(/^ · 日本語 .* 1s +1sp +\d+s ├/)
 		await expect.poll(selected).toMatch(/^· GET \/orders/)
 		press("j")
 		await expect.poll(selected).toMatch(/^! fail to pay/)
@@ -168,10 +168,66 @@ describe("terminal interface", () => {
 
 		const second = openTerminal(binary, database, settings)
 		await second.shows("GET /orders")
-		second.press("?")
+		// The help scrolls on a screen this low.
+		second.press("?jjj")
 		await second.shows("Catppuccin Mocha")
 		const third = openTerminal(binary, database, { ...settings, BOTEL_OTEL_SERVICE_NAME: "blog" })
 		await third.shows("GET /posts")
+	}, 60_000)
+
+	test("goes from the list to a span and to the logs, filters by an attribute, and copies and opens what is selected", async () => {
+		const { database, settings, run } = await setUp()
+		const directory = dirname(database)
+		await run("start")
+		const url = settings.BOTEL_OTEL_BASE_URL
+		const attributes = (values: Record<string, string>) => Object.entries(values).map(([key, stringValue]) => ({ key, value: { stringValue } }))
+		const at = (ms: number) => `${BigInt(Date.now() - 5_000 + ms) * 1_000_000n}`
+		const post = async (path: string, body: object) =>
+			expect((await fetch(url + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).status).toBe(200)
+		const resource = { attributes: attributes({ "service.name": "shop" }) }
+		const spans = ["alice", "bob"].flatMap((user, i) => [
+			{ traceId: `trace-${user}`, spanId: `root-${user}`, name: `checkout ${user}`, startTimeUnixNano: at(-i * 1_000), endTimeUnixNano: at(900 - i * 1_000), attributes: attributes({ user }) },
+			{ traceId: `trace-${user}`, spanId: `sql-${user}`, parentSpanId: `root-${user}`, name: "SELECT carts", startTimeUnixNano: at(100 - i * 1_000), endTimeUnixNano: at(300 - i * 1_000), attributes: attributes({ "db.statement": "SELECT *\nFROM carts\x1b[2J" }) },
+		])
+		await post("/v1/traces", { resourceSpans: [{ resource, scopeSpans: [{ spans }] }] })
+		await post("/v1/logs", { resourceLogs: [{ resource, scopeLogs: [{ logRecords: [{ timeUnixNano: at(200), severityText: "WARN", body: { stringValue: "cart is cold" }, traceId: "trace-bob", spanId: "sql-bob" }] }] }] })
+		// Programs that write down what they get.
+		const programs = join(directory, "programs")
+		mkdirSync(programs)
+		for (const name of ["xclip", "xdg-open"]) writeFileSync(join(programs, name), `#!/bin/sh\n{ echo "$@"; cat; } >"${directory}/${name}.txt"\n`, { mode: 0o755 })
+		const written = (name: string) => expect.poll(() => (existsSync(join(directory, `${name}.txt`)) ? readFileSync(join(directory, `${name}.txt`), "utf8") : ""))
+		const { press, shows, selected } = openTerminal(binary, database, { ...settings, DISPLAY: ":9", WAYLAND_DISPLAY: "", PATH: `${programs}:${process.env.PATH}` })
+
+		await shows(/checkout alice[^]*TRACE DETAILS|TRACE DETAILS[^]*checkout alice/)
+		press("\r")
+		await shows("esc back")
+		press("j")
+		await expect.poll(selected).toMatch(/^└─· SELECT carts .* 200ms/)
+		press("y")
+		await written("xclip").toBe("-selection clipboard\ntraceId=trace-alice spanId=sql-alice")
+		press("o")
+		await written("xdg-open").toBe(`${url}/trace/trace-alice?span=sql-alice\n`)
+		press("\rj")
+		await shows(/▸ db\.statement\s+SELECT \*\s+FROM carts/)
+		press("y")
+		await written("xclip").toBe("-selection clipboard\nSELECT *\nFROM carts")
+
+		press("\t")
+		await shows("cart is cold")
+		press("\r")
+		await shows("Jumped to trace race-bob")
+		await expect.poll(selected).toMatch(/^· checkout bob/)
+
+		press("f")
+		await shows("db.statement")
+		press("user\r")
+		await shows("Filter · user")
+		await shows("alice  ")
+		press("\r")
+		await shows("[user=alice]")
+		await shows(/TRACES 1 /)
+		press("\x1b")
+		await shows(/TRACES 2 /)
 	}, 60_000)
 
 	test("remembers the service of the very first start, which has yet to create the directory", async () => {
