@@ -40,6 +40,7 @@ priv fn series_text(filter: SeriesFilter) -> Vec<str> needs { sql.Db, std.sys.Cl
     for metric in metric_series(filter)? {
         for group in metric.groups {
             lines.push("${group.group ?? "-"} ${group.series_count} ${stats_text(group.total)}")
+            if group.in_gaps is .Some(missing) { lines.push("in gaps $missing") }
             for i in 0..5 {
                 for point in group.points {
                     if point.time == botel.iso_timestamp(ZERO + i.to_i64() * 60_000) { lines.push("$i ${stats_text(point.stats)}") }
@@ -87,6 +88,7 @@ test "the increase between two points is spread over the steps between them, and
             send_points("sum", MONOTONIC, counter(UNKNOWN, [(-10, 100), (30, 140), (60, 146), (270, 167)]))?
             expect_lines(series_text(five_minutes())?, [
                 "- 1 {increase:57,rate:0.211111111111}",
+                "in gaps 12.0",
                 "0 {increase:36,rate:0.6}",
                 "1 {increase:6,rate:0.1}",
                 "4 {increase:3,rate:0.1}",
@@ -103,6 +105,7 @@ test "the increase between two points is spread over the steps between them, and
                 "1 {last:3,average:3,min:3,max:3}",
                 "4 {last:5,average:5,min:5,max:5}",
                 "- 1 {increase:24,rate:0.1}",
+                "in gaps 6.0",
                 "0 {increase:6,rate:0.1}",
                 "1 {increase:6,rate:0.1}",
                 "2 {increase:6,rate:0.1}",
@@ -125,6 +128,24 @@ test "an early flush makes no gap of the usual pause behind it, and neither does
                 for point in group.points { sum += point.stats.increase ?? 0.0 }
                 assert (sum - (group.total.increase ?? 0.0)).abs() < 0.001
                 assert group.points.len() == if group.group == .Some("flush") { 17 } else { 14 }
+            }
+        }
+    }
+}
+
+test "the steps and what is in gaps make up the total" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("sum", MONOTONIC, counter(0, [(10, 10), (20, 20), (250, 250)]))?
+            send_points("histogram", CUMULATIVE, "${histogram(0, 10, 10, "0", "10,0,0,0")},${histogram(0, 20, 20, "0", "20,0,0,0")},${histogram(0, 250, 250, "0", "250,0,0,0")}")?
+            for metric in metric_series(five_minutes())? {
+                let group = metric.groups[0].clone()
+                let sum: f64 = 0.0
+                for point in group.points { sum += point.stats.increase ?? point.stats.count ?? 0.0 }
+                assert sum == 70.0 && group.in_gaps == .Some(180.0) && (group.total.increase ?? group.total.count ?? 0.0) == 250.0
             }
         }
     }

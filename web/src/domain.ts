@@ -159,6 +159,7 @@ export const MetricGroup = Schema.Struct({
 	seriesCount: Schema.Number.pipe(Schema.annotateKey({ description: "Number of series that were added up" })),
 	isEstimate: Schema.optionalKey(Schema.Boolean).pipe(Schema.annotateKey({ description: "True if p50, p95 and p99 are estimated from the buckets of a histogram" })),
 	total: MetricStats.pipe(Schema.annotateKey({ description: "Over the whole time. last is that of the last step, and quantiles are only in the points" })),
+	inGaps: known("Sums, histograms and summaries: the part of the increase or count in total that no point has, because it was counted in a gap"),
 	points: Schema.Array(MetricPoint).pipe(Schema.annotateKey({ description: "In the order of time. Steps without data are missing" })),
 }).annotate({ identifier: "MetricGroup" })
 

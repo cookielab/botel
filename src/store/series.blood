@@ -390,14 +390,18 @@ priv fn Group.end_series(mut group: Group, window: Window, mut streams: Vec<Stre
 priv fn Group.finish(move group: Group, name: Option<str>, window: Window, reading: Reading) -> Option<botel.MetricGroup> {
     let total = group.whole.stats(reading, group.bounds)
     let points: Vec<botel.MetricPoint> = []
+    let in_gaps: f64 = 0.0
     for i in 0..group.cells.len() {
-        if !group.cells[i].is_known { continue }
+        if !group.cells[i].is_known {
+            in_gaps += group.cells[i].amount
+            continue
+        }
         let stats = group.cells[i].stats(reading, group.bounds)
         total.last = stats.last
         points.push(botel.MetricPoint { time: botel.iso_timestamp(window.start_ms + i.to_i64() * window.step_ms), stats })
     }
     if points.is_empty() { return .None }
-    .Some(botel.MetricGroup { group: name.clone(), series_count: group.series_count, is_estimate: if total.p50 is .Some(_) { .Some(true) } else { .None }, total, points })
+    .Some(botel.MetricGroup { group: name.clone(), series_count: group.series_count, is_estimate: if total.p50 is .Some(_) { .Some(true) } else { .None }, total, in_gaps: if in_gaps == 0.0 { .None } else { shown(in_gaps) }, points })
 }
 
 /// When the application that sends `metric_id` sent something before `time_ms`, in the last ten to twenty minutes. Applications
