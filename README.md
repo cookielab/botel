@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP, shows traces, logs and the calls to language models in the browser and in the terminal, and answers queries over HTTP, on the command line and through MCP. It does what Motel does, and also stores the errors that Sentry's SDKs report. Showing those in the browser comes next, as the [plan](docs/plan.md) says.
+A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP, and errors from Sentry's SDKs. Traces, logs and the calls to language models are shown in the browser and in the terminal, and metrics as charts in the browser. All but the errors can also be queried on the command line and through MCP, and everything over HTTP. Pages and commands for errors come next, as the [plan](docs/plan.md) says.
 
 ## Build and run
 
@@ -36,7 +36,7 @@ Use this DSN. The name before the `@` becomes the name of the service. SDKs allo
 Sentry.init({ dsn: "http://shop@127.0.0.1:27686/1" })
 ```
 
-Botel stores errors and messages and groups them. It takes everything else, such as transactions and sessions, and discards it for now. If the application also sends OTLP under a name like `web-shop`, set the tag `service.name` to it: `initialScope: { tags: { "service.name": "web-shop" } }`.
+Botel stores errors and messages and groups them. For now, only [HTTP](#queries) returns them: `/api/errors` lists the groups. It takes everything else, such as transactions and sessions, and discards it for now. If the application also sends OTLP under a name like `web-shop`, set the tag `service.name` to it: `initialScope: { tags: { "service.name": "web-shop" } }`.
 
 Pages on `localhost` and on private addresses may send errors. For a page on another host, such as `https://shop.test`, set `BOTEL_TRUSTED_HOSTS=shop.test`. No page can read anything from Botel, except its own.
 
