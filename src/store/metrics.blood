@@ -89,12 +89,12 @@ priv fn with_texts(size: u64, length: str) -> str { "$size + CASE WHEN $length <
 priv const METRIC_BYTES: str = with_texts(120, "(3 * octet_length(service_name) + 3 * octet_length(name) + octet_length(concat(unit, description, scope_name, scope_version, scope_attributes_json)) + octet_length(resource_json))")
 priv const SERIES_BYTES: str = with_texts(80, "octet_length(attributes_json)")
 /// From about 930 bytes on, SQLite moves most of a distribution to overflow pages, each for one point only.
-priv const POINT_BYTES: str = "CASE WHEN distribution_json IS NULL THEN 44 WHEN octet_length(distribution_json) < 930 THEN 70 + octet_length(distribution_json) * 6 / 5 ELSE 620 + (octet_length(distribution_json) + 3162) / 4092 * 4096 END"
+priv const POINT_BYTES: str = "CASE WHEN distribution_json IS NULL THEN iif(count IS NULL, 44, 64) WHEN octet_length(distribution_json) < 930 THEN 70 + octet_length(distribution_json) * 6 / 5 ELSE 620 + (octet_length(distribution_json) + 3162) / 4092 * 4096 END"
 
 // The same as `POINT_BYTES` and `SERIES_BYTES`. Asking SQLite for them with `RETURNING` takes up to 75% more time for a request.
 
 priv fn point_bytes(point: PointRecord) -> i64 {
-    let .Some(text) = point.distribution else { return 44 }
+    let .Some(text) = point.distribution else { return if point.count is .Null { 44 } else { 64 } }
     let length = text.len().to_i64()
     if length < 930 { 70 + length * 6 / 5 } else { 620 + (length + 3162) / 4092 * 4096 }
 }
