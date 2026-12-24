@@ -11,10 +11,11 @@ import { AppRoute } from "../src/routes.ts"
 export const list = (data: ReadonlyArray<unknown>, nextCursor: string | null = null) => ({ data, meta: { limit: 100, lookback: "1d", returned: data.length, truncated: nextCursor !== null, nextCursor } })
 
 export type Answer = Response | Effect.Effect<Response>
-/** Answers with `routes`, and everything else as the server does if it has nothing. Counts the requests by path and keeps their addresses. */
+/** Answers with `routes`, and everything else as the server does if it has nothing. Counts the requests by path, and keeps their addresses and the paths that only a refresh asked for. */
 export const fakeServer = (routes: Record<string, (url: URL) => Answer> = {}) => {
 	const requests: Record<string, number> = {}
 	const asked: Array<URL> = []
+	const refreshed: Array<string> = []
 	const answers: Record<string, (url: URL) => Answer> = {
 		"/api/services": () => Response.json({ data: ["mail", "shop"] }),
 		...routes,
@@ -23,11 +24,12 @@ export const fakeServer = (routes: Record<string, (url: URL) => Answer> = {}) =>
 		Effect.suspend(() => {
 			requests[url.pathname] = (requests[url.pathname] ?? 0) + 1
 			asked.push(url)
+			if (request.headers["x-botel-refresh"] !== undefined) refreshed.push(url.pathname)
 			const answer = answers[url.pathname]?.(url) ?? Response.json({ error: "Trace not found" }, { status: 404 })
 			return Effect.map(Effect.isEffect(answer) ? answer : Effect.succeed(answer), (response) => HttpClientResponse.fromWeb(request, response))
 		})
 	).pipe(HttpClient.mapRequestInput(HttpClientRequest.prependUrl("http://botel.test")))
-	return { requests, asked, layer: Layer.succeed(HttpClient.HttpClient, client) }
+	return { requests, asked, refreshed, layer: Layer.succeed(HttpClient.HttpClient, client) }
 }
 
 /** The filters of each request for `path`, in their order. */

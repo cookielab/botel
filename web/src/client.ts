@@ -1,5 +1,5 @@
 import { Context, Effect, Fiber, Layer, Option, Schedule, Schema, Semaphore } from "effect"
-import { HttpClient, HttpClientResponse } from "effect/http"
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { HttpApiClient, HttpApiClientError } from "effect/http-api"
 import { AsyncResult } from "effect/reactivity"
 import { Query, UiHttpApi } from "effect/ui"
@@ -25,9 +25,23 @@ const inTurn = <A, E, R>(request: Effect.Effect<A, E, R>) =>
 /** After 250 ms, 500 ms, 1 s and 2 s. It gives up sooner if the server needed seconds for each answer. */
 const whenBusy = Schedule.exponential("250 millis").pipe(Schedule.while(({ attempt, elapsed }) => attempt <= 4 && elapsed < 8000))
 
+/** What makes a query ask again for what the page already shows. */
+const REFRESHES: ReadonlyArray<unknown> = ["interval", "invalidation", "visibility", "connectivity"] satisfies ReadonlyArray<Query.Trigger>
+
+/**
+ * Marks a request that only brings the page up to date. A Botel that observes itself doesn't record it, because an open page
+ * would add up to a thousand traces an hour. The span of the query knows why it asks.
+ */
+const markRefresh = (request: HttpClientRequest.HttpClientRequest) =>
+	Effect.currentSpan.pipe(
+		Effect.map((span) => (REFRESHES.includes(span.attributes.get("trigger")) ? HttpClientRequest.setHeader(request, "x-botel-refresh", "1") : request)),
+		Effect.orElseSucceed(() => request),
+	)
+
 /** Waits for its turn, and tries again if the server is busy. */
 const patient = (client: HttpClient.HttpClient) =>
 	client.pipe(
+		HttpClient.mapRequestEffect(markRefresh),
 		HttpClient.transformResponse(inTurn),
 		HttpClient.retryTransient({ retryOn: "response-only", schedule: whenBusy }),
 	)

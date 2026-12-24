@@ -180,3 +180,16 @@ test("a third request waits until one of the first two is answered", async () =>
 	})
 	await Effect.runPromise(steps.pipe(Effect.provide(Layer.merge(ListTraces.layer.pipe(Layer.provide(BotelClient.layer), Layer.provide(server.layer)), Query.layer()))))
 })
+
+test("a page marks what it asks for only to stay up to date, so that Botel doesn't record it", async () => {
+	for (const [page, path] of [["/traces", "/api/traces"], ["/logs", "/api/logs"]] as const) {
+		const server = fakeServer({ "/api/logs": () => Response.json(list([log])) })
+		await open(page, server, (play) =>
+			Effect.gen(function* () {
+				yield* follow(play, "shop")
+				expect([server.requests[path], server.refreshed]).toEqual([2, []])
+				yield* TestClock.adjust("5 seconds")
+				expect([server.requests[path], server.refreshed]).toEqual([3, [path]])
+			}))
+	}
+})
