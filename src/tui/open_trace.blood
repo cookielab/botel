@@ -29,7 +29,7 @@ pub fn LoadedTrace.new(move trace: botel.Trace) -> LoadedTrace {
 /// The trace that the list has selected, or that is open in the waterfall. It doesn't need the list, so it stays when the
 /// list loses it.
 pub struct OpenTrace {
-    /// What the list says about it, or said last.
+    /// What the list or the database said about it last.
     pub row: Option<Row> = .None,
     pub loaded: Option<LoadedTrace> = .None,
     /// The newest logs, the oldest first.
@@ -61,7 +61,7 @@ pub fn OpenTrace.selected_span(open: OpenTrace) -> Option<view botel.Span> {
     match open.loaded { .Some(loaded) => loaded.trace.spans.get_view(open.selected), .None => .None }
 }
 
-/// The spans that must be loaded now, because there are none or the list says that the trace has changed.
+/// The spans must be loaded now, because there are none or the trace has changed.
 pub fn OpenTrace.is_old(open: OpenTrace) -> bool {
     let .Some(row) = open.row else { return false }
     let .Some(before) = open.loaded_for else { return true }
@@ -123,15 +123,16 @@ priv fn OpenTrace.describe(mut open: OpenTrace) {
     open.content.update(entries)
 }
 
-/// Takes the spans, if they were loaded, and the logs. `asked` is the row that they were asked for with.
-pub fn OpenTrace.take(mut open: OpenTrace, move loaded: Option<LoadedTrace>, move logs: Vec<botel.Log>, asked: Row, page: u64) {
+/// Takes the spans, if they were loaded, the logs, and what the database says about the trace now. The list can have lost it.
+pub fn OpenTrace.take(mut open: OpenTrace, move loaded: Option<LoadedTrace>, move logs: Vec<botel.Log>, row: Row, page: u64) {
+    open.row = .Some(row.clone())
     open.error = .None
     open.is_gone = false
     open.logs = logs
     if loaded is .Some(_) {
         let id = match open.selected_span() { .Some(span) => span.span_id.clone(), .None => "" }
         open.loaded = loaded
-        open.loaded_for = .Some(asked.clone())
+        open.loaded_for = .Some(row.clone())
         // One that is gone leaves its place to the next one.
         let found: Option<u64> = .None
         if open.loaded is .Some(now) {

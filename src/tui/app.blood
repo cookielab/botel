@@ -88,7 +88,7 @@ pub enum Msg {
     Started,
     Failed(Failure),
     Loaded { query: Query, result: Result<TraceList, str> },
-    /// The spans and the logs of a trace, and the row that they were asked for with.
+    /// The spans and the logs of a trace, and its row as it is in the database now.
     TraceLoaded { row: Row, spans: Spans, logs: Vec<botel.Log> },
     TraceFailed { row: Row, message: str },
     LogsLoaded { service: str, result: Result<Vec<botel.Log>, str> },
@@ -435,8 +435,8 @@ pub fn App.on_message(mut app: App, move msg: Msg, now: u64) {
             match move spans {
                 .Known => {
                     app.trace.take(.None, logs, row, page)
-                    // Somebody can have left it and come back since then.
-                    app.load_trace(false)
+                    // It has changed, or somebody has left it and come back since then.
+                    if app.trace.is_old() { app.load_trace(true) }
                 },
                 .Loaded(loaded) => app.trace.take(.Some(loaded), logs, row, page),
                 .Gone => app.trace.lose(),

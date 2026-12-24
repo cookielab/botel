@@ -350,3 +350,44 @@ test "beside the waterfall the attributes keep half of the lines, however many l
     load_spans(mut screen, [span_of("s", 0, .None, tags)], [])
     assert screen.terminal_app.contains("key8  value8") && !screen.terminal_app.contains("more")
 }
+
+priv fn json_span(trace: str, id: str, parent: str, from: i64, to: Option<i64>, status: u64 = 1) -> str {
+    let end = if to is .Some(ms) { ",\"endTimeUnixNano\":\"${ms}000000\"" } else { "" }
+    "{\"traceId\":\"$trace\",\"spanId\":\"$id\",\"parentSpanId\":\"$parent\",\"name\":\"op $id\",\"startTimeUnixNano\":\"${from}000000\"$end,\"status\":{\"code\":$status}}"
+}
+
+test "an open trace that newer ones pushed off the list still grows, and is loaded whole only until it has finished" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-tui")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // The list has room for one.
+        let config = botel.Config { database_path: dir.join("t.sqlite")?, trace_limit: 1, ..botel.Config.load("/")? }
+        let start = std.sys.Clock.wall().ns / botel.NS_PER_MS - 60_000
+        store_spans(config.database_path, "shop", [json_span("open", "root", "", start, .Some(start + 50))])?
+        let screen = open_screen(160, 30)
+        load_all(mut screen, config)
+        send(mut screen, "\r")
+        assert screen.terminal_app.contains("1 span ·") && screen.terminal_app.contains("healthy · 50ms")
+
+        store_spans(config.database_path, "shop", [json_span("newer", "n", "", start + 1000, .Some(start + 1001)), json_span("open", "child", "root", start + 10, .Some(start + 5000), 2)])?
+        wait(mut screen, 5 * SECOND)
+        load_all(mut screen, config)
+        assert screen.app.trace.id() == .Some("open") && shown_ids(screen) == "root child"
+        assert screen.terminal_app.contains("2 spans ·") && screen.terminal_app.contains("1 error · 5s")
+
+        store_spans(config.database_path, "shop", [json_span("open", "last", "root", start + 20, .None)])?
+        wait(mut screen, 5 * SECOND)
+        load_all(mut screen, config)
+        assert shown_ids(screen) == "root child last"
+        wait(mut screen, 5 * SECOND)
+        assert take_loads(mut screen).contains("list")
+        // It is loaded once more after it has ended, and then only its logs.
+        store_spans(config.database_path, "shop", [json_span("open", "last", "root", start + 20, .Some(start + 30))])?
+        screen.app.on_message(load(.Traces(shop_query()), config), screen.now)
+        load_all(mut screen, config)
+        wait(mut screen, 5 * SECOND)
+        screen.app.effects.clear()
+        screen.app.on_message(load(.Traces(shop_query()), config), screen.now)
+        assert take_loads(mut screen) == "logs open"
+    }
+}
