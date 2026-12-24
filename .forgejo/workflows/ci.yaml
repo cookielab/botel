@@ -55,3 +55,32 @@ jobs:
           # The libraries that the browser needs. `mise run ci` installs the browser itself.
           mise exec -- pnpm --dir web exec playwright install-deps chromium-headless-shell
           mise run ci
+          mise run archive
+      - name: Keep the archive and its test
+        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245
+        with:
+          name: archive
+          path: |
+            build/botel-*.tar.gz
+            tests/archive.sh
+          if-no-files-found: error
+          retention-days: 7
+
+  archive:
+    needs: ci
+    runs-on: docker
+    timeout-minutes: 10
+    container:
+      image: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    steps:
+      - name: Install what the next step needs
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates nodejs
+      - uses: https://code.forgejo.org/forgejo/download-artifact@8d4e9521a5f7e5f8b6351f341f719f9f45a92a3a
+        with:
+          name: archive
+      - name: Use the archive without Node.js
+        run: |
+          apt-get purge -y --autoremove nodejs
+          bash tests/archive.sh build/botel-*.tar.gz

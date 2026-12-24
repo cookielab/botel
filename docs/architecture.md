@@ -126,7 +126,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 - A substring has at most 200 characters and is searched in the first 300,000 of a value, because no deadline ends its comparison with one value. Words for the full-text index have no limit. Words in scripts without spaces, such as Japanese, are substrings.
 - CORS is enabled on the Sentry envelope route only.
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
-- The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive of 2.2.
+- The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive that `mise run archive` packs, see [2.2](specs/2.2-blood-apps.md).
 
 - The pages of the web app are fixed paths that all answer with `index.html`, and every other unknown path is a 404. Assets come from a list that the server reads at the start, so a request never becomes a path in the file system. A content security policy keeps the page from loading anything from elsewhere.
 
@@ -183,7 +183,7 @@ Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is d
 | End to end | The built binary with OpenTelemetry JS, Sentry SDKs and an MCP client, and in a pseudo-terminal | Vitest in `web/` |
 | Browser | Real pages served by the binary | Playwright |
 
-One Mise task, `ci`, runs everything. Forgejo runs it in one job on the `docker` runner, which is amd64. The author runs the same task on arm64 before pushing. Caches are keyed by architecture, tool versions and lockfiles. Split the job when it becomes too slow.
+One Mise task, `ci`, runs everything. Forgejo runs it in one job on the `docker` runner, which is amd64. That job also packs the archive, and a second one uses it in a container without a compiler or Node.js. The author runs the same task on arm64 before pushing. Caches are keyed by architecture, tool versions and lockfiles. Split the job when it becomes too slow.
 
 ## 9. Self-observation
 

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+#MISE description="Pack build/botel-<version>-linux-<arch>.tar.gz. Needs Debian 13, see docs/toolchain.md"
+#MISE depends=["packages", "sqlite", "assets"]
+set -euo pipefail
+
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+# Relative relocations need glibc 2.36.
+BLOOD_NO_RELR=1 blood build botel.main -o "$stage/botel"
+
+# A newer system links the binary against functions that older ones don't have. The guide names this version.
+glibc="$(readelf -V "$stage/botel" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+if [ "$(printf '%s\n' "$glibc" GLIBC_2.34 | sort -V | tail -1)" != GLIBC_2.34 ]; then
+  echo "The binary needs $glibc and may need at most GLIBC_2.34. Build it on Debian 13, see docs/toolchain.md." >&2
+  exit 1
+fi
+
+name="botel-$("$stage/botel" --version)-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
+root="$stage/$name"
+mkdir -p "$root/skills" "$root/licenses"/{blood,effect,tailwindcss}
+mv "$stage/botel" "$root/"
+cp -r build/web "$root/"
+cp -r skills/botel-debug "$root/skills/"
+cp LICENSE "$root/"
+
+blood="$(mise where github:anomalyco/blood)"
+cp "$blood"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$root/licenses/blood/"
+cp web/node_modules/effect/{LICENSE,THIRD_PARTY_NOTICES.md} "$root/licenses/effect/"
+cp web/node_modules/tailwindcss/LICENSE "$root/licenses/tailwindcss/"
+for font in web/node_modules/@fontsource/*; do
+  mkdir "$root/licenses/${font##*/}"
+  cp "$font/LICENSE" "$root/licenses/${font##*/}/"
+done
+cat >"$root/licenses/README.md" <<END
+Botel contains the standard library and packages of Blood, and SQLite, which is in the public domain. The web app contains
+Effect, styles from Tailwind CSS and the IBM Plex fonts.
+END
+
+if grep -raF -e "$PWD/" -e "$HOME/" "$root" >&2; then
+  echo "The files above name directories of this machine." >&2
+  exit 1
+fi
+
+# The same commit gives the same archive.
+mkdir -p build
+rm -f build/botel-*.tar.gz
+tar -C "$stage" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX -cf - "$name" | gzip -9n >"build/$name.tar.gz"
+ls -l "$root/botel" "build/$name.tar.gz"

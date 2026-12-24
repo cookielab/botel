@@ -35,6 +35,25 @@ Other packages need more:
 - `src/store` needs a library without `-DSQLITE_DEBUG`. With it, "live rows survive when only entries of deleted rows exceed the size limit" fails on the arm64 machine with an SQL error. We haven't looked for the reason.
 - `src/store` always exits with 2, because two property tests run only in the VM. Nothing failed if the last line says `failed=0` and `refused=2`.
 
+## Archive
+
+`mise run archive` packs `build/botel-<version>-linux-<arch>.tar.gz` for the architecture that it runs on. A program needs the glibc that it was linked with, or a newer one, so on a newer system than Debian 13 the task refuses. CI builds the one for amd64 and keeps it for 7 days. This builds one from the last commit, in the same image:
+
+```sh
+mkdir -p build
+git archive HEAD | docker run -i --rm -v "$(command -v mise)":/usr/local/bin/mise:ro -v "$PWD/build":/out \
+  node:26-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a bash -ec '
+    mkdir /botel && cd /botel && tar -x
+    apt-get update && apt-get install -y --no-install-recommends clang lld
+    mise trust && mise run archive && cp build/botel-*.tar.gz /out/'
+```
+
+`tests/archive.sh` uses an archive in an empty container:
+
+```sh
+docker run --rm -v "$PWD":/botel:ro debian:trixie-slim bash -c '/botel/tests/archive.sh /botel/build/botel-*.tar.gz'
+```
+
 ## Upgrade
 
 Change the version in `mise.toml`, then run:
@@ -51,6 +70,8 @@ perl -pi -e '$_ .= "metadata:\n  source: https://github.com/anomalyco/blood/blob
 `mise lock` pins the compiler and `blood pkg lock` the first-party packages, which must have its version. Compare the checksums in `mise.lock` with the ones in the release notes.
 
 The last two commands refresh the `blood` agent skill, which ships with the compiler, and add the two lines that name its source. Commit it with the version change and don't edit it by hand. The `.sig` files are left out because they add 2 MB and `blood map --sig` prints the same signatures.
+
+The guide for Blood apps names the version of Blood too, and its test builds the app there with the new one.
 
 For SQLite, change the URL too, and compare the archive's SHA3-256 with the one on [sqlite.org](https://sqlite.org/download.html) before you commit the lock. The test in `sqlite/` also names the version.
 

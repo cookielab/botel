@@ -26,7 +26,7 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:27686
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 ```
 
-Bodies may be compressed with gzip. gRPC and metrics are not supported yet. [The skill for agents](skills/botel-debug/SKILL.md) has examples, also for calls of the AI SDK.
+Bodies may be compressed with gzip. gRPC and metrics are not supported yet. [The guide for Blood apps](docs/blood-apps.md) has a complete one in Blood, and [the skill for agents](skills/botel-debug/SKILL.md) has examples for others, also for calls of the AI SDK.
 
 ### In the browser
 
@@ -91,7 +91,7 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 
 ### Development
 
-`mise run ci` runs every check, the same way CI does. It downloads a browser for the tests of the pages, which on Linux needs [some libraries](https://playwright.dev/docs/browsers#install-system-dependencies). `pnpm dev` in `web/` serves the pages while you change them, with the data of the server at `BOTEL_URL`, by default the one on port 27686. `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
+`mise run ci` runs every check, the same way CI does. It downloads a browser for the tests of the pages, which on Linux needs [some libraries](https://playwright.dev/docs/browsers#install-system-dependencies). `pnpm dev` in `web/` serves the pages while you change them, with the data of the server at `BOTEL_URL`, by default the one on port 27686. `mise run archive` packs an archive for machines without a compiler, which must be [built on Debian 13](docs/toolchain.md#archive). `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
 
 ## Settings
 
