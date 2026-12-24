@@ -34,7 +34,7 @@ priv fn sent_key(req: http.Request) -> Option<str> {
 
 /// Stores the error in an envelope and counts everything else. What it refuses by itself doesn't fail the envelope, because SDKs
 /// drop all of it then.
-priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held>, mut counts: EnvelopeCounts) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Stdio } {
+priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held>, mut counts: EnvelopeCounts) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     try {
         match unpack(req, conn, held, ["gzip", "deflate", "zstd", "br"])? {
             .Some(body) => post_envelope(req, body, mut counts)?,
@@ -48,7 +48,7 @@ priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held
 }
 
 priv fn post_envelope(req: http.Request, body: [u8], mut counts: EnvelopeCounts) -> http.Response
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Stdio }
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { botel.sentry.Malformed, sql.Error }
 {
     if body.len > LARGE_BODY { let _ = std.mem.trim_heap() }

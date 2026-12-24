@@ -77,6 +77,15 @@ test "without a frame that says something of the application, type and message d
     }
 }
 
+test "a recursion counts once, also one through several functions" {
+    provide { std.sys.Host } {
+        let (walk, each, other) = (frame("/a.js", "walk", 3), frame("/a.js", "each", 4), frame("/a.js", "start", 9))
+        let twice = group(exception("Error", "", "$other,$walk,$each,$walk,$each,$walk"))?
+        assert group(exception("Error", "", "$other,$walk,$each,$walk,$each,$walk,$each,$walk,$each,$walk"))? == twice
+        assert group(exception("Error", "", "$walk,$each,$walk,$each,$walk"))? != twice
+    }
+}
+
 test "a source line keeps an error in its group when it moves" {
     provide { std.sys.Host } {
         let line = ",\"context_line\":\"  throw new Error(id)\""

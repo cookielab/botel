@@ -91,11 +91,12 @@ priv fn add(mut hash: std.hash.Blake3, part: str) {
 
 /// Adds the way through the code of the application to where the exception was thrown. Returns whether any frame says something
 /// about it. Frames of others don't, and neither do those that only have an address in memory.
-priv fn add_frames(mut hash: std.hash.Blake3, exception: std.json.Cursor) -> bool {
+priv fn add_frames(mut hash: std.hash.Blake3, exception: std.json.Cursor) -> bool needs { std.sys.Random } fails { Unusable } {
     let .Some(stack) = field(exception, "stacktrace") else { return false }
     let .Some(frames) = field(stack, "frames") else { return false }
     let needs_app = has_app(frames)
-    let last: Option<[u8; 32]> = .None
+    // A recursion has the same frames in each round, one or several.
+    let seen: std.SecureMap<u64, bool> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail Unusable { reason: "the system gives no random numbers" } }
     let list = frames
     while next(mut list) is .Some(frame) {
         let whose = is_app(frame)
@@ -105,15 +106,16 @@ priv fn add_frames(mut hash: std.hash.Blake3, exception: std.json.Cursor) -> boo
         let own = std.hash.Blake3.new()
         for part in parts { add(mut own, part) }
         let digest = own.finish()
-        // A recursion has one frame for each round.
-        if last != .Some(digest) { hash.update(digest) }
-        last = .Some(digest)
+        let id = std.bytes.load_u64_le(digest, 0)
+        if seen.contains(id) { continue }
+        seen.insert(id, true)
+        hash.update(digest)
     }
-    last is .Some(_)
+    !seen.is_empty()
 }
 
 /// What makes two errors the same if the application doesn't say so. The spec of 4.1 explains it.
-priv fn default_fingerprint(event: std.json.Cursor, exceptions: Option<std.json.Cursor>) -> [u8; 32] {
+priv fn default_fingerprint(event: std.json.Cursor, exceptions: Option<std.json.Cursor>) -> [u8; 32] needs { std.sys.Random } fails { Unusable } {
     let hash = std.hash.Blake3.new()
     let has_exception = false
     if exceptions is .Some(found) {
@@ -128,7 +130,7 @@ priv fn default_fingerprint(event: std.json.Cursor, exceptions: Option<std.json.
                 continue
             }
             add(mut hash, type)
-            if !add_frames(mut hash, exception) { add(mut hash, value) }
+            if !add_frames(mut hash, exception)? { add(mut hash, value) }
         }
     }
     if !has_exception {
@@ -139,11 +141,11 @@ priv fn default_fingerprint(event: std.json.Cursor, exceptions: Option<std.json.
 }
 
 /// The ID of the group.
-priv fn fingerprint(event: std.json.Cursor, exceptions: Option<std.json.Cursor>, service_name: str) -> str {
+priv fn fingerprint(event: std.json.Cursor, exceptions: Option<std.json.Cursor>, service_name: str) -> str needs { std.sys.Random } fails { Unusable } {
     let hash = std.hash.Blake3.new()
     add(mut hash, service_name)
     // Once, because a list can name it a million times.
-    let rest = default_fingerprint(event, exceptions)
+    let rest = default_fingerprint(event, exceptions)?
     let is_set = false
     if field(event, "fingerprint") is .Some(found) {
         let parts = found
@@ -203,7 +205,7 @@ priv fn tag(event: std.json.Cursor, name: str) -> Option<str> {
 }
 
 /// Makes the record of the event in `payload`. `event_id` is the one of its envelope, which wins, and `key` that of the DSN.
-pub fn error_record(payload: [u8], event_id: Option<str>, key: str, now_ms: i64) -> botel.store.ErrorRecord fails { Unusable } {
+pub fn error_record(payload: [u8], event_id: Option<str>, key: str, now_ms: i64) -> botel.store.ErrorRecord needs { std.sys.Random } fails { Unusable } {
     let json = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail Unusable { reason: "it is not UTF-8" } }
     let at = std.json.skip_ws(payload, 0)
     if at == payload.len || payload[at] != '{' { fail Unusable { reason: "it is no JSON object" } }
@@ -240,7 +242,7 @@ pub fn error_record(payload: [u8], event_id: Option<str>, key: str, now_ms: i64)
     }
     botel.store.ErrorRecord {
         event_id: id,
-        fingerprint: fingerprint(event, exceptions, service_name),
+        fingerprint: fingerprint(event, exceptions, service_name)?,
         trace_id,
         span_id,
         service_name,
