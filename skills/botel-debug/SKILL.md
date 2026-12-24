@@ -150,7 +150,7 @@ Two prefixes filter by attribute:
 | `attr.<key>=<value>` | The whole value | `attr.debug.hypothesis=cache-miss` |
 | `attrContains.<key>=<text>` | A part of the first 300,000 characters of the value, in any case, of at most 200 characters | `attrContains.debug.label=before write` |
 
-`operation`, `body`, `text` and `aiText` search for words. Each word must be the start of a word in the text, in any order and case. Accents on Latin letters don't matter. Encode spaces and special characters: `curl -G --data-urlencode "body=rate limit" <url>`.
+`operation`, `body`, `text` and `aiText` search for words. Each word must be the start of a word in the text, in any order and case. `Munchen` finds `München`, but a letter with two accents, as in `Việt`, needs both. Encode spaces and special characters: `curl -G --data-urlencode "body=rate limit" <url>`.
 
 ```bash
 curl "http://127.0.0.1:27686/api/services"
