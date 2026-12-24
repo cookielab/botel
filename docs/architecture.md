@@ -36,9 +36,9 @@ Rejected: `bsqlite`, for the reasons above. The system library, because versions
 
 - The reactor thread answers health, OpenAPI, docs and static files. It never touches the database.
 - `http.WorkerPool` runs every database route. `sqlite.File` is a `shareable` service that owns the connections. A `sql.Db` layer borrows one for the length of a request and rolls back anything left open, so query functions only declare `needs { sql.Db }`. A query function whose statements must agree with each other runs them in one read transaction, because telemetry arrives in between.
-- Telemetry has one worker, and queries have up to four with a reader each. So queries and telemetry never wait for each other. The writer is one connection.
+- Telemetry has one worker for bodies of over 1 MB and one for the others, and queries have up to four with a reader each. So queries and telemetry never wait for each other, and a small request only for the batch that is being written. The writer is one connection.
 - A request waits up to 5 s for the writer and 250 ms for a reader, then gets `503`. Queries have an 8 s deadline, enforced by SQLite's progress handler.
-- Ingest decodes and validates before it takes the writer, and serialises the response after it lets go. A request that waited over 5 s for the worker of telemetry gets `503`.
+- Ingest decodes and validates before it takes the writer, and serialises the response after it lets go. A request that waited over 5 s for its worker gets `503`, or over 9 s if it is small.
 - The socket opens before the database is ready. Requests for database routes wait in the worker queue until the schema is in place, as in Motel. If setup fails, the server exits with a clear message.
 
 Measured: health stayed at 0.6 ms median during four 6.7 s queries, and ingest at 1 ms. Ingest behind 12 slow queries waited 1.8 s, which we accept for a local tool.
@@ -133,18 +133,19 @@ Rejected: an OpenAPI renderer in Blood, because the contract already exists in t
 
 ### What bounds the memory
 
-Since [1.15b](specs/1.15b-memory-limits.md). The server stayed at 1.06 GB with all of this at once.
+Since [1.15b](specs/1.15b-memory-limits.md). The server stayed at 1.21 GB with all of this at once.
 
 | What | Bound | Above it |
 |---|---|---|
 | Bodies that arrive or wait | 128 MB together, and 32 MB more for those of up to 1 MB | 503 at the head |
-| Decoding and storing | One request at a time, 0.5 GB for the worst one | Waits 5 s, then 503 |
-| Spans and logs for one answer | 100 MB, which take 300 MB while the answer is made. Over 16 MB one at a time | 422, or 503 after 2 s |
-| What one statement returns | 128 MB | 422 |
-| Answers that clients haven't read | 128 MB together, and 64 KB more for each of 2,000 connections | 503 for queries |
+| Decoding and storing | One large and one small request at a time, 0.5 GB for the worst one | Waits 5 or 9 s, then 503 |
+| Spans and logs for one answer | 100 MB as JSON, which take 300 MB while the answer is made | 422 |
+| What one statement returns, such as names | 128 MB as JSON. Over 20 MB one at a time, and spans and logs over 16 MB | 422, or 503 after 2 s |
+| What SQLite sorts and groups for a reader | About 2 MB. The rest goes to files | |
+| Answers that clients haven't read | 128 MB together | 503 for queries |
 | Values built from stored JSON | 250,000 for each text | It stays a text |
 
-What is received is counted before it is read, and what is stored before it leaves SQLite. Freed memory goes back to the system before each large piece of work, because each thread keeps its largest block. The CLI and the terminal have the same limits for reading, each in its own process.
+Layers around the sockets count what arrives and what clients haven't read, because `http` doesn't say. Spans and logs are measured before they leave SQLite. Freed memory goes back to the system before each large piece of work, because each thread keeps its largest block. The CLI and the terminal have the same limits for reading, each in its own process.
 
 ## 6. Processes
 
