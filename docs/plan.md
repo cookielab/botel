@@ -36,6 +36,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks i
 | 1.13 | TUI: waterfall, span detail, service logs, attribute picker, copy and open | 1.12 | `waterfallNav`, `waterfallFilter` and the other repro suites pass |
 | 1.13b | Blood 0.0.21 | 1.13 | `mise run ci` passes from a fresh clone. The benchmarks lose nothing that matters. Databases of both versions open with the other one |
 | 1.14 | TUI: AI transcript | 1.7b, 1.13 | All 28 `aiChatModel` tests pass. Fixtures render without overflow at 80 and 160 columns |
+| 1.15 | The store stays within its limits: traces that never finish expire too, one request cannot write gigabytes, and the files stay near the size limit under load | 1.14 | A database full of traces without an end recovers by itself and keeps new data. A small request that would store gigabytes gets 413. The write-ahead log stops growing while clients read and write without a pause |
 
 ## Phase 2: Blood ecosystem
 
