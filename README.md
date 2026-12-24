@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP, and errors from Sentry's SDKs. Traces, logs and the calls to language models are shown in the browser and in the terminal, and metrics as charts in the browser. Everything can be queried over HTTP, and all but the errors through MCP and on the command line, which has only the spans of calls to language models. Pages and commands for errors come next, as the [plan](docs/plan.md) says.
+A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP or by Sentry's SDKs, and the errors of the latter. Traces, logs and the calls to language models are shown in the browser and in the terminal, and metrics as charts in the browser. Everything can be queried over HTTP, and all but the errors through MCP and on the command line, which has only the spans of calls to language models. Pages and commands for errors come next, as the [plan](docs/plan.md) says.
 
 ## Build and run
 
@@ -28,7 +28,7 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 
 Bodies may be compressed with gzip. gRPC and exponential histograms are not supported. [The guide for Blood apps](docs/blood-apps.md) has a complete one in Blood, and [the skill for agents](skills/botel-debug/SKILL.md) has examples for others, also for calls of the AI SDK.
 
-### Send errors with a Sentry SDK
+### Use a Sentry SDK
 
 Use this DSN. The name before the `@` becomes the name of the service. SDKs allow letters, digits and `_` in it, and any number at the end:
 
@@ -36,11 +36,29 @@ Use this DSN. The name before the `@` becomes the name of the service. SDKs allo
 Sentry.init({ dsn: "http://shop@127.0.0.1:27686/1" })
 ```
 
-Botel stores errors and messages and groups them. For now, only [HTTP](#queries) returns them: `/api/errors` lists the groups. It takes everything else, such as transactions and sessions, and discards it for now. If the application also sends OTLP under a name like `web-shop`, set the tag `service.name` to it: `initialScope: { tags: { "service.name": "web-shop" } }`.
+Its errors, transactions, spans, logs and metrics are stored, and everything else, such as sessions and replays, is discarded. Errors are grouped. For now, only [HTTP](#queries) returns them: `/api/errors` lists the groups. All the rest is shown with what comes over OTLP.
 
-Pages on `localhost` and on private addresses may send errors. For a page on another host, such as `https://shop.test`, set `BOTEL_TRUSTED_HOSTS=shop.test`. No page can read anything from Botel, except its own.
+**One trace from a page to its services** needs this in the page:
 
-**Botel stores errors as they are sent, with personal data**: cookies, IP addresses, users and local variables, if the SDK is set to send them. All of it stays in the database on your machine until it expires.
+```js
+const name = { "service.name": "web-shop" }
+Sentry.init({
+  dsn: "http://web_shop@127.0.0.1:27686/1",
+  tracesSampleRate: 1,
+  // The services that it calls, and the header that OpenTelemetry reads.
+  tracePropagationTargets: ["http://localhost:4000"],
+  propagateTraceparent: true,
+  // A name that a DSN can't have. SDKs send tags with errors and transactions, and attributes with the rest.
+  initialScope: { tags: name, attributes: name },
+})
+```
+
+- A service on another origin has to allow the headers `traceparent`, `sentry-trace` and `baggage` in its answer to the preflight (`Access-Control-Allow-Headers`).
+- `@sentry/node` needs `propagateTraceparent: true` too if it calls services with OpenTelemetry. The other way round, it reads only `sentry-trace`, so a caller with OpenTelemetry begins another trace there.
+
+Pages on `localhost` and on private addresses may send. For a page on another host, such as `https://shop.test`, set `BOTEL_TRUSTED_HOSTS=shop.test`. No page can read anything from Botel, except its own.
+
+**Botel stores what is sent, with personal data**: cookies, IP addresses, users and local variables, if the SDK is set to send them. All of it stays in the database on your machine until it expires.
 
 ### In the browser
 
@@ -127,13 +145,13 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 | `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints and the terminal interface lists |
 | `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints, and most logs of a service in the terminal interface |
 | `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs, traces, errors and points of metrics are deleted. The age of a trace counts from its last span, and points go up to ten minutes later |
-| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs, traces, errors and points of metrics are deleted. Metrics that have more than half of it and errors that have more than a quarter go first. The write-ahead log beside the database is not part of it |
+| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs, traces, errors and points of metrics are deleted. Metrics that have more than half of it go first, and so do errors and everything from web pages if they have more than a quarter together. The write-ahead log beside the database is not part of it |
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |
 | `BOTEL_OTEL_ENABLED` | Off. `1` makes the server record its own requests, logs and metrics |
 | `BOTEL_OTEL_EXPORTER_ENDPOINT` | This server. Another OTLP server for them, such as `http://127.0.0.1:4318`, with an IPv4 address or `localhost` |
-| `BOTEL_TRUSTED_HOSTS` | None. Host names with commas between them, such as `shop.test,devbox`. Their pages may send errors, and Botel can be opened and queried under these names. Without it, Botel answers queries only under an IP address or `localhost`. `null` stands for pages without a host, such as files. Name only hosts that you control |
+| `BOTEL_TRUSTED_HOSTS` | None. Host names with commas between them, such as `shop.test,devbox`. Their pages may send with a Sentry SDK, and Botel can be opened and queried under these names. Without it, Botel answers queries only under an IP address or `localhost`. `null` stands for pages without a host, such as files. Name only hosts that you control |
 | `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel`. Another one, with another port, gives a second, separate daemon |
 | `BOTEL_URL` | The server that `botel mcp` asks. By default it finds one that runs. If it has a name instead of an address, set `BOTEL_TRUSTED_HOSTS` for the server |
 

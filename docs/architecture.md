@@ -89,13 +89,18 @@ Metrics, since [3.1](specs/3.1-metrics-store.md):
 - `metric_points(period, series_id, time_ms, variant, start_time_ms, value, count, sum, min, max, distribution_json)` has no `rowid`, and its first four columns are the key. A period is ten minutes. So the oldest points are next to each other, and deleting them frees whole pages. That took 44 bytes per point instead of 77 with an index on series and time and one on time.
 - `distribution_json` holds histogram buckets or summary quantiles. Rates, resets and percentiles are computed in Blood, per series first and then per group.
 - Queries read the points of one group of series after the other, in chunks, and keep only the steps of the answer. They end after 8 s in all. The spec of [3.1b](specs/3.1b-metric-queries.md) says what an increase, a rate and a percentile are.
-- A point that is sent again is stored once. Others of the same series and millisecond get a `variant` of their own, made from what they hold. So equal increments in one millisecond, which Sentry can send, would be one point. 4.2 has to add them up or tell them apart.
+- A point that is sent again is stored once. Others of the same series and millisecond get a `variant` of their own, made from what they hold. A decoder can add a tag to that. Sentry's does, because its SDKs can count twice in one millisecond.
 
 Errors, since [4.1](specs/4.1-sentry-errors.md):
 
 - `error_events(event_id PRIMARY KEY, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, payload_json)`, indexed by fingerprint and time, by time, by service and time, and by trace and span. `payload_json` is the event as it was sent, and `bytes` an estimate of what the row takes.
 - Groups are a `GROUP BY fingerprint`. The fingerprint is a hash of the service and of the application's own if set, otherwise of the exception types and the path through the code of the application, otherwise of the message. The spec of [4.1](specs/4.1-sentry-errors.md#groups) says what follows from it. With only the top frame, all errors that one helper throws would be one group.
-- Sentry transactions, spans, logs and metrics become rows in the shared tables, in 4.2.
+
+Transactions, spans, logs and metrics of Sentry, since [4.2](specs/4.2-sentry-telemetry.md):
+
+- They become the records that the OTLP decoders make, in the shared tables. The spec has every field.
+- `page_bytes` of `spans`, `trace_summaries` and `logs` is about what a row takes if a page in a browser has sent it, and 0 otherwise. Metrics and series of pages have negative IDs, so that their points are next to each other in each period.
+- A trace is called after its earliest root. Motel's lists take the first name of the alphabet, but a page has a root for each interaction.
 
 Rules for all tables:
 
@@ -114,7 +119,7 @@ Which traces go, since [1.15](specs/1.15-store-limits.md):
 - Logs go by their own time, never with their trace, because a trace that looks finished may still be running.
 - Over the size limit, what is dated more than 14 hours ahead, the largest offset of a time zone, goes before all else.
 
-Points of metrics go by the same rules, in periods of ten minutes. Over the size limit, metrics that have more than half of it lose their oldest points before other live data, because an application that sends a thousand series fills that half in a day. Errors go by their own time, and those beyond a quarter of the limit go first too, because a page can send them without a pause.
+Points of metrics go by the same rules, in periods of ten minutes. Over the size limit, metrics that have more than half of it lose their oldest points before other live data, because an application that sends a thousand series fills that half in a day. Errors go by their own time. **Errors and everything that pages in a browser have sent may keep a quarter of the limit together**, and what is beyond that goes first, because a page can send without a pause.
 
 Each step chooses, counts and deletes in one write transaction, because two servers may use the same file.
 
