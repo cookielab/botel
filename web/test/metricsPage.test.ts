@@ -2,10 +2,13 @@ import { Deferred, Effect } from "effect"
 import { TestClock } from "effect/testing"
 import { HtmlLocator } from "effect/ui/html/testing"
 import { Locator, TestHost } from "effect/ui/testing"
-import { expect, test } from "vitest"
+import { expect, test, vi } from "vitest"
+import { draw } from "../src/metrics.ts"
 import { fakeServer, filtersOf, follow, heading, list, open, text } from "./fakeServer.ts"
 import { namesOf } from "./play.ts"
 import { START } from "./spans.ts"
+
+vi.mock("../src/metrics.ts", { spy: true })
 
 const at = (minute: number) => new Date(START + minute * 60_000).toISOString()
 const item = (fields: Record<string, unknown> = {}) => ({
@@ -67,6 +70,7 @@ test("time, group, filters and view go into the address, and all but the view to
 })
 
 test("the chart is read with the keys: the time, the value and the line", () => {
+	vi.mocked(draw).mockClear()
 	const server = fakeServer({ [PATH]: () => answer([series([group("/cart", [1, 2, 3, 0]), group("/pay", [10, 20, 30, 0])])]) })
 	return open("/metrics?name=requests&by=route", server, (play) =>
 		Effect.gen(function* () {
@@ -86,6 +90,9 @@ test("the chart is read with the keys: the time, the value and the line", () => 
 			yield* reads(/: \/pay 0\/s$/)
 			yield* play.keydown(slider, "Escape")
 			yield* reads(/: \/cart 3\/s, \/pay 30\/s$/)
+
+			// The view runs for each key and each move of the pointer. Drawing thousands of points again would make that slow.
+			expect(vi.mocked(draw)).toHaveBeenCalledTimes(1)
 
 			yield* play.click(HtmlLocator.role("button", text("Show all values")))
 			expect(namesOf(play, "row", /to \d/).slice(-4)).toEqual([expect.stringMatching(/\(can still change\) 0\/s 0\/s/), expect.stringMatching(/ 3\/s 30\/s/), expect.stringMatching(/ 2\/s 20\/s/), expect.stringMatching(/ 1\/s 10\/s/)])

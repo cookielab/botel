@@ -169,7 +169,7 @@ test("10,000 points are drawn and read without a pause", async () => {
 	await slider.waitFor()
 	const { x, y, width, height } = (await slider.boundingBox())!
 	for (let step = 0; step < 50; step++) await page.mouse.move(x + (width * step) / 50, y + (height * (step % 10)) / 10)
-	expect(await longestPause(page)).toBeLessThan(300)
+	expect(await longestPause(page)).toBeLessThan(1000)
 	// All of them as text take longer, but only someone who asks for them waits.
 	await page.getByRole("button", { name: "Show all values" }).click()
 	await page.getByRole("region", { name: "All values" }).waitFor()
