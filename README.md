@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP, shows traces, logs and calls to language models in the browser, and answers queries over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
+A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP, shows traces, logs and calls to language models in the browser and traces in the terminal, and answers queries over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
 
 ## Build and run
 
@@ -12,9 +12,11 @@ mise run build
 build/botel start
 ```
 
-`botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. If it runs at another address than the settings want, `start` fails, and `botel restart` moves it. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON. `botel server` runs in the foreground instead, until Ctrl-C. The other commands don't start a second server beside it and don't stop it.
+`botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. If it runs at another address than the settings want, `start` fails, and `botel restart` moves it. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON, except that `botel restart` opens the terminal interface if it has a terminal. `botel server` runs in the foreground instead, until Ctrl-C. The other commands don't start a second server beside it and don't stop it.
 
 Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Logs** searches the logs of all services, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
+
+`botel` without a command does the same in the terminal. It starts the server if necessary and lists the newest traces of a service. `[` and `]` change the service, `/` filters, `s` sorts, `t` changes the theme and `?` shows all keys. Details of a trace open in the browser with `o` for now.
 
 Programs read the same data over HTTP:
 
@@ -74,7 +76,7 @@ The state directory, `~/.local/state/botel` by default, holds the database, the 
 | `BOTEL_OTEL_PORT` | The port in the base URL |
 | `BOTEL_OTEL_DB_PATH` | `telemetry.sqlite` in the state directory |
 | `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services` and the query commands look |
-| `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui`. The service that query commands ask about if they get none |
+| `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui`. The service that query commands ask about if they get none, and that the terminal interface opens with instead of the last one |
 | `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints |
 | `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints |
 | `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs and finished traces are deleted |

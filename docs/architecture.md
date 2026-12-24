@@ -145,7 +145,7 @@ Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is d
 
 ## 7. Clients
 
-- CLI and TUI call `store` and share `domain` types. TUI queries run in forked tasks and drop results that arrive after the selection has changed.
+- CLI and TUI call `store` and share `domain` types. TUI queries run in forked tasks and drop results that arrive after the selection has changed. Its structure is in the spec of [1.12](specs/1.12-tui.md#structure).
 - MCP passes the server's JSON through, as tool text and as structured content.
 - The web app uses Effect UI queries over the contract in `api.ts`, and polls to refresh. At most two of its requests wait for the server at a time, and a 503 is tried again.
 
@@ -154,8 +154,8 @@ Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is d
 | Level | Covers | Runs with |
 |---|---|---|
 | Blood | Decoders, list policy, waterfall, AI transcript, and the store on a real temporary file | `blood test` |
-| TUI | Ported repro suites on `tui.TestApp`, plus one pseudo-terminal run | `blood test` |
-| End to end | The built binary with OpenTelemetry JS, Sentry SDKs and an MCP client | Vitest in `web/` |
+| TUI | Ported repro suites on `tui.TestApp` | `blood test` |
+| End to end | The built binary with OpenTelemetry JS, Sentry SDKs and an MCP client, and in a pseudo-terminal | Vitest in `web/` |
 | Browser | Real pages served by the binary | Playwright |
 
 One Mise task, `ci`, runs everything. Forgejo runs it in one job on the `docker` runner, which is amd64. The author runs the same task on arm64 before pushing. Caches are keyed by architecture, tool versions and lockfiles. Split the job when it becomes too slow.
