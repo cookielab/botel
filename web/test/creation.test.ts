@@ -17,7 +17,7 @@ const tracesAfterNextStart = async (database: string) => {
 	expect(await server.stop()).toBe(0)
 	const probe = new DatabaseSync(database, { readOnly: true })
 	const traces = probe.prepare("SELECT trace_id FROM spans ORDER BY 1").all().map((row) => row["trace_id"])
-	expect(probe.prepare("PRAGMA user_version").get()).toEqual({ user_version: 10 })
+	expect(probe.prepare("PRAGMA user_version").get()).toEqual({ user_version: 11 })
 	expect(probe.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" })
 	probe.close()
 	return traces
@@ -32,6 +32,9 @@ const databaseSetBack = async () => {
 	await store(server, "before")
 	await server.stop()
 	const fixture = new DatabaseSync(database)
+	// Those servers knew nothing of version 11, which can only be added once.
+	fixture.exec("DROP INDEX idx_trace_summaries_pages; DROP INDEX idx_logs_pages")
+	for (const table of ["spans", "trace_summaries", "logs"]) fixture.exec(`ALTER TABLE ${table} DROP COLUMN page_bytes`)
 	fixture.exec("PRAGMA user_version = 2")
 	fixture.close()
 	return { database, stored: ["before"] }

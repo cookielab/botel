@@ -27,10 +27,10 @@ const prepare = async (sql: string) => {
 /** `count` finished traces of one span with an attribute and a log each, which started at `start` and later. */
 const traces = (count: number, start: number) => `
 	CREATE TEMP TABLE n AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count}) SELECT i, ${start} + i AS t FROM n;
-	INSERT INTO spans SELECT 'old-' || i, 's', NULL, 'large-fixture', NULL, 'op ' || i, NULL, t, t + 1, 1, 'ok', printf('{"blob":"%0512d"}', i), '{}', '[]' FROM n;
+	INSERT INTO spans SELECT 'old-' || i, 's', NULL, 'large-fixture', NULL, 'op ' || i, NULL, t, t + 1, 1, 'ok', printf('{"blob":"%0512d"}', i), '{}', '[]', 0 FROM n;
 	INSERT INTO span_attributes SELECT 'old-' || i, 's', 'ai.prompt', 'prompt ' || i FROM n;
-	INSERT INTO trace_summaries SELECT 'old-' || i, 'large-fixture', 'op', t, t + 1, 0, 1, 1, 0 FROM n;
-	INSERT INTO logs SELECT NULL, NULL, NULL, 'large-fixture', NULL, 'INFO', t, 'old body ' || i, '{}', '{}' FROM n;
+	INSERT INTO trace_summaries SELECT 'old-' || i, 'large-fixture', 'op', t, t + 1, 0, 1, 1, 0, 0 FROM n;
+	INSERT INTO logs SELECT NULL, NULL, NULL, 'large-fixture', NULL, 'INFO', t, 'old body ' || i, '{}', '{}', 0 FROM n;
 `
 
 const count = (database: string, sql: string) => {
@@ -95,6 +95,8 @@ test("large retained schema maintenance cannot block health", async () => {
 		DROP INDEX idx_logs_severity_nocase_time; DROP INDEX idx_log_attributes_key_value;
 		DROP INDEX idx_spans_ai_calls; DROP INDEX idx_spans_ai_parents; DROP INDEX idx_span_attributes_ai_start; DROP INDEX idx_span_attributes_ai_answer;
 		${traces(50_000, Date.now() - 3_600_000)}
+		DROP INDEX idx_trace_summaries_pages; DROP INDEX idx_logs_pages;
+		ALTER TABLE spans DROP COLUMN page_bytes; ALTER TABLE trace_summaries DROP COLUMN page_bytes; ALTER TABLE logs DROP COLUMN page_bytes;
 		PRAGMA user_version = 2;
 		COMMIT
 	`)
@@ -140,7 +142,7 @@ test("maintenance that finds the database locked is logged and tried again", asy
 	const { url, output } = await startBotel(database, { BOTEL_OTEL_RETENTION_INTERVAL_SECONDS: "1" })
 	expect((await postLog(url, "kept")).status).toBe(200)
 	const locker = new DatabaseSync(database)
-	locker.exec(`BEGIN IMMEDIATE; INSERT INTO logs VALUES (NULL, NULL, NULL, 'api', NULL, 'INFO', 1, 'expired', '{}', '{}')`)
+	locker.exec(`BEGIN IMMEDIATE; INSERT INTO logs VALUES (NULL, NULL, NULL, 'api', NULL, 'INFO', 1, 'expired', '{}', '{}', 0)`)
 	// It waits 5 s for the lock.
 	await expect.poll(() => output.stderr, { timeout: 10_000 }).toContain("maintenance failed and will be tried again")
 	locker.exec("INSERT INTO log_body_fts(rowid, body) SELECT id, body FROM logs WHERE body = 'expired'; COMMIT")

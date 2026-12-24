@@ -48,7 +48,7 @@ test("an expensive retained-database query cannot block health", async () => {
 	const fixture = new DatabaseSync(database)
 	fixture.exec(`
 		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
-		INSERT INTO spans SELECT 'large', 'span-' || i, NULL, 'query-pressure', NULL, 'op', NULL, i, i + 1, 1, 'ok', '{"a":"b"}', '{}', '[]' FROM n
+		INSERT INTO spans SELECT 'large', 'span-' || i, NULL, 'query-pressure', NULL, 'op', NULL, i, i + 1, 1, 'ok', '{"a":"b"}', '{}', '[]', 0 FROM n
 	`)
 	fixture.close()
 
