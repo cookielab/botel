@@ -94,6 +94,8 @@ pub struct SpanContent {
     pub offset: u64 = 0,
     /// The width that `lines` are for. With 0 they are to be made.
     priv width: u64 = 0,
+    /// The lines of the pane when they were last laid out.
+    priv page: u64 = 0,
 }
 
 /// What stands before the text of an event or a log: the time, and the severity.
@@ -149,6 +151,12 @@ pub fn SpanContent.lay_out(mut content: SpanContent, cells: u64, page: u64, zone
         content.lines = lines
         content.width = width
         if !content.is_selection_visible(page) { content.reveal(page) }
+    }
+    if content.page != page {
+        content.page = page
+        let (from, to) = content.selected_lines()
+        // One that is longer than the pane stays where somebody reads it.
+        if to - from <= page || !content.is_selection_visible(page) { content.reveal(page) }
     }
     content.offset = std.num.min(content.offset, content.lines.len().saturating_sub(page))
 }

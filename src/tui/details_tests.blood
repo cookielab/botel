@@ -410,3 +410,11 @@ test "an ID stays on one line when it is copied from a span, also in a warning" 
     send(mut screen, "yjyjy")
     assert take_texts(mut screen) == ["missing span ABC rm -rf x DEF (1 child)", "ABC rm -rf x DEF", "ABC rm -rf x DEF"]
 }
+
+test "a lower terminal still shows the selected entry of a span" {
+    let screen = show_trace([span_of("s", 0, .None, "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\"}")], 40, 24)
+    send(mut screen, "\r\rG")
+    screen.terminal_app.resize(40, 8)
+    paint(mut screen)
+    assert screen.terminal_app.contains("▸ started") && screen.terminal_app.contains("1970-01-01T00:00:00.000Z")
+}
