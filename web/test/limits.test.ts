@@ -1,5 +1,9 @@
 import { once } from "node:events"
 import { connect } from "node:net"
+import { DatabaseSync } from "node:sqlite"
+import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http"
+import { resourceFromAttributes } from "@opentelemetry/resources"
+import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace"
 import { expect, onTestFinished, test } from "vitest"
 import { runBotel, startBotel, temporaryDatabase } from "./botel.ts"
 
@@ -35,17 +39,96 @@ test("a trace that is too large to open says how large it is, and its spans can 
 	expect(await runBotel(["trace", traceId], database)).toEqual({ code: 1, stdout: "", stderr: expect.stringContaining(message) })
 }, 30_000)
 
-test("bodies that never end leave room for others, and one of an absurd length is refused", async () => {
+/** Reads nothing of the answer. */
+const askWithoutReading = async (url: string, path: string) => {
+	const socket = connect(Number(new URL(url).port), "127.0.0.1").pause()
+	onTestFinished(() => void socket.destroy())
+	await once(socket, "connect")
+	socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`)
+	return socket
+}
+
+/** Whether bodies have all their room: three of the largest that only began, and one more. */
+const hasAllRoom = async (url: string) => {
+	const sockets = await Promise.all([1, 2, 3].map(() => begin(url, "/v1/traces", `${32 * 1024 * 1024}`)))
+	const { status } = await send(url, "/v1/logs", `${" ".repeat(31 * 1024 * 1024)}{}`)
+	for (const socket of sockets) socket.destroy()
+	return status === 200
+}
+
+test("bodies that never end leave room for others until they break off, and one of an absurd length is refused", async () => {
 	const { url } = await startBotel(temporaryDatabase())
-	await Promise.all([1, 2, 3, 4].map(() => begin(url, "/v1/traces", `${32 * 1024 * 1024}`)))
-	const refused = await send(url, "/v1/traces", `{"x":"${"x".repeat(2_000_000)}"}`)
+	const sockets = await Promise.all([1, 2, 3, 4].map(() => begin(url, "/v1/traces", `${32 * 1024 * 1024}`)))
+	const large = `${" ".repeat(2_000_000)}{}`
+	const refused = await send(url, "/v1/traces", large)
 	expect([refused.status, refused.headers.get("retry-after"), await refused.json()]).toEqual([503, "1", { error: "the server is receiving too much at once" }])
 	expect((await send(url, "/v1/logs", log)).status).toBe(200)
+	for (const socket of sockets) socket.destroy()
+	await expect.poll(() => hasAllRoom(url), { timeout: 2000 }).toBe(true)
 
 	const [answer] = await once((await begin(url, "/nope", "18446744073709551615")).setEncoding("utf8"), "data")
 	expect(answer).toMatch(/^HTTP\/1\.1 4\d\d /)
 	expect((await fetch(`${url}/api/services`)).status).toBe(200)
 })
+
+test("applications with the official exporter lose nothing beside uploads in chunks that stall", async () => {
+	const database = temporaryDatabase()
+	const { url } = await startBotel(database)
+	const chunk = `${(1024 * 1024).toString(16)}\r\n${" ".repeat(1024 * 1024)}\r\n`
+	await Promise.all([1, 2, 3, 4].map(async () => {
+		const socket = connect(Number(new URL(url).port), "127.0.0.1")
+		onTestFinished(() => void socket.destroy())
+		await once(socket, "connect")
+		socket.write("POST /v1/traces HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+		await new Promise((sent) => socket.write(chunk.repeat(8), sent))
+	}))
+	await Promise.all(Array.from({ length: 10 }, async (_, i) => {
+		const exporter = new OTLPTraceExporter({ url: `${url}/v1/traces`, timeoutMillis: 3000 })
+		const provider = new TracerProvider({ resource: resourceFromAttributes({ "service.name": `app-${i}` }), spanProcessors: [new BatchSpanProcessor({ exporter })] })
+		provider.getTracer("test").startSpan("work").end()
+		await provider.shutdown()
+	}))
+	const probe = new DatabaseSync(database, { readOnly: true })
+	expect(probe.prepare("SELECT count(*) AS count FROM spans").get()).toEqual({ count: 10 })
+	probe.close()
+}, 20_000)
+
+test("requests that find the queue full give their room back", async () => {
+	const database = temporaryDatabase()
+	const { url } = await startBotel(database)
+	expect((await send(url, "/v1/logs", log)).status).toBe(200)
+	const lock = new DatabaseSync(database)
+	lock.exec("BEGIN IMMEDIATE")
+	const body = `${" ".repeat(1_000_000)}${log}`
+	const requests = Array.from({ length: 130 }, () => send(url, "/v1/logs", body).then(({ status }) => status))
+	// More than the queue holds are refused at once.
+	expect(await Promise.race(requests)).toBe(503)
+	lock.exec("ROLLBACK")
+	lock.close()
+	expect((await Promise.all(requests)).filter((status) => status === 200).length).toBeGreaterThan(50)
+	expect(await hasAllRoom(url)).toBe(true)
+}, 30_000)
+
+test("queries wait until clients have read their large answers or have left", async () => {
+	const botel = await startBotel(temporaryDatabase())
+	const traceId = "ab".repeat(16)
+	const attributes = [{ key: "text", value: { stringValue: "x".repeat(30_000_000) } }]
+	for (let i = 1; i <= 3; i++) {
+		const span = { traceId, spanId: `${i}`.padStart(16, "0"), name: "op", startTimeUnixNano: now(), endTimeUnixNano: now(), events: [{ name: "e", attributes }] }
+		expect((await botel.post(JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: [span] }] }] }))).status).toBe(200)
+	}
+	const services = () => fetch(`${botel.url}/api/services`).then(({ status }) => status)
+	const sockets = [await askWithoutReading(botel.url, `/api/traces/${traceId}`), await askWithoutReading(botel.url, `/api/traces/${traceId}`)]
+	await expect.poll(services, { timeout: 10_000 }).toBe(503)
+	sockets[0]!.destroy()
+	await expect.poll(services, { timeout: 2000 }).toBe(200)
+	// The other one reads now, and then counts no more.
+	const other = askWithoutReading(botel.url, `/api/traces/${traceId}`)
+	await expect.poll(services, { timeout: 10_000 }).toBe(503)
+	sockets[1]!.resume()
+	await expect.poll(services, { timeout: 5000 }).toBe(200)
+	await other
+}, 40_000)
 
 test("queries are answered while telemetry waits for its turn", async () => {
 	const { url } = await startBotel(temporaryDatabase())

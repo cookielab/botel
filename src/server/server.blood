@@ -93,7 +93,7 @@ priv fn hashed_asset(assets: Assets, name: str) -> http.Response {
 }
 
 /// Registers every route, and answers those that need no database, and unknown paths, on the reactor thread.
-pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): http.Exchange needs { std.sys.Clock } {
+pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = Api.Routes.register(mut b, 0)?
         b.add_with_plan(.Get, "/api/health", HEALTH_ROUTE, .Discard)?
@@ -109,15 +109,17 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): ht
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // One that says more than this is refused.
         let most = if is_telemetry(meta) { MAX_OTLP_BYTES } else { MAX_BODY_BYTES }
-        // A body in chunks doesn't say its size, and one that says more than `most` is refused.
-        let bytes = if req.head.chunked { most } else { std.num.min(req.head.content_length, most) }
-        let now_ms = ticks()
-        if held.with({ mut held => held.admit(meta.conn_id, bytes, now_ms) }) { return .Proceed }
+        let bytes: Option<u64> = if req.head.chunked { .None } else { .Some(std.num.min(req.head.content_length, most)) }
+        if held.with({ mut held => held.expect(meta.conn_id.raw(), bytes) }) { return .Proceed }
         .Reply(failure(503, "the server is receiving too much at once").with_header("Retry-After", "1"))
     }
 
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { held.with { mut held => held.close(meta.conn_id) } }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        // The body of a request that needs no worker.
+        held.with { mut held => held.set_body(meta.conn_id.raw(), 0, false) }
+    }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(match meta.route_id {
@@ -169,8 +171,10 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let is_full = held.with({ mut held => held.unread() }) > MAX_UNREAD
         let now_ms = ticks()
-        let is_late = held.with { mut held => held.is_late(meta.conn_id, now_ms) }
-        let answer = match meta.route_id {
+        let conn = meta.conn_id.raw()
+        let is_late = held.with { mut held => held.is_late(conn, now_ms) }
+        defer held.with { mut held => held.finish(conn) }
+        .Reply(match meta.route_id {
             TRACES_ROUTE | LOGS_ROUTE if is_late => failure(503, "the database is busy"),
             TRACES_ROUTE => post_otlp(.Traces, req),
             LOGS_ROUTE => post_otlp(.Logs, req),
@@ -187,10 +191,7 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: 
                     failure(503, "the database is busy")
                 }
             },
-        }
-        let bytes = answer.body.len()
-        held.with { mut held => held.finish(meta.conn_id, bytes) }
-        .Reply(if bytes < LARGE_ANSWER { answer } else { answer.with_header("Connection", "close") })
+        })
     }
 }
 
@@ -298,7 +299,7 @@ priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatche
     fails { ServerFailed }
 {
     defer pools.close()
-    provide { Routes(health, assets, held), http.Ticker.None, http.SseHub.None, Lanes(pools, held), http.PipeLane.None } {
+    provide { CountedNet(held), CountedPoll(held), Routes(health, assets, held), http.Ticker.None, http.SseHub.None, Lanes(pools, held), http.PipeLane.None } {
         server.run_on_signals(signals) catch {
             std.sys.IoError { kind, .. } => fail ServerFailed { message: kind.message() },
             conflict => fail ServerFailed { message: "$conflict" },

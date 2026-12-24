@@ -6,7 +6,7 @@ priv fn describe(method: str, path: str, move params: Vec<str>) -> str {
     "$method $path?${std.text.join(params, ",")}"
 }
 
-priv fn count_routes(held: std.sync.Mutex<Held>) -> u64 needs { std.sys.Clock } fails { http.RouteConflict } {
+priv fn count_routes(held: std.sync.Mutex<Held>) -> u64 fails { http.RouteConflict } {
     let b = http.RouterBuilder.new()
     provide { Routes(Health { ok: true, service: "", database_path: "", pid: 0, url: "", workdir: "", started_at: "", version: "", instance_id: .None }, Assets {}, held) } { http.Exchange.routes(mut b)? }
     b.len()

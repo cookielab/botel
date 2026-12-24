@@ -2,48 +2,79 @@ namespace botel.server
 
 priv const LARGE: u64 = 32 * 1024 * 1024
 
-priv fn conn(slot: u32, gen: u32) -> http.ConnId { http.ConnId { slot, gen } }
+/// `count` open connections. The number of each is its descriptor and its ID.
+priv fn connected(count: u64) -> Held {
+    let held = Held {}
+    for i in 0..count { held.open(i.to_i32(), i) }
+    held
+}
 
 test "bodies share a limit, and small ones have room beside the large" {
-    let held = Held {}
-    for slot in 0..4 { assert held.admit(conn(slot.to_u32(), 1), LARGE, 0) }
-    assert !held.admit(conn(4, 1), LARGE, 0) && !held.admit(conn(4, 1), SMALL_BODY + 1, 0)
-    for slot in 4..36 { assert held.admit(conn(slot.to_u32(), 1), SMALL_BODY, 0) }
-    assert !held.admit(conn(36, 1), 1, 0)
-    // A request without a body needs no room.
-    assert held.admit(conn(36, 1), 0, 0)
+    let held = connected(40)
+    for i in 0..4 { assert held.expect(i, .Some(LARGE)) }
+    assert !held.expect(4, .Some(SMALL_BODY + 1))
+    for i in 4..36 { assert held.expect(i, .Some(SMALL_BODY)) }
+    assert !held.expect(36, .Some(1))
+    // What is refused doesn't count, and a request without a body needs no room.
+    held.close(4)
+    assert held.expect(37, .Some(SMALL_BODY)) && held.expect(38, .Some(0))
 }
 
-test "a body that breaks off makes room once its slot is used again or its time is over" {
-    let held = Held {}
-    for slot in 0..4 { assert held.admit(conn(slot.to_u32(), 1), LARGE, 0) }
-    assert held.admit(conn(2, 2), LARGE, 10)
-    assert !held.admit(conn(4, 1), LARGE, BODY_MS - 1)
-    assert held.admit(conn(4, 1), LARGE, BODY_MS)
+test "a body in chunks counts what is there, and may not grow over the limit" {
+    let held = connected(9)
+    for i in 0..4 { assert held.expect(i, .None) && held.receive(i.to_i32(), 10) }
+    assert held.expect(4, .Some(LARGE)) && held.expect(5, .Some(LARGE)) && held.expect(6, .Some(LARGE))
+    assert held.receive(0, LARGE - 100) && !held.receive(1, SMALL_BODY + 100)
+    held.close(1)
+    // A small one still fits.
+    assert held.expect(7, .None) && held.receive(7, SMALL_BODY)
 }
 
-test "a body that waits for its worker counts until the worker is done, also if the client leaves" {
-    let held = Held {}
-    for slot in 0..4 {
-        assert held.admit(conn(slot.to_u32(), 1), LARGE, 0)
-        held.submit(conn(slot.to_u32(), 1), 1000)
-        held.close(conn(slot.to_u32(), 1))
+priv fn is_free(held: Held) -> bool {
+    for client in held.clients { if client.body > 0 { return false } }
+    held.jobs.is_empty()
+}
+
+test "the room of a body is given back whatever becomes of its request" {
+    let held = connected(1)
+    // It breaks off.
+    assert held.expect(0, .Some(LARGE))
+    held.close(0)
+    assert is_free(held)
+    // The reactor answers it.
+    held.open(0, 1)
+    assert held.expect(1, .Some(LARGE))
+    held.set_body(1, 0, false)
+    assert is_free(held)
+    // A worker answers it, or the queue is full. The client may have left, and another one may have its descriptor.
+    for leaves in [false, true] {
+        assert held.expect(1, .Some(LARGE))
+        held.submit(1, LARGE, 0)
+        if leaves {
+            held.close(0)
+            held.open(0, 2)
+        }
+        assert !is_free(held)
+        held.finish(1)
+        assert is_free(held)
     }
-    assert !held.admit(conn(0, 2), LARGE, 10 * BODY_MS)
-    assert !held.is_late(conn(0, 1), 1000 + MAX_WAIT_MS) && held.is_late(conn(0, 1), 1001 + MAX_WAIT_MS)
-    held.finish(conn(0, 1), 10)
-    assert held.admit(conn(0, 2), LARGE, 10 * BODY_MS)
-    // Nobody is there to read the answer.
-    assert held.unread() == 0
 }
 
-test "an answer counts until its client has read it" {
-    let held = Held {}
-    held.submit(conn(0, 1), 0)
-    held.submit(conn(1, 1), 0)
-    held.finish(conn(0, 1), 100)
-    held.finish(conn(1, 1), 10)
+test "a request that waits too long for its worker is late" {
+    let held = connected(1)
+    held.submit(0, LARGE, 1000)
+    assert !held.is_late(0, 1000 + MAX_WAIT_MS) && held.is_late(0, 1001 + MAX_WAIT_MS)
+}
+
+test "an answer counts until its client has read it or has left" {
+    let held = connected(2)
+    held.send(0, 100)
+    held.send(1, 10)
+    // The reactor registers a connection again when it wants to write.
+    held.open(0, 0)
     assert held.unread() == 110
-    held.close(conn(0, 1))
-    assert held.unread() == 10
+    held.send(1, 0)
+    assert held.unread() == 100
+    held.close(0)
+    assert held.unread() == 0
 }
