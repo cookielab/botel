@@ -163,6 +163,18 @@ test "a sum that is not monotonic has its value, and can decrease" {
     }
 }
 
+test "an up-down counter with a single point has its value, also if that is its start" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("sum", CUMULATIVE, counter(30, [(30, 5)]))?
+            expect_lines(series_text(five_minutes())?, ["- 1 {last:5}", "0 {last:5}"])
+        }
+    }
+}
+
 test "series that come, go and report at other times make no spikes in the rate of their group" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

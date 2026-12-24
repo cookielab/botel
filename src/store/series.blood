@@ -361,7 +361,7 @@ priv fn Group.hold(mut group: Group, window: Window, point: Stream, next: Option
 
 /// Whether another process has taken over from the one of `old` in the same step, so that only its value is the last one there.
 priv fn is_replaced(old: Stream, streams: [Stream], window: Window) -> bool {
-    for new in streams { if new.start_ms is .Some(start) && start >= old.time_ms && window.step(new.first_ms) == window.step(old.time_ms) { return true } }
+    for new in streams { if new.start_ms is .Some(start) && start >= old.time_ms && new.first_ms > old.time_ms && window.step(new.first_ms) == window.step(old.time_ms) { return true } }
     false
 }
 
