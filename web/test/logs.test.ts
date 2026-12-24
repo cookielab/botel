@@ -195,6 +195,7 @@ test("a request that would store far more than it holds is refused, and the larg
 	const longIds = records(1000).map((record) => ({ ...record, traceId: "x".repeat(10_000) }))
 	await refuse("/v1/traces", JSON.stringify({ resourceSpans: [{ resource: { attributes: attributes(100, 1) }, scopeSpans: [{ spans: longIds }] }] }))
 	await refuse("/v1/traces", JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: Array.from({ length: 250_000 }, (_, i) => ({ traceId: "t", spanId: `${i}` })) }] }] }))
+	expect(botel.output.stderr).toContain("botel: refused telemetry: the request would store over 256 MB")
 	expect((await run(botel.api.services())).data).toEqual([])
 	const stored = await post(botel, "/v1/traces", "application/json", traces(8192, { attributes: attributes(30, 50) }))
 	expect(await stored.json()).toEqual({ insertedSpans: 8192 })

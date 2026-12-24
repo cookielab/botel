@@ -143,7 +143,7 @@ priv fn reshape(move response: http.Response) -> http.Response {
 }
 
 /// Runs the database routes on a worker thread.
-pub layer Worker(trace_lookback_minutes: u64): http.WorkerHandler needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+pub layer Worker(trace_lookback_minutes: u64): http.WorkerHandler needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(match meta.route_id {
             TRACES_ROUTE => post_otlp(.Traces, req),

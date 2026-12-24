@@ -48,11 +48,17 @@ priv fn ingest_logs(body: [u8], is_protobuf: bool) -> u64
     provide { sqlite.Connection(.Writer) } { botel.store.ingest_logs(resources)? }
 }
 
-priv fn too_many_messages() -> http.Response { failure(413, "the request holds over ${botel.otlp.MAX_MESSAGES} messages") }
+/// Says so on stderr too, because exporters drop such a request and don't show the answer.
+priv fn refuse(reason: str) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("botel: refused telemetry: $reason")
+    failure(413, reason.clone())
+}
+
+priv fn too_many_messages() -> http.Response needs { std.sys.Stdio } { refuse("the request holds over ${botel.otlp.MAX_MESSAGES} messages") }
 
 /// Stores an OTLP request. An empty one needs the writer too, because `botel start` sends it to see whether storing works.
 /// The content type tells protobuf from JSON.
-priv fn post_otlp(signal: Signal, req: http.Request) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn post_otlp(signal: Signal, req: http.Request) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let content_type = std.text.ascii_lower_str(req.header("content-type") ?? "")
     let is_protobuf = content_type.contains("application/x-protobuf") || content_type.contains("application/protobuf")
     let body = req.body_bytes()
@@ -68,7 +74,7 @@ priv fn post_otlp(signal: Signal, req: http.Request) -> http.Response needs { sq
         std.json.Bad { at, expected, .. } => failure(400, "invalid OTLP JSON at byte $at: expected $expected"),
         proto.Error { fault: .FieldLimit { .. }, .. } => too_many_messages(),
         proto.Error { at, fault } => failure(400, "invalid OTLP protobuf at byte $at: $fault"),
-        TooMuch {} => failure(413, "the request would store over $MAX_STORED_MB MB. Every span and log stores the attributes of its resource and the name of its scope"),
+        TooMuch {} => refuse("the request would store over $MAX_STORED_MB MB. Every span and log stores the attributes of its resource and the name of its scope"),
         std.sys.IoError { kind, .. } => failure(500, kind.message()),
         error => database_failure(error),
     }
