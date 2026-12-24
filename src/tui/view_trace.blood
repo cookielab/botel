@@ -38,7 +38,7 @@ priv fn draw_trace_head(open: OpenTrace, row: Row, is_full: bool, theme: Theme, 
         else if open.loaded is .None { ("loading", theme.count) }
         else { ("healthy", theme.passing) }
     let count = open.logs.len()
-    let logs = if count == 0 { "" } else { "${DOT}$count${if count == TRACE_LOG_LIMIT { "+" } else { "" }} logs" }
+    let logs = if open.logs_problem is .Some(_) { "${DOT}logs too large" } else if count == 0 { "" } else { "${DOT}$count${if count == TRACE_LOG_LIMIT { "+" } else { "" }} logs" }
     let status = "$state$DOT${format_duration(duration_ms)}$logs"
     if !is_full {
         draw_ends(row.name, theme.text, status, color, false, mut v)

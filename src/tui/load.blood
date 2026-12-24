@@ -48,9 +48,16 @@ priv fn read_trace(asked: Row, with_spans: bool) -> Msg needs { sql.Db, std.sys.
     } else {
         .Known
     }
-    let logs = botel.store.search_logs(botel.store.LogFilter { since_ms: ALL_LOGS, trace_id: .Some(asked.trace_id.clone()) }, TRACE_LOG_LIMIT)?
+    let logs_problem: Option<str> = .None
+    let logs = botel.store.search_logs(botel.store.LogFilter { since_ms: ALL_LOGS, trace_id: .Some(asked.trace_id.clone()) }, TRACE_LOG_LIMIT) catch {
+        botel.store.TooLarge { message } => {
+            logs_problem = .Some(message)
+            []
+        },
+        error => fail error,
+    }
     logs.reverse()
-    .TraceLoaded { row: to_row(summary), spans, logs }
+    .TraceLoaded { row: to_row(summary), spans, logs, logs_problem }
 }
 
 priv fn list_facets(query: FacetQuery, config: botel.Config) -> Vec<botel.Facet> needs { sql.Db, std.sys.Clock } fails { sql.Error } {

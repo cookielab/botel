@@ -444,3 +444,17 @@ test "the wheel moves nothing behind the help" {
     for _ in 0..4 { send(mut screen, "\x1b[<65;9;9M") }
     assert screen.app.trace.content.offset == 0 && screen.app.trace.content.selected == 0
 }
+
+test "a trace whose logs are too large is shown, and says so" {
+    let screen = show_trace(build_tree())
+    send(mut screen, "\r")
+    let message = "The 5 logs have 125 MB. Read a few of them."
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: [], logs_problem: .Some(message.clone()) }, screen.now)
+    paint(mut screen)
+    assert screen.terminal_app.contains("logs too large") && selected_id(screen) != ""
+    assert screen.app.trace.content.entries.find_index({ entry => entry.section == .Warnings && entry.value == message }) is .Some(_)
+    // They fit again.
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: [] }, screen.now)
+    paint(mut screen)
+    assert !screen.terminal_app.contains("logs too large")
+}

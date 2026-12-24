@@ -168,6 +168,7 @@ export const AiCallDetail = Schema.Struct({
 		avgOutputTokensPerSecond: Schema.NullOr(Schema.Number),
 	}),
 	logs: Schema.Array(LogItem).pipe(Schema.annotateKey({ description: "The newest 500 logs of the span, oldest first" })),
+	logsProblem: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Why logs is empty although the span has some: they are too large to read at once" })),
 }).annotate({ identifier: "AiCallDetail" })
 
 export type AiCallDetail = typeof AiCallDetail.Type

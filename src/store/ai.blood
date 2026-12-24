@@ -393,7 +393,16 @@ priv fn find_ai_call_in_tx(span_id: str, max_bytes: u64) -> Option<botel.AiCallD
             t.span_id AS span_id, t.status AS status, CAST(t.duration_ms AS INTEGER) AS duration_ms
         FROM (SELECT ${call.trace_id} AS trace_id, $span_id AS span_id) spans ${sql.frag(WITH_OPERATION)} CROSS JOIN ${tool_calls()} ORDER BY t.start_time_ms, t.rowid
     ".query_as<botel.AiToolCall>()?
-    let logs = search_logs_in_tx(LogFilter { since_ms: std.i64.MIN, trace_id: .Some(call.trace_id.clone()), span_id: .Some(span_id.clone()), max_bytes }, AI_CALL_LOGS)?
+    let logs_problem: Option<str> = .None
+    let logs = search_logs_in_tx(LogFilter { since_ms: std.i64.MIN, trace_id: .Some(call.trace_id.clone()), span_id: .Some(span_id.clone()), max_bytes }, AI_CALL_LOGS) catch {
+        TooLarge { message } => {
+            // Whoever asks again with the largest limit may get them.
+            if max_bytes < MAX_READ { fail TooLarge { message } }
+            logs_problem = .Some(message)
+            []
+        },
+        error => fail error,
+    }
     logs.reverse()
     .Some(botel.AiCallDetail {
         trace_id: call.trace_id,
@@ -421,6 +430,7 @@ priv fn find_ai_call_in_tx(span_id: str, max_bytes: u64) -> Option<botel.AiCallD
             avg_output_tokens_per_second: to_number(content.tokens_per_second),
         },
         logs,
+        logs_problem,
     })
 }
 

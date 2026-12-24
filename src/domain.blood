@@ -174,6 +174,8 @@ pub struct AiCallDetail {
     pub usage: AiUsage,
     pub timing: AiTiming,
     pub logs: Vec<Log>,
+    /// Why `logs` is empty although there are some.
+    @std.Json(omit_empty: true) pub logs_problem: Option<str> = .None,
 }
 
 /// Motel's `AI_FTS_KEYS`, the attributes that hold what was said to a language model and what it answered. They come from the

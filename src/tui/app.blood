@@ -91,7 +91,8 @@ pub enum Msg {
     Failed(Failure),
     Loaded { query: Query, result: Result<TraceList, str> },
     /// The spans and the logs of a trace, and its row as it is in the database now.
-    TraceLoaded { row: Row, spans: Spans, logs: Vec<botel.Log> },
+    /// `logs_problem` says why there are no logs although the trace has some.
+    TraceLoaded { row: Row, spans: Spans, logs: Vec<botel.Log>, logs_problem: Option<str> = .None },
     TraceFailed { row: Row, message: str },
     /// Without a call the database has no such span, or it isn't one.
     CallLoaded { trace_id: str, span_id: str, call: Option<Call> },
@@ -458,8 +459,9 @@ pub fn App.on_message(mut app: App, move msg: Msg, now: u64) {
                 },
             }
         },
-        .TraceLoaded { row, spans, logs } => {
+        .TraceLoaded { row, spans, logs, logs_problem } => {
             if !app.finish_trace(row) { return }
+            app.trace.logs_problem = logs_problem
             let page = app.span_page()
             match move spans {
                 .Known => {

@@ -106,6 +106,12 @@ export const AiCallPageNoDeps = Html.component({
 					label: `Logs (${call.logs.length})`,
 					content: h.div.class("max-w-3xl").children(SpanLogs(h, call.logs)),
 				},
+				call.logsProblem !== undefined && {
+					id: "logs",
+					title: "Logs",
+					label: "Logs",
+					content: h.p.class("max-w-3xl wrap-anywhere text-warning").children(call.logsProblem),
+				},
 			].filter((section) => section !== false)
 
 			return h.div.class("flex flex-1 flex-col").children(

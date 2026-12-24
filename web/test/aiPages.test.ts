@@ -146,3 +146,10 @@ test("a call that is too large to open isn't called missing", () =>
 		Effect.gen(function* () {
 			yield* play.expect(HtmlLocator.role("alert")).toHaveText(/Can't load the AI call.*The texts of the call have 120 MB\./s)
 		})))
+
+test("a call whose logs are too large is shown and says so", () =>
+	open("/ai/boat", fakeServer({ "/api/ai/calls/boat": () => Response.json(detail({ logsProblem: "The 5 logs have 125 MB." })) }), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("region", text("Response"))).toHaveText(/In the harbor/)
+			yield* play.expect(HtmlLocator.role("region", text("Logs"))).toHaveText(/The 5 logs have 125 MB\./)
+		})))

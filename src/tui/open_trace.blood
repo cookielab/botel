@@ -34,6 +34,8 @@ pub struct OpenTrace {
     pub loaded: Option<LoadedTrace> = .None,
     /// The newest logs, the oldest first.
     pub logs: Vec<botel.Log> = [],
+    /// Why they are missing.
+    pub logs_problem: Option<str> = .None,
     /// Why there is nothing to show.
     pub error: Option<str> = .None,
     /// The database no longer has it.
@@ -120,6 +122,7 @@ priv fn OpenTrace.arrange(mut open: OpenTrace) {
 /// Reads what is known about the selected span.
 priv fn OpenTrace.describe(mut open: OpenTrace) {
     let entries: Vec<Entry> = match open.selected_span() { .Some(span) => entries_of(span, open.logs), .None => [] }
+    if open.logs_problem is .Some(message) && !entries.is_empty() { entries.push(Entry { section: .Warnings, value: message.clone() }) }
     open.content.update(entries)
 }
 

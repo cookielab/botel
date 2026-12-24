@@ -130,6 +130,23 @@ test("queries wait until clients have read their large answers or have left", as
 	await other
 }, 40_000)
 
+test("a call and a trace are shown without their logs if those are too large", async () => {
+	const botel = await startBotel(temporaryDatabase())
+	const [traceId, spanId] = ["ab".repeat(16), "cd".repeat(8)]
+	const attributes = [{ key: "ai.prompt", value: { stringValue: "hello" } }]
+	await botel.post(JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: [{ traceId, spanId, name: "ai.streamText", startTimeUnixNano: now(), endTimeUnixNano: now(), attributes }] }] }] }))
+	const record = () => ({ timeUnixNano: now(), traceId, spanId, body: { stringValue: "x".repeat(26_000_000) } })
+	for (let i = 0; i < 4; i++) expect((await send(botel.url, "/v1/logs", JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [record()] }] }] }))).status).toBe(200)
+	const call = await fetch(`${botel.url}/api/ai/calls/${spanId}`)
+	const { data } = (await call.json()) as { data: unknown }
+	expect([call.status, data]).toEqual([200, expect.objectContaining({ promptMessages: "hello", logs: [], logsProblem: expect.stringContaining("The 4 logs have 104 MB") })])
+	expect((await fetch(`${botel.url}/api/traces/${traceId}`)).status).toBe(200)
+	const logs = await fetch(`${botel.url}/api/traces/${traceId}/logs`)
+	// The address in the message works.
+	const { error } = (await logs.json()) as { error: string }
+	expect([logs.status, (await fetch(`${botel.url}${error.match(/\/api\S+/)![0]}`)).status]).toEqual([422, 200])
+}, 30_000)
+
 test("queries are answered while telemetry waits for its turn", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const logs = JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: Array.from({ length: 40_000 }, () => ({ timeUnixNano: now(), body: { stringValue: "one of many" } })) }] }] })
