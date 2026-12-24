@@ -186,7 +186,7 @@ pub fn App.resize(mut app: App, columns: u64, lines: u64) {
     if app.columns == columns && app.lines == lines { return }
     app.columns = columns
     app.lines = lines
-    app.place_rows()
+    app.reveal()
 }
 
 /// The place of the selected trace in `shown`.
@@ -195,15 +195,15 @@ priv fn App.selected_place(app: App) -> Option<u64> {
     .None
 }
 
-/// Keeps the selected row on the screen. If other rows came or went above it, it stays on its line.
+/// Keeps the selected row on its line, wherever rows came or went. That can be outside of the screen after the wheel, so
+/// `reveal` is for changes that somebody makes to see it.
 priv fn App.place_rows(mut app: App) {
     let page = app.page()
     match app.selected_place() {
         .None => app.placed = .None,
         .Some(place) => {
             let id = match app.selected_row() { .Some(row) => row.trace_id, .None => "" }
-            let before = match app.placed { .Some((last, at)) if last == id => at, _ => place }
-            if before != place {
+            if app.placed is .Some((last, before)) && last == id {
                 app.offset = (app.offset + place).saturating_sub(before)
             } else if place < app.offset {
                 app.offset = place
@@ -214,6 +214,12 @@ priv fn App.place_rows(mut app: App) {
         },
     }
     app.offset = std.num.min(app.offset, app.shown.len().saturating_sub(page))
+}
+
+/// Brings the selected row back to the screen.
+priv fn App.reveal(mut app: App) {
+    app.placed = .None
+    app.place_rows()
 }
 
 /// Filters and sorts the rows.
@@ -321,8 +327,7 @@ priv fn App.on_due(mut app: App, now: u64) {
 /// Selects the row at `index` of `list`.
 priv fn App.select(mut app: App, index: u64) {
     app.selected = index
-    app.placed = .None
-    app.place_rows()
+    app.reveal()
 }
 
 /// Moves the selection down by `by`, or up. If the filter hides the selected trace, it goes to the first one.
@@ -358,11 +363,12 @@ priv fn App.set_filter(mut app: App, text: str, now: u64) {
     app.filter_text = text.clone()
     app.ai_text_at = if Filter.parse(text).ai_text == app.ai_text { .None } else { .Some(now + AI_TEXT_DELAY) }
     app.arrange()
+    app.reveal()
 }
 
 priv fn App.open_filter(mut app: App, is_open: bool) {
     app.is_filter_open = is_open
-    app.place_rows()
+    app.reveal()
 }
 
 /// Whether `code` is a character that somebody typed, and safe to show.

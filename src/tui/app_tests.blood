@@ -151,3 +151,29 @@ test "the last trace is selected at once, also if the filter hides the selected 
         assert selected_line(screen).starts_with(" · hit c")
     }
 }
+
+test "rows that the wheel moved stay when the list is loaded again, and come back with the selection" {
+    let rows: Vec<Row> = [row("t$i", "op$i") for i in 10..30]
+    let away = " · op15"
+    // The selection moves, the filter changes, the screen gets smaller.
+    let cases: Vec<(str, u16)> = [("k", 9), ("/op\r", 9), ("", 8)]
+    for (keys, lines) in cases {
+        let screen = open_screen(80, 9)
+        answer(mut screen, query("shop"), list_of(rows))
+        send(mut screen, "j")
+        for _ in 0..5 { send(mut screen, "\x1b[<65;10;5M") }
+        assert screen.terminal_app.row(3).starts_with(away) && selected_line(screen).is_empty()
+        answer(mut screen, query("shop"), list_of(rows))
+        assert screen.terminal_app.row(3).starts_with(away)
+        // A new trace above them doesn't move them either.
+        let more: Vec<Row> = [row("new", "new")]
+        for r in rows { more.push(r.clone()) }
+        answer(mut screen, query("shop"), list_of(more))
+        assert screen.terminal_app.row(3).starts_with(away)
+
+        send(mut screen, keys)
+        screen.terminal_app.resize(80, lines)
+        paint(mut screen)
+        assert !selected_line(screen).is_empty()
+    }
+}
