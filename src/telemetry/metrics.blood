@@ -224,8 +224,9 @@ pub fn Outbox.send_metrics(outbox: Outbox, endpoint: str, is_last: bool) -> Opti
         meters.exported_ns = .Some(now_ns)
         encode(meters, outbox.resource, memory_bytes, time_ns)
     }
-    let .Some(problem) = post_metrics(endpoint, body) else { return .Some(.Ok(())) }
-    // The next one has all that this one had, so it doesn't wait for a minute.
-    outbox.meters.with { mut meters => meters.has_news = true }
-    .Some(.Err(problem))
+    // A failure is no news, because the next export has all that this one had.
+    match post_metrics(endpoint, body) {
+        .Some(problem) => .Some(.Err(problem)),
+        .None => .Some(.Ok(())),
+    }
 }

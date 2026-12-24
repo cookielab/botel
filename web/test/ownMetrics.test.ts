@@ -1,6 +1,8 @@
+import { once } from "node:events"
+import { createServer } from "node:http"
+import { type AddressInfo, connect } from "node:net"
 import { DatabaseSync } from "node:sqlite"
 import { setTimeout as sleep } from "node:timers/promises"
-import { connect } from "node:net"
 import { expect, onTestFinished, test } from "vitest"
 import { freePort, startBotel, temporaryDatabase } from "./botel.ts"
 
@@ -82,19 +84,36 @@ test("Botel counts what clients send: stored, dropped and refused, and every req
 	expect(latest(database, "process.memory.usage")[""]).toBeGreaterThan(5_000_000)
 }, 40_000)
 
-test("an idle Botel sends its metrics once a minute: to itself, with a page that refreshes, and two to each other", async () => {
+/** A server that counts the exports of metrics that it gets and refuses. */
+const startRefusing = async (status: number, body: Uint8Array) => {
+	const got = { exports: 0 }
+	const server = createServer((request, response) => {
+		if (request.url === "/v1/metrics") got.exports++
+		request.resume().on("end", () => response.writeHead(status).end(body))
+	}).listen(0, "127.0.0.1")
+	await once(server, "listening")
+	onTestFinished(() => void server.close())
+	return { got, settings: { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: `http://127.0.0.1:${(server.address() as AddressInfo).port}` } }
+}
+
+test("an idle Botel sends no metrics again within 13 s: to itself with a page that refreshes, two to each other, and to servers that refuse them", async () => {
 	const databases = [temporaryDatabase(), temporaryDatabase(), temporaryDatabase()] as const
 	const [port, otherPort] = [await freePort(), await freePort()]
 	const settings = (own: number, other: number) => ({ ...ON, BOTEL_OTEL_PORT: `${own}`, BOTEL_OTEL_EXPORTER_ENDPOINT: `http://127.0.0.1:${other}` })
 	const [{ url }] = await Promise.all([startBotel(databases[0], ON), startBotel(databases[1], settings(port, otherPort)), startBotel(databases[2], settings(otherPort, port))])
-	for (const database of databases) await expect.poll(() => exports(database), { timeout: 20_000 }).toBeGreaterThan(0)
-	const before = databases.map(exports)
+	// The second one is the partial success of a server that rejects one point.
+	const refusing = [await startRefusing(400, new Uint8Array()), await startRefusing(200, Uint8Array.of(0x0a, 2, 0x08, 1))]
+	await Promise.all(refusing.map((target) => startBotel(temporaryDatabase(), target.settings)))
+	const count = () => [...databases.map(exports), ...refusing.map(({ got }) => got.exports)]
+	// If the first export of a pair came before the other one listened, the next one comes after a minute.
+	await expect.poll(() => Math.min(...count()), { timeout: 75_000 }).toBeGreaterThan(0)
+	const before = count()
 	// Anything that counted would be sent within 10 s and a second.
 	for (let i = 0; i < 13; i++) {
 		await fetch(`${url}/api/metrics`, { headers: { "x-botel-refresh": "1" } })
 		await sleep(1000)
 	}
-	expect(databases.map(exports)).toEqual(before)
+	expect(count()).toEqual(before)
 	// Each start has an ID of its own.
 	expect(new Set(databases.map((database) => JSON.parse(query(database, "SELECT resource_json FROM metrics")[0].resource_json)["service.instance.id"])).size).toBe(3)
-}, 40_000)
+}, 100_000)
