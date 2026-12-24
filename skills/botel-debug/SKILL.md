@@ -49,7 +49,7 @@ Send telemetry to the `url` in the output, which can differ from the default. Af
 
 One server serves all projects on the machine. Ask before you run `botel stop` or `botel restart`, because other projects may use it.
 
-`GET /api/services` lists the services that sent traces or logs in the last day, and `GET /api/metrics` the metrics with their services.
+`GET /api/services` lists the services that sent traces, logs or metrics in the last day, and `GET /api/metrics` the metrics with their services.
 
 ### 2. Write down hypotheses
 

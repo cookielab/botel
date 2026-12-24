@@ -31,13 +31,15 @@ priv struct SpanRow {
 
 priv const SPAN_COLUMNS: str = "trace_id, span_id, parent_span_id, service_name, scope_name, operation_name, kind, start_time_ms, end_time_ms, status, attributes_json, resource_json, events_json"
 
-/// Names of the services with a log, or a span that started, at `since_ms` or later. It looks at spans, not traces,
-/// because a long trace can still get new spans after its root is too old.
-pub fn list_services(since_ms: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+/// Names of the services with a log, or a span that started, at `since_ms` or later, and those with only metrics if they
+/// are wanted. It looks at spans, not traces, because a long trace can still get new spans after its root is too old.
+pub fn list_services(since_ms: i64, with_metrics: bool) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     sql.column<str>(sql"
         SELECT service_name FROM spans WHERE start_time_ms >= $since_ms
         UNION
         SELECT service_name FROM logs WHERE timestamp_ms >= $since_ms
+        UNION
+        SELECT service_name FROM metrics WHERE $with_metrics AND last_time_ms >= $since_ms
         ORDER BY service_name
     ")?
 }

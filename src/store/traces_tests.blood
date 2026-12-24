@@ -99,7 +99,7 @@ test "lists services with recent child-span activity even when the root started 
                 span_json("trace-active-child", "recent-child", "old-root", "recent.child", 0, 1, ""),
             ])?
             let _ = ingest("idle", [span_json("trace-idle", "idle", "", "op", -two_days, 1 - two_days, "")])?
-            assert list_services(NOW - two_days / 2)? == ["active-child-only"]
+            assert list_services(NOW - two_days / 2, true)? == ["active-child-only"]
         }
     }
 }

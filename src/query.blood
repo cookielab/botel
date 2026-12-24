@@ -113,7 +113,7 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
     // Logs have no limit in time here, as in Motel.
     let all_logs = store.LogFilter { since_ms: std.i64.MIN }
     match command {
-        .Services => std.json.encode(store.list_services(since_ms)?),
+        .Services => std.json.encode(store.list_services(since_ms, true)?),
         .Traces { service, limit } => {
             let filter = store.TraceFilter { since_ms, service: service_or_default(only_service(service)?, config) }
             std.json.encode(store.search_whole_traces(filter, std.num.min(limit ?? config.trace_limit, MAX_AMOUNT), now)?)

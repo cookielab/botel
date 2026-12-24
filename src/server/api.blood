@@ -130,7 +130,7 @@ priv fn reader(max_bytes: u64) -> sqlite.Access { if max_bytes < botel.store.MAX
 priv fn get_services(lookback_minutes: u64, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, botel.telemetry.Trace } {
     try {
         let since = now_ms() - lookback_minutes.to_i64() * MINUTE_MS
-        let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_services(since)? }
+        let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_services(since, true)? }
         http.Response.json(200, Data { data })
     } catch {
         error => database_failure(error),

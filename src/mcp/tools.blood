@@ -85,7 +85,7 @@ priv fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "botel_services",
-            about: "List every OTel service name that has emitted traces or logs recently. Use this to discover what's being observed before narrowing down with botel_search_traces or botel_search_logs.",
+            about: "List every OTel service name that has sent traces, logs or metrics recently. Use this to discover what's being observed before narrowing down with botel_search_traces or botel_search_logs.",
             path: "/api/services",
         },
         Tool {

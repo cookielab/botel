@@ -103,7 +103,7 @@ test "lists logs by service, trace and span, newest first" {
             assert first.attributes.contains("\"env\":\"log\"") && first.attributes.contains("\"service.name\":\"api\"")
             assert sql"SELECT value FROM log_attributes WHERE log_id = 1 AND key = 'env'".scalar<str>()? == "log"
             assert sql"SELECT count(*) FROM log_attributes".scalar<i64>()? == 8
-            assert list_services(NOW + 1)? == ["worker"]
+            assert list_services(NOW + 1, true)? == ["worker"]
         }
     }
 }

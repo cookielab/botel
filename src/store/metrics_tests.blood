@@ -138,6 +138,8 @@ test "the list has the metrics of a time and a service, with the latest descript
             assert [ m.name.clone() for m in list_metrics(NOW - 100_000, .None, .None, 1)? ] == ["a"]
             let recent = list_metrics(NOW - 10_000, .Some("api"), .None, 100)?
             assert recent.len() == 1 && recent[0].description == .Some("text") && recent[0].last_point_at == botel.iso_timestamp(NOW - 1000)
+            assert list_services(NOW - 100_000, true)? == ["api", "web"] && list_services(NOW, true)? == ["web"]
+            assert list_services(NOW - 100_000, false)?.is_empty()
         }
     }
 }
