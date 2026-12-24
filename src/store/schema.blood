@@ -169,7 +169,7 @@ priv const RETENTION_SCHEMA: [str; 3] = [
 
 /// Version 9: metrics. A row of `metrics` has what the series of one metric share. `first_period` and `last_period` of a series
 /// are those of its points, which are stored by period first, see `PERIOD_MS`. Columns without a type keep integers and floats
-/// as they were sent.
+/// as they were sent. The texts without a limit come last, because SQLite reads through them to what follows.
 priv const METRICS_SCHEMA: [str; 6] = [
     """
     CREATE TABLE IF NOT EXISTS metrics (
@@ -178,15 +178,15 @@ priv const METRICS_SCHEMA: [str; 6] = [
         service_name TEXT NOT NULL,
         scope_name TEXT,
         scope_version TEXT,
-        scope_attributes_json TEXT NOT NULL,
         name TEXT NOT NULL,
         type TEXT NOT NULL,
         unit TEXT,
         description TEXT,
         temporality TEXT,
         is_monotonic INTEGER,
-        resource_json TEXT NOT NULL,
-        last_time_ms INTEGER NOT NULL
+        last_time_ms INTEGER NOT NULL,
+        scope_attributes_json TEXT NOT NULL,
+        resource_json TEXT NOT NULL
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_metrics_service_name ON metrics(service_name, name)",

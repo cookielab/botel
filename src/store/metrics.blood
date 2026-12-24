@@ -96,6 +96,15 @@ priv fn count_metrics(tx: sql.Tx, bytes: i64) needs { sql.Db } fails { sql.Error
     let _ = tx.exec(sql"INSERT INTO maintenance VALUES ('metric_bytes', $bytes) ON CONFLICT(key) DO UPDATE SET value = value + excluded.value")?
 }
 
+/// The most bytes of a name, unit, description or version that are stored. The list of metrics returns hundreds of them at once,
+/// and two names of this length still fit into an index without overflow pages.
+priv const MAX_TEXT: u64 = 400
+
+/// The beginning of `text`. The identity of a metric has all of it.
+priv fn cut(text: str) -> str { text[..std.text.floor_char_boundary(text, MAX_TEXT)].clone() }
+
+priv fn cut_some(text: Option<str>) -> Option<str> { if text is .Some(found) { .Some(cut(found)) } else { .None } }
+
 /// Adds a text to an identity. Without its length, a letter could move from one text to the next.
 priv fn add_text(mut hash: std.hash.Blake3, text: str) {
     hash.update("${text.len()} ")
@@ -123,6 +132,7 @@ priv struct SizedRow {
 priv fn write_metric(tx: sql.Tx, metric: MetricRecord, scope: ScopeMetrics, resource: ResourceMetrics, last_ms: i64, mut bytes: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let type = metric.type.text()
     let is_monotonic = metric.is_monotonic ?? false
+    let description = cut_some(metric.description)
     let hash = std.hash.Blake3.new()
     add_text(mut hash, resource.service_name)
     add_text(mut hash, resource.attributes)
@@ -137,7 +147,7 @@ priv fn write_metric(tx: sql.Tx, metric: MetricRecord, scope: ScopeMetrics, reso
     if tx.query_opt<SizedRow>(sql"SELECT id, ${sql.frag(METRIC_BYTES)} AS bytes FROM metrics WHERE identity = $key")? is .Some(old) {
         // Another description can have another length.
         let changed = tx.returning_one<Size>(sql"
-            UPDATE metrics SET last_time_ms = max(last_time_ms, $last_ms), description = coalesce(${metric.description}, description) WHERE id = ${old.id}
+            UPDATE metrics SET last_time_ms = max(last_time_ms, $last_ms), description = coalesce($description, description) WHERE id = ${old.id}
             RETURNING ${sql.frag(METRIC_BYTES)} AS bytes
         ")?
         bytes += changed.bytes - old.bytes
@@ -147,7 +157,7 @@ priv fn write_metric(tx: sql.Tx, metric: MetricRecord, scope: ScopeMetrics, reso
         INSERT INTO metrics (
             identity, service_name, scope_name, scope_version, scope_attributes_json, name, type, unit, description, temporality, is_monotonic, resource_json, last_time_ms
         ) VALUES (
-            $key, ${resource.service_name}, ${scope.name}, ${scope.version}, ${scope.attributes}, ${metric.name}, $type, ${metric.unit}, ${metric.description},
+            $key, ${cut(resource.service_name)}, ${cut_some(scope.name)}, ${cut_some(scope.version)}, ${scope.attributes}, ${cut(metric.name)}, $type, ${cut_some(metric.unit)}, $description,
             ${metric.temporality}, ${metric.is_monotonic}, ${resource.attributes}, $last_ms
         ) RETURNING id, ${sql.frag(METRIC_BYTES)} AS bytes
     ")?
@@ -253,7 +263,7 @@ priv struct MetricRow {
 
 /// The metrics with a point at `since_ms` or later, by service and name. Those of several resources and scopes are one.
 pub fn list_metrics(since_ms: i64, service: Option<str>, limit: u64) -> Vec<botel.Metric> needs { sql.Db } fails { sql.Error } {
-    let of_service = if service is .Some(name) { sql"AND service_name = $name" } else { sql"" }
+    let of_service = if service is .Some(name) { sql"AND service_name = ${cut(name)}" } else { sql"" }
     // SQLite takes the description from the row with the latest point.
     let rows = sql"
         SELECT service_name, name, type, unit, description, temporality, is_monotonic,

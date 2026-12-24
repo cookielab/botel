@@ -138,3 +138,31 @@ test "the list has the metrics of a time and a service, with the latest descript
         }
     }
 }
+
+test "texts beside a metric are cut, and long ones still tell metrics apart" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // The cut must not split a character.
+            let long = "ž".repeat(100_001)
+            let service = "x$long"
+            let more = "\"unit\":\"$long\",\"description\":\"$long\",\"name\""
+            for end in ["a", "b"] {
+                let _ = store_metrics(label("service.name", service), "\"name\":\"$long\",\"version\":\"$long\"", gauge("$long$end", 0, "1", "").replace("\"name\"", more))?
+            }
+            assert sql"SELECT count(*) FROM metrics".scalar<i64>()? == 2
+            assert sql"
+                SELECT max(max(octet_length(service_name), octet_length(scope_name), octet_length(scope_version), octet_length(name), octet_length(unit), octet_length(description))) FROM metrics
+            ".scalar<i64>()? == 400
+            // Whoever asks for the whole name finds it.
+            let listed = list_metrics(0, .Some(service.clone()), 10)?
+            assert listed.len() == 1 && listed[0].series_count == 2 && listed[0].name.len() == 400
+            // Another description has another length.
+            let _ = store_metrics(label("service.name", service), "\"name\":\"$long\",\"version\":\"$long\"", gauge("${long}a", 0, "1", "").replace("\"name\"", more.replace("\"description\":\"$long\"", "\"description\":\"short\"")))?
+            let (counted, there) = metric_bytes()?
+            assert counted == there
+        }
+    }
+}
