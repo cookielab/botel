@@ -54,7 +54,7 @@ priv linear struct Kept {
     stmt: Stmt,
 }
 
-priv fn open_conn(path: str, flags: i32, lock_wait: std.time.Duration, deadline: std.time.Duration, max_result: u64) -> Conn
+priv fn open_conn(path: str, flags: i32, lock_wait: std.time.Duration) -> Conn
     needs { Sys }
     fails { OpenFailed }
 {
@@ -66,7 +66,8 @@ priv fn open_conn(path: str, flags: i32, lock_wait: std.time.Duration, deadline:
         let rc = Sys.open(name, mut opened, flags | OPEN_EXRESCODE, .None)
         // SQLite hands back a connection even when it fails, to carry the message, unless it has no memory for one.
         let .Some(db) = opened else { fail OpenFailed { message: "out of memory" } }
-        let conn = Conn { db, deadline, max_result, kept: Vec.new_linear() }
+        // `take_from` sets the limits.
+        let conn = Conn { db, deadline: NO_DEADLINE, max_result: std.u64.MAX, kept: Vec.new_linear() }
         errdefer close_conn(move conn)
         if rc != OK { fail last_failure(conn) }
         let _ = Sys.busy_timeout(db, (lock_wait.ns / 1_000_000).to_i32())
@@ -270,6 +271,18 @@ priv fn abandon(conn: Conn, stmt: Stmt) needs { Sys } {
     let _ = Sys.step(stmt.st)
 }
 
+/// How many bytes `text` has in JSON, which is what becomes of most results. A control character takes six there.
+pub fn json_bytes(text: str) -> u64 {
+    let bytes: [u8] = text
+    let more: u64 = 0
+    for byte in bytes {
+        more += if byte < 0x20 { 5 } else { 0 }
+        more -= if byte == '\n' || byte == '\r' || byte == '\t' { 4 } else { 0 }
+        more += if byte == '"' || byte == '\\' { 1 } else { 0 }
+    }
+    text.len() + more
+}
+
 /// Binds `params` and runs `stmt` to its end.
 priv fn execute(conn: Conn, stmt: Stmt, kind: sql.BatchKind, params: [sql.Val]) -> sql.BatchOut needs { Sys } fails { sql.Error } {
     bind(conn, stmt, params)?
@@ -289,7 +302,7 @@ priv fn execute(conn: Conn, stmt: Stmt, kind: sql.BatchKind, params: [sql.Val]) 
         })
         for val in items[items.len() - 1].vals {
             match val {
-                .Text(text) => bytes += text.len(),
+                .Text(text) => bytes += json_bytes(text),
                 .Bytes(blob) => bytes += blob.len(),
                 _ => (),
             }

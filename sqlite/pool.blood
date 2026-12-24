@@ -10,13 +10,17 @@ pub struct Options {
     pub reader_wait: std.time.Duration = std.time.millis(250),
     /// How long one statement or script may run.
     pub deadline: std.time.Duration = std.time.seconds(8),
-    /// The most bytes of texts and blobs that one statement may return. More fails with `Usage`.
+    /// The most bytes that one statement may return, with texts as `json_bytes` counts them. More fails with `Usage`.
     pub max_result: u64 = 128_000_000,
+    /// The same for a `SmallReader`.
+    pub small_result: u64 = 20_000_000,
 }
 
 @derive(Copy)
 pub enum Access {
     Reader,
+    /// A reader for one of several answers that are made at once.
+    SmallReader,
     Writer,
     /// The writer for work that is short, but worth waiting twice as long.
     PatientWriter,
@@ -37,6 +41,8 @@ priv struct Pool {
     writer_wait: std.time.Duration,
     reader_wait: std.time.Duration,
     deadline: std.time.Duration,
+    max_result: u64,
+    small_result: u64,
 }
 
 /// A hundred years.
@@ -74,7 +80,7 @@ priv fn set_up_writer_waiting(mut conn: Conn, wait: std.time.Duration) -> bool n
 }
 
 priv fn open_writer(path: str, options: Options) -> Conn needs { Sys, std.sys.Clock } fails { OpenFailed } {
-    let conn = open_conn(path, OPEN_READWRITE | OPEN_CREATE, options.writer_wait, options.deadline, options.max_result)?
+    let conn = open_conn(path, OPEN_READWRITE | OPEN_CREATE, options.writer_wait)?
     errdefer close_conn(move conn)
     // SQLite opens a file it may not write as read-only, without an error.
     if Sys.db_readonly(conn.db, c"main") != 0 { fail OpenFailed { message: "the database file is not writable" } }
@@ -84,7 +90,7 @@ priv fn open_writer(path: str, options: Options) -> Conn needs { Sys, std.sys.Cl
 }
 
 priv fn open_reader(path: str, options: Options) -> Conn needs { Sys, std.sys.Clock } fails { OpenFailed } {
-    let conn = open_conn(path, OPEN_READONLY, options.writer_wait, options.deadline, options.max_result)?
+    let conn = open_conn(path, OPEN_READONLY, options.writer_wait)?
     errdefer close_conn(move conn)
     // SQLite reads the file on first use. Do it now, so a file that is no database fails here.
     let _ = setting(mut conn, "PRAGMA schema_version") catch { _ => fail last_failure(conn) }
@@ -119,6 +125,8 @@ priv fn open_pool(path: str, options: Options) -> Pool needs { Sys, std.sys.Cloc
         writer_wait: options.writer_wait,
         reader_wait: options.reader_wait,
         deadline: options.deadline,
+        max_result: options.max_result,
+        small_result: options.small_result,
     }
 }
 
@@ -131,13 +139,14 @@ priv fn close_pool(move pool: Pool) needs { Sys } {
 
 priv fn take_from(pool: Pool, access: Access) -> Conn fails { sql.Error } {
     let received = match access {
-        .Reader => pool.readers.recv_timeout(pool.reader_wait.ns.to_u64()),
+        .Reader | .SmallReader => pool.readers.recv_timeout(pool.reader_wait.ns.to_u64()),
         .Writer | .Upkeep => pool.writer.recv_timeout(pool.writer_wait.ns.to_u64()),
         .PatientWriter => pool.writer.recv_timeout(2 * pool.writer_wait.ns.to_u64()),
     }
     match move received {
         .Ok(conn) => {
             conn.deadline = if access is .Upkeep { NO_DEADLINE } else { pool.deadline }
+            conn.max_result = if access is .SmallReader { pool.small_result } else { pool.max_result }
             move conn
         },
         .Err(.Timeout) => fail .Busy,
@@ -147,7 +156,7 @@ priv fn take_from(pool: Pool, access: Access) -> Conn fails { sql.Error } {
 
 priv fn put_back(pool: Pool, access: Access, move conn: Conn) needs { Sys } {
     match access {
-        .Reader => put(pool.readers, move conn),
+        .Reader | .SmallReader => put(pool.readers, move conn),
         .Writer | .PatientWriter | .Upkeep => put(pool.writer, move conn),
     }
 }

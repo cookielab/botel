@@ -382,7 +382,7 @@ priv fn find_ai_call_in_tx(span_id: str, max_bytes: u64) -> Option<botel.AiCallD
     ".query_one<AiContentRow>()?
     let read = Found { rows: 1, bytes: 0 }
     for text in [content.prompt.clone(), content.instructions.clone(), content.response.clone(), content.answer.clone(), content.tools.clone(), content.provider_metadata.clone()] {
-        read.bytes += json_bytes(text ?? "")
+        read.bytes += json_bytes(text)
     }
     read.check(max_bytes, what, advice)?
     let tool_calls = sql"

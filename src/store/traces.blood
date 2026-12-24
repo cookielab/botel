@@ -227,8 +227,35 @@ priv fn build_trace(move rows: Vec<SpanRow>, now_ms: i64) -> botel.Trace needs {
     }
 }
 
-/// The bytes of a span, which SQLite knows without reading its texts.
-priv const SPAN_BYTES_READ: str = "octet_length(operation_name) + octet_length(attributes_json) + octet_length(resource_json) + octet_length(events_json)"
+/// The bytes of a span, which SQLite knows without reading its texts. The ID of a parent that isn't stored comes several times.
+priv const SPAN_BYTES_READ: str = "octet_length(trace_id) + octet_length(span_id) + 4 * coalesce(octet_length(parent_span_id), 0) + octet_length(service_name) + coalesce(octet_length(scope_name), 0) + octet_length(operation_name) + coalesce(octet_length(kind), 0) + octet_length(attributes_json) + octet_length(resource_json) + octet_length(events_json)"
+
+/// The same as JSON has it. The attributes and events are JSON already.
+priv fn json_size(row: SpanRow) -> u64 {
+    let bytes = row.attributes_json.len() + row.resource_json.len() + row.events_json.len()
+    bytes += sqlite.json_bytes(row.trace_id) + sqlite.json_bytes(row.span_id) + 4 * json_bytes(row.parent_span_id)
+    bytes + sqlite.json_bytes(row.service_name) + json_bytes(row.scope_name) + sqlite.json_bytes(row.operation_name)
+}
+
+priv fn measure_rows(rows: [SpanRow]) -> Found {
+    let found = Found { rows: rows.len(), bytes: 0 }
+    for row in rows { found.bytes += json_size(row) }
+    found
+}
+
+/// Counts the names that a list repeats for each span, so that a long one can't fill the memory.
+pub struct Names {
+    count: u64 = 0,
+    bytes: u64 = 0,
+}
+
+pub fn Names.add(mut names: Names, item: botel.SpanItem, max_bytes: u64, advice: str) fails { TooLarge } {
+    names.bytes += sqlite.json_bytes(item.trace_id) + sqlite.json_bytes(item.root_operation_name) + json_bytes(item.parent_operation_name)
+    names.count += 1
+    (Found { rows: names.count, bytes: names.bytes }).check(max_bytes, "The names of the spans have", advice)?
+}
+
+priv fn fewer_of(trace_id: str) -> str { "Read a few of them with /api/spans/search?traceId=$trace_id&lookback=1d&limit=10, or one with botel span <span ID>." }
 
 priv fn measure_trace(trace_id: str) -> Found needs { sql.Db } fails { sql.Error } {
     sql"SELECT count(*) AS rows, coalesce(sum(${sql.frag(SPAN_BYTES_READ)}), 0) AS bytes FROM spans WHERE trace_id = $trace_id".query_one<Found>()?
@@ -242,8 +269,10 @@ pub fn find_trace(trace_id: str, now_ms: i64, max_bytes: u64) -> Option<botel.Tr
 
 priv fn find_trace_in_tx(trace_id: str, now_ms: i64, max_bytes: u64) -> Option<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     let found = measure_trace(trace_id)?
-    found.check(max_bytes, "The ${found.rows} spans of the trace have", "Read a few of them with /api/spans/search?traceId=$trace_id&lookback=1d&limit=10, or one with botel span <span ID>.")?
+    let what = "The ${found.rows} spans of the trace have"
+    found.check(max_bytes, what, fewer_of(trace_id))?
     let rows = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE trace_id = $trace_id ORDER BY start_time_ms".query_as<SpanRow>()?
+    measure_rows(rows).check(max_bytes, what, fewer_of(trace_id))?
     if rows.is_empty() { .None } else { .Some(build_trace(rows, now_ms)?) }
 }
 
@@ -253,13 +282,16 @@ pub fn list_trace_spans(trace_id: str, now_ms: i64, max_bytes: u64) -> Vec<botel
     let names: std.SecureMap<str, str> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
     for span in trace.spans { names.insert(span.span_id.clone(), span.operation_name.clone()) }
     let items: Vec<botel.SpanItem> = []
+    let repeated = Names {}
     for span in move trace.spans {
-        items.push(botel.SpanItem {
+        let item = botel.SpanItem {
             trace_id: trace.trace_id.clone(),
             root_operation_name: trace.root_operation_name.clone(),
             parent_operation_name: if span.parent_span_id is .Some(parent) { names.get_cloned(parent) } else { .None },
             span,
-        })
+        }
+        repeated.add(item, max_bytes, fewer_of(trace_id))?
+        items.push(item)
     }
     items
 }
@@ -272,8 +304,10 @@ pub fn find_span(span_id: str, now_ms: i64, max_bytes: u64) -> Option<botel.Span
 
 priv fn find_span_in_tx(span_id: str, now_ms: i64, max_bytes: u64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     let found = sql"SELECT count(*) AS rows, coalesce(sum(${sql.frag(SPAN_BYTES_READ)}), 0) AS bytes FROM (SELECT * FROM spans WHERE span_id = $span_id LIMIT 1)".query_one<Found>()?
-    found.check(max_bytes, "The span has", "Its attributes and events can't be read in parts.")?
+    let (what, advice) = ("The span has", "Its attributes and events can't be read in parts.")
+    found.check(max_bytes, what, advice)?
     let .Some(row) = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE span_id = $span_id LIMIT 1".query_opt<SpanRow>()? else { return .None }
+    (Found { rows: 1, bytes: json_size(row) }).check(max_bytes, what, advice)?
     let trace_id = row.trace_id.clone()
     let parent_operation_name = sql"SELECT operation_name FROM spans WHERE trace_id = $trace_id AND span_id = ${row.parent_span_id}".scalar_opt<str>()?
     // `UNION` drops repeated rows, so parents that form a circle end the recursion.

@@ -36,17 +36,28 @@ test "a trace, a list, a span or a call with more bytes than the limit is refuse
     }
 }
 
-test "logs count as JSON has them, where a control character takes six bytes" {
+test "texts in any column count as JSON has them, where a control character takes six bytes" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             set_up()?
-            for text in ["\u{1}\n\t\"\\é x", ""] { assert json_bytes(text) + 2 == std.json.encode(text).len() }
+            for text in ["\u{1}\n\t\"\\é x", ""] { assert sqlite.json_bytes(text) + 2 == std.json.encode(text).len() }
             let _ = store_logs("svc", [log(NOW, "\u{1}".repeat(1000), .None, .None)?])?
             assert refusals(6000)?[3].starts_with("The 1 logs have ")
             assert search_logs(LogFilter { since_ms: 0, max_bytes: 7000 }, 10)?.len() == 1
+
+            let odd = "\\u0001".repeat(1000)
+            let _ = ingest("svc", [span_json("t", "a", "", odd, 0, 1, "")])?
+            let ordinary = refusals(6000)?
+            for i in [0u64, 1, 2, 4] { assert ordinary[i] != "" }
+            assert find_trace("t", NOW, 7000)? is .Some(_)
+            // A log has more texts than its body.
+            let entry = log(NOW, "", .Some("\u{1}".repeat(1000)), .None)?
+            entry.severity = "\u{1}".repeat(1000)
+            let _ = store_logs("other", [entry])?
+            assert (try { let _ = search_logs(LogFilter { since_ms: 0, service: .Some("other"), max_bytes: 12_000 }, 10)?; false } catch { TooLarge { .. } => true, error => fail error })
         }
     }
 }
@@ -67,6 +78,24 @@ test "a substring is found only in the first 300,000 characters, and long values
             // The filter for the whole value still sees all of it.
             assert span_ids(SpanFilter { since_ms: 0, attributes: having([("k", "$long+")], []) })? == ["b"]
             assert stats("attr.k", .Count, TraceFilter { since_ms: 0 })? == ["${"é".repeat(500)} 2.0 2"]
+        }
+    }
+}
+
+test "names that a list repeats for each span count each time" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let children = [ span_json("t", "c$i", "root", "op", i.to_i64() + 1, i.to_i64() + 2, "") for i in 0..30 ]
+            children.push(span_json("t", "root", "", "r".repeat(10_000), 0, 100, ""))
+            let _ = ingest("svc", children)?
+            let messages = refusals(100_000)?
+            assert messages[0] == "" && messages[1].starts_with("The names of the spans have ") && messages[2].starts_with("The names of the spans have ")
+            // The root has the ID of no other span, and one at a time is always possible.
+            assert find_span("c1", NOW, 100_000)? is .Some(_)
         }
     }
 }

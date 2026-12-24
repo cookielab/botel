@@ -247,6 +247,14 @@ test "a statement that returns too much fails, and the next one works" {
             assert (try sql.Db.run(.Auto, .Query, rows, [sql.int(10)], 1)).is_ok()
             assert (try sql.Db.run(.Auto, .Query, rows, [sql.int(11)], 1)) is .Err(sql.Error.Usage)
             assert sql"SELECT 1".scalar<i64>()? == 1
+            // In JSON each of these takes six bytes.
+            let odd = "SELECT CAST(x'0101010101010101010101010101010101010101' AS TEXT) FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9))"
+            assert (try sql.Db.run(.Auto, .Query, odd, [], 0)) is .Err(sql.Error.Usage)
+        }
+        provide { File.Open(path, max_result: 1000, small_result: 10) } {
+            for (access, is_enough) in [(Access.Reader, true), (Access.SmallReader, false), (Access.Reader, true)] {
+                provide { Connection(access) } { assert (try sql.scalar<str>("SELECT printf('%050d', 1)", [])).is_ok() == is_enough }
+            }
         }
     }
 }

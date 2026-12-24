@@ -30,12 +30,5 @@ priv fn megabytes(bytes: u64) -> str { "${(bytes + 500_000) / 1_000_000} MB" }
 
 priv const FEWER: str = "Use a smaller limit or more filters."
 
-/// How many bytes `text` has in JSON, where a control character takes six.
-priv fn json_bytes(text: str) -> u64 {
-    let bytes = text.len()
-    for i in 0..text.len() {
-        let byte = text.byte(i)
-        if byte < 0x20 { bytes += if byte is '\n' | '\r' | '\t' { 1 } else { 5 } } else if byte is '"' | '\\' { bytes += 1 }
-    }
-    bytes
-}
+/// How many bytes `text` has in JSON.
+priv fn json_bytes(text: Option<str>) -> u64 { match text { .Some(found) => sqlite.json_bytes(found), .None => 0 } }
