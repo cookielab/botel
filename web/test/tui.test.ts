@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { OpenTelemetry } from "@ai-sdk/otel"
+import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto"
+import { resourceFromAttributes } from "@opentelemetry/resources"
+import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace"
 import xterm from "@xterm/headless"
+import { generateText, jsonSchema, stepCountIs, tool } from "ai"
+import { MockLanguageModelV4 } from "ai/test"
 import { describe, expect, onTestFinished, test } from "vitest"
 import { binary, environment, freePort, runBotel, temporaryDatabase } from "./botel.ts"
 
@@ -228,6 +234,65 @@ describe("terminal interface", () => {
 		await shows(/TRACES 1 /)
 		press("\x1b")
 		await shows(/TRACES 2 /)
+	}, 60_000)
+
+	test("reads the conversation of an AI SDK agent with a tool call, folds it, and copies a message", async () => {
+		const { database, settings, run } = await setUp()
+		const directory = dirname(database)
+		await run("start")
+		const provider = new TracerProvider({
+			resource: resourceFromAttributes({ "service.name": "assistant" }),
+			spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter({ url: `${settings.BOTEL_OTEL_BASE_URL}/v1/traces` }) })],
+		})
+		const usage = { inputTokens: { total: 20, noCache: 19, cacheRead: 1, cacheWrite: undefined }, outputTokens: { total: 7, text: 7, reasoning: undefined } }
+		await generateText({
+			model: new MockLanguageModelV4({
+				modelId: "mock-weather",
+				doGenerate: [
+					{ content: [{ type: "tool-call", toolCallId: "1", toolName: "weather", input: `{"path":"/cities/Brno"}` }], finishReason: { unified: "tool-calls", raw: undefined }, usage, warnings: [] },
+					{ content: [{ type: "text", text: "It is sunny\nin Brno." }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] },
+				],
+			}),
+			instructions: "Answer in one sentence.",
+			prompt: "What is the weather in Brno?",
+			stopWhen: stepCountIs(3),
+			tools: { weather: tool({ inputSchema: jsonSchema<{ path: string }>({ type: "object", properties: { path: { type: "string" } } }), execute: async () => ({ sky: "sunny" }) }) },
+			telemetry: { integrations: [new OpenTelemetry({ tracer: provider.getTracer("ai") })] },
+		})
+		await provider.shutdown()
+		const programs = join(directory, "programs")
+		mkdirSync(programs)
+		writeFileSync(join(programs, "xclip"), `#!/bin/sh\ncat >"${directory}/copied.txt"\n`, { mode: 0o755 })
+		const { press, shows, selected } = openTerminal(`env -u WAYLAND_DISPLAY ${binary}`, database, { ...settings, DISPLAY: ":9", PATH: `${programs}:${process.env.PATH}` })
+
+		await shows("TRACES 1")
+		press("\r")
+		await shows("esc back")
+		// The last request has the whole conversation, the tool call before it only its attributes.
+		press("G")
+		await expect.poll(selected).toMatch(/✦ chat/)
+		press("\r")
+		await shows(/AI CHAT .* chat · \d+ms · 1\/5/)
+		await shows("✦ mock-weather · mock-provider · finish=stop")
+		await shows("tokens in=20 cached=1 out=7")
+		await shows(/SYSTEM\s+▎ Answer in one sentence\. .* 23 chars ▸/)
+		await shows(/USER\s+What is the weather in Brno\?/)
+		press("jj")
+		await expect.poll(selected).toMatch(/→ weather {2}\/cities\/Brno .*▸/)
+		press("l")
+		await shows(`"path": "/cities/Brno"`)
+		press("j")
+		await expect.poll(selected).toMatch(/← weather {2}\/cities\/Brno .*▾/)
+		press("j")
+		await shows(/RESPONSE\s+▎ It is sunny\s+▎ in Brno\./)
+		press("y")
+		await expect.poll(() => existsSync(join(directory, "copied.txt")) && readFileSync(join(directory, "copied.txt"), "utf8")).toBe("It is sunny\nin Brno.")
+		press("\r")
+		await shows("esc close")
+		press("\x1b")
+		await shows("enter read")
+		press("v")
+		await shows("gen_ai.operation.name")
 	}, 60_000)
 
 	test("remembers the service of the very first start, which has yet to create the directory", async () => {
