@@ -60,7 +60,7 @@ test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
             assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
             // Setting up again finds the tables and changes nothing.
             set_up()?
-            assert schema_version()? == 9
+            assert schema_version()? == 10
         }
     }
 }
@@ -79,7 +79,7 @@ test "incrementally backfills historical AI FTS content" {
             ")?
             assert schema_version()? == 2
             set_up()?
-            assert schema_version()? == 9
+            assert schema_version()? == 10
         }
         provide { sqlite.File.Open(path, .{}) } {
             assert found("historical")? == [1, 1, 1] && found("backfill")? == [0, 0, 1]
@@ -101,7 +101,7 @@ test "a database whose version was set back is repaired" {
                     let _ = ingest("api", [ai_span("t", "kept", 1)])?
                     sql.exec_script("PRAGMA user_version = $version")?
                     set_up()?
-                    assert schema_version()? == 9
+                    assert schema_version()? == 10
                 }
                 assert found("kept")? == [1, 0, 1]
                 check_integrity()?
@@ -161,11 +161,27 @@ test "a database of version 8 keeps its data and stores metrics" {
             let _ = ingest("api", [span_json("t", "s", "", "op", 0, 1, "")])?
             let _ = store_logs("api", [log(NOW, "kept", .None, .None)?])?
             set_up()?
-            assert schema_version()? == 9
+            assert schema_version()? == 10
             let _ = store_metrics("", "", gauge("m", 0, "1", ""))?
             for table in ["spans", "span_attributes WHERE key = 'env'", "logs", "metric_points"] {
                 assert sql"SELECT count(*) FROM ${sql.frag(table)}".scalar<i64>()? == 1
             }
+        }
+    }
+}
+
+test "a database of version 9 keeps its data and stores errors" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA, AI_SCHEMA, RETENTION_SCHEMA, METRICS_SCHEMA], 9)?
+            let _ = ingest("api", [span_json("t", "s", "", "op", 0, 1, "")])?
+            let _ = store_logs("api", [log(NOW, "kept", .None, .None)?])?
+            let _ = store_metrics("", "", gauge("m", 0, "1", ""))?
+            set_up()?
+            assert schema_version()? == 10 && ingest_error(error(1, "a", 0))?
+            for table in ["spans", "logs", "metric_points", "error_events"] { assert sql"SELECT count(*) FROM ${sql.frag(table)}".scalar<i64>()? == 1 }
         }
     }
 }
@@ -178,7 +194,7 @@ test "a database with other content is refused" {
             ("CREATE TABLE notes(x)", "it is not a Botel database"),
             ("PRAGMA user_version = 5", "it is not a Botel database"),
             ("PRAGMA application_id = 5", "it is not a Botel database"),
-            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 10", "it has schema version 10, but this Botel needs 9"),
+            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 11", "it has schema version 11, but this Botel needs 10"),
         ]
         for i in 0..cases.len() {
             let path = dir.join("$i.sqlite")?

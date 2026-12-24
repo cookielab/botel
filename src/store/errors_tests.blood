@@ -1,0 +1,107 @@
+namespace botel.store
+
+/// An error of `group` at `NOW` plus `at`. Its number makes the ID.
+priv fn error(number: u64, group: str, at: i64, payload: str = "{}") -> ErrorRecord {
+    ErrorRecord {
+        event_id: std.enc.hex_str(std.text.join([ "${number % 10}", "$number" ], "-")),
+        fingerprint: group.clone(),
+        trace_id: .Some("trace${number % 3}"),
+        span_id: .Some("span$number"),
+        service_name: if group == "other" { "worker" } else { "shop" },
+        time_ms: NOW + at,
+        level: "error",
+        type: .Some("Error"),
+        value: .Some("message $number"),
+        culprit: .None,
+        handled: .Some(number % 2 == 0),
+        environment: .None,
+        release: .None,
+        payload: payload.clone(),
+    }
+}
+
+priv fn store_errors(errors: Vec<ErrorRecord>) needs { sql.Db } fails { sql.Error } { for one in errors { let _ = ingest_error(one)? } }
+
+test "groups count what is in the time asked for and show the latest error" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            store_errors([error(1, "a", -DAY_MS), error(2, "a", -50), error(3, "a", -10), error(4, "other", -20), error(5, "old", -DAY_MS)])?
+            let groups = list_error_groups(NOW - 1000, .None, .None, 20)?
+            assert [ "${g.group_id} ${g.service_name} ${g.count} ${g.unhandled_count} ${g.value ?? ""}" for g in groups ] == ["a shop 2 1 message 3", "other worker 1 0 message 4"]
+            assert groups[0].first_seen_at == botel.iso_timestamp(NOW - DAY_MS) && groups[0].last_seen_at == botel.iso_timestamp(NOW - 10)
+            assert list_error_groups(0, .Some("worker"), .None, 20)?.len() == 1 && list_error_groups(0, .None, .Some("a"), 20)?[0].count == 3
+            assert list_error_groups(0, .None, .None, 2)?.len() == 2
+        }
+    }
+}
+
+test "an error that is sent again is stored once, and paging returns each once" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Many in one millisecond.
+            store_errors([ error(i, "a", -(i / 5).to_i64()) for i in 0..23 ])?
+            assert ingest_error(error(3, "a", 0, "{\"a\":1}"))? == false
+            let seen: Set<str> = Set.new()
+            let filter = ErrorFilter { since_ms: 0 }
+            loop {
+                let found = list_errors(filter, 4)?
+                for one in found { assert seen.insert(one.event_id.clone()) }
+                if found.len() < 4 { break }
+                let last = found[found.len() - 1]
+                let at = std.time.parse_rfc3339(last.timestamp)?.ns / botel.NS_PER_MS
+                filter.after = .Some((at, last.event_id.clone()))
+            }
+            assert seen.len() == 23
+            assert list_errors(ErrorFilter { since_ms: 0, trace_id: .Some("trace1"), span_id: .Some("span4") }, 20)?.len() == 1
+            assert list_errors(ErrorFilter { since_ms: 0, trace_id: .Some("trace1") }, 20)?.len() == 8
+            assert list_errors(ErrorFilter { since_ms: 0, service: .Some("worker") }, 20)?.is_empty()
+        }
+    }
+}
+
+test "lists cut long texts, and one error has all that was sent, up to a limit" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let payload = "{\"message\":\"${"é".repeat(500_000)}\"}"
+            let long = error(1, "a", 0, payload)
+            long.value = .Some("é".repeat(500_001))
+            long.service_name = "x".repeat(1000)
+            let _ = ingest_error(long)?
+            let listed = list_errors(ErrorFilter { since_ms: 0, service: .Some("x".repeat(1000)) }, 1)?
+            assert (listed[0].value ?? "").len() == MAX_VALUE && listed[0].service_name.len() == MAX_TEXT
+            assert find_error(long.event_id, MAX_READ)? is .Some(found) && found.event == payload
+            assert (try { let _ = find_error(long.event_id, 1_000_000)?; "" } catch { TooLarge { message } => message, error => fail error }) == "The error has 1 MB, and at most 1 MB are read at once. It can't be read in parts."
+            assert find_error("none", MAX_READ)? is .None
+        }
+    }
+}
+
+test "every list of errors is found by an index" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let cases: [(str, str); 5] = [
+                ("timestamp_ms >= 1 ORDER BY timestamp_ms DESC, event_id DESC", "idx_error_events_time"),
+                ("timestamp_ms >= 1 AND service_name = 'a' ORDER BY timestamp_ms DESC, event_id DESC", "idx_error_events_service_time"),
+                ("timestamp_ms >= 1 AND fingerprint = 'a' ORDER BY timestamp_ms DESC, event_id DESC", "idx_error_events_fingerprint_time"),
+                ("timestamp_ms >= 1 AND trace_id = 'a' ORDER BY timestamp_ms DESC, event_id DESC", "idx_error_events_trace_span"),
+                ("timestamp_ms >= 1 AND trace_id = 'a' AND span_id = 'a' ORDER BY timestamp_ms DESC, event_id DESC", "idx_error_events_trace_span"),
+            ]
+            for (conditions, index) in cases {
+                let plan = sql"EXPLAIN QUERY PLAN SELECT ${sql.frag(ERROR_COLUMNS)} FROM error_events WHERE ${sql.frag(conditions)}".query_as<PlanStep>()?
+                assert plan[0].detail.contains(index)
+            }
+        }
+    }
+}

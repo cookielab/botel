@@ -662,6 +662,7 @@ test "what another server stores or deletes right before a step counts" {
             // The other server deleted the same.
             ("logs", .ExpireLogs, "DELETE FROM logs; DELETE FROM log_attributes; INSERT INTO maintenance VALUES ('uncompacted_bytes', 7)", "SELECT value = 7 FROM maintenance WHERE key = 'uncompacted_bytes'"),
             ("points", .ExpirePoints, "DELETE FROM metric_points; DELETE FROM metric_series; DELETE FROM metrics; UPDATE maintenance SET value = 0", "SELECT value = 0 FROM maintenance WHERE key = 'metric_bytes'"),
+            ("errors", .ExpireErrors, "UPDATE error_events SET timestamp_ms = $NOW", "SELECT count(*) = 1 FROM error_events"),
             // A series without points gets one.
             ("series", .ExpirePoints, "INSERT INTO metric_points (period, series_id, time_ms, variant, value) SELECT ${period_of(NOW)}, id, $NOW, 0, 7 FROM metric_series", "SELECT count(*) = 1 FROM metric_series"),
             // So does one whose points were dated ahead.
@@ -677,6 +678,7 @@ test "what another server stores or deletes right before a step counts" {
                         "trace" => { let _ = ingest("api", [ai_span("t", "x", old - NOW)])? },
                         "logs" => { let _ = store_logs("api", [log(old, "x", .None, .None)?])? },
                         "points" => { let _ = store_metrics("", "", gauge("m", old - NOW, "1", ""))? },
+                        "errors" => { let _ = ingest_error(error(1, "a", old - NOW))? },
                         "series" => {
                             let _ = store_metrics("", "", gauge("m", 0, "1", ""))?
                             sql.exec_script("DELETE FROM metric_points")?
@@ -794,6 +796,76 @@ test "a metric whose series from ahead is gone ends with its own last point, wha
                 maintain_now(Retention { max_size_mb: 1, ..default_retention() })?
                 // Listed with the end of the period of its last point, two hours ago.
                 assert number(sql"SELECT last_time_ms FROM metrics WHERE name = 'm'")? == (period_of(NOW - 7_200_000) + 1) * PERIOD_MS - 1
+            }
+        }
+    }
+}
+
+priv fn errors_of(group: str) -> i64 needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } { number(sql"SELECT count(*) FROM error_events WHERE fingerprint = $group")? }
+
+test "errors go by their own time, and those dated ahead first if the database is too large" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let payload = "{\"a\":\"${"x".repeat(60_000)}\"}"
+                store_errors([ error(i, "ahead", 2 * DAY_MS, payload) for i in 0..12 ])?
+                store_errors([ error(100 + i, "fresh", -1000) for i in 0..20 ])?
+                store_errors([error(200, "expired", -2 * DAY_MS)])?
+                let _ = store_logs("api", [ log(NOW - 3_600_000, "x".repeat(20_000), .None, .None)? for _ in 0..20 ])?
+            }
+            maintain_now(default_retention())?
+            assert errors_of("expired")? == 0 && errors_of("ahead")? == 12 && errors_of("fresh")? == 20
+            maintain_now(Retention { max_size_mb: 1, ..default_retention() })?
+            assert errors_of("ahead")? < 12 && errors_of("fresh")? == 20 && number(sql"SELECT count(*) FROM logs")? == 20
+        }
+    }
+}
+
+test "a flood of errors keeps a quarter of a database that is too large, and pushes out nothing else" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // Small events, those that just need pages of their own, and large ones.
+        for length in [500u64, 5000, 40_000] {
+            provide { sqlite.File.Open(dir.join("$length.sqlite")?, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    let _ = ingest("api", [ span_json("t$i", "s", "", "op", -9_000_000, -8_999_000, with_attributes([("a", "x".repeat(20_000))])) for i in 0..20 ])?
+                    let _ = store_logs("api", [ log(NOW - 9_000_000, "x".repeat(20_000), .None, .None)? for _ in 0..20 ])?
+                    store_points("api", -2_400_000, 1000)?
+                    let payload = "{\"a\":\"${"x".repeat(length)}\"}"
+                    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { store_errors([ error(i, "flood", i.to_i64() - 100_000, payload) for i in 0..6_000_000 / length ])? } }?
+                }
+                maintain_now(Retention { max_size_mb: 4, ..default_retention() })?
+                assert number(sql"SELECT count(*) FROM trace_summaries")? == 20 && number(sql"SELECT count(*) FROM logs")? == 20 && points_of("api")? == 1000
+                assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 4 * 1024 * 1024
+                // The newest stay, and they have their quarter.
+                let left = number(sql"SELECT count(*) FROM error_events")?
+                assert number(sql"SELECT max(timestamp_ms) - min(timestamp_ms) + 1 FROM error_events")? == left
+                assert left * (length.to_i64() + 1000) > 700_000
+            }
+        }
+    }
+}
+
+test "errors that have less than a quarter go by their age, like all other data" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for errors_first in [true, false] {
+            let (errors_at, logs_at): (i64, i64) = if errors_first { (-9_000_000, -1000) } else { (-1000, -9_000_000) }
+            provide { sqlite.File.Open(dir.join("$errors_first.sqlite")?, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    store_errors([ error(i, "a", errors_at + i.to_i64(), "{\"a\":\"${"x".repeat(50_000)}\"}") for i in 0..30 ])?
+                    let _ = store_logs("api", [ log(NOW + logs_at + i.to_i64(), "x".repeat(100_000), .None, .None)? for i in 0..75 ])?
+                }
+                maintain_now(Retention { max_size_mb: 8, log_batch: 2, ..default_retention() })?
+                let (errors, logs) = (number(sql"SELECT count(*) FROM error_events")?, number(sql"SELECT count(*) FROM logs")?)
+                assert if errors_first { errors < 30 && logs == 75 } else { errors == 30 && logs < 75 }
             }
         }
     }

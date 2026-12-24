@@ -194,6 +194,51 @@ pub struct Quantile {
     pub value: f64,
 }
 
+/// Errors that Botel takes for the same, with what the latest one shows.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ErrorGroup {
+    pub group_id: str,
+    pub service_name: str,
+    /// Of the exception. A message has none.
+    pub type: Option<str>,
+    pub value: Option<str>,
+    /// Where it happened.
+    pub culprit: Option<str>,
+    pub level: str,
+    pub count: i64,
+    pub unhandled_count: i64,
+    pub first_seen_at: str,
+    pub last_seen_at: str,
+    pub last_event_id: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ErrorEvent {
+    pub event_id: str,
+    pub group_id: str,
+    pub service_name: str,
+    pub timestamp: str,
+    pub level: str,
+    pub type: Option<str>,
+    pub value: Option<str>,
+    pub culprit: Option<str>,
+    /// Whether the application caught it, if the SDK says so.
+    pub handled: Option<bool>,
+    pub environment: Option<str>,
+    pub release: Option<str>,
+    pub trace_id: Option<str>,
+    pub span_id: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ErrorDetail {
+    @std.Json(flatten: true) pub error: ErrorEvent,
+    /// Everything as the SDK sent it.
+    @std.Json(raw: true) pub event: str,
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct AiUsage {

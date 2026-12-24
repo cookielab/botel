@@ -1,0 +1,180 @@
+namespace botel.store
+
+/// An error as its decoder hands it over.
+pub struct ErrorRecord {
+    pub event_id: str,
+    /// The ID of its group.
+    pub fingerprint: str,
+    pub trace_id: Option<str>,
+    pub span_id: Option<str>,
+    pub service_name: str,
+    pub time_ms: i64,
+    pub level: str,
+    /// Of the exception. A message has none.
+    pub type: Option<str>,
+    pub value: Option<str>,
+    /// Where it happened.
+    pub culprit: Option<str>,
+    pub handled: Option<bool>,
+    pub environment: Option<str>,
+    pub release: Option<str>,
+    /// The event as it was sent.
+    pub payload: str,
+}
+
+/// The most bytes of a message in a list.
+priv const MAX_VALUE: u64 = 1000
+
+/// About what an error takes in the database with its part of the indexes, measured. From about 1,700 bytes on it has a page for
+/// itself, and from about 3,700 on SQLite moves most of it to overflow pages.
+priv fn error_bytes(payload: str) -> i64 {
+    let length = payload.len().to_i64()
+    if length < 1700 { 900 + length } else if length < 3700 { 4500 } else { 1000 + length }
+}
+
+/// Stores the error, unless one with its ID is there. Returns whether it did.
+pub fn ingest_error(error: ErrorRecord) -> bool needs { sql.Db } fails { sql.Error } {
+    let value: Option<str> = if error.value is .Some(text) { .Some(text[..std.text.floor_char_boundary(text, MAX_VALUE)].clone()) } else { .None }
+    sql.tx_write { mut tx =>
+        tx.exec(sql"
+            INSERT OR IGNORE INTO error_events (
+                event_id, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, payload_json
+            ) VALUES (
+                ${error.event_id}, ${error.fingerprint}, ${error.trace_id}, ${error.span_id}, ${cut(error.service_name)}, ${error.time_ms}, ${cut(error.level)},
+                ${cut_some(error.type)}, $value, ${cut_some(error.culprit)}, ${error.handled}, ${cut_some(error.environment)}, ${cut_some(error.release)},
+                ${error_bytes(error.payload)}, ${error.payload}
+            )
+        ")? > 0
+    }?
+}
+
+@derive(sql.Row)
+priv struct GroupRow {
+    pub fingerprint: str,
+    pub service_name: str,
+    pub type: Option<str>,
+    pub value: Option<str>,
+    pub culprit: Option<str>,
+    pub level: str,
+    pub count: i64,
+    pub unhandled_count: i64,
+    pub first_ms: i64,
+    pub last_ms: i64,
+    pub event_id: str,
+}
+
+/// The groups with an error at `since_ms` or later, the one with the latest error first. They show what that one has.
+pub fn list_error_groups(since_ms: i64, service: Option<str>, group_id: Option<str>, limit: u64) -> Vec<botel.ErrorGroup> needs { sql.Db } fails { sql.Error } {
+    let conditions = [
+        sql"timestamp_ms >= $since_ms",
+        sql.opt(service) { text => sql"service_name = ${cut(text)}" },
+        sql.opt(group_id) { id => sql"fingerprint = $id" },
+    ]
+    let rows = sql"
+        WITH groups AS (
+            SELECT fingerprint, count(*) AS count, coalesce(sum(handled = 0), 0) AS unhandled_count, max(timestamp_ms) AS last_ms
+            FROM error_events INDEXED BY idx_error_events_fingerprint_time ${sql.where_all(conditions)}
+            GROUP BY fingerprint ORDER BY last_ms DESC, fingerprint LIMIT $limit
+        )
+        SELECT g.fingerprint, e.service_name, e.type, e.value, e.culprit, e.level, g.count, g.unhandled_count,
+            (SELECT min(timestamp_ms) FROM error_events WHERE fingerprint = g.fingerprint) AS first_ms, g.last_ms, e.event_id
+        FROM groups g JOIN error_events e
+            ON e.event_id = (SELECT event_id FROM error_events WHERE fingerprint = g.fingerprint ORDER BY timestamp_ms DESC, event_id DESC LIMIT 1)
+        ORDER BY g.last_ms DESC, g.fingerprint
+    ".query_as<GroupRow>()?
+    [botel.ErrorGroup {
+        group_id: row.fingerprint.clone(),
+        service_name: row.service_name.clone(),
+        type: row.type.clone(),
+        value: row.value.clone(),
+        culprit: row.culprit.clone(),
+        level: row.level.clone(),
+        count: row.count,
+        unhandled_count: row.unhandled_count,
+        first_seen_at: botel.iso_timestamp(row.first_ms),
+        last_seen_at: botel.iso_timestamp(row.last_ms),
+        last_event_id: row.event_id.clone(),
+    } for row in rows]
+}
+
+@derive(sql.Row)
+priv struct ErrorRow {
+    pub event_id: str,
+    pub fingerprint: str,
+    pub trace_id: Option<str>,
+    pub span_id: Option<str>,
+    pub service_name: str,
+    pub timestamp_ms: i64,
+    pub level: str,
+    pub type: Option<str>,
+    pub value: Option<str>,
+    pub culprit: Option<str>,
+    pub handled: Option<bool>,
+    pub environment: Option<str>,
+    pub release: Option<str>,
+}
+
+priv const ERROR_COLUMNS: str = "event_id, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release"
+
+priv fn to_error(move row: ErrorRow) -> botel.ErrorEvent {
+    botel.ErrorEvent {
+        event_id: row.event_id,
+        group_id: row.fingerprint,
+        trace_id: row.trace_id,
+        span_id: row.span_id,
+        service_name: row.service_name,
+        timestamp: botel.iso_timestamp(row.timestamp_ms),
+        level: row.level,
+        type: row.type,
+        value: row.value,
+        culprit: row.culprit,
+        handled: row.handled,
+        environment: row.environment,
+        release: row.release,
+    }
+}
+
+/// Which errors to list. Conditions that are absent don't matter.
+pub struct ErrorFilter {
+    /// Errors from this time or later.
+    pub since_ms: i64,
+    /// Errors that come after this time and ID in a list, newest first.
+    pub after: Option<(i64, str)> = .None,
+    pub service: Option<str> = .None,
+    pub group_id: Option<str> = .None,
+    pub trace_id: Option<str> = .None,
+    pub span_id: Option<str> = .None,
+}
+
+/// Errors, newest first.
+pub fn list_errors(filter: ErrorFilter, limit: u64) -> Vec<botel.ErrorEvent> needs { sql.Db } fails { sql.Error } {
+    let since_ms = filter.since_ms
+    let conditions = [
+        sql"timestamp_ms >= $since_ms",
+        sql.opt(filter.after) { last => sql"(timestamp_ms, event_id) < (${last.0}, ${last.1})" },
+        sql.opt(filter.trace_id) { id => sql"trace_id = $id" },
+        sql.opt(filter.span_id) { id => sql"span_id = $id" },
+        sql.opt(filter.group_id) { id => sql"fingerprint = $id" },
+        sql.opt(filter.service) { text => sql"service_name = ${cut(text)}" },
+    ]
+    let rows = sql"SELECT ${sql.frag(ERROR_COLUMNS)} FROM error_events ${sql.where_all(conditions)} ORDER BY timestamp_ms DESC, event_id DESC LIMIT $limit".query_as<ErrorRow>()?
+    let errors: Vec<botel.ErrorEvent> = []
+    for row in move rows { errors.push(to_error(row)) }
+    errors
+}
+
+/// An error with all that was sent, if that has at most `max_bytes`.
+pub fn find_error(event_id: str, max_bytes: u64) -> Option<botel.ErrorDetail> needs { sql.Db } fails { sql.Error, TooLarge } {
+    // Otherwise it could go between the statements.
+    sql.tx { mut tx =>
+        let found = tx.query_one<Found>(sql"SELECT count(*) AS rows, coalesce(sum(octet_length(payload_json)), 0) AS bytes FROM error_events WHERE event_id = $event_id")?
+        found.check(max_bytes, "The error has", "It can't be read in parts.")?
+        match tx.query_opt<ErrorRow>(sql"SELECT ${sql.frag(ERROR_COLUMNS)} FROM error_events WHERE event_id = $event_id")? {
+            .Some(row) => .Some(botel.ErrorDetail {
+                error: to_error(row),
+                event: found.take(try tx.scalar<str>(sql"SELECT payload_json FROM error_events WHERE event_id = $event_id"), max_bytes, "The error has", "It can't be read in parts.")?,
+            }),
+            .None => .None,
+        }
+    }?
+}

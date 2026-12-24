@@ -2,7 +2,7 @@ namespace botel.store
 
 /// "Botl", in the header of every Botel database.
 priv const APPLICATION_ID: i64 = 0x426f_746c
-pub const SCHEMA_VERSION: i64 = 9
+pub const SCHEMA_VERSION: i64 = 10
 
 /// Version 1: Motel's tables for traces. `duration_ms` is there for the queries that sort and aggregate by it.
 priv const TRACES_SCHEMA: [str; 10] = [
@@ -221,6 +221,34 @@ priv const METRICS_SCHEMA: [str; 6] = [
     """,
 ]
 
+/// Version 10: errors. The first index has all that a list of groups counts, so it reads no other rows. The second has the sizes,
+/// which retention adds up.
+priv const ERRORS_SCHEMA: [str; 5] = [
+    """
+    CREATE TABLE IF NOT EXISTS error_events (
+        event_id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        trace_id TEXT,
+        span_id TEXT,
+        service_name TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        level TEXT NOT NULL,
+        type TEXT,
+        value TEXT,
+        culprit TEXT,
+        handled INTEGER,
+        environment TEXT,
+        release TEXT,
+        bytes INTEGER NOT NULL,
+        payload_json TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_error_events_fingerprint_time ON error_events(fingerprint, timestamp_ms DESC, event_id DESC, handled, service_name)",
+    "CREATE INDEX IF NOT EXISTS idx_error_events_time ON error_events(timestamp_ms DESC, event_id DESC, bytes)",
+    "CREATE INDEX IF NOT EXISTS idx_error_events_service_time ON error_events(service_name, timestamp_ms DESC, event_id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_error_events_trace_span ON error_events(trace_id, span_id) WHERE trace_id IS NOT NULL",
+]
+
 /// The database has content that this Botel cannot use.
 pub struct WrongDatabase {
     pub message: str,
@@ -281,6 +309,7 @@ priv fn upgrade() needs { sql.Db } fails { sql.Error, WrongDatabase } {
     if version < 7 { run_all(AI_SCHEMA)? }
     if version < 8 { run_all(RETENTION_SCHEMA)? }
     if version < 9 { run_all(METRICS_SCHEMA)? }
+    if version < 10 { run_all(ERRORS_SCHEMA)? }
     run_all(["PRAGMA user_version = $SCHEMA_VERSION"])?
 }
 

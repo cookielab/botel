@@ -103,7 +103,7 @@ test("a command refuses a database that it cannot read, says why and leaves it a
 		[fixture(""), "is empty. Run botel start"],
 		[fixture("CREATE TABLE notes (text)"), "it is not a Botel database"],
 		[fixture("PRAGMA user_version = 6", current), "has the older schema version 6. Run botel restart"],
-		[fixture("PRAGMA user_version = 10", current), "it has schema version 10, but this Botel needs 9"],
+		[fixture("PRAGMA user_version = 11", current), "it has schema version 11, but this Botel needs 10"],
 	] as const) {
 		const content = readFileSync(path)
 		expect(await runBotel(["traces"], path)).toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining(reason) })

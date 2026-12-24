@@ -36,6 +36,10 @@ priv const POINT_BATCH: i64 = 20_000
 /// While the database is too large, metrics may keep one part in this many of the size limit. An application that sends a
 /// thousand series would push out all traces and logs of the last days otherwise.
 priv const METRICS_PART: i64 = 2
+/// The most errors that one step deletes.
+priv const ERROR_BATCH: i64 = 1000
+/// The same as `METRICS_PART` for errors. A page can send the same one without a pause.
+priv const ERRORS_PART: i64 = 4
 /// Rows that one step of a check reads.
 priv const CHECK_ROWS: i64 = 5000
 /// Pages that one step merges in a full-text index. It has to be more than requests add between two steps, or compacting
@@ -159,6 +163,19 @@ priv fn delete_logs(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool needs
     true
 }
 
+/// The same for the oldest errors.
+priv fn delete_errors(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let ids = sql"
+        SELECT json_group_array(event_id) FROM (
+            SELECT event_id, bytes, sum(bytes) OVER (ROWS UNBOUNDED PRECEDING) AS total
+            FROM (SELECT event_id, bytes FROM error_events WHERE $doomed ORDER BY timestamp_ms, event_id LIMIT $ERROR_BATCH)
+        ) WHERE total <= $max_bytes OR total = bytes
+    ".scalar<str>()?
+    if ids == "[]" { return false }
+    let _ = sql"DELETE FROM error_events WHERE event_id IN (SELECT value FROM json_each($ids))".exec()?
+    true
+}
+
 /// The key of a point, and what all points up to it take.
 @derive(sql.Row, Copy)
 priv struct ChosenPoint {
@@ -272,9 +289,11 @@ priv fn expire_logs(retention: Retention, cutoff_ms: i64) -> bool needs { sql.Db
 /// Points go by whole periods, once all of one is too old.
 priv fn expire_points(cutoff_ms: i64) -> bool needs { sql.Db } fails { sql.Error } { delete_points(sql"period < ${period_of(cutoff_ms)}", STEP_BYTES)? }
 
-// While the database is too large, the oldest traces, logs and points go. The age of a trace is that of its last sign of life,
+priv fn expire_errors(cutoff_ms: i64) -> bool needs { sql.Db } fails { sql.Error } { delete_errors(sql"timestamp_ms < $cutoff_ms", STEP_BYTES)? }
+
+// While the database is too large, the oldest traces, logs, points and errors go. The age of a trace is that of its last sign of life,
 // so one that still gets spans goes last, and one that never ends cannot push out newer data. The age of a point is that of its
-// period. None of the three gets more than a batch ahead of the others, so that many logs don't cost a few recent traces. If
+// period. None of them gets more than a batch ahead of the others, so that many logs don't cost a few recent traces. If
 // another has no more than a batch, its oldest row counts, so one of them can always go on.
 
 /// The most that data may be dated ahead before it goes first. It is the largest offset of a time zone, because an
@@ -291,6 +310,7 @@ priv fn evict_future(retention: Retention, now_ms: i64) -> bool needs { sql.Db }
     delete_traces(sql"ended_at_ms > $latest ORDER BY ended_at_ms", retention.trace_batch, max_bytes)?
         || delete_logs(sql"timestamp_ms > $latest", retention.log_batch, max_bytes)?
         || delete_points(sql"period > ${period_of(latest)}", max_bytes)?
+        || delete_errors(sql"timestamp_ms > $latest", max_bytes)?
 }
 
 /// While the database is too large, metrics that have more than their part lose their oldest points before all other live data.
@@ -301,6 +321,15 @@ priv fn evict_excess_points(retention: Retention) -> bool needs { sql.Db } fails
     let over = bytes - retention.max_size_mb.to_i64() * 1024 * 1024 / METRICS_PART
     if over <= 0 { return false }
     delete_points(sql"1", std.num.min(std.num.min(excess, over), STEP_BYTES))?
+}
+
+/// The same for errors.
+priv fn evict_excess_errors(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
+    let excess = excess(retention)?
+    if excess == 0 { return false }
+    let over = sql"SELECT coalesce(sum(bytes), 0) FROM error_events".scalar<i64>()? - retention.max_size_mb.to_i64() * 1024 * 1024 / ERRORS_PART
+    if over <= 0 { return false }
+    delete_errors(sql"1", std.num.min(std.num.min(excess, over), STEP_BYTES))?
 }
 
 /// The time up to which the others may go: where the first `batch` rows of a table end, by `time`.
@@ -315,29 +344,37 @@ priv fn logs_end(retention: Retention) -> sql.Query { batch_end("logs", "timesta
 
 priv fn points_end() -> sql.Query { batch_end("metric_points", "period * $PERIOD_MS", "period, series_id, time_ms, variant", POINT_BATCH) }
 
+priv fn errors_end() -> sql.Query { batch_end("error_events", "timestamp_ms", "timestamp_ms, event_id", ERROR_BATCH) }
+
 priv fn evict_traces(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    let oldest = sql"ended_at_ms <= min(${logs_end(retention)}, ${points_end()}) ORDER BY ended_at_ms"
+    let oldest = sql"ended_at_ms <= min(${logs_end(retention)}, ${points_end()}, ${errors_end()}) ORDER BY ended_at_ms"
     delete_traces(oldest, retention.trace_batch, std.num.min(excess, STEP_BYTES))?
 }
 
 priv fn evict_logs(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    delete_logs(sql"timestamp_ms <= min(${traces_end(retention)}, ${points_end()})", retention.log_batch, std.num.min(excess, STEP_BYTES))?
+    delete_logs(sql"timestamp_ms <= min(${traces_end(retention)}, ${points_end()}, ${errors_end()})", retention.log_batch, std.num.min(excess, STEP_BYTES))?
 }
 
 priv fn evict_points(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    let end_ms = sql"SELECT min(${traces_end(retention)}, ${logs_end(retention)})".scalar<i64>()?
+    let end_ms = sql"SELECT min(${traces_end(retention)}, ${logs_end(retention)}, ${errors_end()})".scalar<i64>()?
     delete_points(sql"period <= ${period_of(end_ms)}", std.num.min(excess, STEP_BYTES))?
+}
+
+priv fn evict_errors(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
+    let excess = excess(retention)?
+    if excess == 0 { return false }
+    delete_errors(sql"timestamp_ms <= min(${traces_end(retention)}, ${logs_end(retention)}, ${points_end()})", std.num.min(excess, STEP_BYTES))?
 }
 
 /// What a pass of maintenance deletes, one kind at a time.
 @derive(Copy)
-priv enum Step { ExpireTraces, ExpireLogs, ExpirePoints, EvictFuture, EvictTraces, EvictLogs, EvictPoints }
+priv enum Step { ExpireTraces, ExpireLogs, ExpirePoints, ExpireErrors, EvictFuture, EvictTraces, EvictLogs, EvictPoints, EvictErrors }
 
 /// Runs `step` once. Returns whether it deleted anything. All that it reads and deletes is one transaction, because another
 /// server on the same file could store or delete the same rows in between. The transactions inside are savepoints of it.
@@ -349,10 +386,12 @@ priv fn run_step(step: Step, retention: Retention, now_ms: i64) -> bool needs { 
                 .ExpireTraces => expire_traces(retention, cutoff_ms)?,
                 .ExpireLogs => expire_logs(retention, cutoff_ms)?,
                 .ExpirePoints => expire_points(cutoff_ms)? || delete_ended_series(std.i64.MIN)? || delete_ahead_series(period_of(now_ms + MAX_AHEAD_MS))? || end_future_series()?,
-                .EvictFuture => evict_future(retention, now_ms)? || evict_excess_points(retention)?,
+                .ExpireErrors => expire_errors(cutoff_ms)?,
+                .EvictFuture => evict_future(retention, now_ms)? || evict_excess_points(retention)? || evict_excess_errors(retention)?,
                 .EvictTraces => evict_traces(retention)?,
                 .EvictLogs => evict_logs(retention)?,
                 .EvictPoints => evict_points(retention)?,
+                .EvictErrors => evict_errors(retention)?,
             }
         }
     }?
@@ -511,16 +550,20 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
         if provide { sqlite.Connection(.Upkeep) } { needs_compacting(retention)? } && !compact(mut progress, stop)? { return }
         if stop.wait_timeout(PAUSE_NS) { return }
         let points = provide { sqlite.Connection(.Upkeep) } { run_step(.ExpirePoints, retention, now_ms)? }
+        if stop.wait_timeout(PAUSE_NS) { return }
+        let errors = provide { sqlite.Connection(.Upkeep) } { run_step(.ExpireErrors, retention, now_ms)? }
         // Live data goes only once nothing old is left, neither rows nor many of their entries in the indexes.
-        if !traces && !logs && !points { points = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictFuture, retention, now_ms)? } }
-        if !traces && !logs && !points {
+        if !traces && !logs && !points && !errors { points = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictFuture, retention, now_ms)? } }
+        if !traces && !logs && !points && !errors {
             traces = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictTraces, retention, now_ms)? }
             if stop.wait_timeout(PAUSE_NS) { return }
             logs = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictLogs, retention, now_ms)? }
             if stop.wait_timeout(PAUSE_NS) { return }
             points = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictPoints, retention, now_ms)? }
+            if stop.wait_timeout(PAUSE_NS) { return }
+            errors = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictErrors, retention, now_ms)? }
         }
-        if !traces && !logs && !points { break }
+        if !traces && !logs && !points && !errors { break }
         progress.needs_checkpoint = true
         provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? }
     }
