@@ -33,8 +33,8 @@ const databaseSetBack = async () => {
 	await server.stop()
 	const fixture = new DatabaseSync(database, { timeout: 5_000 })
 	// Those servers knew nothing of version 11, which can only be added once.
-	fixture.exec("DROP INDEX idx_trace_summaries_pages; DROP INDEX idx_logs_pages")
-	for (const table of ["spans", "trace_summaries", "logs"]) fixture.exec(`ALTER TABLE ${table} DROP COLUMN page_bytes`)
+	fixture.exec("DROP INDEX idx_trace_summaries_pages; DROP INDEX idx_logs_pages; DROP INDEX idx_error_events_pages")
+	for (const table of ["spans", "trace_summaries", "logs", "error_events"]) fixture.exec(`ALTER TABLE ${table} DROP COLUMN page_bytes`)
 	fixture.exec("PRAGMA user_version = 2")
 	fixture.close()
 	return { database, stored: ["before"] }

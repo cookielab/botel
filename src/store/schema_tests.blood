@@ -212,6 +212,30 @@ test "a database of version 9 keeps its data and stores errors" {
     }
 }
 
+test "a database of version 10 keeps its data, which counts as not from pages" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA, AI_SCHEMA], 7)?
+            begin_old()?
+            for schema in [RETENTION_SCHEMA.to_vec(), METRICS_SCHEMA.to_vec(), ERRORS_SCHEMA.to_vec()] { run_all(schema)? }
+            let _ = ingest("api", [span_json("t", "s", "", "op", 0, 1, "")])?
+            let _ = store_logs("api", [log(NOW, "kept", .None, .None)?])?
+            let _ = store_metrics("", "", gauge("m", 0, "1", ""))?
+            finish_old()?
+            sql.exec_script("INSERT INTO error_events VALUES ('old', 'a', NULL, NULL, 'api', $NOW, 'error', NULL, NULL, NULL, NULL, NULL, NULL, 700, '{}'); PRAGMA user_version = 10")?
+            set_up()?
+            assert schema_version()? == 11 && ingest_error(error(1, "a", 0))?
+            let counts: Vec<(str, i64)> = [("spans", 1), ("trace_summaries", 1), ("logs", 1), ("error_events", 2)]
+            for (table, count) in counts {
+                assert sql"SELECT count(*) FROM ${sql.frag(table)} WHERE page_bytes = 0".scalar<i64>()? == count
+            }
+            assert sql"SELECT count(*) FROM metric_points".scalar<i64>()? == 1
+        }
+    }
+}
+
 test "a database with other content is refused" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

@@ -20,6 +20,7 @@ pub struct ErrorRecord {
     pub release: Option<str>,
     /// The event as it was sent.
     pub payload: str,
+    pub is_from_page: bool = false,
 }
 
 /// The most bytes of a message in a list.
@@ -43,13 +44,14 @@ pub fn ingest_error(move error: ErrorRecord) -> bool needs { sql.Db } fails { sq
     error.culprit = cut_some(error.culprit)
     error.environment = cut_some(error.environment)
     error.release = cut_some(error.release)
+    let bytes = error_bytes(error)
     sql.tx_write { mut tx =>
         tx.exec(sql"
             INSERT OR IGNORE INTO error_events (
-                event_id, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, payload_json
+                event_id, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, page_bytes, payload_json
             ) VALUES (
                 ${error.event_id}, ${error.fingerprint}, ${error.trace_id}, ${error.span_id}, ${error.service_name}, ${error.time_ms}, ${error.level},
-                ${error.type}, ${error.value}, ${error.culprit}, ${error.handled}, ${error.environment}, ${error.release}, ${error_bytes(error)}, ${error.payload}
+                ${error.type}, ${error.value}, ${error.culprit}, ${error.handled}, ${error.environment}, ${error.release}, $bytes, ${if error.is_from_page { bytes } else { 0 }}, ${error.payload}
             )
         ")? > 0
     }?

@@ -251,7 +251,7 @@ priv fn signal_name(meta: http.RequestMeta) -> str {
 }
 
 /// Runs the database routes on a worker thread. Requests with telemetry get no span.
-pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, outbox: botel.telemetry.Outbox): http.WorkerHandler
+pub layer Worker(trace_lookback_minutes: u64, retention: botel.store.Retention, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, outbox: botel.telemetry.Outbox): http.WorkerHandler
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -269,7 +269,7 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: 
             TRACES_ROUTE => receive_otlp(.Traces, req, conn, held, mut items),
             LOGS_ROUTE => receive_otlp(.Logs, req, conn, held, mut items),
             METRICS_ROUTE => receive_otlp(.Metrics, req, conn, held, mut items),
-            ENVELOPE_ROUTE => receive_envelope(req, conn, held, mut counts),
+            ENVELOPE_ROUTE => receive_envelope(req, conn, held, retention, mut counts),
             _ => observed_answer(outbox, meta, trace_lookback_minutes, is_full, turn, mut req),
         }
         if is_observed {
@@ -388,7 +388,7 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
             scope {
                 let maintenance = fork { run_maintenance(config.retention, config.retention_interval_seconds, stop) }
                 let size = fork { watch_size(outbox, stop) }
-                provide { Worker(config.trace_lookback_minutes, held, turn, outbox), http.SseHub.None } {
+                provide { Worker(config.trace_lookback_minutes, config.retention, held, turn, outbox), http.SseHub.None } {
                     let batches = fork { pools.batches.run() }
                     let telemetry = fork { pools.telemetry.run() }
                     pools.queries.run()

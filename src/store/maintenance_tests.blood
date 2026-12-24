@@ -1018,3 +1018,101 @@ test "what pages send keeps a quarter of a database that is too large, together 
         }
     }
 }
+
+/// How many traces, logs, points and errors are left.
+priv fn kept() -> [i64; 4] needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    [number(sql"SELECT count(*) FROM trace_summaries")?, number(sql"SELECT count(*) FROM logs")?, number(sql"SELECT count(*) FROM metric_points")?, number(sql"SELECT count(*) FROM error_events")?]
+}
+
+test "without data of pages, retention does what it did before there was any" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // How much there is of traces, logs, points, errors and points dated ahead, and how many traces, logs, points and errors
+        // the last version before 4.2 kept of it, which was run with the same data.
+        let cases: Vec<([u64; 5], [i64; 4])> = [
+            ([20, 20, 4000, 900, 0], [3, 3, 1839, 227]),
+            ([150, 20, 500, 100, 0], [67, 0, 500, 100]),
+            ([20, 150, 500, 900, 0], [0, 100, 500, 227]),
+            ([60, 60, 1500, 300, 1500], [11, 14, 1500, 227]),
+            // Metrics and errors both have too much, and the first of them is enough.
+            ([1, 1, 2000, 480, 0], [0, 0, 1840, 282]),
+        ]
+        let wrong: Vec<str> = []
+        for (counts, expected) in cases {
+            provide { sqlite.File.Open(dir.join("${wrong.len()}${counts[0]}${counts[1]}${counts[3]}${counts[4]}.sqlite")?, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+                        let filler = "x".repeat(20_000)
+                        for i in 0..counts[0] { let _ = ingest("api", [span_json("t$i", "s", "", "op", i.to_i64() * 60_000 - 40_000_000, i.to_i64() * 60_000 - 39_999_000, with_attributes([("a", filler.clone())]))])? }
+                        for i in 0..counts[1] { let _ = store_logs("api", [log(NOW + i.to_i64() * 60_000 - 40_000_000, filler, .None, .None)?])? }
+                        store_points("api", -20_000_000, counts[2])?
+                        store_points("ahead", 2 * DAY_MS, counts[4])?
+                        for i in 0..counts[3] { let _ = ingest_error(error(i, "e", i.to_i64() * 1000 - 10_000_000, "{\"a\":\"${"x".repeat(2500)}\"}"))? }
+                    } }?
+                }
+                maintain_now(Retention { max_size_mb: 4, trace_batch: 5, log_batch: 5, ..default_retention() })?
+                let left = kept()?
+                // The new indexes take three pages, which can cost one batch.
+                for i in 0..4 { if (left[i] - expected[i]).abs() > 5 { wrong.push("${left[i]} instead of ${expected[i]}") } }
+            }
+        }
+        assert std.text.join(wrong, "; ") == ""
+    }
+}
+
+/// Words that come only once.
+priv fn rare_words(seed: u64, count: u64) -> str { std.text.join([ std.enc.hex_str(std.text.join([ "${std.hash.xxh64("$seed $i", 7) % 100_000_000}" ], "")) for i in 0..count ], " ") }
+
+test "a service that has three quarters of the limit loses nothing, whatever pages send" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for flood in ["severity", "prompts", "single spans", "errors"] {
+            provide { sqlite.File.Open(dir.join("$flood.sqlite")?, .{}) } {
+                let services: u64 = 0
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    while used_bytes()? < 3 * 1024 * 1024 {
+                        for _ in 0..10 {
+                            let at = services.to_i64() * 1000 - 40_000_000
+                            let _ = ingest_spans([own_span("service$services", at, false)?])?
+                            let _ = ingest_logs([own_log(at, false)?])?
+                            let _ = ingest_metrics([own_point("$services", at, false)])?
+                            services += 1
+                        }
+                    }
+                }
+                let (sent, round): (u64, u64) = (0, if flood == "single spans" { 400 } else if flood == "errors" { 100 } else { 12 })
+                for _ in 0..6 {
+                    provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+                        for _ in 0..round {
+                            let at = sent.to_i64() * 1000 - 10_000_000
+                            sent += 1
+                            match flood {
+                                "severity" => {
+                                    let one = own_log(at, true)?
+                                    one.logs[0].severity = "$at ".repeat(5000)
+                                    let _ = ingest_logs([one])?
+                                },
+                                "errors" => { let _ = ingest_error(ErrorRecord { is_from_page: true, ..error(sent, "flood", at, "{\"a\":\"${"x".repeat(4000)}\"}") })? },
+                                _ => {
+                                    let one = own_span(std.enc.hex_str("page$sent"), at, true)?
+                                    one.spans[0].attributes = std.SecureMap.new()?
+                                    if flood == "prompts" { one.spans[0].attributes.insert("gen_ai.prompt", rare_words(sent, 2500)) }
+                                    let _ = ingest_spans([one])?
+                                },
+                            }
+                        }
+                    } }? }
+                    maintain_now(Retention { max_size_mb: 4, ..default_retention() })?
+                }
+                let left = rows_left()?
+                for kind in left { assert kind[0] == services.to_i64() }
+                assert left[0][1] + left[1][1] + errors_of("flood")? > 0
+                assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 4 * 1024 * 1024
+            }
+        }
+    }
+}

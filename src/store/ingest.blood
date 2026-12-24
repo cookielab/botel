@@ -52,9 +52,9 @@ pub struct LogRecord {
 
 // What a request counts besides its texts. They follow the time that the rows take more than their space, because all
 // other writes wait meanwhile. That of a span includes the summary, as if each had a trace of its own.
-priv const SPAN_BYTES: u64 = 3072
-priv const LOG_ROW_BYTES: u64 = 512
-priv const ATTRIBUTE_BYTES: u64 = 350
+pub const SPAN_BYTES: u64 = 3072
+pub const LOG_ROW_BYTES: u64 = 512
+pub const ATTRIBUTE_BYTES: u64 = 350
 
 /// About how many bytes the attributes take for one span or log, without its IDs. Each is stored as JSON and as a row,
 /// and those for or from a language model of a span also in a full-text index.
@@ -97,6 +97,9 @@ pub fn logs_bytes(resources: [ResourceLogs]) -> u64 {
 
 // About what a span or log of a page takes in the database, measured. The spec of 4.2 has the ratios.
 
+/// The most that a text adds to a full-text index. Words that come once take 1.44 times their length.
+priv fn words_space(length: u64) -> u64 { length * 3 / 2 }
+
 /// The part of the attributes: a row for each with `ids` bytes besides its texts, and two indexes. The second has only the start of
 /// the value. A third of the pages of an index is empty.
 priv fn attributes_space(attributes: std.SecureMap<str, str>, ids: u64) -> u64 {
@@ -114,14 +117,17 @@ priv fn attributes_space(attributes: std.SecureMap<str, str>, ids: u64) -> u64 {
 priv fn span_space(span: SpanRecord, resource: ResourceSpans, texts: u64) -> i64 {
     let ids = span.trace_id.len() + span.span_id.len()
     let row = 60 + ids + texts + span.operation_name.len() + resource.service_name.len() + (span.scope_name ?? "").len() + (span.parent_span_id ?? "").len()
-    let in_indexes = 100 + 3 * ids + 2 * span.operation_name.len() + 3 * resource.service_name.len()
-    (row_space(row) + in_indexes + attributes_space(span.attributes, ids) + attributes_space(resource.attributes, ids)).to_i64()
+    // As if each had a trace of its own, whose summary takes about 400.
+    let in_indexes = 500 + 3 * ids + 2 * span.operation_name.len() + 3 * resource.service_name.len()
+    let bytes = row_space(row) + in_indexes + attributes_space(span.attributes, ids) + attributes_space(resource.attributes, ids)
+    for key in botel.AI_KEYS { bytes += words_space((span.attributes.get_view(key) ?? "").len() + (resource.attributes.get_view(key) ?? "").len()) }
+    bytes.to_i64()
 }
 
 priv fn log_space(log: LogRecord, resource: ResourceLogs, texts: u64) -> i64 {
     let ids = (log.trace_id ?? "").len() + (log.span_id ?? "").len()
-    let row = 30 + ids + texts + log.body.len() + resource.service_name.len() + (log.scope_name ?? "").len()
-    let in_indexes = 130 + 2 * ids + log.body.len() + 2 * resource.service_name.len()
+    let row = 30 + ids + texts + log.severity.len() + log.body.len() + resource.service_name.len() + (log.scope_name ?? "").len()
+    let in_indexes = 130 + 2 * ids + words_space(log.body.len()) + 2 * log.severity.len() + 3 * resource.service_name.len()
     (row_space(row) + in_indexes + attributes_space(log.attributes, 8) + attributes_space(resource.attributes, 8)).to_i64()
 }
 

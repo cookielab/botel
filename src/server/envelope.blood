@@ -54,11 +54,11 @@ priv fn sent_key(req: http.Request) -> Option<str> {
 }
 
 /// Stores what is in an envelope. What it refuses by itself doesn't fail the envelope, because SDKs drop all of it then.
-priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held>, mut counts: EnvelopeCounts) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held>, retention: botel.store.Retention, mut counts: EnvelopeCounts) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     try {
         match unpack(req, conn, held, ["gzip", "deflate", "zstd", "br"])? {
-            .Some(body) => post_envelope(req, body, mut counts)?,
-            .None => post_envelope(req, req.body_bytes(), mut counts)?,
+            .Some(body) => post_envelope(req, body, retention, mut counts)?,
+            .None => post_envelope(req, req.body_bytes(), retention, mut counts)?,
         }
     } catch {
         Refused { response } => response,
@@ -118,7 +118,7 @@ priv fn Telemetry.store(telemetry: Telemetry, mut counts: EnvelopeCounts) needs 
     if !telemetry.metrics.is_empty() { counts.metrics.stored = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_metrics(telemetry.metrics)? } }
 }
 
-priv fn post_envelope(req: http.Request, body: [u8], mut counts: EnvelopeCounts) -> http.Response
+priv fn post_envelope(req: http.Request, body: [u8], retention: botel.store.Retention, mut counts: EnvelopeCounts) -> http.Response
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { botel.sentry.Malformed, sql.Error, std.sys.IoError }
 {
@@ -157,3 +157,8 @@ priv fn post_envelope(req: http.Request, body: [u8], mut counts: EnvelopeCounts)
     telemetry.store(mut counts)?
     http.Response.json(200, ReceivedEnvelope { id: envelope.event_id.clone() })
 }
+                record.is_from_page = sender.origin is .Some(_)
+    // It is stored, whatever comes of this. Maintenance does the same later.
+    if sender.origin is .Some(_) {
+        botel.store.make_room(retention, telemetry.size.bytes + body.len) catch { error => std.sys.Stdio.eprintln("botel: a page could not make room: $error") }
+    }
