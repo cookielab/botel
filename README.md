@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). So far it stores traces and logs sent over OTLP, shows traces, logs and calls to language models in the browser and traces and logs in the terminal, and answers queries over HTTP, on the command line and through MCP. The [plan](docs/plan.md) lists what comes next.
+A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces and logs sent over OTLP, shows them and the calls to language models in the browser and in the terminal, and answers queries over HTTP, on the command line and through MCP. It does what Motel does, except that it doesn't observe itself yet. That, metrics and Sentry come next, as the [plan](docs/plan.md) says.
 
 ## Build and run
 
@@ -9,14 +9,34 @@ You need [Mise](https://mise.jdx.dev), Clang 16 or newer, and Linux (arm64 or x8
 ```sh
 mise trust
 mise run build
-build/botel start
+mkdir -p ~/.local/bin && ln -s "$PWD/build/botel" ~/.local/bin/botel
+botel start
 ```
+
+The first build compiles SQLite, which takes about a minute. The link is for the commands below, which expect `botel` in your `PATH`.
 
 `botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. If it runs at another address than the settings want, `start` fails, and `botel restart` moves it. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON, except that `botel restart` opens the terminal interface if it has a terminal. `botel server` runs in the foreground instead, until Ctrl-C. The other commands don't start a second server beside it and don't stop it.
 
-Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Compression is not supported yet. Then open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Logs** searches the logs of all services, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
+### Send telemetry
 
-`botel` without a command does the same in the terminal. It starts the server if necessary and lists the newest traces of a service. `Enter` goes to the waterfall of a trace and to a span, and `Esc` back. `Tab` shows the logs of the service, `[` and `]` change the service, `/` and `f` filter, `y` copies, `o` opens the browser and `?` shows all keys.
+Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Most SDKs do that with two variables:
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:27686
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+```
+
+gRPC, compression and metrics are not supported yet. [The skill for agents](skills/botel-debug/SKILL.md) has examples, also for calls of the AI SDK.
+
+### In the browser
+
+Open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Logs** searches the logs of all services, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
+
+### In the terminal
+
+`botel` without a command starts the server if necessary and lists the newest traces of a service. `Enter` goes to the waterfall of a trace and to a span, and `Esc` back. A call to a language model opens as a conversation: `h` and `l` fold a message, `Enter` shows all of it, and `v` shows the attributes instead. `Tab` shows the logs of the service, `[` and `]` change the service, `/` and `f` filter, `y` copies, `o` opens the browser and `?` shows all keys.
+
+### Queries
 
 Programs read the same data over HTTP:
 
@@ -61,9 +81,11 @@ It asks the server that `botel start` launched, also if that starts or moves lat
 
 `skills/botel-debug` is a skill for coding agents. It explains how to debug an application with Botel. Copy the directory to where your agent looks for skills.
 
-The first build compiles SQLite, which takes about a minute.
+### Data and updates
 
 The state directory, `~/.local/state/botel` by default, holds the database, the log `daemon.log`, and the list of running servers in `instances`. After an update of Botel run `botel restart`, because `botel start` keeps the old server if it still runs. The new one may have to upgrade a large database, which takes minutes. `start` and `restart` wait for that and say so. If you interrupt it, the server goes on.
+
+### Development
 
 `mise run ci` runs every check, the same way CI does. It downloads a browser for the tests of the pages, which on Linux needs [some libraries](https://playwright.dev/docs/browsers#install-system-dependencies). `pnpm dev` in `web/` serves the pages while you change them, with the data of the server at `BOTEL_URL`, by default the one on port 27686. `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
 
@@ -75,10 +97,10 @@ The state directory, `~/.local/state/botel` by default, holds the database, the 
 | `BOTEL_OTEL_HOST` | The host in the base URL. Must be an IPv4 address or `localhost` |
 | `BOTEL_OTEL_PORT` | The port in the base URL |
 | `BOTEL_OTEL_DB_PATH` | `telemetry.sqlite` in the state directory |
-| `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services` and the query commands look |
+| `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services`, the query commands and the terminal interface look |
 | `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui`. The service that query commands ask about if they get none, and that the terminal interface opens with instead of the last one |
-| `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints |
-| `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints |
+| `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints and the terminal interface lists |
+| `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints, and most logs of a service in the terminal interface |
 | `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs and finished traces are deleted |
 | `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs and finished traces are deleted |
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
