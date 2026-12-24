@@ -194,14 +194,14 @@ One Mise task, `ci`, runs everything. Forgejo runs it in one job on the `docker`
 
 ## 9. Self-observation
 
-Off by default, since [2.1](specs/2.1-self-observation.md). The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `log.otlp`. Metrics use our own OTLP encoder, from 3.2b. A background task sends everything to the configured address, by default Botel itself, through bounded queues that drop when full. The address has no name to look up, because nothing can cancel that when the server stops.
+Off by default, since [2.1](specs/2.1-self-observation.md). The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `log.otlp`. Metrics use our own OTLP encoder, since [3.2b](specs/3.2b-own-metrics.md). A background task sends everything to the configured address, by default Botel itself, through bounded queues that drop when full. The address has no name to look up, because nothing can cancel that when the server stops.
 
 What stops loops:
 
-1. Ingest routes, health and maintenance never create spans or logs.
+1. Ingest routes, health and maintenance never create spans or logs. Ingest is only counted.
 2. What the web app asks for only to keep a page up to date carries `X-Botel-Refresh` and isn't recorded.
-3. Export requests carry an `X-Botel-Self` header, and the ingest counters of 3.2b skip them. Neither header gives any rights.
-4. Metrics are sent only when a value has changed.
+3. Export requests carry an `X-Botel-Self` header, and those count in no metric. Neither header gives any rights.
+4. Metrics are cumulative and go all together, once a minute, and every 10 s only while something is counted. Sending only what has changed would make an idle Botel look like one that has stopped.
 5. Exporter failures go to stderr, never to `std.Log`.
 
 Rejected: writing Botel's own telemetry straight into the store, because it would skip the path every other app uses.

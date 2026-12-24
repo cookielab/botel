@@ -245,4 +245,4 @@ For another agent, enter the command `botel` with the argument `mcp`. The agent 
 - **An answer names `SQLITE_TMPDIR`.** SQLite needs temporary files for large lists and for requests with tens of thousands of logs, and cannot write to `/var/tmp` or `/tmp`, as in some containers. Set it to a directory that it can write to, and run `botel restart`.
 - **In a container**, the server ends with the container. Run `botel server`, which stays in the foreground, as its main process.
 
-With `BOTEL_OTEL_ENABLED=1`, Botel also records its own requests, as the service `botel`.
+With `BOTEL_OTEL_ENABLED=1`, Botel also records its own requests and metrics, as the service `botel`.

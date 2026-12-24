@@ -91,7 +91,7 @@ The state directory, `~/.local/state/botel` by default, holds the database, the 
 
 ### Botel in Botel
 
-With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements and its logs as the service `botel`. Run `botel restart` with it if a server already runs. The pages don't record what they ask for only to stay up to date. If `BOTEL_OTEL_EXPORTER_ENDPOINT` names another server, it also gets the addresses of the requests, with the IDs and the texts that somebody searched for.
+With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements, its logs and metrics as the service `botel`. The metrics say what it receives, stores and refuses, how long requests take and wait, and how much memory and disk it uses. Run `botel restart` with it if a server already runs. The pages don't record what they ask for only to stay up to date. If `BOTEL_OTEL_EXPORTER_ENDPOINT` names another server, it also gets the addresses of the requests, with the IDs and the texts that somebody searched for.
 
 ### Development
 
@@ -114,7 +114,7 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |
-| `BOTEL_OTEL_ENABLED` | Off. `1` makes the server record its own requests and logs |
+| `BOTEL_OTEL_ENABLED` | Off. `1` makes the server record its own requests, logs and metrics |
 | `BOTEL_OTEL_EXPORTER_ENDPOINT` | This server. Another OTLP server for them, such as `http://127.0.0.1:4318`, with an IPv4 address or `localhost` |
 | `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel`. Another one, with another port, gives a second, separate daemon |
 | `BOTEL_URL` | The server that `botel mcp` asks. By default it finds one that runs |
