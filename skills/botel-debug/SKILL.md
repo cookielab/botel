@@ -218,6 +218,7 @@ Each group has a `total` for the whole time and `points`, one for each step, wit
 - Restarts are taken care of. `increase` and `count` can have a fraction, because they are spread over the steps between two points.
 - A step without data is missing. Counters and histograms of delta temporality have 0 there if their application sent something else in that step. `inGaps` is what `total` has and no point does, because it was counted in a gap.
 - Steps that end after `completeUntil` are still too low, because not every process has reported. For a process that has just started or ended, that lasts up to 90 s or three times its pace.
+- If several processes of a service run at once, give each a `service.instance.id` of its own in its resource. Otherwise steps can be called complete before all have reported.
 - `total.rate` divides by the time since the window began. An application that ran for 28 s at 10 requests a second has a `total.rate` below 0.1 over an hour. Use the `rate` of its points, or a `lookback` as short as its run.
 - `attr.<key>=<value>` filters, `attrContains` doesn't work here. Attributes of the resource count too, such as `service.instance.id`.
 - `leftOut` says how many groups with lower totals are missing. Raise `limit`, up to 500, or filter. `skippedPoints` counts points with NaN or infinity as their value.
