@@ -92,7 +92,7 @@ priv struct Session {
 }
 
 /// Does what `app` wants after a change, and says how the screen goes on.
-priv fn act(mut session: Session, jobs: std.sync.Channel<Job>, alarms: std.sync.Channel<Option<u64>>, config: botel.Config) -> tui.Action
+priv fn act(mut session: Session, jobs: std.sync.Channel<Job>, programs: std.sync.Channel<Job>, alarms: std.sync.Channel<Option<u64>>, config: botel.Config) -> tui.Action
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
     for effect in std.mem.take(mut session.app.effects) {
@@ -119,6 +119,7 @@ priv fn act(mut session: Session, jobs: std.sync.Channel<Job>, alarms: std.sync.
             .Quit => return .Quit,
         }
         match job {
+            .Ok(ready) if ready is .Run { .. } => { let _ = programs.send(ready.clone()) },
             .Ok(ready) => { let _ = jobs.send(ready.clone()) },
             .Err(message) => session.app.on_message(.Notice(message.clone()), std.sys.Clock.now()),
         }
@@ -147,16 +148,20 @@ pub fn run(config: botel.Config)
     let runtime: tui.Runtime<Msg> = tui.Runtime.new(80, 24, .Dark, terminal.caps_from_env(), options)
     let session = Session { app: App.new(botel.address(config.host, config.port), first_service(config), first_theme(config), is_service_named(config)) }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    // Apart from the queries, so that slow ones don't hold up a copy.
+    let programs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     let messages: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
     let alarms: std.sync.Channel<Option<u64>> = std.sync.Channel.unbounded()
     let wake = terminal.WakeChannel.open()
     let waker = wake.waker()
     scope {
-        // Two, so that a slow query doesn't hold up a copy.
+        // Two each, because a query can be slow, and a program that opens a browser can stay for two seconds.
         let first = fork { work(jobs, messages, waker, config) }
         let second = fork { work(jobs, messages, waker, config) }
+        let third = fork { work(programs, messages, waker, config) }
+        let fourth = fork { work(programs, messages, waker, config) }
         let clock = fork { ring(alarms, messages, waker) }
-        let _ = act(mut session, jobs, alarms, config)
+        let _ = act(mut session, jobs, programs, alarms, config)
         let status = tui.run(
             mut runtime,
             mut session,
@@ -167,23 +172,27 @@ pub fn run(config: botel.Config)
             { mut session, move msg =>
                 if msg is .Due { session.alarm = .None }
                 session.app.on_message(msg, std.sys.Clock.now())
-                act(mut session, jobs, alarms, config)
+                act(mut session, jobs, programs, alarms, config)
             },
             { mut session, event, input =>
                 if !session.app.on_event(event, input, std.sys.Clock.now()) { return .None }
-                act(mut session, jobs, alarms, config)
+                act(mut session, jobs, programs, alarms, config)
             },
         )
         if status != 0 { std.sys.Stdio.eprintln("botel: the terminal is gone: ${(std.os.Errno { code: status }).message()}") }
         std.sys.Process.exit(if status == 0 { 0 } else { 1 })
         // Not reached.
         jobs.close()
+        programs.close()
         alarms.close()
         first.join_ok()
         second.join_ok()
+        third.join_ok()
+        fourth.join_ok()
         clock.join_ok()
     }
     jobs.release()
+    programs.release()
     messages.release()
     alarms.release()
     wake.close()
