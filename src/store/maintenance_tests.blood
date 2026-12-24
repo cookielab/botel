@@ -354,6 +354,57 @@ test "a checkpoint that a reader stops is tried again by an idle pass" {
     }
 }
 
+test "the write-ahead log starts over although SQLite never found a moment without readers" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let progress = Progress { long_log: 100 }
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                sql.exec_script("PRAGMA wal_checkpoint(TRUNCATE)")?
+            }
+            provide { sqlite.Connection(.Reader) } {
+                let tx = sql.Db.begin(.Deferred)?
+                let _ = sql.Db.run(.In(tx), .Query, "SELECT count(*) FROM logs", [], 0)?
+                provide { sqlite.Connection(.Writer) } {
+                    let _ = store_logs("api", [ log(NOW, "filler ".repeat(100), .None, .None)? for _ in 0..1000 ])?
+                }
+            }
+            // Nothing is to be deleted. The next write goes to the start of the log.
+            maintain(Retention { max_age_hours: 1_000_000, ..default_retention() }, mut progress, stop)?
+            provide { sqlite.Connection(.Writer) } {
+                let _ = store_logs("api", [log(NOW, "next", .None, .None)?])?
+                assert sql"PRAGMA wal_checkpoint(NOOP)".query_one<Checkpoint>()?.log < 100
+            }
+        }
+    }
+}
+
+test "compacting ends while requests add as much as three clients do" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            for batch in 0..5 { let _ = store_logs("api", [ log(NOW, prose(batch * 1000 + i, 300), .None, .None)? for i in 0..1000 ])? }
+            sql.exec_script("DELETE FROM logs WHERE id <= 2000")?
+            let steps: u64 = 0
+            let budget = -MERGE_PAGES
+            while merge_indexes(budget)? {
+                budget = MERGE_PAGES
+                steps += 1
+                assert steps < 40
+                for client in 0..3 { let _ = store_logs("api", [ log(NOW, prose(6000 + steps * 90 + client * 30 + i, 300), .None, .None)? for i in 0..30 ])? }
+            }
+        }
+    }
+}
+
 test "compacting ends, and gets to the end, while requests write" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
@@ -368,9 +419,9 @@ test "compacting ends, and gets to the end, while requests write" {
             sql.exec_script("INSERT INTO log_body_fts(log_body_fts) VALUES ('optimize')")?
             sql.exec_script("DELETE FROM logs WHERE id % 4 = 0")?
             let steps: u64 = 0
-            let budget = -MERGE_PAGES
+            let budget: i64 = -100
             while merge_indexes(budget)? {
-                budget = MERGE_PAGES
+                budget = 100
                 steps += 1
                 assert steps < 100
                 for _ in 0..3 { let _ = store_logs("api", [log(NOW, "new", .None, .None)?])? }

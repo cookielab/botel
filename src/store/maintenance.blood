@@ -16,6 +16,8 @@ pub struct Progress {
     pub log_id: i64 = 0,
     /// The file has yet to shrink, because a reader was in the way.
     pub needs_checkpoint: bool = false,
+    /// The length of the write-ahead log at which it is emptied between two steps.
+    pub long_log: i64 = LONG_LOG,
 }
 
 /// About the most that one step deletes. All other writes wait for it.
@@ -29,10 +31,17 @@ priv const MAX_UNCOMPACTED: i64 = 128 * 1024 * 1024
 priv const UNCOMPACTED_PART: i64 = 20
 /// Rows that one step of a check reads.
 priv const CHECK_ROWS: i64 = 5000
-/// Pages that one step merges in a full-text index, or gives back to the file system. SQLite looks through all free
-/// pages for each that it gives back, which takes long if there are many.
-priv const MERGE_PAGES: i64 = 100
+/// Pages that one step merges in a full-text index. It has to be more than requests add between two steps, or compacting
+/// never ends, and nothing is deleted meanwhile.
+priv const MERGE_PAGES: i64 = 1000
+/// Pages that one step gives back to the file system. SQLite looks through all free pages for each, which takes long if
+/// there are many.
 priv const VACUUM_PAGES: i64 = 200
+/// Pages of a write-ahead log that is too long. SQLite empties it from 4,000 on, but only at a moment when nobody reads.
+priv const LONG_LOG: i64 = 8000
+/// How long a checkpoint waits for readers. The limit is well below the 5 s that a request waits for the writer.
+priv const CHECKPOINT_WAIT_MS: i64 = 100
+priv const MAX_CHECKPOINT_WAIT_MS: i64 = 2000
 /// Free pages are left for new data up to one in this many.
 priv const FREE_PAGES_KEPT: i64 = 20
 
@@ -196,7 +205,7 @@ priv fn merge_indexes(budget: i64) -> bool needs { sql.Db } fails { sql.Error } 
         let _ = sql"INSERT INTO ${sql.frag(name)}(${sql.frag(name)}, rank) VALUES ('merge', $budget)".exec()?
         // Every page written is a change, so a merge with fewer changes than its budget has come to the end. Requests
         // add small parts all the time. Waiting until none is left could take forever.
-        if sql"SELECT total_changes()".scalar<i64>()? - before >= MERGE_PAGES { more = true }
+        if sql"SELECT total_changes()".scalar<i64>()? - before >= budget.abs() { more = true }
     }
     more
 }
@@ -232,25 +241,37 @@ priv struct Checkpoint {
 }
 
 /// Moves the write-ahead log into the database, which shrinks the file, and lets the log start over. Returns whether
-/// it got to the end.
-priv fn checkpoint() -> bool needs { sql.Db } fails { sql.Error } {
-    // It waits for readers and holds the writer meanwhile. The next pass can do what this one leaves.
+/// it got to the end. It waits up to `wait_ms` for readers and holds the writer meanwhile.
+priv fn checkpoint(wait_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let wait = sql"PRAGMA busy_timeout".scalar<i64>()?
-    sql.exec_script("PRAGMA busy_timeout = 100")?
+    sql.exec_script("PRAGMA busy_timeout = $wait_ms")?
     let done = try sql"PRAGMA wal_checkpoint(RESTART)".query_one<Checkpoint>()
     sql.exec_script("PRAGMA busy_timeout = $wait")?
     done?.busy == 0
+}
+
+/// Empties the write-ahead log if it is long. While others read all the time, SQLite never gets to that by itself.
+priv fn shorten_log(mut progress: Progress) needs { sql.Db } fails { sql.Error } {
+    let pages = sql"PRAGMA wal_checkpoint(NOOP)".query_one<Checkpoint>()?.log
+    // It may have started over by itself since the last try.
+    if pages < LONG_LOG { progress.long_log = std.num.min(progress.long_log, LONG_LOG) }
+    if pages < progress.long_log { return }
+    // Slow readers can stop it. Waiting for them after every step would keep others from writing, so it tries again once
+    // the log has grown, and waits longer then.
+    let wait_ms = std.num.min(pages * CHECKPOINT_WAIT_MS / LONG_LOG, MAX_CHECKPOINT_WAIT_MS)
+    progress.long_log = if checkpoint(wait_ms)? { LONG_LOG } else { pages + LONG_LOG }
 }
 
 /// How long the writer is free for others between two steps.
 priv const PAUSE_NS: u64 = 10_000_000
 
 /// Merges the full-text indexes until no entries of deleted rows are left. Returns false if `stop` came first.
-priv fn compact(stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+priv fn compact(mut progress: Progress, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
     let budget = -MERGE_PAGES
     while provide { sqlite.Connection(.Upkeep) } { merge_indexes(budget)? } {
         budget = MERGE_PAGES
         if stop.wait_timeout(PAUSE_NS) { return false }
+        provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? }
     }
     provide { sqlite.Connection(.Upkeep) } { reset_deleted()? }
     true
@@ -269,7 +290,7 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
         let traces = provide { sqlite.Connection(.Upkeep) } { expire_traces(retention, cutoff_ms)? }
         if stop.wait_timeout(PAUSE_NS) { return }
         let logs = provide { sqlite.Connection(.Upkeep) } { expire_logs(retention, cutoff_ms)? }
-        if provide { sqlite.Connection(.Upkeep) } { needs_compacting(retention)? } && !compact(stop)? { return }
+        if provide { sqlite.Connection(.Upkeep) } { needs_compacting(retention)? } && !compact(mut progress, stop)? { return }
         // Live data goes only once nothing old is left, neither rows nor many of their entries in the indexes.
         if !traces && !logs {
             traces = provide { sqlite.Connection(.Upkeep) } { evict_traces(retention)? }
@@ -278,6 +299,7 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
         }
         if !traces && !logs { break }
         progress.needs_checkpoint = true
+        provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? }
     }
     provide { sqlite.Connection(.Upkeep) } { delete_orphans(mut progress)? }
     loop {
@@ -285,5 +307,6 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
         if !provide { sqlite.Connection(.Upkeep) } { free_pages()? } { break }
         progress.needs_checkpoint = true
     }
-    if progress.needs_checkpoint { progress.needs_checkpoint = !provide { sqlite.Connection(.Upkeep) } { checkpoint()? } }
+    provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? }
+    if progress.needs_checkpoint { progress.needs_checkpoint = !provide { sqlite.Connection(.Upkeep) } { checkpoint(CHECKPOINT_WAIT_MS)? } }
 }
