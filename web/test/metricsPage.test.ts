@@ -102,6 +102,19 @@ test("what the answer leaves out is said", () => {
 		}))
 })
 
+test("what counted down in a gap is said, and so are points without a number", () => {
+	const metrics = [
+		series([group("/cart", [1, 2, 3, 4], { inGaps: -46.7, total: { last: 1, increase: 1, rate: 1 } })], { isMonotonic: false }),
+		series([], { serviceName: "mail", type: "gauge", skippedPoints: 55 }),
+	]
+	return open("/metrics?name=requests&by=route", fakeServer({ [PATH]: () => answer(metrics) }), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(Locator.text("While nothing arrived, the sum changed by -46.7 in all")).toExist()
+			yield* play.expect(HtmlLocator.role("columnheader", text("In gaps"))).toExist()
+			yield* play.expect(HtmlLocator.role("region", text(/^mail/))).toHaveText(/55 points arrived in this time, but none had a finite number/)
+		}))
+})
+
 test("percentiles say that they are estimates, and which ones can be higher", () => {
 	const stats = { count: 5, average: 3, p50: 2, p95: 10, p99: 10, atLeast: ["p95", "p99"] }
 	const metric = series([{ group: null, seriesCount: 1, isEstimate: true, total: stats, completeUntil: at(4), points: [{ time: at(0), ...stats }] }], { type: "histogram", unit: "s", isMonotonic: null })

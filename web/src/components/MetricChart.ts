@@ -246,7 +246,7 @@ export const MetricChart = Html.component({
 			),
 		)
 
-		const hasGaps = lines.some(({ group }) => (group.inGaps ?? 0) > 0)
+		const hasGaps = lines.some(({ group }) => (group.inGaps ?? 0) !== 0)
 		const hasTotal = lines.some(({ total }) => total !== undefined) && view.id !== "last"
 		const legend = () => {
 			const head = "border-b border-line px-2 py-1.5 font-normal whitespace-nowrap text-ink-3"
@@ -288,12 +288,15 @@ export const MetricChart = Html.component({
 		}
 
 		const drawn = [...new Set(lines.map(({ group }) => group))]
-		const gaps = drawn.reduce((sum, { inGaps = 0 }) => sum + inGaps, 0)
+		const inGaps = drawn.reduce((sum, { inGaps = 0 }) => sum + inGaps, 0)
+		const gaps = amountInGaps(metric, inGaps)
 		const notes = [
 			cut > 0 && `${plural(cut, "more group")} ${cut === 1 ? "is" : "are"} not shown. These are the ${lines.length} with the highest ${RANKS[rank] ?? rank} over the whole time. A filter leaves fewer.`,
 			metric.leftOut > 0 && rank !== serverRank && `The server chose them by their ${RANKS[serverRank]} from ${plural(metric.groups.length + metric.leftOut, "group")}, so one with a higher ${RANKS[rank] ?? rank} can be missing.`,
 			lines.some(({ values, pending }) => values.some((value, step) => value !== undefined && step >= pending)) && "The dotted end can still change: its time isn't over, or not every process has reported yet.",
-			gaps > 0 && `${amountInGaps(metric, gaps)} ${metric.type === "sum" ? "of the increase was" : "of the values were"} counted in gaps, while nothing arrived. Nobody knows when, so no point of the chart has them.`,
+			hasGaps && (metric.type === "sum" && metric.isMonotonic !== true
+				? `While nothing arrived, ${Math.abs(inGaps) < 1e-9 ? "some groups went up and others down by as much" : `the sum changed by ${gaps} in all`}. Nobody knows when, so no point of the chart has that.`
+				: `${gaps} ${metric.type === "sum" ? "of the increase was" : "of the values were"} counted in gaps, while nothing arrived. Nobody knows when, so no point of the chart has them.`),
 			metric.skippedPoints > 0 && `${plural(metric.skippedPoints, "point")} had no finite number as the value and ${metric.skippedPoints === 1 ? "is" : "are"} left out.`,
 			/^(p\d|percentiles)/.test(view.id) && drawn.some(({ isEstimate }) => isEstimate) && "Percentiles are estimates from the buckets of the histogram.",
 			lines.some(({ atLeast, totalAtLeast }) => totalAtLeast || atLeast.includes(true)) && "Values with ≥ are in the last bucket, which has no upper bound. The real ones can be higher.",

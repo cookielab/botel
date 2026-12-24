@@ -213,12 +213,15 @@ export const MetricsPageNoDeps = Html.component({
 								// The number is that of all series, also with a filter.
 								filters.length === 0 && fact("Series", metric.seriesCount.toLocaleString("en-US")),
 							),
-							MetricChart(h, { key: identityOf(metric), props: { metric, meta, route: h.props.route } }),
+							metric.groups.length > 0
+								? MetricChart(h, { key: identityOf(metric), props: { metric, meta, route: h.props.route } })
+								: h.p.class("text-ink-2").children(`${plural(metric.skippedPoints, "point")} arrived in this time, but none had a finite number as its value.`),
 						)
 					}),
 				)
 
 			const error = Option.getOrUndefined(AsyncResult.error(h.queries.series))
+			const drawable = (series?.data ?? []).filter(({ groups }) => groups.length > 0)
 			return h.section.class("min-w-0 flex-1").children(
 				h.div.class("px-4 pt-2 md:px-6").children(
 					h.a.attr("href", AppRoute.Metrics.href({ search: { service } })).class("text-teal hover:underline").children(service === undefined ? "All metrics" : `Metrics of ${clip(service)}`),
@@ -234,7 +237,7 @@ export const MetricsPageNoDeps = Html.component({
 							)
 						)),
 					),
-					series !== undefined && series.data.length > 0 && viewSelect(series.data),
+					drawable.length > 0 && viewSelect(drawable),
 					select("Group by", by ?? "", [{ id: "", label: "Nothing" }, ...named(by === undefined || keys.includes(by) ? keys : [by, ...keys])], (by) => MetricsPageMessage.SelectedGroup({ by })),
 					select("Filter by", key, [{ id: "", label: "Attribute" }, ...named(keys.filter((key) => !filters.some((filter) => filter.key === key)))], (key) => MetricsPageMessage.SelectedKey({ key })),
 					key !== "" && select("is", "", [
@@ -266,7 +269,7 @@ export const MetricsPageNoDeps = Html.component({
 						what: "the metric",
 						retry: MetricsPageMessage.ClickedRefresh(),
 						children: ({ data, meta }) => {
-							const found = data.filter(({ groups }) => groups.length > 0)
+							const found = data.filter(({ groups, skippedPoints }) => groups.length > 0 || skippedPoints > 0)
 							return found.length > 0 ? charts(found, meta) : nothing()
 						},
 					}),
