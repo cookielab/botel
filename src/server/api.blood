@@ -99,6 +99,8 @@ priv fn database_failure(error: sql.Error) -> http.Response {
         .Busy => failure(503, "the database is busy"),
         .Timeout => failure(503, "the database took too long"),
         .Usage => failure(TOO_LARGE, botel.store.LONG_NAMES.clone()),
+        // What a query sorts goes there if it is large.
+        .Connection | .Internal => failure(500, "SQLite failed. If its directory for temporary files is full or not writable, set SQLITE_TMPDIR to another one"),
         _ => failure(500, "database error: $error"),
     }
 }
