@@ -553,6 +553,34 @@ test "a percentile at the end of a bucket does not jump over the empty one behin
     }
 }
 
+test "a percentile is never above the highest value or below the lowest one, if both are known" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Without them, the percentiles of the first step would be 10, 19 and 19.8.
+            send_points("histogram", CUMULATIVE, "${histogram(0, 60, 10, "80,\"min\":2,\"max\":12", "5,5,0,0")},${histogram(0, 120, 10, "80,\"min\":2,\"max\":12", "5,5,0,0")}")?
+            let other: Vec<str> = [
+                // Nothing yet, so it has none, which says nothing about the values of the first one.
+                histogram(0, 60, 0, "0", "0,0,0,0"),
+                histogram(0, 120, 10, "135,\"min\":13,\"max\":14", "0,10,0,0"),
+                histogram(0, 180, 20, "200", "10,10,0,0"),
+                histogram(0, 240, 30, "285,\"min\":8,\"max\":14", "20,10,0,0"),
+            ]
+            send_points("histogram", CUMULATIVE, std.text.join(other, ","), label("process.pid", "2"))?
+            expect_lines(series_text(five_minutes())?, [
+                // Of 10 values nobody knows the highest.
+                "- 2 {count:40,average:9.125,p50:8,p95:18.6666666667,p99:19.7333333333}",
+                "0 {count:10,average:8,p50:10,p95:12,p99:12}",
+                "1 {count:10,average:13.5,p50:14,p95:14,p99:14}",
+                "2 {count:10,average:6.5,p50:5,p95:9.5,p99:9.9}",
+                "3 {count:10,average:8.5,p50:8,p95:9.5,p99:9.9}",
+            ])
+        }
+    }
+}
+
 test "histograms go on when their bounds change, and mix with those that have others or none" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

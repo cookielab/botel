@@ -159,6 +159,8 @@ priv struct PointRow {
     /// The count of histograms and summaries.
     pub value: Amount,
     pub sum: Amount,
+    pub min: Amount,
+    pub max: Amount,
     pub distribution: Option<str>,
 }
 
@@ -284,12 +286,16 @@ priv fn Cell.add(mut cell: Cell, flow: Flow, share: f64, from_ms: i64, to_ms: i6
         cell.summed += flow.amount * share
     }
     let .Some(buckets) = flow.buckets else { return 0 }
+    // Without a value there is no lowest and no highest one.
+    if !buckets.counts.any({ count => count > 0.0 }) { return 0 }
     for held in mut cell.buckets {
         if held.bounds != buckets.bounds { continue }
         for i in 0..std.num.min(held.counts.len(), buckets.counts.len()) { held.counts[i] += buckets.counts[i] * share }
+        held.min = std.num.min(held.min, buckets.min)
+        held.max = std.num.max(held.max, buckets.max)
         return 0
     }
-    cell.buckets.push(Buckets { bounds: buckets.bounds, counts: [ count * share for count in buckets.counts ] })
+    cell.buckets.push(Buckets { counts: [ count * share for count in buckets.counts ], ..buckets })
     buckets.counts.len()
 }
 
@@ -584,7 +590,7 @@ priv struct Reader {
 /// The next points, with their place in `series`. There are none at the end.
 priv fn Reader.read(mut reader: Reader, reading: Reading, now_ms: i64, mut budget: Budget) -> Vec<PointRow> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
     let is_number = reading.type is .Gauge | .Sum
-    let columns = if is_number { "p.value, NULL AS sum, NULL AS distribution" } else { "p.count AS value, p.sum, p.distribution_json AS distribution" }
+    let columns = if is_number { "p.value, NULL AS sum, NULL AS min, NULL AS max, NULL AS distribution" } else { "p.count AS value, p.sum, p.min, p.max, p.distribution_json AS distribution" }
     while reader.next < reader.series.len() {
         budget.check()?
         let first = reader.next
@@ -634,7 +640,7 @@ priv fn more_buckets(new: Option<Buckets>, old: Option<Buckets>) -> Option<Bucke
     let .Some(a) = new else { return .None }
     let .Some(b) = old else { return .None }
     if a.bounds != b.bounds || a.counts.len() != b.counts.len() { return .None }
-    .Some(Buckets { bounds: a.bounds, counts: [ a.counts[i] - b.counts[i] for i in 0..a.counts.len() ] })
+    .Some(Buckets { counts: [ a.counts[i] - b.counts[i] for i in 0..a.counts.len() ], ..a })
 }
 
 /// Since when the value of the first point of a stream was counted, if that is known.
@@ -681,7 +687,11 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
         time_ms: row.time_ms,
         value: row.value,
         sum: row.sum,
-        buckets: if reading.type is .Histogram && row.distribution is .Some(text) { .Some(read_buckets(text, mut group.bounds)) } else { .None },
+        buckets: if reading.type is .Histogram && row.distribution is .Some(text) {
+            .Some(Buckets { min: row.min.finite() ?? std.f64.NEG_INFINITY, max: row.max.finite() ?? std.f64.INFINITY, ..read_buckets(text, mut group.bounds) })
+        } else {
+            .None
+        },
     }
     if reading.type is .Summary && step >= 0 && row.distribution is .Some(text) { group.cells[step.to_u64()].set_quantiles(text, place) }
     if reading.type is .Gauge && step >= 0 && row.value.finite() is .Some(value) {

@@ -61,8 +61,8 @@ test.each([
 	expect((await series("open")).groups[0]!.total).toMatchObject({ last: 3, increase: 3 })
 	expect((await series("load")).groups[0]!.total).toEqual({ last: 2, average, min: 1, max: 6 })
 	const latency = (await series("duration", "attr.route")).groups[0]!
-	// 90 values of 7 and 10 of 300. The median is value 50 of the 90, five ninths up its bucket.
-	expect(latency.total).toEqual({ count: 100, average: 36.3, p50: 7.77777777778, p95: 375, p99: 475 })
+	// 90 values of 7 and 10 of 300. The median is value 50 of the 90, five ninths up its bucket. Nothing is above 300.
+	expect(latency.total).toEqual({ count: 100, average: 36.3, p50: 7.77777777778, p95: 300, p99: 300 })
 	expect(latency.isEstimate).toBe(true)
 	expect(summed(latency, "count")).toBeCloseTo(100, 6)
 

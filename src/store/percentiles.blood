@@ -13,6 +13,9 @@ pub struct Bounds {
 pub struct Buckets {
     pub bounds: u64,
     pub counts: Vec<f64>,
+    /// No value is outside of these. They are infinite if that isn't known.
+    pub min: f64 = std.f64.NEG_INFINITY,
+    pub max: f64 = std.f64.INFINITY,
 }
 
 /// The numbers in a JSON list whose first one begins at `at`. `"NaN"`, `"Infinity"` and `"-Infinity"` are texts, as in OTLP.
@@ -67,6 +70,8 @@ pub struct Edge {
 pub struct Spread {
     pub edges: Vec<Edge>,
     pub total: f64,
+    pub min: f64,
+    pub max: f64,
 }
 
 @derive(Copy)
@@ -80,7 +85,10 @@ pub struct Percentile {
 pub fn Spread.of(all: [Buckets], known: [Bounds]) -> Spread {
     let edges: Vec<Edge> = []
     let total: f64 = 0.0
+    let (min, max) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
     for buckets in all {
+        min = std.num.min(min, buckets.min)
+        max = std.num.max(max, buckets.max)
         let bounds = known[buckets.bounds].list.view_of()
         for i in 0..std.num.min(buckets.counts.len(), bounds.len + 1) {
             let count = buckets.counts[i]
@@ -103,11 +111,17 @@ pub fn Spread.of(all: [Buckets], known: [Bounds]) -> Spread {
         }
     }
     edges.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
-    Spread { edges, total }
+    Spread { edges, total, min, max }
 }
 
 /// The value below which the `share` of all values lies, or `.None` if the buckets say nothing about it.
 pub fn Spread.percentile(spread: Spread, share: f64) -> Option<Percentile> {
+    let .Some(found) = spread.estimate(share) else { return .None }
+    // The lowest and the highest value are inside of their buckets, where the estimate doesn't know them.
+    .Some(Percentile { value: std.num.max(std.num.min(found.value, spread.max), spread.min), ..found })
+}
+
+priv fn Spread.estimate(spread: Spread, share: f64) -> Option<Percentile> {
     let edges = spread.edges.view_of()
     if edges.len == 0 { return .None }
     let rank = share * spread.total
