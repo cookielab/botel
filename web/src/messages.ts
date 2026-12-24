@@ -114,7 +114,7 @@ const resultOf = (output: unknown): { readonly isError: boolean; readonly parts:
 }
 
 /** The versions 4 to 6 of the AI SDK write `text`, `toolCallId` and `input` or `args`, version 7 `content`, `id` and `arguments`. */
-const partsOf = (part: unknown, toolNames: ReadonlyMap<unknown, string>): ReadonlyArray<Part> => {
+const partsOf = (part: unknown, toolNames: ReadonlyMap<unknown, string | undefined>): ReadonlyArray<Part> => {
 	if (Predicate.isString(part)) return part === "" ? [] : [Part.Text({ text: withoutFiles(part) })]
 	if (!isPart(part)) return [Part.Other({ type: "unknown", text: pretty(part) })]
 	const key = textKey(part, "text", "content")
@@ -168,12 +168,18 @@ export const messagesOf = (prompt: unknown): ReadonlyArray<Message> => {
 		const rest = unread(prompt, "system", "prompt", "messages")
 		if (rest.length > 0) messages.push({ role: "unknown", content: [], rest })
 	}
-	const toolNames = new Map<unknown, string>()
-	for (const part of messages.flatMap(({ content }) => content)) {
-		const name = isPart(part) ? nameOf(part) : undefined
-		if (name !== undefined && isPart(part)) toolNames.set(idOf(part), name)
-	}
-	return messages.map(({ role, content, rest }) => ({ role, parts: [...content.flatMap((part) => partsOf(part, toolNames)), ...rest] }))
+	// The last call with each ID, because a model can use one again.
+	const toolNames = new Map<unknown, string | undefined>()
+	return messages.map(({ role, content, rest }) => ({
+		role,
+		parts: [
+			...content.flatMap((part) => {
+				if (isPart(part) && (part.type === "tool-call" || part.type === "tool_call") && idOf(part) !== undefined) toolNames.set(idOf(part), nameOf(part))
+				return partsOf(part, toolNames)
+			}),
+			...rest,
+		],
+	}))
 }
 
 /** The words in the preview of a prompt, which is the beginning of its JSON and cut anywhere. */

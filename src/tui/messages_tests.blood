@@ -115,3 +115,16 @@ test "what is not understood is shown as it is, and nothing disappears" {
     // What the SDK adds for a provider says nothing about the conversation.
     assert said(r#"[{"role":"user","content":[{"type":"text","text":"Hi","providerOptions":{"anthropic":{"cacheControl":{"type":"ephemeral"}}}}]}]"#) == ["user: USER  | Hi"]
 }
+
+test "an answer belongs to the last call before it that has its ID" {
+    let version_5 = r#"[{"role":"tool","content":[{"type":"tool-result","toolCallId":"0","output":"early"}]},
+        {"role":"assistant","content":[{"type":"tool-call","toolCallId":"0","toolName":"read","input":{"path":"a"}}]},{"role":"tool","content":[{"type":"tool-result","toolCallId":"0","output":"A"}]},
+        {"role":"assistant","content":[{"type":"tool-call","toolCallId":"0","toolName":"list","input":{"path":"b"}}]},{"role":"tool","content":[{"type":"tool-result","toolCallId":"0","output":"B"}]}]"#
+    let version_7 = r#"[{"role":"tool","parts":[{"type":"tool_call_response","id":"0","response":"early"}]},
+        {"role":"assistant","parts":[{"type":"tool_call","id":"0","name":"read","arguments":{"path":"a"}}]},{"role":"tool","parts":[{"type":"tool_call_response","id":"0","response":"A"}]},
+        {"role":"assistant","parts":[{"type":"tool_call","id":"0","name":"list","arguments":{"path":"b"}}]},{"role":"tool","parts":[{"type":"tool_call_response","id":"0","response":"B"}]}]"#
+    for prompt in [version_5, version_7] {
+        let found = said(prompt)
+        assert [found[0].clone(), found[2].clone(), found[4].clone()] == ["tool: TOOL RESULT · tool  | early", "tool: TOOL RESULT · read a | A", "tool: TOOL RESULT · list b | B"]
+    }
+}

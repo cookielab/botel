@@ -33,6 +33,13 @@ test.for([
 	expect(messagesOf(prompt)).toEqual(conversation)
 })
 
+test("an answer belongs to the last call before it that has its ID", () => {
+	const call = (name: string) => ({ role: "assistant", parts: [{ type: "tool_call", id: "0", name, arguments: {} }] })
+	const answer = { role: "tool", parts: [{ type: "tool_call_response", id: "0", response: "ok" }] }
+	const names = messagesOf([answer, call("read"), answer, call("list"), answer]).flatMap(({ parts }) => parts.flatMap((part) => (part._tag === "ToolResult" ? [part.name] : [])))
+	expect(names).toEqual([null, "read", "list"])
+})
+
 test("the prompt of the outer call holds instructions, a text and messages side by side", () => {
 	const user = (text: string) => ({ role: "user", parts: [Part.Text({ text })] })
 	const system = { role: "system", parts: [Part.Text({ text: "Be brief." })] }

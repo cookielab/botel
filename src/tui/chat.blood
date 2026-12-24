@@ -129,14 +129,17 @@ pub fn chunks_of(prompt: std.json.Value, response: Option<str>) -> Vec<Chunk> {
     let reader = read_prompt(prompt)
     if response is .Some(text) && !text.is_empty() { add_message(mut reader, "response", [Chunk { kind: .Response, body: without_files(text) }]) }
     let chunks = reader.chunks
-    let calls: Vec<(str, u64)> = []
-    for i in 0..chunks.len() { if chunks[i].kind == .ToolCall && !chunks[i].call_id.is_empty() { calls.push((chunks[i].call_id.clone(), i)) } }
-    calls.sort_by { a, b => a.0.cmp(b.0) }
+    // The last call with each ID, because a model can use one again. The IDs are whatever somebody sent, so no hash.
+    let calls: std.BTreeMap<str, u64> = std.BTreeMap.new()
     for i in 0..chunks.len() {
-        if chunks[i].kind != .ToolResult { continue }
         let id = chunks[i].call_id.clone()
-        let found = calls.view_of().binary_search_by({ call => call.0.cmp(id) }) catch { NotFound => continue }
-        let (name, summary) = (chunks[calls[found].1].name.clone(), chunks[calls[found].1].summary.clone())
+        if chunks[i].kind == .ToolCall && !id.is_empty() {
+            calls.insert(id, i)
+            continue
+        }
+        if chunks[i].kind != .ToolResult { continue }
+        let .Some(found) = calls.get_cloned(id) else { continue }
+        let (name, summary) = (chunks[found].name.clone(), chunks[found].summary.clone())
         if chunks[i].name.is_empty() { chunks[i].name = name }
         chunks[i].summary = summary
     }
