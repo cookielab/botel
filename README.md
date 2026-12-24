@@ -13,7 +13,7 @@ mkdir -p ~/.local/bin && ln -s "$PWD/build/botel" ~/.local/bin/botel
 botel start
 ```
 
-The first build compiles SQLite, which takes about a minute. The link is for the commands below, which expect `botel` in your `PATH`.
+The first build compiles SQLite, which takes about a minute. The link is for the commands below, which expect `botel` in your `PATH`, so `~/.local/bin` must be in it.
 
 `botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. If it runs at another address than the settings want, `start` fails, and `botel restart` moves it. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON, except that `botel restart` opens the terminal interface if it has a terminal. `botel server` runs in the foreground instead, until Ctrl-C. The other commands don't start a second server beside it and don't stop it.
 
