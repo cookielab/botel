@@ -29,6 +29,12 @@ ar rcs sqlite/lib/libbotel_sqlite3.a sqlite3.o
 blood test sqlite --asan
 ```
 
+Other packages need more:
+
+- `src/server` fails until `build/web` exists. `mise run assets` makes it.
+- `src/store` needs a library without `-DSQLITE_DEBUG`. With it, a test of retention reaches its deadline on the arm64 machine.
+- `src/store` always exits with 2, because two property tests run only in the VM. Nothing failed if the last line says `failed=0` and `refused=2`.
+
 ## Upgrade
 
 Change the version in `mise.toml`, then run:
