@@ -1,23 +1,24 @@
 ---
 name: botel-debug
-description: Debug applications with Botel, a local OpenTelemetry store with a query API. Use when the user wants to debug with evidence from traces or logs, wants temporary debug instrumentation that can be removed later, needs to inspect calls to language models, or needs a repo to send OTLP/HTTP telemetry to a local Botel server. If the target repo uses Effect or @effect/*, also read references/effect.md.
+description: Debug applications with Botel, a local OpenTelemetry store with a query API. Use when the user wants to debug with evidence from traces, logs or metrics, wants to know what got slower or fails more often, wants temporary debug instrumentation that can be removed later, needs to inspect calls to language models, or needs a repo to send OTLP/HTTP telemetry to a local Botel server. If the target repo uses Effect or @effect/*, also read references/effect.md.
 ---
 
 # Botel debug
 
-You are in **debug mode**. Find the cause in runtime data before you change behavior. Botel is the local server that collects the traces and logs of the application and answers queries about them.
+You are in **debug mode**. Find the cause in runtime data before you change behavior. Botel is the local server that collects the traces, logs and metrics of the application and answers queries about them.
 
 Default local server:
 
 - Base URL: `http://127.0.0.1:27686`
 - OTLP traces: `POST /v1/traces`
 - OTLP logs: `POST /v1/logs`
+- OTLP metrics: `POST /v1/metrics`
 - Encodings: JSON (`Content-Type: application/json`) and protobuf (`application/x-protobuf`), also compressed with gzip
 - Query API: `GET /api/*`
 - OpenAPI: `GET /openapi.json`
 - Auth: none
 
-Botel doesn't store metrics yet. If the user gives another URL, use it instead.
+If the user gives another URL, use it instead.
 
 If you have tools named `botel_*`, use them for the queries below: they ask the same routes. Only `aiText`, the facet `attribute_values`, and `attrContains` in the trace search and in the statistics of traces and logs need `curl`. Call `botel_status` if a tool fails. Otherwise use `curl`, or the commands of `botel`, which print JSON and also work while the server is stopped:
 
@@ -25,6 +26,7 @@ If you have tools named `botel_*`, use them for the queries below: they ask the 
 botel services
 botel search-spans <service> [operation] [parent=<operation>] [attr.<key>=<value> attrContains.<key>=<text> ...]
 botel search-logs <service> [body] [attr.<key>=<value> ...]
+botel metric-series <name> [service] [groupBy=attr.<key>] [lookback=<time>] [step=<time>] [attr.<key>=<value> ...]
 botel trace <trace-id>
 botel trace-logs <trace-id>
 ```
@@ -47,7 +49,7 @@ Send telemetry to the `url` in the output, which can differ from the default. Af
 
 One server serves all projects on the machine. Ask before you run `botel stop` or `botel restart`, because other projects may use it.
 
-`GET /api/services` lists the services that sent something in the last day.
+`GET /api/services` lists the services that sent traces or logs in the last day, and `GET /api/metrics` the metrics with their services.
 
 ### 2. Write down hypotheses
 
@@ -98,7 +100,7 @@ curl "http://127.0.0.1:27686/api/traces/search?service=<service>&attr.debug.hypo
 
 Mark each hypothesis as **CONFIRMED**, **REJECTED** or **INCONCLUSIVE**. Cite the spans, logs or attribute values that show it.
 
-If nothing comes back, check `GET /api/services` first. Exporters send in batches, so a short script must flush its exporter before it ends.
+If nothing comes back, check `GET /api/services` and `GET /api/metrics` first. Exporters send in batches, so a short script must flush its exporter before it ends.
 
 ### 6. Fix only with evidence
 
@@ -141,7 +143,7 @@ In other languages use their comment syntax, such as `# #region botel debug` in 
 
 ## Query patterns
 
-Searches and lists look back one hour by default. `lookback=6h` or `lookback=1d` looks further, up to one day. The logs of one trace or span have no such limit. `limit` sets the number of results.
+Searches and lists look back one hour by default. `lookback=6h` or `lookback=1d` looks further, up to one day. Metrics and the logs of one trace or span have no such limit. `limit` sets the number of results.
 
 Two prefixes filter by attribute:
 
@@ -182,6 +184,44 @@ To follow one request:
 If `meta.truncated` is `true`, there are more results. Lists of traces and logs then continue with `cursor=<meta.nextCursor>`. For the others raise `limit`.
 
 `GET /openapi.json` describes every route and parameter.
+
+## Metrics
+
+Metrics show **what changed and since when**: which route got slower, whether errors became more frequent, whether memory grows. Traces and logs then show why. Three steps:
+
+```bash
+# 1. What is measured, with type and unit
+curl "http://127.0.0.1:27686/api/metrics?service=<service>"
+
+# 2. Which attributes tell the series apart, and their values with the number of series, not of requests
+curl "http://127.0.0.1:27686/api/metrics/attributes?name=<metric>&service=<service>"
+
+# 3. The metric over time, one group for each value of an attribute
+curl "http://127.0.0.1:27686/api/metrics/series?name=<metric>&service=<service>&groupBy=attr.<key>&lookback=1h&step=5m"
+```
+
+The tools are `botel_metrics`, `botel_metric_attributes` and `botel_metric_series`.
+
+Each group has a `total` for the whole time and `points`, one for each step, with the start of the step as `time`:
+
+| Type | Fields |
+|---|---|
+| Gauge | `last`, `average`, `min`, `max` |
+| Sum | `increase`, and `rate` per second. One that can also decrease, such as open connections, has `last` too |
+| Histogram | `count`, `average`, `p50`, `p95`, `p99` |
+| Summary | `count`, `average`, `quantiles` |
+
+- **Compare the points of a group with each other, not only the totals.** A route that was always slow has a high total too. One that got slower has points that rise.
+- Look at `count` as well. A percentile of three requests says little.
+- **Choose `lookback` and `step` for the run.** By default an hour has steps of 5 minutes, so a run of three minutes is one or two points. `lookback=5m&step=15s` shows when it changed. A step shorter than the time between two exports shows nothing more.
+- Percentiles of histograms are estimates, as `isEstimate` says: they can be anywhere in their bucket, and one that `atLeast` names can be much higher.
+- Restarts are taken care of. `increase` and `count` can have a fraction, because they are spread over the steps between two points.
+- A step without data is missing. The last step is still incomplete.
+- `attr.<key>=<value>` filters, `attrContains` doesn't work here. Attributes of the resource count too, such as `service.instance.id`.
+- `leftOut` says how many groups with lower totals are missing. Raise `limit`, up to 500, or filter. `skippedPoints` counts points with NaN or infinity as their value.
+- Applications send metrics once a minute by default. For a short run, set `OTEL_METRIC_EXPORT_INTERVAL=5000` or flush at the end.
+
+When you know what changed and when, find a trace of it, for example `GET /api/traces/search?service=<service>&operation=<route>&minDurationMs=500`. If the application only sends metrics, add spans around the parts of that route, as in [step 3](#3-add-marked-debug-blocks).
 
 ## Calls to language models
 

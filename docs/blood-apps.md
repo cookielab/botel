@@ -206,6 +206,7 @@ Good to know:
 - **The handlers of a server** get `telemetry` as a `view` parameter of their layer: `layer Shop(telemetry: view Telemetry): http.App needs { std.sys.Clock, std.Log }`. Then `provide { Shop(telemetry) } { .. }` around the call that serves replaces the orders.
 - Pass `span.context` as the parent of the spans inside it, and `log_context(span)` to logs, so that Botel shows them together. `std.Log.info("...")` works too, but such a log belongs to no trace.
 - Put what you want to search for into attributes, such as `order.id`, and not into names. Whole numbers are `i64`, so a length needs `.to_i64()`.
+- Botel also takes metrics at `/v1/metrics`, but Blood has no package that sends them over OTLP. `botel trace-stats operation p95_duration shop` computes durations from the traces instead.
 - Log why something failed. Botel keeps the status of a span, but not the text that `set_status` also takes.
 - `OTEL_EXPORTER_OTLP_ENDPOINT` changes the address and `OTEL_SERVICE_NAME` the name of the service. Write `127.0.0.1` and not `localhost`: `log.otlp` allows HTTP without TLS only for that address.
 - **Without Botel the app works as before.** It says on stderr how much got lost. If Botel runs but doesn't answer, the app can end up to 17 s later.

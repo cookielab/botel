@@ -9,18 +9,17 @@ Use these only if the target repo already uses Effect or `@effect/*`.
 - Otherwise use the exporters in `effect` itself, `effect/observability` in Effect 4.2, before you add OpenTelemetry packages.
 - Provide telemetry once, in the main runtime, not for each feature or request.
 
-Export traces and logs separately. Botel doesn't store metrics yet, so `Otlp.layer`, which also sends metrics, logs a warning about a 404.
+`Otlp.layer` sends traces, logs and metrics:
 
 ```ts
 import { Layer } from "effect"
 import { FetchHttpClient } from "effect/http"
-import { OtlpLogger, OtlpSerialization, OtlpTracer } from "effect/observability"
+import { Otlp, OtlpSerialization } from "effect/observability"
 
-const resource = { serviceName: "my-app" }
-const TelemetryLive = Layer.mergeAll(
-	OtlpTracer.layer({ url: "http://127.0.0.1:27686/v1/traces", resource }),
-	OtlpLogger.layer({ url: "http://127.0.0.1:27686/v1/logs", resource }),
-).pipe(Layer.provide(OtlpSerialization.layerJson), Layer.provide(FetchHttpClient.layer))
+const TelemetryLive = Otlp.layer({
+	baseUrl: "http://127.0.0.1:27686",
+	resource: { serviceName: "my-app" },
+}).pipe(Layer.provide(OtlpSerialization.layerJson), Layer.provide(FetchHttpClient.layer))
 ```
 
 ## Instrumentation
@@ -29,6 +28,7 @@ const TelemetryLive = Layer.mergeAll(
 - Add a few child spans around calls that can fail or take long.
 - Log with `Effect.logInfo`, `Effect.logWarning` and `Effect.logError`.
 - **Put values that you want to search for into annotations.** An object that you pass to `Effect.logInfo` becomes text in the body of the log, and attribute filters don't find it.
+- Count and time what happens often with `Metric.counter` and `Metric.histogram`, and tell cases apart with `attributes`, such as the route. `/api/metrics/series` groups by them.
 - Use the keys `debug.session`, `debug.hypothesis`, `debug.step` and `debug.label`.
 
 ## Debug blocks
