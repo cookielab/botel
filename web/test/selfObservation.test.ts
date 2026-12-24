@@ -64,7 +64,7 @@ test("a request that the server fails is an error with a log, and one that the c
 	const [wrong] = await traceOf(url, "GET /api/traces")
 	expect(wrong).toMatchObject({ status: "ok", tags: { "http.response.status_code": "400" } })
 
-	const other = new DatabaseSync(database)
+	const other = new DatabaseSync(database, { timeout: 5000 })
 	other.exec("ALTER TABLE trace_summaries RENAME TO gone")
 	const failed = await fetch(`${url}/api/traces/stats?groupBy=service&agg=count`)
 	other.exec("ALTER TABLE gone RENAME TO trace_summaries")
@@ -82,7 +82,7 @@ test("a refresh that the server fails leaves a log, but no trace", async () => {
 	const database = temporaryDatabase()
 	const { url } = await startBotel(database, ON)
 	await quietly(`${url}/api/services`)
-	const other = new DatabaseSync(database)
+	const other = new DatabaseSync(database, { timeout: 5000 })
 	other.exec("ALTER TABLE trace_summaries RENAME TO gone")
 	await quietly(`${url}/api/traces`)
 	other.exec("ALTER TABLE gone RENAME TO trace_summaries")

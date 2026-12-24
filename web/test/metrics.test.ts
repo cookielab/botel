@@ -217,7 +217,7 @@ test("the metrics that exist are listed over HTTP and on the command line", asyn
 	expect(await names({ service: "other" })).toEqual(["", "1d", false])
 	expect((await fetch(`${url}/api/metrics?limit=abc`)).status).toBe(400)
 	const { data } = await run(api.metrics({ query: {} }))
-	expect(data[0]).toEqual({ name: "a", serviceName: "unknown", type: "gauge", unit: "By", description: null, temporality: null, isMonotonic: null, seriesCount: 1, lastPointAt: new Date(Number(old.timeUnixNano) / 1e6).toISOString() })
+	expect(data[0]).toEqual({ name: "a", serviceName: "unknown", type: "gauge", unit: "By", description: null, temporality: null, isMonotonic: null, seriesCount: 1, lastPointAt: new Date(Number(old.timeUnixNano.slice(0, -6))).toISOString() })
 	expect(JSON.parse((await runBotel(["metrics"], database)).stdout)).toEqual(data)
 	expect(JSON.parse((await runBotel(["metrics", "other"], database)).stdout)).toEqual([])
 })
