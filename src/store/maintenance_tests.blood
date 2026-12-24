@@ -778,3 +778,23 @@ test "a wrong count of what metrics take is corrected, and what is stored meanwh
         }
     }
 }
+
+test "a metric whose series from ahead is gone ends with its own last point, whatever others have" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for others in ["", ",${gauge("fresh", 0, "1", "")}", ",${gauge("both", 0, "1", "")},${gauge("both", 3 * DAY_MS, "1", "")}"] {
+            let path = dir.join("${others.len()}.sqlite")?
+            provide { sqlite.File.Open(path, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    let ahead = label("a", "x".repeat(1_500_000))
+                    let _ = store_metrics("", "", "${gauge("m", -7_200_000, "1", "")},${gauge("m", 2 * DAY_MS, "1", ahead)}$others")?
+                }
+                maintain_now(Retention { max_size_mb: 1, ..default_retention() })?
+                // Listed with the end of the period of its last point, two hours ago.
+                assert number(sql"SELECT last_time_ms FROM metrics WHERE name = 'm'")? == (period_of(NOW - 7_200_000) + 1) * PERIOD_MS - 1
+            }
+        }
+    }
+}

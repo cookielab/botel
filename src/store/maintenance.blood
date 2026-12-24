@@ -228,15 +228,32 @@ priv fn delete_ended_series(after: i64) -> bool needs { sql.Db } fails { sql.Err
     delete_series(sql"last_period > $after AND first_period > $after AND (last_period, id) < (${first.period}, ${first.series_id})")?
 }
 
-/// After points that were dated ahead are gone, deletes the series that had no others. The rest and their metrics count as if
-/// their last point were in the latest period that is left, or they would stay until that date. Returns whether there were any.
+/// Metrics that count as if they had a point after the period `after`, but have no such series any more, end with the last
+/// period of their series.
+priv fn end_metrics(after: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"
+        UPDATE metrics SET last_time_ms = (SELECT max(last_period) + 1 FROM metric_series WHERE metric_id = metrics.id) * $PERIOD_MS - 1
+        WHERE last_time_ms >= ${(after + 1) * PERIOD_MS}
+            AND NOT EXISTS (SELECT 1 FROM metric_series INDEXED BY idx_metric_series_last_period WHERE last_period > $after AND metric_id = metrics.id)
+    ".exec()?
+}
+
+/// Deletes series that only had points after the period `latest` and have none left. Returns whether there were any.
+priv fn delete_ahead_series(latest: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !delete_ended_series(latest)? { return false }
+    end_metrics(latest)?
+    true
+}
+
+/// After points that were dated ahead are gone, deletes the series that had no others. The rest count as if their last point
+/// were in the latest period that is left, or they would stay until that date. Returns whether there were any.
 priv fn end_future_series() -> bool needs { sql.Db } fails { sql.Error } {
     let .Some(last) = sql"SELECT max(period) FROM metric_points".scalar<Option<i64>>()? else { return false }
     if sql"SELECT max(last_period) FROM metric_series".scalar<i64>()? <= last { return false }
-    let end_ms = (last + 1) * PERIOD_MS - 1
-    let _ = sql"UPDATE metrics SET last_time_ms = $end_ms WHERE last_time_ms > $end_ms".exec()?
-    if delete_series(sql"last_period > $last AND first_period > $last")? { return true }
-    let _ = sql"UPDATE metric_series SET last_period = $last WHERE id IN (SELECT id FROM metric_series WHERE last_period > $last LIMIT $POINT_BATCH)".exec()?
+    if !delete_series(sql"last_period > $last AND first_period > $last")? {
+        let _ = sql"UPDATE metric_series SET last_period = $last WHERE id IN (SELECT id FROM metric_series WHERE last_period > $last LIMIT $POINT_BATCH)".exec()?
+    }
+    end_metrics(last)?
     true
 }
 
@@ -327,7 +344,7 @@ priv fn run_step(step: Step, retention: Retention, now_ms: i64) -> bool needs { 
             match step {
                 .ExpireTraces => expire_traces(retention, cutoff_ms)?,
                 .ExpireLogs => expire_logs(retention, cutoff_ms)?,
-                .ExpirePoints => expire_points(cutoff_ms)? || delete_ended_series(std.i64.MIN)? || delete_ended_series(period_of(now_ms + MAX_AHEAD_MS))? || end_future_series()?,
+                .ExpirePoints => expire_points(cutoff_ms)? || delete_ended_series(std.i64.MIN)? || delete_ahead_series(period_of(now_ms + MAX_AHEAD_MS))? || end_future_series()?,
                 .EvictFuture => evict_future(retention, now_ms)? || evict_excess_points(retention)?,
                 .EvictTraces => evict_traces(retention)?,
                 .EvictLogs => evict_logs(retention)?,
