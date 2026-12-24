@@ -14,8 +14,8 @@ priv fn hex_id(id: Option<str>, size: u64) -> Option<str> {
     if digits.len() == size && (try std.enc.hex_decode_vec(digits)).is_ok() { .Some(digits) } else { .None }
 }
 
-/// Milliseconds from seconds since 1970, or from a time as in RFC 3339.
-priv fn time_ms(object: std.json.Cursor, key: str) -> Option<i64> {
+/// Microseconds from seconds since 1970, or from a time as in RFC 3339.
+priv fn time_us(object: std.json.Cursor, key: str) -> Option<i64> {
     let sent = field(object, key)?
     let ms = if (try sent.as_f64()).ok() is .Some(seconds) {
         // Seconds with three decimals can be a hair below their millisecond.
@@ -29,6 +29,8 @@ priv fn time_ms(object: std.json.Cursor, key: str) -> Option<i64> {
 
 /// The value at `key` of an object, unless it is `null`.
 priv fn field(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { object } {
+priv fn time_ms(object: std.json.Cursor, key: str) -> Option<i64> { if time_us(object, key) is .Some(us) { .Some(us / 1000) } else { .None } }
+
     match try object.opt_field(key) {
         .Ok(found) => found,
         .Err(_) => .None,

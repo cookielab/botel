@@ -156,9 +156,14 @@ test("metrics have the values that were counted, also equal ones of one millisec
 	await send(metric("gauge", 4, 0), metric("gauge", 4, 1), metric("gauge", 10, 2))
 
 	const series = async (name: string) => (await Effect.runPromise(botel.api.metricSeries({ query: { name, ...(name === "counter" && { groupBy: "attr.route" }) } }))).data[0]!
+	// The last value is that of the last call, also within one millisecond. An SDK numbers from 0 again if its own rounding begins another one.
+	const levels = [[0.0001, 7, 3], [0.0002, 0, 5], [0.0002, 1, 2], [0.0002, 2, 8], [0.0002, 3, 1]] as const
+	await send(...levels.toReversed().map(([more, sequence, value]) => ({ ...metric("gauge", value, sequence), name: "level", timestamp: at + more })))
+
 	expect((await series("counter")).groups.map(({ group, total }) => [group, total.increase])).toEqual([["/b", 5], ["/a", 4]])
 	expect((await series("gauge")).groups[0]!.total).toMatchObject({ average: 6, min: 4, max: 10 })
 	const { unit, groups: [distribution] } = await series("distribution")
+	expect((await series("level")).groups[0]!.total).toMatchObject({ last: 1, max: 8 })
 	expect(unit).toBe("ms")
 	const { count, average, p50, p95, p99 } = distribution!.total
 	expect([count, average]).toEqual([100, 50.5])

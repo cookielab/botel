@@ -55,7 +55,12 @@ pub struct PointRecord {
     pub distribution: Option<str> = .None,
     /// Tells it from an equal point of the same millisecond. Without it, that is the same one, sent again.
     pub tag: Option<u64> = .None,
+    /// Its place among those of the millisecond, if it has a tag. The last value of a gauge depends on it.
+    pub rank: u64 = 0,
 }
+
+/// How many places there are.
+pub const RANKS: u64 = 1 << 22
 
 /// Points are stored by period, so that the oldest are next to each other and deleting them frees whole pages.
 pub const PERIOD_MS: i64 = 600_000
@@ -238,7 +243,9 @@ priv fn insert_point(tx: sql.Tx, series_id: i64, point: PointRecord, variant: i6
 /// could take hours.
 priv fn variant_of(point: PointRecord) -> i64 {
     let content = "${point.start_ms ?? 0} ${point.value} ${point.count} ${point.sum} ${point.min} ${point.max} ${point.distribution ?? ""}"
-    (std.hash.xxh64(content, point.tag ?? 0) % std.i64.MAX.to_u64() + 1).to_i64()
+    let .Some(tag) = point.tag else { return (std.hash.xxh64(content, 0) % std.i64.MAX.to_u64() + 1).to_i64() }
+    // Points are read in this order.
+    ((std.num.min(point.rank, RANKS - 1) << 40) + (std.hash.xxh64(content, tag) >> 24) + 1).to_i64()
 }
 
 /// Stores the point, unless the same one is there. Returns whether it did.
