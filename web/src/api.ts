@@ -175,8 +175,8 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					success: ReceivedEnvelope,
 					error: BadRequest,
 				})
-					.annotate(OpenApi.Summary, "Ingest errors from Sentry SDKs")
-					.annotate(OpenApi.Description, "Accepts envelopes of Sentry SDKs with the DSN http://<service>@<host>/1 and stores their errors. Other items are counted and discarded. An error that cannot be stored doesn't fail its envelope. This is the only route that web pages of other origins may use."),
+					.annotate(OpenApi.Summary, "Ingest errors, spans, logs and metrics from Sentry SDKs")
+					.annotate(OpenApi.Description, "Accepts envelopes of Sentry SDKs with the DSN http://<service>@<host>/1 and stores their errors, transactions, spans, logs and metrics. Other items are counted and discarded. What cannot be stored doesn't fail its envelope. This is the only route that web pages of other origins may use."),
 
 				HttpApiEndpoint.get("services", "/api/services", { success: ServiceList })
 					.annotate(OpenApi.Summary, "List active services")
