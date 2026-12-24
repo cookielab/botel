@@ -98,7 +98,7 @@ claude mcp add --scope user botel -- botel mcp
 codex mcp add botel -- botel mcp
 ```
 
-It asks the server that `botel start` launched, also if that starts or moves later. If several servers run, it takes the one whose work directory contains that of the agent. `BOTEL_URL` in its environment names one instead: `claude mcp add --scope user botel -e BOTEL_URL=http://127.0.0.1:27700 -- botel mcp`.
+It asks the server that `botel start` launched, also if that starts or moves later. If several servers run, it takes the one whose work directory contains that of the agent. `BOTEL_URL` in its environment names one instead: `claude mcp add --scope user botel -e BOTEL_URL=http://127.0.0.1:27700 -- botel mcp`. If that is a name and no address, such as `http://host.docker.internal:27686`, the server needs `BOTEL_TRUSTED_HOSTS=host.docker.internal`.
 
 `skills/botel-debug` is a skill for coding agents. It explains how to debug an application with Botel. Copy the directory to where your agent looks for skills.
 
@@ -135,6 +135,6 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 | `BOTEL_OTEL_EXPORTER_ENDPOINT` | This server. Another OTLP server for them, such as `http://127.0.0.1:4318`, with an IPv4 address or `localhost` |
 | `BOTEL_TRUSTED_HOSTS` | None. Host names with commas between them, such as `shop.test,devbox`. Their pages may send errors, and Botel can be opened and queried under these names. Without it, Botel answers queries only under an IP address or `localhost`. `null` stands for pages without a host, such as files. Name only hosts that you control |
 | `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel`. Another one, with another port, gives a second, separate daemon |
-| `BOTEL_URL` | The server that `botel mcp` asks. By default it finds one that runs |
+| `BOTEL_URL` | The server that `botel mcp` asks. By default it finds one that runs. If it has a name instead of an address, set `BOTEL_TRUSTED_HOSTS` for the server |
 
 The server creates the database and its directory. It upgrades a database from an older Botel, and refuses one that another program or a newer Botel made.

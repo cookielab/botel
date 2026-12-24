@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
+import { type AddressInfo, connect as dial, createServer } from "node:net"
 import { Client } from "@modelcontextprotocol/client"
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio"
 import { expect, onTestFinished, test } from "vitest"
@@ -70,6 +71,28 @@ test("the official client lists 22 tools and gets an answer from each", async ()
 	expect(tools).toHaveLength(22)
 	for (const [name, [args, answer]] of Object.entries(calls)) expect({ name, ...(await call(name, args)) }).toEqual({ name, answer, isError: false })
 }, 20_000)
+
+test("a server that isn't known under the name in BOTEL_URL says how to change that", async () => {
+	const database = temporaryDatabase()
+	const { url } = await startBotel(database, { BOTEL_TRUSTED_HOSTS: "devbox" })
+	// Stands for a name that leads to the server, such as `host.docker.internal`.
+	let name = "other"
+	const named = createServer((socket) => {
+		socket.on("error", () => {}).once("data", (head) => {
+			const server = dial(Number(new URL(url).port), "127.0.0.1").on("error", () => {})
+			server.write(head.toString("latin1").replace(/^host: .*$/im, `Host: ${name}`))
+			socket.pipe(server).pipe(socket)
+		})
+	}).listen(0, "127.0.0.1")
+	await once(named, "listening")
+	onTestFinished(() => void named.close())
+	const { call } = await connect(database, { BOTEL_URL: `http://127.0.0.1:${(named.address() as AddressInfo).port}` })
+	const reason = expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+ refuses to answer: .*BOTEL_TRUSTED_HOSTS/)
+	expect(await call("services")).toEqual({ answer: { error: reason }, isError: true })
+	expect(await call("status")).toEqual({ answer: { connected: false, error: reason }, isError: false })
+	name = "devbox"
+	expect(await call("services")).toEqual({ answer: { data: [] }, isError: false })
+})
 
 test("a prompt that was cut inside an emoji or is nested very deep can be read", async () => {
 	const database = temporaryDatabase()
