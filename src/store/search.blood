@@ -76,8 +76,10 @@ pub fn Words.of(text: str) -> Words {
             at = std.text.next_grapheme(text, at)
         }
         if at > start && at > std.text.next_grapheme(text, start) {
-            // The quotes keep words such as `OR` from being operators.
-            if unspaced { parts.push(text[start..at].clone()) } else { indexed.push("\"${text[start..at]}\" *") }
+            let word = text[start..at].clone()
+            // The quotes keep words such as `OR` from being operators. Some letters take the character after them along, which can
+            // be a quote too.
+            if unspaced { parts.push(word) } else { indexed.push("\"${word.replace("\"", "\"\"")}\" *") }
         }
         if at < text.len() { at = std.text.next_grapheme(text, at) }
     }
