@@ -58,26 +58,29 @@ Sentry.init({
 
 Pages on `localhost` and on private addresses may send. For a page on another host, such as `https://shop.test`, set `BOTEL_TRUSTED_HOSTS=shop.test`. No page can read anything from Botel, except its own.
 
-**The SDKs send personal data by default, and Botel stores it as it is.** It stays in the database on your machine until it expires. These are what versions 10 and 11 for JavaScript and 2.78 and 3.1 for Python sent in a test with default settings:
+**The SDKs send personal data by default, and Botel stores it as it is.** It stays in the database on your machine until it expires. This is what they sent in a test, a `POST` with an error and with tracing on:
 
 | SDK | By default | Turned off as below |
 |---|---|---|
-| `@sentry/browser` | The address with its query, the user agent | Neither |
-| `@sentry/node` 11 | Cookies, all headers, the address with its query, the IP address of the caller, the user agent, the name of the machine | The user agent |
-| Python | Cookies, the address with its query, the IP address of the caller, the user agent, the name of the machine, local variables, the arguments of the command | None with 3.1. The query and the user agent with 2.78 |
+| `@sentry/browser` 11 | The address with its query, the user agent | Nothing of that |
+| `@sentry/browser` 10 | The same | The user agent |
+| `@sentry/node` 11 | Cookies and all other headers, the address with its query, the IP address of the caller, the user agent, the name of the machine | The user agent |
+| `@sentry/node` 10 | The same and the body of the request. A cookie named `sid` was not hidden | The body, the IP address, the user agent |
+| `sentry-sdk` 3.1 for Python | Cookies and all other headers, the body, the address with its query, the IP address, the user agent, the name of the machine, local variables, the arguments of the command | The user agent and the arguments, on spans |
+| `sentry-sdk` 2.78 for Python | The same, but cookies only if a local variable has them | Nothing of that |
 
-The SDKs replace what looks like a password or a token, by its name only.
+The body was JSON, and Python sent it with Flask. Otherwise the SDKs hide what looks like a password or a token, by its name only.
 
 ```js
-// JavaScript, version 11. For @sentry/node, serverName: "dev" replaces the name of the machine.
-Sentry.init({ dsn, dataCollection: { userInfo: false, cookies: false, httpHeaders: false, urlQueryParams: false, httpBodies: [], stackFrameVariables: false } })
+// serverName replaces the name of the machine in @sentry/node.
+Sentry.init({ dsn, serverName: "dev", dataCollection: { userInfo: false, cookies: false, httpHeaders: false, urlQueryParams: false, httpBodies: [], stackFrameVariables: false } })
 ```
 
 ```python
+from sentry_sdk.integrations.argv import ArgvIntegration
 off = {"mode": "off"}
 sentry_sdk.init(
-    dsn=dsn, server_name="dev", disabled_integrations=[ArgvIntegration()],  # from sentry_sdk.integrations.argv
-    # Version 3. For version 2, use include_local_variables=False instead.
+    dsn=dsn, server_name="dev", disabled_integrations=[ArgvIntegration()],
     data_collection={"user_info": False, "cookies": off, "http_headers": {"request": off}, "url_query_params": off, "http_bodies": [], "stack_frame_variables": False},
 )
 ```
@@ -169,7 +172,7 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 | `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints and the terminal interface lists |
 | `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints, and most logs of a service in the terminal interface |
 | `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs, traces, errors and points of metrics are deleted. The age of a trace counts from its last span, and points go up to ten minutes later |
-| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs, traces, errors and points of metrics are deleted. First goes what web pages have sent, as far as it has more than a quarter together with all errors, then metrics beyond a half and errors beyond a quarter. The write-ahead log beside the database is not part of it |
+| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs, traces, errors and points of metrics are deleted. First goes what web pages have sent, until it has an eighth, then metrics of services beyond a half and their errors beyond a quarter. The write-ahead log beside the database is not part of it |
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |
