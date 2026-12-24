@@ -114,8 +114,7 @@ pub struct App {
     pub shown: Vec<u64> = [],
     /// Index of the selected row in `list`.
     pub selected: u64 = 0,
-    /// How many of `shown` are above the screen.
-    pub offset: u64 = 0,
+    pub scroll: Scroll = Scroll {},
     pub sort: Sort = .Recent,
     pub is_live: bool = true,
     pub filter_text: str = "",
@@ -137,8 +136,6 @@ pub struct App {
     priv listed_service: str = "",
     /// The words after `:ai` that the query has. Those in `filter_text` follow after a pause.
     priv ai_text: Option<str> = .None,
-    /// The selected trace and its place in `shown` when the rows were last placed.
-    priv placed: Option<(str, u64)> = .None,
     priv first_g_at: Option<u64> = .None,
     priv refresh_at: Option<u64> = .None,
     priv ai_text_at: Option<u64> = .None,
@@ -196,32 +193,17 @@ priv fn App.selected_place(app: App) -> Option<u64> {
     .None
 }
 
-/// Keeps the selected row on its line, wherever rows came or went. That can be outside of the screen after the wheel, so
-/// `reveal` is for changes that somebody makes to see it.
-priv fn App.place_rows(mut app: App) {
-    let page = app.page()
-    match app.selected_place() {
-        .None => app.placed = .None,
-        .Some(place) => {
-            let id = match app.selected_row() { .Some(row) => row.trace_id, .None => "" }
-            if app.placed is .Some((last, before)) && last == id {
-                app.offset = (app.offset + place).saturating_sub(before)
-            } else if place < app.offset {
-                app.offset = place
-            } else if place >= app.offset + page {
-                app.offset = place + 1 - page
-            }
-            app.placed = .Some((id, place))
-        },
-    }
-    app.offset = std.num.min(app.offset, app.shown.len().saturating_sub(page))
+/// The ID of the selected trace and its place in `shown`.
+priv fn App.selection(app: App) -> Option<(str, u64)> {
+    let .Some(place) = app.selected_place() else { return .None }
+    match app.list { .Some(list) => .Some((list.rows[app.selected].trace_id.clone(), place)), .None => .None }
 }
 
+/// Keeps the selected row on its line after rows came or went.
+priv fn App.place_rows(mut app: App) { app.scroll.place(app.selection(), app.shown.len(), app.page()) }
+
 /// Brings the selected row back to the screen.
-priv fn App.reveal(mut app: App) {
-    app.placed = .None
-    app.place_rows()
-}
+priv fn App.reveal(mut app: App) { app.scroll.reveal(app.selection(), app.shown.len(), app.page()) }
 
 /// Filters and sorts the rows.
 priv fn App.arrange(mut app: App) {
@@ -254,10 +236,7 @@ priv fn App.show(mut app: App, list: TraceList) {
     if selected is .Some(row) {
         for i in 0..list.rows.len() { if list.rows[i].trace_id == row.trace_id { app.selected = i } }
     }
-    if !is_same_service {
-        app.offset = 0
-        app.placed = .None
-    }
+    if !is_same_service { app.scroll = Scroll {} }
     app.list = .Some(list.clone())
     app.arrange()
 }
@@ -356,12 +335,6 @@ priv fn App.move_by(mut app: App, by: i64) {
     app.select(app.shown[place])
 }
 
-/// Moves the rows without the selection.
-priv fn App.scroll_by(mut app: App, by: i64) {
-    let most = app.shown.len().saturating_sub(app.page()).to_i64()
-    app.offset = std.num.clamp(app.offset.to_i64() + by, 0, most).to_u64()
-}
-
 priv fn App.move_service(mut app: App, is_forward: bool) {
     let .Some(list) = app.list else { return }
     let count = list.services.len()
@@ -406,8 +379,8 @@ pub fn App.on_event(mut app: App, event: terminal.Event, input: [u8], now: u64) 
             let text = one_line(std.text.from_utf8_lossy(input[span.off..span.off + span.len]))
             app.set_filter("${app.filter_text}$text", now)
         },
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => app.scroll_by(-1),
-        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => app.scroll_by(1),
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => app.scroll.move_by(-1, app.shown.len(), app.page()),
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => app.scroll.move_by(1, app.shown.len(), app.page()),
         _ => return false,
     }
     true

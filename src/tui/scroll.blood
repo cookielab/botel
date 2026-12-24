@@ -1,0 +1,41 @@
+namespace botel.tui
+
+/// Which rows of a list are on the screen. The mouse wheel moves them without the selection.
+pub struct Scroll {
+    /// How many rows are above the screen.
+    pub offset: u64 = 0,
+    /// The ID of the selected row and its place when the rows were last placed.
+    priv placed: Option<(str, u64)> = .None,
+}
+
+/// Keeps the selected row on its line, wherever rows came or went. That can be outside of the screen after the wheel, so
+/// `reveal` is for changes that somebody makes to see it. `selected` is the row's ID and place, `count` the number of all
+/// rows and `page` how many fit on the screen.
+pub fn Scroll.place(mut scroll: Scroll, selected: Option<(str, u64)>, count: u64, page: u64) {
+    match selected {
+        .None => scroll.placed = .None,
+        .Some((id, place)) => {
+            if scroll.placed is .Some((last, before)) && last == id {
+                scroll.offset = (scroll.offset + place).saturating_sub(before)
+            } else if place < scroll.offset {
+                scroll.offset = place
+            } else if place >= scroll.offset + page {
+                scroll.offset = place + 1 - page
+            }
+            scroll.placed = .Some((id.clone(), place))
+        },
+    }
+    scroll.offset = std.num.min(scroll.offset, count.saturating_sub(page))
+}
+
+/// Brings the selected row back to the screen.
+pub fn Scroll.reveal(mut scroll: Scroll, selected: Option<(str, u64)>, count: u64, page: u64) {
+    scroll.placed = .None
+    scroll.place(selected, count, page)
+}
+
+/// Moves the rows without the selection.
+pub fn Scroll.move_by(mut scroll: Scroll, by: i64, count: u64, page: u64) {
+    let most = count.saturating_sub(page).to_i64()
+    scroll.offset = std.num.clamp(scroll.offset.to_i64() + by, 0, most).to_u64()
+}

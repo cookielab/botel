@@ -154,8 +154,8 @@ priv fn draw_rows(app: App, theme: Theme, now_ms: i64, mut v: tui.View<Msg>) {
         line(mut v, "No traces in the current lookback window.", theme.muted)
         return
     }
-    let last = std.num.min(app.offset + app.page(), app.shown.len())
-    for i in app.offset..last {
+    let last = std.num.min(app.scroll.offset + app.page(), app.shown.len())
+    for i in app.scroll.offset..last {
         let index = app.shown[i]
         draw_row(list.rows[index], index == app.selected, theme, now_ms, mut v)
         v.on_click(.SelectRow(index))
