@@ -27,9 +27,10 @@ priv const MAX_UNREAD: u64 = 128 * 1024 * 1024
 priv const BODY_MS: u64 = 60_000
 priv const BODY_PAUSE_MS: u64 = 10_000
 
-/// Each may hold a head of 8 KB. A browser has six for all its pages, a command and an agent one each while they ask, and an
-/// application one for each signal. So two browsers and ten applications have about 40.
-priv const MAX_CONNECTIONS: u64 = 2000
+/// The system holds up to some megabytes of answers for each that nobody reads, and nothing here counts those. A browser has six
+/// for all its pages, a command and an agent one each while they ask, and an application one for each signal. So two browsers
+/// and ten applications have about 40.
+priv const MAX_CONNECTIONS: u64 = 200
 
 /// An open connection.
 @derive(Copy)

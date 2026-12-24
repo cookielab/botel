@@ -133,6 +133,20 @@ test("a body in chunks counts with what marks them while it waits", async () => 
 	lock.close()
 }, 30_000)
 
+test("more connections than the limit are closed at once, and work again when others leave", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const sockets = await Promise.all(Array.from({ length: 220 }, async () => {
+		const socket = connect(Number(new URL(url).port), "127.0.0.1").on("error", () => {})
+		onTestFinished(() => void socket.destroy())
+		await once(socket, "connect")
+		return socket.resume()
+	}))
+	await expect.poll(() => sockets.filter(({ closed }) => closed).length).toBeGreaterThanOrEqual(20)
+	await expect(fetch(`${url}/api/health`)).rejects.toThrow()
+	for (const socket of sockets) socket.destroy()
+	await expect.poll(() => fetch(`${url}/api/health`).then(({ status }) => status, () => 0)).toBe(200)
+})
+
 test("queries wait until clients have read their large answers or have left", async () => {
 	const botel = await startBotel(temporaryDatabase())
 	const traceId = "ab".repeat(16)
