@@ -88,6 +88,9 @@ priv struct Failure {
     error: str,
 }
 
+/// The status for what has more bytes than may be read for one answer.
+priv const TOO_LARGE: u16 = 422
+
 priv fn failure(status: u16, move error: str) -> http.Response { http.Response.json(status, Failure { error }) }
 
 /// 503 for what may work on a second try, which OpenTelemetry exporters make on their own.
@@ -95,6 +98,8 @@ priv fn database_failure(error: sql.Error) -> http.Response {
     match error {
         .Busy => failure(503, "the database is busy"),
         .Timeout => failure(503, "the database took too long"),
+        // Spans and logs are measured before they are read, so these are names.
+        .Usage => failure(TOO_LARGE, "The names in the answer are too long. Use a smaller limit or more filters."),
         _ => failure(500, "database error: $error"),
     }
 }
@@ -184,53 +189,59 @@ priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: 
         http.Response.json(200, log_page(found, params))
     } catch {
         BadParameter { message } => failure(400, message),
+        botel.store.TooLarge { message } => failure(TOO_LARGE, message),
         error => database_failure(error),
     }
 }
 
-priv fn get_trace(trace_id: str) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn get_trace(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     try {
-        match provide { sqlite.Connection(.Reader) } { botel.store.find_trace(trace_id, now_ms())? } {
+        match provide { sqlite.Connection(.Reader) } { botel.store.find_trace(trace_id, now_ms(), max_bytes)? } {
             .Some(data) => http.Response.json(200, Data { data }),
             .None => failure(404, "Trace not found"),
         }
     } catch {
+        botel.store.TooLarge { message } => failure(TOO_LARGE, message),
         error => database_failure(error),
     }
 }
 
-priv fn get_trace_spans(trace_id: str) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn get_trace_spans(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     try {
-        let data = provide { sqlite.Connection(.Reader) } { botel.store.list_trace_spans(trace_id, now_ms())? }
+        let data = provide { sqlite.Connection(.Reader) } { botel.store.list_trace_spans(trace_id, now_ms(), max_bytes)? }
         http.Response.json(200, Data { data })
     } catch {
+        botel.store.TooLarge { message } => failure(TOO_LARGE, message),
         error => database_failure(error),
     }
 }
 
-priv fn get_ai_call(span_id: str) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn get_ai_call(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     try {
-        match provide { sqlite.Connection(.Reader) } { botel.store.find_ai_call(span_id)? } {
+        match provide { sqlite.Connection(.Reader) } { botel.store.find_ai_call(span_id, max_bytes)? } {
             .Some(data) => http.Response.json(200, Data { data }),
             .None => failure(404, "AI call not found"),
         }
     } catch {
+        botel.store.TooLarge { message } => failure(TOO_LARGE, message),
         error => database_failure(error),
     }
 }
 
-priv fn get_span(span_id: str) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn get_span(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     try {
-        match provide { sqlite.Connection(.Reader) } { botel.store.find_span(span_id, now_ms())? } {
+        match provide { sqlite.Connection(.Reader) } { botel.store.find_span(span_id, now_ms(), max_bytes)? } {
             .Some(data) => http.Response.json(200, Data { data }),
             .None => failure(404, "Span not found"),
         }
     } catch {
+        botel.store.TooLarge { message } => failure(TOO_LARGE, message),
         error => database_failure(error),
     }
 }
 
-pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+/// Answers that need more than `max_bytes` of spans or logs are `TOO_LARGE`.
+pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
     fn services() -> http.Response { get_services(trace_lookback_minutes) }
     fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response {
         try {
@@ -285,28 +296,30 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
                 parent_operation: botel.substring("parentOperation", parent_operation) catch { botel.BadFilter { message } => fail BadParameter { message } },
                 status: parse_status(status)?,
                 attributes: attribute_filters(req)?,
+                max_bytes,
             }
             let found = provide { sqlite.Connection(.Reader) } { botel.store.search_spans(filter, params.limit + 1, now)? }
             http.Response.json(200, page(found, params) { _ => .None })
         } catch {
+            botel.store.TooLarge { message } => failure(TOO_LARGE, message),
             BadParameter { message } => failure(400, message),
             error => database_failure(error),
         }
     }
-    fn trace(trace_id: str) -> http.Response { get_trace(trace_id) }
-    fn trace_spans(trace_id: str) -> http.Response { get_trace_spans(trace_id) }
+    fn trace(trace_id: str) -> http.Response { get_trace(trace_id, max_bytes) }
+    fn trace_spans(trace_id: str) -> http.Response { get_trace_spans(trace_id, max_bytes) }
     fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, trace_id: .Some(trace_id.clone()) }, OWN_LOGS, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, max_bytes, trace_id: .Some(trace_id.clone()) }, OWN_LOGS, limit, lookback, cursor, req)
     }
-    fn span(span_id: str) -> http.Response { get_span(span_id) }
+    fn span(span_id: str) -> http.Response { get_span(span_id, max_bytes) }
     fn span_logs(span_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, span_id: .Some(span_id.clone()) }, OWN_LOGS, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, max_bytes, span_id: .Some(span_id.clone()) }, OWN_LOGS, limit, lookback, cursor, req)
     }
     fn logs(service: Option<str>, severity: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, LOG_LIST, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, max_bytes, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, LOG_LIST, limit, lookback, cursor, req)
     }
     fn search_logs(service: Option<str>, severity: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, LOG_LIST, limit, lookback, cursor, req)
+        get_logs(botel.store.LogFilter { since_ms: 0, max_bytes, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, LOG_LIST, limit, lookback, cursor, req)
     }
     fn log_stats(group_by: Option<str>, agg: Option<str>, service: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, req: http.Request) -> http.Response {
         try {
@@ -369,7 +382,7 @@ pub layer Api.Live(trace_lookback_minutes: u64): Api needs { sqlite.File, sqlite
             error => database_failure(error),
         }
     }
-    fn ai_call(span_id: str) -> http.Response { get_ai_call(span_id) }
+    fn ai_call(span_id: str) -> http.Response { get_ai_call(span_id, max_bytes) }
     fn ai_stats(group_by: Option<str>, agg: Option<str>, service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response {
         try {
             let params = list_params(AI_LIST, limit, lookback, .None)?

@@ -103,6 +103,12 @@ test("an unknown trace is not a failure, and appears when it arrives", () => {
 		}))
 })
 
+test("a trace that is too large to open isn't called missing, and says what to do", () =>
+	open("/trace/t1", fakeServer({ "/api/traces/t1": () => Response.json({ error: "The 35 spans have 700 MB. Read a few of them." }, { status: 422 }) }), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("alert")).toHaveText(/Can't load the trace.*The 35 spans have 700 MB\. Read a few of them\./s)
+		})))
+
 test("a running trace grows without losing the selection or what is collapsed, until it ends", () => {
 	let isRunning = true
 	const server = fakeServer({ "/api/traces/t1": () => Response.json(trace([...cart, span(isRunning ? "early" : "late", 0, 0)], isRunning)) })

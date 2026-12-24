@@ -22,7 +22,7 @@ priv struct PlanStep {
     pub detail: str,
 }
 
-priv fn bodies(filter: LogFilter, limit: u64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+priv fn bodies(filter: LogFilter, limit: u64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     [found.body.clone() for found in search_logs(filter, limit)?]
 }
 

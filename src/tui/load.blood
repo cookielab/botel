@@ -36,12 +36,12 @@ priv const FACET_LIMIT: u64 = 200
 /// Any age, as in Motel.
 priv const ALL_LOGS: i64 = std.i64.MIN
 
-priv fn read_trace(asked: Row, with_spans: bool) -> Msg needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn read_trace(asked: Row, with_spans: bool) -> Msg needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, botel.store.TooLarge } {
     let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
     // Before the spans, so that those that arrive in between make the next one differ.
     let .Some(summary) = botel.store.find_summary(asked.trace_id, now_ms)? else { return .TraceLoaded { row: asked.clone(), spans: .Gone, logs: [] } }
     let spans: Spans = if with_spans {
-        match move botel.store.find_trace(asked.trace_id, now_ms)? {
+        match move botel.store.find_trace(asked.trace_id, now_ms, botel.store.MAX_READ)? {
             .Some(trace) => .Loaded(LoadedTrace.new(trace)),
             .None => .Gone,
         }
@@ -60,13 +60,13 @@ priv fn list_facets(query: FacetQuery, config: botel.Config) -> Vec<botel.Facet>
     botel.store.list_facets(.Traces, field, query.key, .Some(query.service.clone()), since_ms, FACET_LIMIT, now_ms)?
 }
 
-priv fn read(wanted: Wanted, config: botel.Config) -> Msg needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn read(wanted: Wanted, config: botel.Config) -> Msg needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, botel.store.TooLarge } {
     match wanted {
         .Traces(query) => .Loaded { query: query.clone(), result: .Ok(list_traces(query, config)?) },
         .Trace { row, with_spans } => read_trace(row, with_spans)?,
         .Call { trace_id, span_id } => {
             // Another trace can have a span with the same ID.
-            let call: Option<Call> = match botel.store.find_ai_call(span_id)? { .Some(detail) if detail.trace_id == trace_id => .Some(Call.new(detail)), _ => .None }
+            let call: Option<Call> = match botel.store.find_ai_call(span_id, botel.store.MAX_READ)? { .Some(detail) if detail.trace_id == trace_id => .Some(Call.new(detail)), _ => .None }
             .CallLoaded { trace_id: trace_id.clone(), span_id: span_id.clone(), call }
         },
         .Logs(service) => .LogsLoaded {
@@ -101,6 +101,7 @@ pub fn load(wanted: Wanted, config: botel.Config) -> Msg needs { sqlite.Sys, std
     } catch {
         botel.QueryFailed { message } => failed(wanted, message),
         botel.store.WrongDatabase { message } => failed(wanted, "cannot use $path: $message"),
+        botel.store.TooLarge { message } => failed(wanted, message),
         sqlite.OpenFailed { message } => failed(wanted, "cannot open $path: $message"),
         sql.Error.Busy => failed(wanted, "$path is locked by another program"),
         sql.Error.Timeout => failed(wanted, "the query took longer than ${DEADLINE.ns / 1_000_000_000} s"),

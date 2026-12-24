@@ -210,7 +210,7 @@ test "gets AI call detail with full payloads" {
                 // Another trace can have a span with the same ID.
                 log(NOW + 3, "other", .Some("trace-other"), .Some("ai-stream-1"))?,
             ])?
-            let call = find_ai_call("ai-stream-1")? ?? fail sql.Error.NotFound
+            let call = find_ai_call("ai-stream-1", MAX_READ)? ?? fail sql.Error.NotFound
             assert call.model == .Some("gpt-5.4") && call.prompt_messages == JOKE
             assert (call.response_text ?? "").contains("dark mode")
             assert call.tool_calls.len() == 1 && call.tool_calls[0].name == "bash" && call.tool_calls[0].duration_ms == 1_000
@@ -229,7 +229,7 @@ test "returns null for non-AI span in getAiCall" {
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             seed_calls()?
-            assert find_ai_call("root-1")? is .None
+            assert find_ai_call("root-1", MAX_READ)? is .None
         }
     }
 }
@@ -254,9 +254,9 @@ test "tool calls below a step belong to the call" {
             ])?
             let counts = ["${call.span_id} ${call.tool_call_count}" for call in search_ai_calls(AiFilter { since_ms: 0, operation: .Some("generate") }, 20)?]
             assert counts == ["inner 1", "call 2"]
-            let call = find_ai_call("call")? ?? fail sql.Error.NotFound
+            let call = find_ai_call("call", MAX_READ)? ?? fail sql.Error.NotFound
             assert [tool.name.clone() for tool in call.tool_calls] == ["agent", "bash"]
-            let step = find_ai_call("step-1")? ?? fail sql.Error.NotFound
+            let step = find_ai_call("step-1", MAX_READ)? ?? fail sql.Error.NotFound
             assert step.operation == "generateText" && step.tool_calls.len() == 1
         }
     }
@@ -284,7 +284,7 @@ test "previews are cut after 200 characters, and content that isn't JSON stays t
             assert calls[0].prompt_preview == .Some("${exact}...") && calls[0].response_preview == .Some(exact.clone())
             assert calls[0].usage.input_tokens is .None
             assert calls[1].prompt_preview is .None && calls[1].response_preview is .None
-            let call = find_ai_call("a")? ?? fail sql.Error.NotFound
+            let call = find_ai_call("a", MAX_READ)? ?? fail sql.Error.NotFound
             assert call.prompt_messages == "\"${exact}x\"" && call.tools_available == "\"{\\\"a\\\":1} {\\\"b\\\":2}\""
             assert call.provider_metadata == "{\"a\":[1.50]}"
         }
@@ -382,7 +382,7 @@ test "a gen_ai agent is one call with the answer of its last step" {
             assert calls[2].response_preview == .Some("It is \"sunny\"\nin Brno.")
             assert call_groups(.Model, .InputTokens)? == ["m 30.0 1", "unknown 0.0 2"]
             assert call_ids(AiFilter { since_ms: 0, operation: .Some("invoke"), model: .Some("m"), function_id: .Some("forecast") })? == ["agent"]
-            let call = find_ai_call("agent")? ?? fail sql.Error.NotFound
+            let call = find_ai_call("agent", MAX_READ)? ?? fail sql.Error.NotFound
             assert call.response_text == .Some("It is \"sunny\"\nin Brno.")
             assert call.prompt_messages == "[{\"role\":\"system\",\"parts\":[${text_part("Be brief.")}]},{\"role\":\"user\",\"parts\":[${text_part("Weather?")}]}]"
             assert [tool.name.clone() for tool in call.tool_calls] == ["bash", "search"]
@@ -462,7 +462,7 @@ test "gen_ai spans are parts only of an agent or of the same operation" {
             ])?
             let calls = ["${call.span_id} ${call.usage.input_tokens ?? 0.0}" for call in search_ai_calls(AiFilter { since_ms: 0 }, 20)?]
             assert calls == ["inner 0.0", "tool 0.0", "embed 9.0", "chat 0.0"]
-            assert find_ai_call("other")? is .None
+            assert find_ai_call("other", MAX_READ)? is .None
         }
     }
 }

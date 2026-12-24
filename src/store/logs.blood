@@ -28,6 +28,8 @@ pub struct LogFilter {
     /// Words that begin words in the body.
     pub body: Option<str> = .None,
     pub attributes: botel.AttributeFilters = botel.AttributeFilters {},
+    /// Fails if the logs have more.
+    pub max_bytes: u64 = MAX_READ,
 }
 
 /// Conditions on the columns of `logs`. Only one of them may choose the index, or SQLite would have to guess: a span
@@ -82,22 +84,31 @@ priv fn has_words(text: str, range: sql.Query) -> sql.Query {
     }
 }
 
-priv fn query_logs(wanted: [sql.Query], limit: u64) -> Vec<LogRow> needs { sql.Db } fails { sql.Error } {
+priv fn query_logs(wanted: [sql.Query], limit: u64, max_bytes: u64) -> Vec<LogRow> needs { sql.Db } fails { sql.Error, TooLarge } {
     // Picks the rows before it reads them whole, because the indexes hold most of what the conditions need.
-    sql"
-        SELECT id, trace_id, span_id, service_name, scope_name, severity_text, timestamp_ms, body, attributes_json, resource_json
+    let picked = sql"
+        SELECT id, octet_length(body) + octet_length(attributes_json) + octet_length(resource_json) AS bytes
         FROM logs WHERE id IN (SELECT id FROM logs ${sql.where_all(wanted)} ORDER BY timestamp_ms DESC, id DESC LIMIT $limit)
-        ORDER BY timestamp_ms DESC, id DESC
+    ".query_as<Picked>()?
+    let ids = ids_within(picked, max_bytes, "logs")?
+    let rows = sql"
+        SELECT id, trace_id, span_id, service_name, scope_name, severity_text, timestamp_ms, body, attributes_json, resource_json
+        FROM logs WHERE id IN (SELECT value FROM json_each($ids)) ORDER BY timestamp_ms DESC, id DESC
     ".query_as<LogRow>()?
+    // The attributes are JSON already.
+    let found = Found { rows: rows.len(), bytes: 0 }
+    for row in rows { found.bytes += json_bytes(row.body) + row.attributes_json.len() + row.resource_json.len() }
+    found.check(max_bytes, "The ${found.rows} logs have", FEWER)?
+    rows
 }
 
 /// Logs, newest first.
-pub fn search_logs(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+pub fn search_logs(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     // The statements must see the same logs. Otherwise some that arrive in between could hide one that matches.
     sql.tx { mut tx => provide { sql.InTx(tx.id()) } { search_logs_in_tx(filter, limit)? } }?
 }
 
-priv fn search_logs_in_tx(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+priv fn search_logs_in_tx(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     let in_columns = in_log_columns(filter, false)
     let in_text = in_log_text(filter)
     let rows: Vec<LogRow> = []
@@ -111,10 +122,10 @@ priv fn search_logs_in_tx(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs
             sql"id IN ($newest)",
             has_attributes(filter.attributes, sql"SELECT 1 FROM log_attributes a WHERE a.log_id = logs.id"),
             sql.opt(filter.body) { text => has_words(text, sql"AND rowid BETWEEN ${found.first_id} AND ${found.last_id}") },
-        ], limit)?
+        ], limit, filter.max_bytes)?
         is_complete = rows.len() == limit || found.count < most
     }
-    if !is_complete { rows = query_logs([in_columns, in_text], limit)? }
+    if !is_complete { rows = query_logs([in_columns, in_text], limit, filter.max_bytes)? }
     let logs: Vec<botel.Log> = []
     for row in move rows {
         logs.push(botel.Log {

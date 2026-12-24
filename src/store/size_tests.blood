@@ -1,0 +1,52 @@
+namespace botel.store
+
+/// Why each way to read spans or logs with their texts refuses with this limit, or nothing for one that doesn't.
+priv fn refusals(max_bytes: u64) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    [
+        try { let _ = find_trace("t", NOW, max_bytes)?; "" } catch { TooLarge { message } => message, error => fail error },
+        try { let _ = list_trace_spans("t", NOW, max_bytes)?; "" } catch { TooLarge { message } => message, error => fail error },
+        try { let _ = search_spans(SpanFilter { since_ms: 0, max_bytes }, 10, NOW)?; "" } catch { TooLarge { message } => message, error => fail error },
+        try { let _ = search_logs(LogFilter { since_ms: 0, max_bytes }, 10)?; "" } catch { TooLarge { message } => message, error => fail error },
+        try { let _ = find_span("a", NOW, max_bytes)?; "" } catch { TooLarge { message } => message, error => fail error },
+        try { let _ = find_ai_call("a", max_bytes)?; "" } catch { TooLarge { message } => message, error => fail error },
+    ]
+}
+
+test "a trace, a list, a span or a call with more bytes than the limit is refused" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let text = "x".repeat(600_000)
+            let event = ",\"events\":[{\"name\":\"e\",\"attributes\":[{\"key\":\"a\",\"value\":{\"stringValue\":\"$text\"}}]}]"
+            let _ = ingest("svc", [span_json("t", "a", "", "ai.streamText", 0, 1, with_attributes([("ai.prompt", text.clone())])), span_json("t", "b", "a", "op", 0, 1, event)])?
+            let _ = store_logs("svc", [log(NOW, text, .None, .None)?, log(NOW, text, .None, .None)?])?
+
+            for message in refusals(1_210_000)? { assert message == "" }
+            let both = refusals(1_200_000)?
+            for i in 0..4 { assert both[i].contains(" 1 MB, and at most 1 MB are read at once.") }
+            assert both[0].starts_with("The 2 spans of the trace have ") && both[2].starts_with("The 2 spans have ") && both[3].starts_with("The 2 logs have ")
+            assert both[4] == "" && both[5] == ""
+            for message in refusals(600_000)? { assert message != "" }
+            // One at a time they fit.
+            assert search_logs(LogFilter { since_ms: 0, max_bytes: 610_000 }, 1)?.len() == 1
+        }
+    }
+}
+
+test "logs count as JSON has them, where a control character takes six bytes" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            for text in ["\u{1}\n\t\"\\é x", ""] { assert json_bytes(text) + 2 == std.json.encode(text).len() }
+            let _ = store_logs("svc", [log(NOW, "\u{1}".repeat(1000), .None, .None)?])?
+            assert refusals(6000)?[3].starts_with("The 1 logs have ")
+            assert search_logs(LogFilter { since_ms: 0, max_bytes: 7000 }, 10)?.len() == 1
+        }
+    }
+}

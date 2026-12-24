@@ -121,7 +121,7 @@ priv fn search_trace(index: u64, start_ms: i64) -> [botel.store.ResourceSpans; 1
 
 /// Prints the median of the searches after the first.
 priv fn bench_search() needs { sqlite.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
-    fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken }
+    fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, botel.store.TooLarge, Broken }
 {
     let dir = std.test.TempDir.with_prefix("botel-bench")?
     defer std.test.TempDir.close_quiet(move dir)
@@ -220,7 +220,7 @@ priv fn bench_retention() needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.TestC
     run_rounds(dir.join("t.sqlite")?)?
 }
 
-pub fn main() fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken } {
+pub fn main() fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, botel.store.TooLarge, Broken } {
     provide { std.sys.Host, sqlite.Sys } {
         bench_ingest("ingest_logs", true)?
         bench_ingest("ingest_traces", false)?

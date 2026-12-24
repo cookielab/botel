@@ -59,24 +59,27 @@ priv fn merge_tags(resource_json: str, attributes_json: str) -> str needs { std.
 
 priv fn SpanRow.is_running(row: SpanRow) -> bool { row.end_time_ms <= 0 }
 
-priv fn to_span(row: SpanRow, now_ms: i64) -> botel.Span needs { std.sys.Random } fails { sql.Error } {
+priv fn to_span(move row: SpanRow, now_ms: i64) -> botel.Span needs { std.sys.Random } fails { sql.Error } {
     let is_running = row.is_running()
     let events = std.json.decode<Vec<EventRecord>>(row.events_json) catch { std.json.Bad { .. } => fail .Decode }
+    let tags = merge_tags(row.resource_json, row.attributes_json)?
+    let shown_events: Vec<botel.SpanEvent> = []
+    for e in move events { shown_events.push(botel.SpanEvent { name: e.name, timestamp: botel.iso_timestamp(e.timestamp), attributes: e.attributes }) }
     botel.Span {
-        span_id: row.span_id.clone(),
-        parent_span_id: row.parent_span_id.clone(),
-        service_name: row.service_name.clone(),
-        scope_name: row.scope_name.clone(),
-        kind: row.kind.clone(),
-        operation_name: row.operation_name.clone(),
+        span_id: row.span_id,
+        parent_span_id: row.parent_span_id,
+        service_name: row.service_name,
+        scope_name: row.scope_name,
+        kind: row.kind,
+        operation_name: row.operation_name,
         start_time: botel.iso_timestamp(row.start_time_ms),
         is_running,
         duration_ms: duration(row.start_time_ms, if is_running { now_ms } else { row.end_time_ms }),
-        status: row.status.clone(),
+        status: row.status,
         depth: 0,
-        tags: merge_tags(row.resource_json, row.attributes_json)?,
+        tags,
         warnings: [],
-        events: [botel.SpanEvent { name: e.name.clone(), timestamp: botel.iso_timestamp(e.timestamp), attributes: e.attributes.clone() } for e in events],
+        events: shown_events,
     }
 }
 
@@ -132,23 +135,27 @@ priv fn walk(root: u64, nodes: [Node], mut seen: Vec<bool>, mut order: Vec<(u64,
     }
 }
 
-/// Builds the trace from all its spans, earliest first.
-priv fn build_trace(rows: [SpanRow], now_ms: i64) -> botel.Trace needs { std.sys.Random } fails { sql.Error } {
+/// Builds the trace from all its spans, earliest first. It takes the rows apart, because a copy can have a hundred megabytes.
+priv fn build_trace(move rows: Vec<SpanRow>, now_ms: i64) -> botel.Trace needs { std.sys.Random } fails { sql.Error } {
+    let trace_id = rows[0].trace_id.clone()
+    let count = rows.len()
     let spans: Vec<Option<botel.Span>> = []
     let nodes: Vec<Node> = []
     let index: std.SecureMap<str, u64> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
-    for i in 0..rows.len() {
-        let span = to_span(rows[i], now_ms)?
-        let start_ms = rows[i].start_time_ms
+    let parent_ids: Vec<Option<str>> = []
+    for row in move rows {
+        index.insert(row.span_id.clone(), nodes.len())
+        parent_ids.push(row.parent_span_id.clone())
+        let start_ms = row.start_time_ms
+        let span = to_span(row, now_ms)?
         nodes.push(Node { start_ms, end_ms: start_ms + span.duration_ms, missing: false, children: [] })
         spans.push(.Some(span))
-        index.insert(rows[i].span_id.clone(), i)
     }
 
     let roots: Vec<u64> = []
     let missing_ids: Vec<str> = []
-    for i in 0..rows.len() {
-        let .Some(parent_id) = rows[i].parent_span_id else {
+    for i in 0..count {
+        let .Some(parent_id) = parent_ids[i] else {
             roots.push(i)
             continue
         }
@@ -170,7 +177,7 @@ priv fn build_trace(rows: [SpanRow], now_ms: i64) -> botel.Trace needs { std.sys
     }
     let warnings: Vec<str> = []
     for i in 0..missing_ids.len() {
-        let span = missing_parent(missing_ids[i], nodes[rows.len() + i], spans)
+        let span = missing_parent(missing_ids[i], nodes[count + i], spans)
         warnings.push(span.warnings[0].clone())
         spans.push(.Some(span))
     }
@@ -207,12 +214,12 @@ priv fn build_trace(rows: [SpanRow], now_ms: i64) -> botel.Trace needs { std.sys
     }
     let shown = root ?? first ?? 0
     botel.Trace {
-        trace_id: rows[0].trace_id.clone(),
+        trace_id,
         service_name: ordered[shown].service_name.clone(),
         root_operation_name: ordered[shown].operation_name.clone(),
-        started_at: botel.iso_timestamp(rows[0].start_time_ms),
+        started_at: botel.iso_timestamp(nodes[0].start_ms),
         is_running,
-        duration_ms: duration(rows[0].start_time_ms, ended_ms),
+        duration_ms: duration(nodes[0].start_ms, ended_ms),
         span_count: ordered.len(),
         error_count,
         warnings,
@@ -220,14 +227,29 @@ priv fn build_trace(rows: [SpanRow], now_ms: i64) -> botel.Trace needs { std.sys
     }
 }
 
-pub fn find_trace(trace_id: str, now_ms: i64) -> Option<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+/// The bytes of a span, which SQLite knows without reading its texts.
+priv const SPAN_BYTES_READ: str = "octet_length(operation_name) + octet_length(attributes_json) + octet_length(resource_json) + octet_length(events_json)"
+
+priv fn measure_trace(trace_id: str) -> Found needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) AS rows, coalesce(sum(${sql.frag(SPAN_BYTES_READ)}), 0) AS bytes FROM spans WHERE trace_id = $trace_id".query_one<Found>()?
+}
+
+/// A trace with all its spans, if they have at most `max_bytes`.
+pub fn find_trace(trace_id: str, now_ms: i64, max_bytes: u64) -> Option<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
+    // Otherwise spans could arrive after they were measured.
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { find_trace_in_tx(trace_id, now_ms, max_bytes)? } }?
+}
+
+priv fn find_trace_in_tx(trace_id: str, now_ms: i64, max_bytes: u64) -> Option<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
+    let found = measure_trace(trace_id)?
+    found.check(max_bytes, "The ${found.rows} spans of the trace have", "Read a few of them with /api/spans/search?traceId=$trace_id&lookback=1d&limit=10, or one with botel span <span ID>.")?
     let rows = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE trace_id = $trace_id ORDER BY start_time_ms".query_as<SpanRow>()?
     if rows.is_empty() { .None } else { .Some(build_trace(rows, now_ms)?) }
 }
 
 /// The spans of a trace in tree order, or none for an unknown trace.
-pub fn list_trace_spans(trace_id: str, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    let .Some(trace) = find_trace(trace_id, now_ms)? else { return [] }
+pub fn list_trace_spans(trace_id: str, now_ms: i64, max_bytes: u64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
+    let .Some(trace) = find_trace(trace_id, now_ms, max_bytes)? else { return [] }
     let names: std.SecureMap<str, str> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
     for span in trace.spans { names.insert(span.span_id.clone(), span.operation_name.clone()) }
     let items: Vec<botel.SpanItem> = []
@@ -243,12 +265,14 @@ pub fn list_trace_spans(trace_id: str, now_ms: i64) -> Vec<botel.SpanItem> needs
 }
 
 /// One span, without loading the rest of its trace.
-pub fn find_span(span_id: str, now_ms: i64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+pub fn find_span(span_id: str, now_ms: i64, max_bytes: u64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     // Otherwise its trace could go between the statements.
-    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { find_span_in_tx(span_id, now_ms)? } }?
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { find_span_in_tx(span_id, now_ms, max_bytes)? } }?
 }
 
-priv fn find_span_in_tx(span_id: str, now_ms: i64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+priv fn find_span_in_tx(span_id: str, now_ms: i64, max_bytes: u64) -> Option<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
+    let found = sql"SELECT count(*) AS rows, coalesce(sum(${sql.frag(SPAN_BYTES_READ)}), 0) AS bytes FROM (SELECT * FROM spans WHERE span_id = $span_id LIMIT 1)".query_one<Found>()?
+    found.check(max_bytes, "The span has", "Its attributes and events can't be read in parts.")?
     let .Some(row) = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE span_id = $span_id LIMIT 1".query_opt<SpanRow>()? else { return .None }
     let trace_id = row.trace_id.clone()
     let parent_operation_name = sql"SELECT operation_name FROM spans WHERE trace_id = $trace_id AND span_id = ${row.parent_span_id}".scalar_opt<str>()?

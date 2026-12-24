@@ -353,16 +353,20 @@ priv fn prompt_messages(prompt: Option<str>, instructions: Option<str>) -> str {
 /// Logs in the detail of a call. The others are in the log list of its span.
 priv const AI_CALL_LOGS: u64 = 500
 
-/// One call, step or tool call with its whole texts, or `.None` if the span is something else.
-pub fn find_ai_call(span_id: str) -> Option<botel.AiCallDetail> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+/// One call, step or tool call with its whole texts, or `.None` if the span is something else. Fails if the texts, or the logs,
+/// have more than `max_bytes`.
+pub fn find_ai_call(span_id: str, max_bytes: u64) -> Option<botel.AiCallDetail> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     // Otherwise the call could go between the statements.
-    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { find_ai_call_in_tx(span_id)? } }?
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { find_ai_call_in_tx(span_id, max_bytes)? } }?
 }
 
-priv fn find_ai_call_in_tx(span_id: str) -> Option<botel.AiCallDetail> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+priv fn find_ai_call_in_tx(span_id: str, max_bytes: u64) -> Option<botel.AiCallDetail> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     let calls = query_ai_calls(sql"SELECT rowid FROM spans WHERE span_id = $span_id AND ${sql.frag(IS_AI_SPAN)} LIMIT 1")?
     let .Some(call) = (try calls.pop()).ok() else { return .None }
     let this = sql"spans.trace_id = ${call.trace_id} AND spans.span_id = $span_id"
+    let (what, advice) = ("The texts of the call have", "The attributes of its span have them too, and /api/ai/calls has how they begin.")
+    let stored = sql"SELECT 1 AS rows, coalesce(sum(octet_length(value)), 0) AS bytes FROM span_attributes WHERE trace_id = ${call.trace_id} AND span_id = $span_id".query_one<Found>()?
+    stored.check(max_bytes, what, advice)?
     let content = sql"
         SELECT
             coalesce(${attribute("ai.prompt.messages")}, ${attribute("ai.prompt")}, ${attribute("gen_ai.input.messages")}) AS prompt,
@@ -376,6 +380,11 @@ priv fn find_ai_call_in_tx(span_id: str) -> Option<botel.AiCallDetail> needs { s
             ${attribute("ai.response.avgOutputTokensPerSecond")} AS tokens_per_second
         FROM spans ${sql.frag(WITH_OPERATION)} WHERE $this
     ".query_one<AiContentRow>()?
+    let read = Found { rows: 1, bytes: 0 }
+    for text in [content.prompt.clone(), content.instructions.clone(), content.response.clone(), content.answer.clone(), content.tools.clone(), content.provider_metadata.clone()] {
+        read.bytes += json_bytes(text ?? "")
+    }
+    read.check(max_bytes, what, advice)?
     let tool_calls = sql"
         SELECT
             coalesce((
@@ -384,7 +393,7 @@ priv fn find_ai_call_in_tx(span_id: str) -> Option<botel.AiCallDetail> needs { s
             t.span_id AS span_id, t.status AS status, CAST(t.duration_ms AS INTEGER) AS duration_ms
         FROM (SELECT ${call.trace_id} AS trace_id, $span_id AS span_id) spans ${sql.frag(WITH_OPERATION)} CROSS JOIN ${tool_calls()} ORDER BY t.start_time_ms, t.rowid
     ".query_as<botel.AiToolCall>()?
-    let logs = search_logs_in_tx(LogFilter { since_ms: std.i64.MIN, trace_id: .Some(call.trace_id.clone()), span_id: .Some(span_id.clone()) }, AI_CALL_LOGS)?
+    let logs = search_logs_in_tx(LogFilter { since_ms: std.i64.MIN, trace_id: .Some(call.trace_id.clone()), span_id: .Some(span_id.clone()), max_bytes }, AI_CALL_LOGS)?
     logs.reverse()
     .Some(botel.AiCallDetail {
         trace_id: call.trace_id,

@@ -6,7 +6,7 @@ priv fn trace_ids(filter: TraceFilter) -> Vec<str> needs { sql.Db } fails { sql.
     [trace.trace_id.clone() for trace in search_traces(filter, 100, NOW)?]
 }
 
-priv fn span_ids(filter: SpanFilter) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+priv fn span_ids(filter: SpanFilter) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     [item.span.span_id.clone() for item in search_spans(filter, 100, NOW)?]
 }
 
@@ -352,11 +352,11 @@ test "spans of one trace share the lookups that place them" {
             let _ = ingest("nested", [span_json("nested", "s$i", if i == 0 { "" } else { "s${i - 1}" }, "level $i", i.to_i64(), i.to_i64() + 1, "") for i in 0..300])?
             let _ = ingest("circle", [span_json("circle", "a", "b", "a", 1, 2, ""), span_json("circle", "b", "a", "b", 0, 1, "")])?
             // The number of statements must not grow with the page.
-            provide { sql.QueryBudget(3) } {
+            provide { sql.QueryBudget(4) } {
                 let open = search_spans(SpanFilter { since_ms: 0, service: .Some("open") }, 300, NOW)?
                 assert open.len() == 300 && open[299].span.depth == 1 && open[299].root_operation_name == "op"
             }
-            provide { sql.QueryBudget(3) } {
+            provide { sql.QueryBudget(4) } {
                 let nested = search_spans(SpanFilter { since_ms: 0, service: .Some("nested") }, 300, NOW)?
                 for i in 0..300 { assert nested[i].span.depth == 299 - i && nested[i].root_operation_name == "level 0" }
                 assert nested[0].parent_operation_name == .Some("level 298")
@@ -415,7 +415,7 @@ test "a span comes with its place in the trace, or not at all if it goes meanwhi
                     let _ = ingest("api", [span_json("t", "root", "", "GET /", 0, 9, ""), span_json("t", "child", "root", "SELECT", 1, 2, "")])?
                 }
                 provide { sqlite.Connection(.Reader), Meanwhile(at, "DELETE FROM spans") } {
-                    if find_span("child", NOW)? is .Some(found) {
+                    if find_span("child", NOW, MAX_READ)? is .Some(found) {
                         assert found.root_operation_name == "GET /" && found.parent_operation_name == .Some("GET /") && found.span.depth == 1
                     } else {
                         assert at == 1

@@ -70,7 +70,7 @@ priv fn check_required(command: Command) fails { QueryFailed } {
 }
 
 /// Answers `command` as JSON from the open database.
-priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, BadFilter, QueryFailed } {
+priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, store.TooLarge, BadFilter, QueryFailed } {
     let now = std.sys.Clock.wall().ns / NS_PER_MS
     let since_ms = now - config.trace_lookback_minutes.to_i64() * 60_000
     // Logs have no limit in time here, as in Motel.
@@ -81,8 +81,8 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
             let filter = store.TraceFilter { since_ms, service: service_or_default(service, config) }
             std.json.encode(store.search_whole_traces(filter, std.num.min(limit ?? config.trace_limit, MAX_AMOUNT), now)?)
         },
-        .Trace { trace_id } => std.json.encode(store.find_trace(trace_id, now)?),
-        .TraceSpans { trace_id } => std.json.encode(store.list_trace_spans(trace_id, now)?),
+        .Trace { trace_id } => std.json.encode(store.find_trace(trace_id, now, store.MAX_READ)?),
+        .TraceSpans { trace_id } => std.json.encode(store.list_trace_spans(trace_id, now, store.MAX_READ)?),
         .SearchSpans { service, filters } => {
             let parent: Option<str> = .None
             for arg in filters { if parent is .None && arg.starts_with("parent=") { parent = .Some(arg["parent=".len()..].clone()) } }
@@ -169,6 +169,7 @@ priv fn read_database(command: Command, config: Config) -> str needs { sqlite.Sy
         },
         sqlite.OpenFailed { message } => fail QueryFailed { message: "cannot open $path: $message" },
         store.WrongDatabase { message } => fail QueryFailed { message: "cannot use $path: $message" },
+        store.TooLarge { message } => fail QueryFailed { message },
         sql.Error.Busy => fail QueryFailed { message: "$path is locked by another program" },
         sql.Error.Timeout => fail QueryFailed { message: "the query took longer than 60 s" },
         error => fail QueryFailed { message: "cannot read $path: $error" },

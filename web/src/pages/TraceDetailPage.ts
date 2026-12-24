@@ -5,7 +5,7 @@ import { Html, HtmlSubscription } from "effect/ui/html"
 import { Tabs } from "effect/ui/kit"
 import { BotelClient, GetTrace, ListTraceLogs } from "../client.ts"
 import { SpanDetail } from "../components/SpanDetail.ts"
-import { clip, Loaded, LongText, Notice, Refresh, RunningSign, Severity, TextButton } from "../components/shared.ts"
+import { clip, isNotFound, Loaded, LongText, Notice, Refresh, RunningSign, Severity, TextButton } from "../components/shared.ts"
 import { outlineOf, serviceColor, Waterfall, WATERFALL_ID } from "../components/Waterfall.ts"
 import type { LogItem, TraceItem } from "../domain.ts"
 import { formatDuration, formatTimestamp } from "../format.ts"
@@ -179,7 +179,7 @@ export const TraceDetailPageNoDeps = Html.component({
 			)
 		}
 
-		const isMissing = Option.exists(AsyncResult.error(h.queries.trace), (error) => !("_tag" in error)) && Option.isNone(AsyncResult.value(h.queries.trace))
+		const isMissing = Option.exists(AsyncResult.error(h.queries.trace), isNotFound) && Option.isNone(AsyncResult.value(h.queries.trace))
 		// The page is as high as the window, and its parts scroll.
 		return h.div.class("flex h-[calc(100dvh-3rem)] flex-col").children(
 			isMissing

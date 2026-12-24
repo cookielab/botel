@@ -4,7 +4,7 @@ import { Component, Head, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, GetAiCall } from "../client.ts"
 import { Conversation } from "../components/Conversation.ts"
-import { clip, ErrorSign, Loaded, Notice, Refresh, SpanLogs, TextButton } from "../components/shared.ts"
+import { clip, ErrorSign, isNotFound, Loaded, Notice, Refresh, SpanLogs, TextButton } from "../components/shared.ts"
 import type { AiCallDetail, AiToolCall } from "../domain.ts"
 import { formatDay, formatDuration, formatTimestamp, plural } from "../format.ts"
 import { messagesOf, Part } from "../messages.ts"
@@ -138,7 +138,7 @@ export const AiCallPageNoDeps = Html.component({
 			)
 		}
 
-		const isMissing = Option.exists(AsyncResult.error(h.queries.call), (error) => !("_tag" in error)) && Option.isNone(AsyncResult.value(h.queries.call))
+		const isMissing = Option.exists(AsyncResult.error(h.queries.call), isNotFound) && Option.isNone(AsyncResult.value(h.queries.call))
 		return h.div.class("flex flex-1 flex-col").children(
 			isMissing
 				? Notice(h, {

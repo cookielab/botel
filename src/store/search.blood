@@ -32,6 +32,8 @@ pub struct SpanFilter {
     pub parent_operation: Option<str> = .None,
     pub status: Option<Status> = .None,
     pub attributes: botel.AttributeFilters = botel.AttributeFilters {},
+    /// Fails if the spans have more.
+    pub max_bytes: u64 = MAX_READ,
 }
 
 /// `text` for a pattern of `LIKE` with `ESCAPE '\\'`, in which it matches only itself.
@@ -157,16 +159,23 @@ pub fn search_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.
     summaries
 }
 
-/// The same with all their spans.
-pub fn search_whole_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+/// The same with all their spans, if they have at most `MAX_READ` together.
+pub fn search_whole_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     // Otherwise a trace could go between the statements.
     sql.tx { mut tx => provide { sql.InTx(tx.id()) } { whole_traces_in_tx(filter, limit, now_ms)? } }?
 }
 
-priv fn whole_traces_in_tx(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+priv fn whole_traces_in_tx(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.Trace> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
+    let summaries = search_traces(filter, limit, now_ms)?
+    let all = Found { rows: 0, bytes: 0 }
+    for summary in summaries {
+        let found = measure_trace(summary.trace_id)?
+        all = Found { rows: all.rows + found.rows, bytes: all.bytes + found.bytes }
+    }
+    all.check(MAX_READ, "The ${summaries.len()} traces with their spans have", FEWER)?
     let traces: Vec<botel.Trace> = []
-    for summary in search_traces(filter, limit, now_ms)? {
-        if find_trace(summary.trace_id, now_ms)? is .Some(trace) { traces.push(trace) }
+    for summary in summaries {
+        if find_trace_in_tx(summary.trace_id, now_ms, MAX_READ)? is .Some(trace) { traces.push(trace) }
     }
     traces
 }
@@ -217,7 +226,7 @@ priv fn depth_of(move key: str, move parent: Option<str>, ancestors: std.SecureM
 
 /// The spans with the names and depths that place them in their traces. It asks once for all of them, because spans of
 /// one trace share their root and most ancestors.
-priv fn place_spans(rows: [SpanRow], now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+priv fn place_spans(move rows: Vec<SpanRow>, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     if rows.is_empty() { return [] }
     let ancestors: std.SecureMap<str, Ancestor> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
     let roots: std.SecureMap<str, str> = std.SecureMap.new() catch { std.sys.IoError { .. } => fail .Internal }
@@ -247,22 +256,23 @@ priv fn place_spans(rows: [SpanRow], now_ms: i64) -> Vec<botel.SpanItem> needs {
     for root in move found_roots { roots.insert(root.trace_id, root.operation_name) }
 
     let items: Vec<botel.SpanItem> = []
-    for row in rows {
+    for row in move rows {
+        let trace_id = row.trace_id.clone()
         let span = to_span(row, now_ms)?
         let parent_operation_name: Option<str> = .None
         let parent_key: Option<str> = .None
-        if row.parent_span_id is .Some(parent) {
-            let key = span_key(row.trace_id, parent)
+        if span.parent_span_id.clone() is .Some(parent) {
+            let key = span_key(trace_id, parent)
             match ancestors.get_view(key) {
                 .Some(found) => { parent_operation_name = .Some(found.operation_name.clone()) },
                 .None => span.warnings.push("missing span $parent (1 child)"),
             }
             parent_key = .Some(key)
         }
-        span.depth = depth_of(span_key(row.trace_id, row.span_id), parent_key, ancestors, mut depths)
+        span.depth = depth_of(span_key(trace_id, span.span_id), parent_key, ancestors, mut depths)
         items.push(botel.SpanItem {
-            trace_id: row.trace_id.clone(),
-            root_operation_name: roots.get_cloned(row.trace_id) ?? row.operation_name.clone(),
+            root_operation_name: roots.get_cloned(trace_id) ?? span.operation_name.clone(),
+            trace_id,
             parent_operation_name,
             span,
         })
@@ -273,22 +283,41 @@ priv fn place_spans(rows: [SpanRow], now_ms: i64) -> Vec<botel.SpanItem> needs {
 /// How many of the newest spans or logs to look at one by one for each one wanted.
 priv const NEWEST_PER_ROW: u64 = 20
 
-priv fn query_spans(wanted: [sql.Query], limit: u64) -> Vec<SpanRow> needs { sql.Db } fails { sql.Error } {
+/// A span or log that a search found, and the bytes of its texts.
+@derive(sql.Row, Copy)
+priv struct Picked {
+    pub id: i64,
+    pub bytes: u64,
+}
+
+/// The IDs of `picked` as a JSON list for `json_each`, if they have at most `max_bytes`. SQLite sorts whole rows in memory, so
+/// they must not be read before.
+priv fn ids_within(picked: [Picked], max_bytes: u64, what: str) -> str fails { TooLarge } {
+    let found = Found { rows: picked.len(), bytes: 0 }
+    for row in picked { found.bytes += row.bytes }
+    found.check(max_bytes, "The ${found.rows} $what have", FEWER)?
+    std.json.encode([row.id for row in picked])
+}
+
+priv fn query_spans(wanted: [sql.Query], limit: u64, max_bytes: u64) -> Vec<SpanRow> needs { sql.Db } fails { sql.Error, TooLarge } {
     // Picks the rows before it reads them whole, because sorting all matches with their attributes takes twice as long.
-    sql"
-        SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans
+    let picked = sql"
+        SELECT rowid AS id, ${sql.frag(SPAN_BYTES_READ)} AS bytes FROM spans
         WHERE rowid IN (SELECT rowid FROM spans ${sql.where_all(wanted)} ORDER BY start_time_ms DESC, rowid LIMIT $limit)
-        ORDER BY start_time_ms DESC, rowid
+    ".query_as<Picked>()?
+    let ids = ids_within(picked, max_bytes, "spans")?
+    sql"
+        SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE rowid IN (SELECT value FROM json_each($ids)) ORDER BY start_time_ms DESC, rowid
     ".query_as<SpanRow>()?
 }
 
 /// Spans, newest first.
-pub fn search_spans(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+pub fn search_spans(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     // The statements must see the same spans, as in `search_logs`.
     sql.tx { mut tx => provide { sql.InTx(tx.id()) } { search_spans_in_tx(filter, limit, now_ms)? } }?
 }
 
-priv fn search_spans_in_tx(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+priv fn search_spans_in_tx(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     let in_columns = sql.and_all([
         sql"start_time_ms >= ${filter.since_ms}",
         sql.opt(filter.service) { name => sql"service_name = $name" },
@@ -310,11 +339,11 @@ priv fn search_spans_in_tx(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<b
         let most = limit * NEWEST_PER_ROW
         let newest = sql"SELECT rowid FROM spans WHERE $in_columns ORDER BY start_time_ms DESC, rowid LIMIT $most"
         let of_span = sql"SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)}"
-        rows = query_spans([sql"rowid IN ($newest)", in_names.clone(), has_attributes(filter.attributes, of_span)], limit)?
+        rows = query_spans([sql"rowid IN ($newest)", in_names.clone(), has_attributes(filter.attributes, of_span)], limit, filter.max_bytes)?
         is_complete = rows.len() == limit || sql"SELECT count(*) FROM ($newest)".scalar<u64>()? < most
     }
     if !is_complete {
-        rows = query_spans([in_columns, in_names, if attributes.is_empty() { attributes } else { sql"(trace_id, span_id) IN ($attributes)" }], limit)?
+        rows = query_spans([in_columns, in_names, if attributes.is_empty() { attributes } else { sql"(trace_id, span_id) IN ($attributes)" }], limit, filter.max_bytes)?
     }
     place_spans(rows, now_ms)?
 }

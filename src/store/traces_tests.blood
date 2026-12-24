@@ -39,8 +39,8 @@ priv fn seed() needs { sql.Db, std.sys.Random } fails { sql.Error, std.json.Bad,
 /// `depth id` of every span, in order.
 priv fn outline(trace: botel.Trace) -> str { std.text.join([ "${span.depth} ${span.span_id}" for span in trace.spans ], ", ") }
 
-priv fn trace_of(id: str) -> botel.Trace needs { sql.Db, std.sys.Random } fails { sql.Error } {
-    find_trace(id, NOW)? ?? fail sql.Error.NotFound
+priv fn trace_of(id: str) -> botel.Trace needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
+    find_trace(id, NOW, MAX_READ)? ?? fail sql.Error.NotFound
 }
 
 priv fn summary_of(id: str) -> botel.TraceSummary needs { sql.Db } fails { sql.Error } {
@@ -118,7 +118,7 @@ test "returns trace details through the query worker when spans share empty even
                 assert trace.duration_ms == 4_000 && !trace.is_running
                 // The span's own attribute replaces the resource's.
                 assert trace.spans[1].tags == "{\"service.name\":\"test-api\",\"env\":\"span\",\"tool\":\"search\"}"
-                assert find_trace("nope", NOW)? is .None
+                assert find_trace("nope", NOW, MAX_READ)? is .None
             }
         }
     }
@@ -131,12 +131,12 @@ test "looks up a span directly by spanId" {
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             seed()?
-            let .Some(item) = find_span("child-1", NOW)? else { fail sql.Error.NotFound }
+            let .Some(item) = find_span("child-1", NOW, MAX_READ)? else { fail sql.Error.NotFound }
             assert item.trace_id == "trace-1"
             assert item.root_operation_name == "SessionProcessor.stream"
             assert item.parent_operation_name == .Some("SessionProcessor.stream")
             assert item.span.operation_name == "tool.call" && item.span.depth == 1
-            assert find_span("nope", NOW)? is .None
+            assert find_span("nope", NOW, MAX_READ)? is .None
         }
     }
 }
@@ -148,7 +148,7 @@ test "uses the canonical earliest root when directly looking up a later root spa
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             seed()?
-            let .Some(item) = find_span("ai-stream-2", NOW)? else { fail sql.Error.NotFound }
+            let .Some(item) = find_span("ai-stream-2", NOW, MAX_READ)? else { fail sql.Error.NotFound }
             assert item.trace_id == "trace-ai"
             assert item.span.operation_name == "ai.generateText"
             assert item.root_operation_name == "ai.streamText"
@@ -164,11 +164,11 @@ test "lists spans for a trace" {
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             seed()?
-            let items = list_trace_spans("trace-1", NOW)?
+            let items = list_trace_spans("trace-1", NOW, MAX_READ)?
             assert items.len() == 2
             assert items[0].trace_id == "trace-1" && items[0].parent_operation_name is .None
             assert items[1].parent_operation_name == .Some("SessionProcessor.stream")
-            assert list_trace_spans("nope", NOW)?.is_empty()
+            assert list_trace_spans("nope", NOW, MAX_READ)?.is_empty()
         }
     }
 }
@@ -283,7 +283,7 @@ test "spans whose parents form a circle are all shown once" {
                 span_json("t", "self", "self", "self", 2, 3, ""),
             ])?
             assert outline(trace_of("t")?) == "0 a, 1 b, 0 self"
-            assert find_span("a", NOW)?.is_some() && find_span("self", NOW)?.is_some()
+            assert find_span("a", NOW, MAX_READ)?.is_some() && find_span("self", NOW, MAX_READ)?.is_some()
         }
     }
 }

@@ -5,6 +5,8 @@ import { AiCallDetail, AiCallSummary, FacetItem, LogItem, SpanItem, StatsItem, T
 const ErrorResponse = Schema.Struct({ error: Schema.String })
 const NotFound = ErrorResponse.pipe(HttpApiSchema.status(404))
 const BadRequest = ErrorResponse.pipe(HttpApiSchema.status(400))
+/** What was asked for has more bytes than the server reads for one answer. The message says how to ask for less. */
+const TooLarge = ErrorResponse.pipe(HttpApiSchema.status(422))
 const Meta = Schema.Struct({
 	limit: Schema.Number,
 	lookback: Schema.String,
@@ -136,7 +138,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: TraceSummaryList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "List recent traces")
 					.annotate(OpenApi.Description, "Returns compact trace summaries ordered by start time descending. Use /api/traces/{traceId} for the full span tree. Supports cursor pagination and applies default/max limit and lookback bounds."),
@@ -155,7 +157,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: TraceSummaryList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Search traces with filters")
 					.annotate(OpenApi.Description, "Search compact trace summaries with filters. Use /api/traces/{traceId} for full details. Supports cursor pagination, and attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive) in the query string. One span of the trace has to match all attribute filters. aiText searches what was said to language models and what they answered."),
@@ -172,7 +174,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						limit: LimitParam,
 					},
 					success: StatList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Aggregate trace statistics")
 					.annotate(OpenApi.Description, "Returns grouped trace aggregates such as count, average duration, p95 duration, or error rate. Supports the same filters as trace search plus groupBy dimensions like service, operation, status, and attr.<key>."),
@@ -182,10 +184,10 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						traceId: Schema.String.pipe(Schema.annotateKey({ description: "Full 32-character hex trace ID" })),
 					},
 					success: TraceResponse,
-					error: [BadRequest, NotFound],
+					error: [BadRequest, NotFound, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Get a single trace")
-					.annotate(OpenApi.Description, "Returns the full trace with all spans ordered by parent-child hierarchy. Returns 404 if the trace ID is not found or has expired."),
+					.annotate(OpenApi.Description, "Returns the full trace with all spans ordered by parent-child hierarchy. Returns 404 if the trace ID is not found or has expired, and 422 if its spans have over 100 MB. /api/spans/search?traceId=<id>&limit=<n> reads a few of them."),
 
 				HttpApiEndpoint.get("traceLogs", "/api/traces/:traceId/logs", {
 					params: {
@@ -197,7 +199,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: LogList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Get logs for a trace")
 					.annotate(OpenApi.Description, "Returns log records correlated with the given trace, across all spans. Ordered by timestamp descending. Supports cursor pagination, a lookback of any length, a bounded limit, and attr.<key> and attrContains.<key> filters in the query string."),
@@ -207,7 +209,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						traceId: Schema.String.pipe(Schema.annotateKey({ description: "Full 32-character hex trace ID" })),
 					},
 					success: SpanList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "List spans for a trace")
 					.annotate(OpenApi.Description, "Returns the flat list of spans for one trace, preserving trace context on each row. Useful for span-level filtering and sorting without traversing the full tree shape."),
@@ -217,7 +219,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						spanId: Schema.String.pipe(Schema.annotateKey({ description: "Full 16-character hex span ID" })),
 					},
 					success: SpanResponse,
-					error: [BadRequest, NotFound],
+					error: [BadRequest, NotFound, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Get a single span")
 					.annotate(OpenApi.Description, "Returns a span by its ID, including the parent trace ID and root operation name for context. Returns 404 if the span is not found."),
@@ -232,7 +234,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: LogList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Get logs for a span")
 					.annotate(OpenApi.Description, "Returns log records correlated with the given span. Ordered by timestamp descending. Supports cursor pagination, a lookback of any length, a bounded limit, and attr.<key> and attrContains.<key> filters in the query string."),
@@ -252,7 +254,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						limit: LimitParam,
 					},
 					success: PaginatedSpanList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Search spans directly")
 					.annotate(OpenApi.Description, "Search spans directly instead of root traces. Supports service, traceId, operation, parentOperation, status, lookback, limit, attr.<key>=<value> (exact match), and attrContains.<key>=<substring> (case-insensitive substring search inside attribute values) in the query string."),
@@ -269,7 +271,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: LogList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Search logs")
 					.annotate(OpenApi.Description, "Search log records by service, severity, trace/span correlation, or body text (case-insensitive). Supports attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive substring) in the query string. Cursor pagination and bounded lookback/limit defaults. Ordered by timestamp descending."),
@@ -286,7 +288,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						cursor: CursorParam,
 					},
 					success: LogList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Alias for log search")
 					.annotate(OpenApi.Description, "Same behavior as GET /api/logs. Exists as an explicit search endpoint for agents and scripts that distinguish list vs search routes."),
@@ -303,7 +305,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						limit: LimitParam,
 					},
 					success: StatList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Aggregate log statistics")
 					.annotate(OpenApi.Description, "Returns grouped log counts by fields like severity, service, scope, or attr.<key>. Supports attr.<key> and attrContains.<key> filters in the query string. Useful for quickly understanding log distribution before drilling into raw entries."),
@@ -326,7 +328,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						limit: LimitParam,
 					},
 					success: FacetList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Get facet value counts")
 					.annotate(OpenApi.Description, "Returns distinct values and their counts for a given field, useful for discovering what data exists before querying. Examples: ?type=logs&field=severity returns log level distribution; ?type=traces&field=attribute_keys&service=opencode lists top span attribute keys; ?type=traces&field=attribute_values&key=ai.model.id lists values seen for that key."),
@@ -355,7 +357,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						limit: LimitParam,
 					},
 					success: AiCallList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Search AI calls")
 					.annotate(OpenApi.Description, "Search AI SDK calls (streamText, generateText, embed, etc.) and their tool calls, newest first. Returns compact summaries with previews. Use /api/ai/calls/{spanId} for full prompt/response payloads. Recognizes spans named ai.* and spans with the attribute gen_ai.operation.name, which AI SDK 7 sends."),
@@ -365,7 +367,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						spanId: Schema.String.pipe(Schema.annotateKey({ description: "The span ID of the AI call" })),
 					},
 					success: AiCallDetailResponse,
-					error: [BadRequest, NotFound],
+					error: [BadRequest, NotFound, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Get AI call detail")
 					.annotate(OpenApi.Description, "Returns the full detail of a single AI call including complete prompt messages, response text, tool calls, token usage, timing, provider metadata, and correlated logs."),
@@ -383,7 +385,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						limit: LimitParam,
 					},
 					success: StatList,
-					error: BadRequest,
+					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Aggregate AI call statistics")
 					.annotate(OpenApi.Description, "Returns grouped statistics for AI calls, highest value first. Supports the same filters as the AI call search except text."),

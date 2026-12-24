@@ -65,6 +65,9 @@ export const explain = (error: Failure | undefined): string => {
 	return error?.error ?? "This page failed. Reload it."
 }
 
+/** Whether the server says that it doesn't have it, and not that it is too large. */
+export const isNotFound = (error: Failure): boolean => typeof error === "object" && !("_tag" in error) && error.error.endsWith(" not found")
+
 /** Draws the state of a query. A failed refresh keeps the data and says so. */
 export const Loaded = <M, A, C extends View.Content<M, any>>(
 	h: Html.H<M>,

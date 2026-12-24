@@ -1,7 +1,7 @@
 import { once } from "node:events"
 import { connect } from "node:net"
 import { expect, onTestFinished, test } from "vitest"
-import { startBotel, temporaryDatabase } from "./botel.ts"
+import { runBotel, startBotel, temporaryDatabase } from "./botel.ts"
 
 const now = () => `${Date.now()}000000`
 const log = JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{ timeUnixNano: now(), body: { stringValue: "small" } }] }] }] })
@@ -15,6 +15,25 @@ const begin = async (url: string, path: string, length: string) => {
 	socket.write(`POST ${path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${length}\r\n\r\n{`)
 	return socket
 }
+
+test("a trace that is too large to open says how large it is, and its spans can be read one by one", async () => {
+	const database = temporaryDatabase()
+	const botel = await startBotel(database)
+	const traceId = "ab".repeat(16)
+	const attributes = [{ key: "text", value: { stringValue: "x".repeat(30_000_000) } }]
+	for (let i = 1; i <= 4; i++) {
+		const span = { traceId, spanId: `${i}`.padStart(16, "0"), name: "op", startTimeUnixNano: now(), endTimeUnixNano: now(), events: [{ name: "e", attributes }] }
+		expect((await botel.post(JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: [span] }] }] }))).status).toBe(200)
+	}
+	const message = "The 4 spans of the trace have 120 MB, and at most 100 MB are read at once. Read a few of them with /api/spans/search"
+	for (const path of [`/api/traces/${traceId}`, `/api/traces/${traceId}/spans`]) {
+		const response = await fetch(`${botel.url}${path}`)
+		expect([response.status, await response.json()]).toEqual([422, { error: expect.stringContaining(message) }])
+	}
+	const some = await fetch(`${botel.url}/api/spans/search?traceId=${traceId}&limit=2`)
+	expect([some.status, ((await some.json()) as { data: ReadonlyArray<unknown> }).data.length]).toEqual([200, 2])
+	expect(await runBotel(["trace", traceId], database)).toEqual({ code: 1, stdout: "", stderr: expect.stringContaining(message) })
+}, 30_000)
 
 test("bodies that never end leave room for others, and one of an absurd length is refused", async () => {
 	const { url } = await startBotel(temporaryDatabase())

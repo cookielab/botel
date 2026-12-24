@@ -1,0 +1,41 @@
+namespace botel.store
+
+// How much a query may read. Everything that is read is in memory several times until the answer is on its way.
+
+/// The most bytes of spans or logs that are read for one answer.
+pub const MAX_READ: u64 = 100_000_000
+
+/// What a span or log takes in memory beside its texts.
+priv const READ_ROW_BYTES: u64 = 500
+
+/// What was asked for has more bytes than may be read.
+pub struct TooLarge {
+    pub message: str,
+}
+
+/// The rows that a query found, before it reads them.
+@derive(sql.Row, Copy)
+pub struct Found {
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// Fails if `found` has over `limit` bytes. `what` it is and `advice` how to get less are for the message.
+pub fn Found.check(found: Found, limit: u64, what: str, advice: str) fails { TooLarge } {
+    let bytes = found.bytes + found.rows * READ_ROW_BYTES
+    if bytes > limit { fail TooLarge { message: "$what ${megabytes(bytes)}, and at most ${megabytes(limit)} are read at once. $advice" } }
+}
+
+priv fn megabytes(bytes: u64) -> str { "${(bytes + 500_000) / 1_000_000} MB" }
+
+priv const FEWER: str = "Use a smaller limit or more filters."
+
+/// How many bytes `text` has in JSON, where a control character takes six.
+priv fn json_bytes(text: str) -> u64 {
+    let bytes = text.len()
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 0x20 { bytes += if byte is '\n' | '\r' | '\t' { 1 } else { 5 } } else if byte is '"' | '\\' { bytes += 1 }
+    }
+    bytes
+}

@@ -140,3 +140,9 @@ test("an unknown call is not a failure, and appears when it arrives", () => {
 			yield* play.expect(heading("boat")).toExist()
 		}))
 })
+
+test("a call that is too large to open isn't called missing", () =>
+	open("/ai/boat", fakeServer({ "/api/ai/calls/boat": () => Response.json({ error: "The texts of the call have 120 MB." }, { status: 422 }) }), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("alert")).toHaveText(/Can't load the AI call.*The texts of the call have 120 MB\./s)
+		})))

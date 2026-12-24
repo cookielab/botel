@@ -156,8 +156,16 @@ priv fn reshape(move response: http.Response) -> http.Response {
     }
 }
 
+/// The most bytes of spans or logs that every worker may read for an answer. Those who need more take turns, because an answer of
+/// 100 MB takes 300 MB while it is made.
+priv const SMALL_READ: u64 = 16_000_000
+
+priv fn query(trace_lookback_minutes: u64, max_bytes: u64, mut req: http.Request) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } {
+    provide { Api.Live(trace_lookback_minutes, max_bytes), Api.App } { reshape(http.App.handle(mut req)) }
+}
+
 /// Runs the database routes on a worker thread.
-pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>): http.WorkerHandler needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore): http.WorkerHandler needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let is_full = held.with({ mut held => held.unread() }) > MAX_UNREAD
         let now_ms = ticks()
@@ -167,7 +175,18 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>): http.
             TRACES_ROUTE => post_otlp(.Traces, req),
             LOGS_ROUTE => post_otlp(.Logs, req),
             _ if is_full => failure(503, "clients have not read the last answers yet"),
-            _ => provide { Api.Live(trace_lookback_minutes), Api.App } { reshape(http.App.handle(mut req)) },
+            _ => {
+                let small = query(trace_lookback_minutes, SMALL_READ, mut req)
+                if small.status != TOO_LARGE {
+                    small
+                } else if turn.acquire_timeout(1, std.time.seconds(2)) {
+                    defer turn.release(1)
+                    let _ = std.mem.trim_heap()
+                    query(trace_lookback_minutes, botel.store.MAX_READ, mut req)
+                } else {
+                    failure(503, "the database is busy")
+                }
+            },
         }
         let bytes = answer.body.len()
         held.with { mut held => held.finish(meta.conn_id, bytes) }
@@ -230,7 +249,7 @@ priv fn run_maintenance(retention: botel.store.Retention, interval_seconds: u64,
 }
 
 /// Opens the database and serves its routes until `pools` close. Stops the server if that fails.
-priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std.sync.Mutex<Held>, handle: http.ServerHandle)
+priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, handle: http.ServerHandle)
     needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { ServerFailed }
 {
@@ -253,7 +272,7 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
             defer std.sync.WaitFlag.close(move stop)
             scope {
                 let maintenance = fork { run_maintenance(config.retention, config.retention_interval_seconds, stop) }
-                provide { Worker(config.trace_lookback_minutes, held), http.SseHub.None } {
+                provide { Worker(config.trace_lookback_minutes, held, turn), http.SseHub.None } {
                     let telemetry = fork { pools.telemetry.run() }
                     pools.queries.run()
                     telemetry.join_ok()
@@ -307,6 +326,7 @@ pub fn serve(move config: botel.Config)
     defer pools.release()
     let held = std.sync.Mutex.new(Held {})
     defer { let _ = std.sync.Mutex.into_inner(move held) }
+    let turn = std.sync.Semaphore.new(1)
     let limits = http.Config { max_body: MAX_BODY_BYTES, idle_ms: BODY_MS, read_progress_ms: BODY_PAUSE_MS }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port: config.port, config: limits, max_conns: MAX_CONNECTIONS }) catch {
         std.sys.IoError { kind, .. } => fail std.sys.io(kind, "${config.host.text()}:${config.port}"),
@@ -353,7 +373,7 @@ pub fn serve(move config: botel.Config)
     std.sys.Process.ignore_sigpipe()
     std.sys.Stdio.eprintln("botel: listening on ${config.host.text()}:${handle.port()}")
     scope {
-        let database = fork { run_database(config, workers, pools, held, handle)? }
+        let database = fork { run_database(config, workers, pools, held, turn, handle)? }
         let served = try run_reactor(move server, signals, pools, held, health, assets)
         database.join()?
         served?
