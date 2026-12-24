@@ -64,6 +64,11 @@ priv fn read(wanted: Wanted, config: botel.Config) -> Msg needs { sql.Db, std.sy
     match wanted {
         .Traces(query) => .Loaded { query: query.clone(), result: .Ok(list_traces(query, config)?) },
         .Trace { row, with_spans } => read_trace(row, with_spans)?,
+        .Call { trace_id, span_id } => {
+            // Another trace can have a span with the same ID.
+            let call: Option<Call> = match botel.store.find_ai_call(span_id)? { .Some(detail) if detail.trace_id == trace_id => .Some(Call.new(detail)), _ => .None }
+            .CallLoaded { trace_id: trace_id.clone(), span_id: span_id.clone(), call }
+        },
         .Logs(service) => .LogsLoaded {
             service: service.clone(),
             result: .Ok(botel.store.search_logs(botel.store.LogFilter { since_ms: ALL_LOGS, service: .Some(service.clone()) }, config.log_limit)?),
@@ -77,6 +82,7 @@ priv fn failed(wanted: Wanted, message: str) -> Msg {
     match wanted {
         .Traces(query) => .Loaded { query: query.clone(), result: .Err(message.clone()) },
         .Trace { row, .. } => .TraceFailed { row: row.clone(), message: message.clone() },
+        .Call { trace_id, span_id } => .CallFailed { trace_id: trace_id.clone(), span_id: span_id.clone(), message: message.clone() },
         .Logs(service) => .LogsLoaded { service: service.clone(), result: .Err(message.clone()) },
         .Facets(query) => .FacetsLoaded { query: query.clone(), result: .Err(message.clone()) },
     }

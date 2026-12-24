@@ -24,6 +24,7 @@ pub fn draw(mut app: App, now_ms: i64, zone: i64, mut v: tui.View<Msg>) {
             .Ready => draw_place(mut app, theme, now_ms, zone, columns, mut v),
         }
     }
+    if app.stage is .Ready && app.place == .Span && app.trace.content.chat.is_reading { draw_chunk(mut app.trace.content, theme, columns, lines, mut v) }
     if app.stage is .Ready && app.picker.is_open { draw_picker(app.picker, theme, columns, lines, mut v) }
     if app.stage is .Ready && app.is_help_open { draw_help(mut app, theme, columns, lines, mut v) }
 }
@@ -261,7 +262,14 @@ priv fn draw_hints(app: App, theme: Theme, width: u64, mut v: tui.View<Msg>) {
     match app.place {
         .Traces => hints.push((1, "enter", "open")),
         .Waterfall => hints.push((1, "enter", "span")),
-        .Span => hints.push((3, "y", "copy")),
+        .Span => {
+            if app.trace.content.is_chat() && !app.trace.content.chat.is_reading {
+                hints.push((1, "enter", "read"))
+                hints.push((5, "h/l", "fold"))
+            }
+            hints.push((3, "y", "copy"))
+            if app.trace.content.has_chat() { hints.push((4, "v", if app.trace.content.is_chat() { "attributes" } else { "conversation" })) }
+        },
         .Logs => hints.push((1, "enter", "trace")),
     }
     if app.place != .Traces { hints.push((2, "esc", "back")) }
@@ -298,12 +306,13 @@ priv fn draw_hints(app: App, theme: Theme, width: u64, mut v: tui.View<Msg>) {
 priv fn draw_help(mut app: App, theme: Theme, columns: u64, lines: u64, mut v: tui.View<Msg>) {
     let rows = [
         ("j k  ↑ ↓", "move selection"),
-        ("enter", "open trace / open span / jump from logs"),
+        ("enter", "open trace / open span / read message / jump from logs"),
         ("esc", "back, or remove the attribute filter"),
         ("gg / G", "jump to first / last"),
         ("^d / ^u", "page down / up"),
         ("^n / ^p", "next / previous trace"),
-        ("h l  ← →", "collapse / expand span"),
+        ("h l  ← →", "collapse / expand span or message"),
+        ("v", "conversation / attributes of an AI call"),
         ("tab", "service logs"),
         ("[ ]", "switch service"),
         ("/", "filter by root operation (:error, :ai <words>), or spans"),
@@ -313,7 +322,7 @@ priv fn draw_help(mut app: App, theme: Theme, columns: u64, lines: u64, mut v: t
         ("t", "cycle theme (${theme.label})"),
         ("a", "auto refresh ${if app.is_live { "on" } else { "off" }}"),
         ("r", "refresh traces"),
-        ("y", "copy ids, or the value in a span"),
+        ("y", "copy ids, or the value or message in a span"),
         ("c", "copy instructions for agents"),
         ("o / O", "open trace / open web UI"),
         ("^z", "suspend"),

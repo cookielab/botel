@@ -10,6 +10,7 @@ priv fn take_loads(mut screen: Screen) -> str {
         found.push(match wanted {
             .Traces(query) => if query.attribute is .Some((key, value)) { "list $key=$value" } else { "list" },
             .Trace { row, with_spans } => if with_spans { "spans ${row.trace_id}" } else { "logs ${row.trace_id}" },
+            .Call { span_id, .. } => "call $span_id",
             .Logs(service) => "logs of $service",
             .Facets(query) => "facets of ${query.key ?? "keys"}",
         })

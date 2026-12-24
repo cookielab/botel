@@ -140,6 +140,8 @@ pub fn OpenTrace.take(mut open: OpenTrace, move loaded: Option<LoadedTrace>, mov
         }
         open.selected = found ?? open.selected
         open.arrange()
+        // Nothing of a span that is gone stays, such as its conversation.
+        if open.selected_span() is .Some(span) && span.span_id != id { open.content = SpanContent {} }
         let text = open.filter_text.clone()
         open.set_filter(text)
         open.place(page)

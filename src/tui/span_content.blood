@@ -73,21 +73,23 @@ pub fn entries_of(span: botel.Span, logs: [botel.Log]) -> Vec<Entry> {
     entries
 }
 
-/// What a line of the span is, which gives its color.
+/// What a line of the span is, which gives its color. A `Row` is drawn from its chunk.
 @derive(Copy, std.Eq)
-pub enum LineKind { Empty, Title, Key, Value, Attribute }
+pub enum LineKind { Empty, Title, Key, Value, Attribute, Row }
 
-/// A line of the span. What belongs to an entry has its index.
+/// A line of the span. What belongs to an entry or a chunk has its index.
 pub struct SpanLine {
     pub kind: LineKind,
     pub entry: Option<u64> = .None,
     pub text: str = "",
 }
 
-/// The selection in all that is known about a span, and the lines of it that the screen shows.
+/// The selection in all that is known about a span or in its conversation, and the lines of it that the screen shows.
 pub struct SpanContent {
     pub entries: Vec<Entry> = [],
-    /// Index of the selected entry.
+    /// What was said, if the span is a call to a language model.
+    pub chat: Chat = Chat {},
+    /// Index of the selected entry or chunk.
     pub selected: u64 = 0,
     pub lines: Vec<SpanLine> = [],
     /// How many of `lines` are above the screen.
@@ -96,6 +98,68 @@ pub struct SpanContent {
     priv width: u64 = 0,
     /// The lines of the pane when they were last laid out.
     priv page: u64 = 0,
+    /// The selected one must come to the screen, because it was folded or unfolded.
+    priv is_unsettled: bool = false,
+}
+
+/// Whether there is a conversation, or can be once it is loaded. A call without any text has only its attributes.
+pub fn SpanContent.has_chat(content: SpanContent) -> bool {
+    match content.chat.status { .Absent => false, .Loading | .Failed => true, .Loaded => !content.chat.call.chunks.is_empty() }
+}
+
+/// Whether the conversation is shown, and not the attributes.
+pub fn SpanContent.is_chat(content: SpanContent) -> bool { content.has_chat() && !content.chat.is_hidden }
+
+/// How many entries or chunks can be selected.
+priv fn SpanContent.count(content: SpanContent) -> u64 { if content.is_chat() { content.chat.call.chunks.len() } else { content.entries.len() } }
+
+/// The selected part of the conversation.
+pub fn SpanContent.selected_chunk(content: SpanContent) -> Option<view Chunk> { if content.is_chat() { content.chat.call.chunks.get_view(content.selected) } else { .None } }
+
+/// Takes the conversation after it was loaded, also again. The selected chunk stays, if it is still there.
+pub fn SpanContent.take_call(mut content: SpanContent, move call: Call) {
+    let id: Option<str> = match content.selected_chunk() { .Some(chunk) => .Some(chunk.id.clone()), .None => .None }
+    let was_chat = content.is_chat()
+    content.chat.call = call
+    content.chat.status = .Loaded
+    content.chat.text_width = 0
+    // The selection is in the attributes, and stays there.
+    if !was_chat && !content.is_chat() { return }
+    content.width = 0
+    if id is .Some(wanted) && (content.chat.call.chunks.find_index { chunk => chunk.id == wanted }) is .Some(at) { content.selected = at }
+    else {
+        content.selected = 0
+        content.chat.is_reading = false
+    }
+}
+
+/// Shows the attributes instead of the conversation, or the other way round.
+pub fn SpanContent.switch(mut content: SpanContent) {
+    if !content.has_chat() { return }
+    content.chat.is_hidden = !content.chat.is_hidden
+    content.chat.is_reading = false
+    content.selected = 0
+    content.offset = 0
+    content.width = 0
+}
+
+/// Folds the selected chunk, or unfolds it.
+pub fn SpanContent.fold(mut content: SpanContent, is_open: bool) {
+    let .Some(chunk) = content.selected_chunk() else { return }
+    if !chunk.is_foldable() || chunk.is_open(content.chat.toggled) == is_open { return }
+    let id = chunk.id.clone()
+    if !content.chat.toggled.remove(id) { let _ = content.chat.toggled.insert(id) }
+    content.width = 0
+    content.is_unsettled = true
+}
+
+/// Opens the dialog with all of the selected chunk.
+pub fn SpanContent.read(mut content: SpanContent) {
+    if content.selected_chunk() is .None || content.chat.is_reading { return }
+    content.chat.is_reading = true
+    content.chat.text = []
+    content.chat.text_width = 0
+    content.chat.scroll = Scroll {}
 }
 
 /// What stands before the text of an event or a log: the time, and the severity.
@@ -108,6 +172,10 @@ pub fn Entry.heading(entry: Entry, zone: i64) -> str {
 /// Takes the entries of the span after it was loaded again. The selected one stays, if it is still there.
 pub fn SpanContent.update(mut content: SpanContent, move entries: Vec<Entry>) {
     if entries == content.entries { return }
+    if content.is_chat() {
+        content.entries = entries
+        return
+    }
     let selected = content.selected
     if content.entries.get_view(selected) is .Some(old) {
         for i in 0..entries.len() {
@@ -123,34 +191,40 @@ pub fn SpanContent.update(mut content: SpanContent, move entries: Vec<Entry>) {
     content.width = 0
 }
 
+/// The lines of all entries.
+priv fn entry_lines(entries: [Entry], width: u64, zone: i64) -> Vec<SpanLine> {
+    let lines: Vec<SpanLine> = []
+    let section: Option<Section> = .None
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if section != .Some(entry.section) {
+            section = .Some(entry.section)
+            if i > 0 { lines.push(SpanLine { kind: .Empty }) }
+            let count: u64 = 1
+            while i + count < entries.len() && entries[i + count].section == entry.section { count += 1 }
+            lines.push(SpanLine { kind: .Title, text: if entry.section == .Span { entry.section.title() } else { "${entry.section.title()} ($count)" } })
+        }
+        let heading = entry.heading(zone)
+        // A warning is only its text.
+        if !heading.is_empty() { for text in wrap(one_line(heading), width - 2, 4) { lines.push(SpanLine { kind: .Key, entry: .Some(i), text: text.clone() }) } }
+        if !entry.value.is_empty() || entry.section == .Tags {
+            for text in wrap(if entry.value.is_empty() { "(empty)" } else { entry.value }, width - 2, MAX_VALUE_LINES) { lines.push(SpanLine { kind: .Value, entry: .Some(i), text: text.clone() }) }
+        }
+        for (key, value) in entry.attributes {
+            for text in wrap("${one_line(key)}: $value", width - 4, MAX_VALUE_LINES) { lines.push(SpanLine { kind: .Attribute, entry: .Some(i), text: text.clone() }) }
+        }
+    }
+    lines
+}
+
 /// Makes the lines for a pane of `cells` and `page` lines, unless they are there.
 pub fn SpanContent.lay_out(mut content: SpanContent, cells: u64, page: u64, zone: i64) {
     let width = std.num.max(cells, 8)
     if content.width != width {
-        let lines: Vec<SpanLine> = []
-        let section: Option<Section> = .None
-        for i in 0..content.entries.len() {
-            let entry = content.entries[i]
-            if section != .Some(entry.section) {
-                section = .Some(entry.section)
-                if i > 0 { lines.push(SpanLine { kind: .Empty }) }
-                let count: u64 = 1
-                while content.entries.get_view(i + count) is .Some(next) && next.section == entry.section { count += 1 }
-                lines.push(SpanLine { kind: .Title, text: if entry.section == .Span { entry.section.title() } else { "${entry.section.title()} ($count)" } })
-            }
-            let heading = entry.heading(zone)
-            // A warning is only its text.
-            if !heading.is_empty() { for text in wrap(one_line(heading), width - 2, 4) { lines.push(SpanLine { kind: .Key, entry: .Some(i), text: text.clone() }) } }
-            if !entry.value.is_empty() || entry.section == .Tags {
-                for text in wrap(if entry.value.is_empty() { "(empty)" } else { entry.value }, width - 2, MAX_VALUE_LINES) { lines.push(SpanLine { kind: .Value, entry: .Some(i), text: text.clone() }) }
-            }
-            for (key, value) in entry.attributes {
-                for text in wrap("${one_line(key)}: $value", width - 4, MAX_VALUE_LINES) { lines.push(SpanLine { kind: .Attribute, entry: .Some(i), text: text.clone() }) }
-            }
-        }
-        content.lines = lines
+        content.lines = if content.is_chat() { chat_lines(content.chat.call.chunks, content.chat.toggled, width) } else { entry_lines(content.entries, width, zone) }
         content.width = width
-        if !content.is_selection_visible(page) { content.reveal(page) }
+        if content.is_unsettled || !content.is_selection_visible(page) { content.reveal(page) }
+        content.is_unsettled = false
     }
     if content.page != page {
         content.page = page
@@ -189,8 +263,9 @@ priv fn SpanContent.reveal(mut content: SpanContent, page: u64) {
 
 /// Selects the entry `by` places further.
 pub fn SpanContent.move_by(mut content: SpanContent, by: i64, page: u64) {
-    if content.entries.is_empty() { return }
-    content.selected = std.num.clamp(content.selected.to_i64().saturating_add(by), 0, content.entries.len().to_i64() - 1).to_u64()
+    let count = content.count()
+    if count == 0 { return }
+    content.selected = std.num.clamp(content.selected.to_i64().saturating_add(by), 0, count.to_i64() - 1).to_u64()
     content.reveal(page)
 }
 

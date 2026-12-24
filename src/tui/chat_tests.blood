@@ -1,0 +1,218 @@
+namespace botel.tui
+
+/// The span of a call, below a root, and a tool call.
+priv fn call_spans() -> Vec<botel.Span> {
+    [
+        span_of("root", 0),
+        botel.Span { operation_name: "ai.streamText", ..span_of("call", 1, .Some("root"), r#"{"ai.model.id":"m","ai.prompt.messages":"[]"}"#) },
+        botel.Span { operation_name: "ai.toolCall", ..span_of("tool", 2, .Some("call"), r#"{"ai.toolCall.args":"{}","ai.toolCall.name":"bash"}"#) },
+    ]
+}
+
+/// The screen with an open call, whose conversation is still being loaded.
+priv fn open_call(columns: u16, lines: u16) -> Screen {
+    let screen = show_trace(call_spans(), columns, lines)
+    send(mut screen, "\rj")
+    let _ = take_loads(mut screen)
+    send(mut screen, "\r")
+    screen
+}
+
+priv fn answer_call(mut screen: Screen, detail: botel.AiCallDetail) {
+    screen.app.on_message(.CallLoaded { trace_id: "t", span_id: "call", call: .Some(Call.new(detail)) }, screen.now)
+    paint(mut screen)
+}
+
+priv fn show_call(detail: botel.AiCallDetail, columns: u16, lines: u16) -> Screen {
+    let screen = open_call(columns, lines)
+    answer_call(mut screen, detail)
+    screen
+}
+
+priv fn fixture(name: str) -> botel.AiCallDetail {
+    for (found, detail) in fixtures() { if found == name { return detail.clone() } }
+    detail_of("null")
+}
+
+/// The number of the selected chunk, from 0.
+priv fn selected_chunk(screen: Screen) -> u64 { screen.app.trace.content.selected }
+
+test "Enter opens a call as a conversation and a tool call with its attributes, and v switches" {
+    let screen = open_call(100, 30)
+    assert take_loads(mut screen) == "call call" && screen.terminal_app.contains("Loading conversation...")
+    answer_call(mut screen, botel.AiCallDetail { tool_calls: [botel.AiToolCall { name: "bash", span_id: "tool", status: "ok", duration_ms: 1 }], finish_reason: .Some("[\"tool-calls\",\"stop\"]"), ..fixture("short") })
+    for shown in ["AI CHAT", "streamText · 2.4s · 1/4", "✦ example-chat-model · anthropic · finish=tool-calls,stop · 1 tool call", "tokens in=1234 cached=0 out=321", "SYSTEM", "USER", "Hey, can you explain", "RESPONSE", "enter read", "v attributes"] {
+        assert screen.terminal_app.contains(shown)
+    }
+    send(mut screen, "v")
+    assert screen.terminal_app.contains("SPAN CONTENT") && screen.terminal_app.contains("ai.prompt.messages") && screen.terminal_app.contains("v conversation")
+    send(mut screen, "v")
+    assert screen.terminal_app.contains("AI CHAT")
+
+    send(mut screen, "\x1b[27uj\r")
+    assert selected_id(screen) == "tool" && screen.terminal_app.contains("ai.toolCall.args") && take_loads(mut screen).is_empty() && !screen.terminal_app.contains("v conversation")
+}
+
+test "a call without any text, and one that the database lost, show their attributes" {
+    for call in [Option.Some(Call.new(detail_of("null"))), .None] {
+        let screen = open_call(100, 30)
+        screen.app.on_message(.CallLoaded { trace_id: "t", span_id: "call", call: call.clone() }, screen.now)
+        paint(mut screen)
+        assert screen.terminal_app.contains("SPAN CONTENT") && screen.terminal_app.contains("ai.model.id") && !screen.terminal_app.contains("conversation")
+        // Also when it is loaded again, and nothing moves then.
+        send(mut screen, "j")
+        let shown = screen.terminal_app.text()
+        screen.app.on_message(.CallLoaded { trace_id: "t", span_id: "call", call: call.clone() }, screen.now)
+        send(mut screen, "v")
+        assert screen.terminal_app.text() == shown
+    }
+}
+
+test "the calls of version 7 are known by their attribute, and its tool calls are none" {
+    assert is_call("anything", [Entry { section: .Tags, key: "gen_ai.operation.name", value: "chat" }])
+    assert !is_call("ai.streamText", [Entry { section: .Tags, key: "gen_ai.operation.name", value: "execute_tool" }])
+    assert is_call("ai.embed", []) && !is_call("ai.toolCall", []) && !is_call("GET /", [])
+}
+
+test "h and l fold and unfold the selected chunk, and what is unfolded comes to the screen" {
+    let screen = show_call(fixture("tool-heavy"), 80, 24)
+    assert screen.terminal_app.contains("System rule 0") && !screen.terminal_app.contains("System rule 1:")
+    send(mut screen, "l")
+    assert screen.terminal_app.contains("System rule 1:")
+    send(mut screen, "h")
+    assert !screen.terminal_app.contains("System rule 1:")
+    // Its answer is longer than the screen, and starts at the last line of it.
+    send(mut screen, "jjjjjjjjjjjjl")
+    assert screen.terminal_app.contains("formatter source line 9")
+    // Not all of its 60 lines.
+    send(mut screen, "\x04\x04")
+    assert screen.terminal_app.contains("40: // formatter source line 39…") && !screen.terminal_app.contains("line 40")
+}
+
+test "Enter shows all of a chunk in a dialog that scrolls to its end, and Esc closes only that" {
+    let screen = show_call(fixture("tool-heavy"), 80, 24)
+    send(mut screen, "\r")
+    assert screen.terminal_app.contains("SYSTEM PROMPT") && screen.terminal_app.contains("esc close") && screen.terminal_app.contains("System rule 3:")
+    let place = selected_chunk(screen)
+    send(mut screen, "G")
+    assert screen.terminal_app.contains("System rule 119:")
+    send(mut screen, "gg")
+    assert screen.terminal_app.contains("System rule 0:")
+    for keys in ["j", "\x04", "\x1b[<65;40;12M", "\x1b[<65;1;1M"] {
+        let before = screen.app.trace.content.chat.scroll.offset
+        send(mut screen, keys)
+        assert screen.app.trace.content.chat.scroll.offset > before
+    }
+    // Nothing moved behind it.
+    assert selected_chunk(screen) == place && screen.app.trace.content.offset == 0
+    // Nor does the wheel move the dialog behind the help.
+    let offset = screen.app.trace.content.chat.scroll.offset
+    send(mut screen, "?\x1b[<65;40;12M?")
+    assert screen.app.trace.content.chat.scroll.offset == offset && screen.terminal_app.contains("SYSTEM PROMPT")
+    send(mut screen, "\x1b[27u")
+    assert screen.app.place == .Span && !screen.terminal_app.contains("SYSTEM PROMPT")
+    // A click beside it closes it too.
+    send(mut screen, "\r")
+    send(mut screen, "\x1b[<0;1;1M")
+    assert screen.app.place == .Span && !screen.terminal_app.contains("SYSTEM PROMPT")
+    send(mut screen, "\x1b[27u")
+    assert screen.app.place == .Waterfall
+}
+
+test "y copies all of a chunk, with its newlines but nothing that controls a terminal" {
+    let long = "word ".repeat(30_000)
+    let quoted = std.json.encode({ HOSTILE })
+    let screen = show_call(detail_of("[{\"role\":\"user\",\"content\":\"$long\"},{\"role\":\"user\",\"content\":$quoted},{\"role\":\"user\",\"content\":[{\"type\":\"tool-call\",\"toolName\":\"a\"}]}]"), 80, 24)
+    let _ = take_texts(mut screen)
+    send(mut screen, "yj\ryjjy")
+    // In the dialog `j` only scrolls.
+    assert take_texts(mut screen) == [long, "one\n two", "one\n two"]
+    send(mut screen, "\x1b[27ujy")
+    assert take_texts(mut screen) == ["a"]
+}
+
+test "a call that is loaded again keeps the selected chunk, what is unfolded and the place in the dialog" {
+    let screen = show_call(fixture("tool-heavy"), 80, 24)
+    send(mut screen, "l\r\x04j")
+    let shown = screen.terminal_app.text()
+    // Its trace has changed.
+    load_spans(mut screen, call_spans(), [])
+    assert take_loads(mut screen).contains("call call") && screen.terminal_app.text() == shown
+    answer_call(mut screen, fixture("tool-heavy"))
+    assert screen.terminal_app.text() == shown
+    screen.app.on_message(.CallFailed { trace_id: "t", span_id: "call", message: "the disk is gone" }, screen.now)
+    paint(mut screen)
+    assert screen.terminal_app.contains("the disk is gone") && screen.terminal_app.contains("SYSTEM PROMPT")
+    // The answer for a span that is no longer open is for nobody.
+    send(mut screen, "\x1b[27u\x1b[27uj\r")
+    answer_call(mut screen, fixture("short"))
+    assert selected_id(screen) == "tool" && screen.terminal_app.contains("ai.toolCall.args")
+}
+
+test "if the span of an open conversation is gone, what is selected then shows its own content" {
+    let screen = show_call(fixture("short"), 80, 24)
+    load_spans(mut screen, [span_of("root", 0), span_of("sql", 1, .Some("root"), r#"{"db.statement":"SELECT 1"}"#)], [])
+    assert selected_id(screen) == "sql" && screen.terminal_app.contains("SELECT 1") && !screen.terminal_app.contains("AI CHAT")
+}
+
+test "if a call cannot be loaded the screen says why, and v shows its attributes" {
+    let screen = open_call(80, 24)
+    screen.app.on_message(.CallFailed { trace_id: "t", span_id: "call", message: "the disk is gone" }, screen.now)
+    paint(mut screen)
+    assert screen.terminal_app.contains("the disk is gone")
+    send(mut screen, "v")
+    assert screen.terminal_app.contains("ai.model.id")
+}
+
+/// Checks that every text of the screen has its place, and that no line is wider.
+priv fn check_fit(screen: Screen) {
+    assert tui.lint_layout(screen.terminal_app.rt.view.decl, screen.terminal_app.rt.laid).is_empty()
+    for text in screen.app.trace.content.chat.text { assert text.str_width() <= std.num.max(screen.app.trace.content.chat.text_width, 1) }
+}
+
+test "every fixture of Motel fits every size, folded, unfolded and in the dialog" {
+    let sizes: Vec<(u16, u16)> = [(80, 24), (160, 50), (40, 24), (40, 8), (300, 100), (1, 1), (20, 4)]
+    for (_, detail) in fixtures() {
+        for keys in ["", "G", "lj", "\x04\x04", "\r", "G\rG", "?"] {
+            let screen = show_call(detail, 80, 24)
+            send(mut screen, keys)
+            for (columns, lines) in sizes {
+                screen.terminal_app.resize(columns, lines)
+                paint(mut screen)
+                check_fit(screen)
+            }
+        }
+    }
+}
+
+test "at 40 x 8 and after the terminal got lower the selected chunk is on the screen" {
+    for (name, detail) in fixtures() {
+        let screen = show_call(detail, 80, 40)
+        send(mut screen, "G")
+        screen.terminal_app.resize(40, 8)
+        paint(mut screen)
+        assert screen.terminal_app.contains("▎") && screen.terminal_app.contains("esc back")
+        send(mut screen, "gg\r")
+        assert screen.terminal_app.contains("esc close") && name.len() > 0
+        // Something of the text is there too.
+        assert screen.app.trace.content.chat.page >= 3
+    }
+}
+
+test "conversations cannot control the terminal" {
+    for name in NAMES {
+        let text = std.json.encode({ name })
+        let part = "{\"type\":$text,\"toolName\":$text,\"text\":$text,$text:$text}"
+        let prompt = "[{\"role\":$text,\"content\":$text},{\"role\":\"user\",\"content\":[$part,{\"type\":\"tool-call\",\"toolName\":$text,\"input\":{\"command\":$text}},{\"type\":\"tool-result\",\"toolName\":$text,\"output\":$text},{\"type\":\"image\",\"image\":\"AAAA\",\"filename\":$text,\"mediaType\":$text}]}]"
+        let detail = botel.AiCallDetail { operation: name.clone(), model: .Some(name.clone()), provider: .Some(name.clone()), finish_reason: .Some(name.clone()), ..detail_of(prompt, .Some("$name${name.repeat(80)}")) }
+        for keys in ["", "ljljljljljlj", "\r", "jj\r", "jjj\r", "jjjj\r", "G\r"] {
+            let screen = show_call(detail, 80, 40)
+            send(mut screen, keys)
+            check_fit(screen)
+            let sent = screen.terminal_app.ansi_str()
+            // The cursor goes back with \x08, so that one can only be looked for in the text.
+            assert !screen.terminal_app.text().contains("\x08")
+            for bad in ["\x1b[2J", "\x1b]", "\x07", "\t", "\u{9b}", "\u{85}", "\u{202e}", "\u{2066}", "\u{200f}", "\u{2028}"] { assert !sent.contains(bad) }
+        }
+    }
+}

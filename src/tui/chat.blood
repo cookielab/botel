@@ -1,0 +1,255 @@
+namespace botel.tui
+
+@derive(Copy, std.Eq)
+pub enum ChunkKind { Text, Reasoning, ToolCall, ToolResult, File, Response, RawPrompt, Other, Empty }
+
+/// One piece of a conversation with a language model, which can be selected. The texts are as they were sent, except that
+/// files are only their type and size.
+pub struct Chunk {
+    /// `m1p2` for the third piece of the second message, so that it is known again when the call is loaded again.
+    pub id: str = "",
+    pub kind: ChunkKind,
+    /// Who said it, as it was sent, or `response`.
+    pub role: str = "",
+    /// The number of its message.
+    pub message: u64 = 0,
+    /// The name of the tool, or what kind of file or part it is.
+    pub name: str = "",
+    /// What the tool was asked for, or what is known about a file.
+    pub summary: str = "",
+    pub body: str = "",
+    /// What connects a tool call with its answer.
+    pub call_id: str = "",
+    /// The tool failed.
+    pub is_error: bool = false,
+}
+
+/// How a chunk reads inside the answer of a tool.
+pub fn Chunk.text(chunk: Chunk) -> str {
+    if chunk.kind == .Text { return chunk.body.clone() }
+    let parts: Vec<str> = []
+    for part in [chunk.name.clone(), chunk.summary.clone(), chunk.body.clone()] { if !part.is_empty() { parts.push(part.clone()) } }
+    std.text.join(parts, " ")
+}
+
+/// Whether the text takes so many lines that somebody may want to fold it.
+priv fn Chunk.is_long(chunk: Chunk) -> bool { chunk.body.len() > 240 || std.text.count(chunk.body, "\n") >= 8 }
+
+/// Whether it is only what somebody said, so that it needs no line of its own above its text.
+pub fn Chunk.is_plain(chunk: Chunk) -> bool { chunk.kind is .Text | .Response | .RawPrompt }
+
+pub fn Chunk.is_foldable(chunk: Chunk) -> bool {
+    match chunk.kind {
+        .Text | .Response | .RawPrompt => chunk.role == "system" || chunk.is_long(),
+        .ToolCall => chunk.body.len() > chunk.summary.len(),
+        .Reasoning | .ToolResult | .Other => !chunk.body.is_empty(),
+        .File | .Empty => false,
+    }
+}
+
+/// Whether it is folded until somebody unfolds it.
+priv fn Chunk.starts_folded(chunk: Chunk) -> bool {
+    match chunk.kind {
+        .Text => chunk.role == "system",
+        .ToolResult => chunk.is_long(),
+        .Reasoning | .ToolCall | .Other => true,
+        .File | .Response | .RawPrompt | .Empty => false,
+    }
+}
+
+/// `toggled` has the IDs of the chunks that are not as they were at first.
+pub fn Chunk.is_open(chunk: Chunk, toggled: Set<str>) -> bool {
+    !chunk.is_foldable() || chunk.starts_folded() == toggled.contains(chunk.id)
+}
+
+/// A number of characters such as `240 chars` or `1.5k chars`.
+priv fn format_size(text: str) -> str {
+    let count = std.text.char_count(text)
+    if count < 1000 { return "$count chars" }
+    let tenths = (count + 50) / 100
+    if tenths % 10 == 0 { "${tenths / 10}k chars" } else { "${tenths / 10}.${tenths % 10}k chars" }
+}
+
+/// The first line that has any text. That of JSON says nothing, so its start becomes one line.
+priv fn first_line(text: str) -> str {
+    let start = text.trim_start_view()
+    let end = start.find("\n") catch { NotFound => start.len() }
+    if end > 1 { return one_line(start[..end]) }
+    std.text.join(one_line(start).split_whitespace(), " ")
+}
+
+/// What the line of a chunk says: the tool or the kind, what matters of it, and how much more there is.
+pub fn Chunk.row(chunk: Chunk, is_open: bool) -> (str, str, str) {
+    let size = format_size(chunk.body)
+    let start = if is_open { "" } else { first_line(chunk.body) }
+    match chunk.kind {
+        .Text | .Response | .RawPrompt => ("", start, size),
+        .Reasoning => ("reasoning", start, size),
+        .ToolCall => (chunk.tool(), chunk.summary.clone(), ""),
+        .ToolResult => {
+            let state = if chunk.is_error { "error$DOT" } else { "" }
+            let meta = if chunk.body.is_empty() { "empty" } else if start.is_empty() { size } else { "$size$DOT$start" }
+            (chunk.tool(), chunk.summary.clone(), "$state$meta")
+        },
+        .File => (chunk.name.clone(), chunk.summary.clone(), ""),
+        .Other => (chunk.name.clone(), start, size),
+        .Empty => ("Empty", "", ""),
+    }
+}
+
+priv fn Chunk.tool(chunk: Chunk) -> str { if chunk.name.is_empty() { "tool" } else { chunk.name.clone() } }
+
+/// The title of the dialog that shows all of a chunk.
+pub fn Chunk.title(chunk: Chunk) -> str {
+    match chunk.kind {
+        .Text => if chunk.role == "system" { "SYSTEM PROMPT" } else { std.text.upper(chunk.role) },
+        .RawPrompt => "RAW PROMPT",
+        .Response => "RESPONSE",
+        .Reasoning => "REASONING",
+        .ToolCall => "TOOL CALL$DOT${chunk.tool()}",
+        .ToolResult => "TOOL ${if chunk.is_error { "ERROR" } else { "RESULT" }}$DOT${chunk.tool()}",
+        .File | .Other => std.text.upper(chunk.name),
+        .Empty => "EMPTY",
+    }
+}
+
+/// All of a chunk, for the dialog and the clipboard.
+pub fn Chunk.whole(chunk: Chunk) -> str {
+    if !chunk.body.is_empty() { return chunk.body.clone() }
+    let (name, summary, _) = chunk.row(true)
+    if summary.is_empty() { name } else { summary }
+}
+
+/// The chunks of a call: its prompt and what the model answered. An answer of a tool gets the name and the summary of its call.
+pub fn chunks_of(prompt: std.json.Value, response: Option<str>) -> Vec<Chunk> {
+    let reader = read_prompt(prompt)
+    if response is .Some(text) && !text.is_empty() { add_message(mut reader, "response", [Chunk { kind: .Response, body: without_files(text) }]) }
+    let chunks = reader.chunks
+    let calls: Vec<(str, u64)> = []
+    for i in 0..chunks.len() { if chunks[i].kind == .ToolCall && !chunks[i].call_id.is_empty() { calls.push((chunks[i].call_id.clone(), i)) } }
+    calls.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..chunks.len() {
+        if chunks[i].kind != .ToolResult { continue }
+        let id = chunks[i].call_id.clone()
+        let found = calls.view_of().binary_search_by({ call => call.0.cmp(id) }) catch { NotFound => continue }
+        let (name, summary) = (chunks[calls[found].1].name.clone(), chunks[calls[found].1].summary.clone())
+        if chunks[i].name.is_empty() { chunks[i].name = name }
+        chunks[i].summary = summary
+    }
+    chunks
+}
+
+/// The most lines of one chunk among the others. The dialog shows all of it.
+priv const MAX_OPEN_LINES: u64 = 40
+
+/// The conversation in lines of `width` cells.
+pub fn chat_lines(chunks: [Chunk], toggled: Set<str>, width: u64) -> Vec<SpanLine> {
+    let lines: Vec<SpanLine> = []
+    for i in 0..chunks.len() {
+        let chunk = chunks[i]
+        if i == 0 || chunks[i - 1].message != chunk.message {
+            if i > 0 { lines.push(SpanLine { kind: .Empty }) }
+            lines.push(SpanLine { kind: .Title, text: std.text.upper(one_line(chunk.role)) })
+        }
+        let is_open = chunk.is_open(toggled)
+        if !chunk.is_plain() || !is_open { lines.push(SpanLine { kind: .Row, entry: .Some(i) }) }
+        if !is_open || chunk.body.is_empty() { continue }
+        let kind: LineKind = if chunk.is_plain() { .Value } else { .Attribute }
+        let indent: u64 = if chunk.is_plain() { 2 } else { 4 }
+        for text in wrap(chunk.body, std.num.max(width.saturating_sub(indent), 4), MAX_OPEN_LINES) { lines.push(SpanLine { kind, entry: .Some(i), text: text.clone() }) }
+    }
+    lines
+}
+
+/// A call to a language model, as a task read it.
+pub struct Call {
+    pub chunks: Vec<Chunk> = [],
+    pub operation: str = "",
+    pub is_error: bool = false,
+    pub duration_ms: i64 = 0,
+    /// The model, the provider, how it ended and how many tools it called.
+    pub facts: Vec<str> = [],
+    pub tokens: str = "",
+}
+
+pub fn Call.new(detail: botel.AiCallDetail) -> Call {
+    let facts: Vec<str> = [(detail.model ?? "unknown model").clone()]
+    if detail.provider is .Some(provider) { facts.push(provider.clone()) }
+    // Version 7 of the AI SDK sends a list.
+    if detail.finish_reason is .Some(reason) { facts.push("finish=${reason.trim_matches("[]\"").replace("\",\"", ",")}") }
+    let count = detail.tool_calls.len()
+    if count > 0 { facts.push("$count tool call${if count == 1 { "" } else { "s" }}") }
+    let usage = detail.usage
+    let tokens: Vec<str> = []
+    for (name, number) in [("in", usage.input_tokens), ("cached", usage.cached_input_tokens), ("out", usage.output_tokens), ("reason", usage.reasoning_tokens)] {
+        let .Some(known) = number else { continue }
+        let text = std.json.encode(known)
+        tokens.push("$name=${if text.ends_with(".0") { text[..text.len() - 2].clone() } else { text }}")
+    }
+    let used = if !tokens.is_empty() { "tokens ${std.text.join(tokens, " ")}" } else if detail.session_id is .Some(session) { "session $session" } else { "no usage reported" }
+    // It can be nested too deeply, but it is a text in any case.
+    let prompt = std.json.decode<std.json.Value>(detail.prompt_messages) catch { std.json.Bad { .. } => std.json.Value.Str { value: detail.prompt_messages.clone() } }
+    Call {
+        chunks: chunks_of(prompt, detail.response_text),
+        operation: detail.operation.clone(),
+        is_error: detail.status == "error",
+        duration_ms: detail.duration_ms,
+        facts,
+        tokens: used,
+    }
+}
+
+/// Whether the span is a call to a language model, by the rule of the web app. A tool call isn't one.
+pub fn is_call(name: str, entries: [Entry]) -> bool {
+    for entry in entries { if entry.section == .Tags && entry.key == "gen_ai.operation.name" { return entry.value != "execute_tool" } }
+    name.starts_with("ai.") && !name.starts_with("ai.toolCall")
+}
+
+@derive(Copy, std.Eq)
+pub enum ChatStatus {
+    /// The span isn't a call.
+    Absent,
+    Loading,
+    Failed,
+    Loaded,
+}
+
+/// The conversation of the selected span.
+pub struct Chat {
+    pub status: ChatStatus = .Absent,
+    /// Why loading failed.
+    pub error: str = "",
+    pub call: Call = Call {},
+    /// The IDs of the chunks that somebody folded or unfolded.
+    pub toggled: Set<str> = Set.new(),
+    /// Somebody wants to see the attributes instead.
+    pub is_hidden: bool = false,
+    /// Whether the dialog with the selected chunk is open.
+    pub is_reading: bool = false,
+    /// The lines of the dialog.
+    pub text: Vec<str> = [],
+    pub scroll: Scroll = Scroll {},
+    /// The width that `text` is for. With 0 it is to be made.
+    pub text_width: u64 = 0,
+    /// How many lines of `text` the dialog has room for.
+    pub page: u64 = 1,
+}
+
+/// The most lines in the dialog, so that a text of many megabytes doesn't hold up the interface. `y` copies all of it.
+priv const MAX_TEXT_LINES: u64 = 20_000
+
+/// Makes the lines of the chunk at `at` for a dialog with `page` lines of `width` cells, unless they are there.
+pub fn Chat.lay_out(mut chat: Chat, at: u64, width: u64, page: u64) {
+    if chat.text_width != width {
+        let before = chat.text.len()
+        chat.text = wrap(chat.call.chunks[at].whole(), width, MAX_TEXT_LINES)
+        chat.text_width = width
+        // About the same words stay at the top.
+        if before > 0 { chat.scroll.offset = chat.scroll.offset * chat.text.len() / before }
+    }
+    chat.page = page
+    chat.scroll.move_by(0, chat.text.len(), page)
+}
+
+/// Moves the lines of the dialog.
+pub fn Chat.scroll_by(mut chat: Chat, by: i64) { chat.scroll.move_by(by, chat.text.len(), chat.page) }

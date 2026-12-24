@@ -4,6 +4,10 @@ namespace botel.tui
 priv fn draw_span(app: App, pane: Pane, theme: Theme, zone: i64, mut v: tui.View<Msg>) {
     let content = app.trace.content
     let is_open = app.place == .Span
+    if is_open && content.is_chat() {
+        draw_chat(content, pane, app.content_page(), theme, mut v)
+        return
+    }
     v.col(width: .fixed(pane.width.to_u16()), height: .fixed(pane.height.to_u16()), clip: true) { v =>
         let .Some(span) = app.trace.selected_span() else {
             draw_ends("SPAN", theme.accent, "no span selected", theme.muted, true, mut v)
@@ -47,7 +51,8 @@ priv fn draw_content(content: SpanContent, page: u64, theme: Theme, mut v: tui.V
             .Title => theme.accent,
             .Key => if content.entries.get_view(shown.entry ?? 0) is .Some(entry) && entry.section == .Logs { severity_color(entry.severity, theme) } else if is_selected { theme.accent } else { theme.count },
             .Value => if content.entries.get_view(shown.entry ?? 0) is .Some(entry) && entry.section == .Warnings { theme.error } else if is_selected { theme.text } else { theme.muted },
-            .Attribute => theme.muted,
+            // Only conversations have rows.
+            .Attribute | .Row => theme.muted,
         }
         v.row(width: .Fill, height: .fixed(1)) { v =>
             if shown.kind != .Title { v.text(if is_first { "▸ " } else if shown.kind == .Attribute { "    " } else { "  " }, foreground: theme.accent) }

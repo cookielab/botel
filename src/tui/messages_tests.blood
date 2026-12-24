@@ -1,0 +1,117 @@
+namespace botel.tui
+
+// The cases of `web/test/messages.test.ts`, because both interfaces show the same conversation.
+
+/// Who says what in a prompt, one text for each chunk.
+priv fn said(prompt: str) -> Vec<str> { ["${chunk.role}: ${chunk.title()} ${chunk.summary} | ${chunk.body}" for chunk in build(prompt)] }
+
+/// 3,000 bytes.
+priv fn png() -> str { "iVBORw0KGgo${"A".repeat(3989)}" }
+
+test "messages of AI SDK 4, 5, 6 and 7 become the same conversation" {
+    let conversation = [
+        "system: SYSTEM PROMPT  | Be brief.",
+        "user: USER  | What is this?",
+        "user: IMAGE image/png, 3 kB | ",
+        "assistant: REASONING  | A tool knows.",
+        "assistant: TOOL CALL · look {\"zoom\":2} | {\n  \"zoom\": 2\n}",
+        "tool: TOOL RESULT · look {\"zoom\":2} | {\n  \"it\": \"a boat\"\n}",
+    ]
+    let version_4 = r#"[
+        {"role":"system","content":"Be brief."},
+        {"role":"user","content":[{"type":"text","text":"What is this?"},{"type":"image","image":"PNG","mimeType":"image/png"}]},
+        {"role":"assistant","content":[{"type":"reasoning","text":"A tool knows."},{"type":"tool-call","toolCallId":"1","toolName":"look","args":{"zoom":2}}]},
+        {"role":"tool","content":[{"type":"tool-result","toolCallId":"1","toolName":"look","result":{"it":"a boat"}}]}]"#
+    let version_5 = r#"[
+        {"role":"system","content":"Be brief."},
+        {"role":"user","content":[{"type":"text","text":"What is this?"},{"type":"file","data":"PNG","mediaType":"image/png"}]},
+        {"role":"assistant","content":[{"type":"reasoning","text":"A tool knows."},{"type":"tool-call","toolCallId":"1","toolName":"look","input":{"zoom":2}}]},
+        {"role":"tool","content":[{"type":"tool-result","toolCallId":"1","toolName":"look","output":{"type":"json","value":{"it":"a boat"}}}]}]"#
+    let version_7 = r#"[
+        {"role":"system","parts":[{"type":"text","content":"Be brief."}]},
+        {"role":"user","parts":[{"type":"text","content":"What is this?"},{"type":"blob","modality":"image","mime_type":"image/png","content":"PNG"}]},
+        {"role":"assistant","parts":[{"type":"reasoning","content":"A tool knows."},{"type":"tool_call","id":"1","name":"look","arguments":{"zoom":2}}]},
+        {"role":"tool","parts":[{"type":"tool_call_response","id":"1","response":{"it":"a boat"}}]}]"#
+    for prompt in [version_4, version_5, version_7] { assert said(prompt.replace("PNG", png())) == conversation }
+}
+
+test "the prompt of the outer call holds instructions, a text and messages side by side" {
+    let both = ["system: SYSTEM PROMPT  | Be brief.", "user: USER  | Hi"]
+    assert said(r#"{"system":"Be brief.","prompt":"Hi"}"#) == both
+    assert said(r#"{"system":[{"role":"system","content":"Be brief."}],"messages":[{"role":"user","content":"Hi"}]}"#) == both
+    // What the store makes of instructions beside a prompt that is no JSON.
+    assert said(r#"[{"role":"system","parts":[{"type":"text","content":"Be brief."}]},"Hi"]"#) == both
+}
+
+test "a file shows its type and size, or its address, in every form" {
+    let bytes = "{${std.text.join(["\"$i\":1" for i in 0..3000], ",")}}"
+    let cases: Vec<(str, str)> = [
+        ("{\"type\":\"image\",\"image\":\"data:image/png;base64,${png()}\"}", "IMAGE image/png, 3 kB | "),
+        ("{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"${png()}\"}}", "IMAGE image/png, 3 kB | "),
+        ("{\"type\":\"image\",\"mimeType\":\"image/png\",\"image\":$bytes}", "IMAGE image/png, 3 kB | "),
+        (r#"{"type":"uri","modality":"image","mime_type":null,"uri":"https://a.example/b.png"}"#, "IMAGE  | https://a.example/b.png"),
+        // Version 7 calls every file without another modality an image.
+        ("{\"type\":\"blob\",\"modality\":\"image\",\"mime_type\":\"application/pdf\",\"content\":\"${png()}\"}", "FILE application/pdf, 3 kB | "),
+    ]
+    for (part, wanted) in cases { assert said("[{\"role\":\"user\",\"content\":[$part]}]") == ["user: $wanted"] }
+}
+
+test "files in texts and in the answers of tools are not shown as base64" {
+    let found = said(r#"[{"role":"user","content":"![boat](data:image/png;base64,PNG)"},{"role":"tool","content":[
+        {"type":"tool-result","toolName":"shot","output":{"type":"content","value":[{"type":"text","text":"done"},{"type":"media","data":"PNG","mediaType":"image/png"}]}},
+        {"type":"tool-result","toolName":"mcp","result":{"content":[{"type":"image","data":"PNG","mimeType":"image/png"}],"isError":true}},
+        {"type":"tool-result","toolName":"raw","result":{"screenshot":"PNG"}}]}]"#.replace("PNG", png()))
+    assert found == [
+        "user: USER  | ![boat]([image/png, 3 kB])",
+        "tool: TOOL RESULT · shot  | done\nImage image/png, 3 kB",
+        "tool: TOOL ERROR · mcp  | Image image/png, 3 kB",
+        "tool: TOOL RESULT · raw  | {\n  \"screenshot\": \"[base64, 3 kB]\"\n}",
+    ]
+}
+
+test "a prompt in any other form is shown as it is" {
+    assert said("null").is_empty() && said("[]").is_empty()
+    for odd in ["7", "{\"a\":1}", "[null]", "[[1]]", "[{\"role\":1}]", "[{\"role\":\"user\",\"content\":7}]", "{\"messages\":7}", "${"[".repeat(400)}${"]".repeat(400)}"] { assert said(odd).len() == 1 }
+    assert said(r#"[{"role":"user","content":[null,7,{},{"type":"text"},{"type":"tool-result"},{"type":"image"},{"type":"tool-call","input":"{"}]}]"#) == [
+        "user: UNKNOWN  | null",
+        "user: UNKNOWN  | 7",
+        "user: UNKNOWN  | {}",
+        "user: TEXT  | ",
+        "user: TOOL RESULT · tool  | ",
+        "user: IMAGE  | ",
+        "user: TOOL CALL · tool { | {",
+    ]
+    assert said(r#"[{"role":"user","content":[{"type":"approval","approved":true}]}]"#) == ["user: APPROVAL  | {\n  \"approved\": true\n}"]
+}
+
+test "what is not understood is shown as it is, and nothing disappears" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"type":"file","path":"src/a.ts","content":"export const a"}"#, "src/a.ts, export const a"),
+        (r#"[{"type":"file","path":"src/a.ts","size":18},{"type":"file","path":"src/b.ts","size":19}]"#, "src/a.ts, 18, src/b.ts, 19"),
+        (r#"{"title":"Bugs","total":7,"content":[{"type":"bug","id":42}]}"#, "Bugs, 7, bug, 42"),
+        (r#"{"content":[{"type":"text","text":"Sunny"}],"structuredContent":{"degrees":21}}"#, "Sunny, degrees, 21"),
+        (r#"{"type":"text","value":"found","line":33}"#, "found, 33"),
+        (r#"[{"type":"text","text":"found","file":"a.ts"}]"#, "found, a.ts"),
+        (r#"{"type":"image","path":"cat.png","url":"/files/cat"}"#, "cat.png, /files/cat"),
+    ]
+    for (output, words) in cases {
+        let shown = std.text.join(said("[{\"role\":\"tool\",\"content\":[{\"type\":\"tool-result\",\"toolCallId\":\"1\",\"toolName\":\"read\",\"output\":$output}]}]"), "\n")
+        for word in words.split(", ") { assert shown.contains(word) }
+    }
+    let messages: Vec<(str, str)> = [
+        (r#"[{"role":"assistant","content":null,"tool_calls":[{"id":"1","function":{"name":"weather","arguments":"{}"}}]}]"#, "tool_calls, weather"),
+        (r#"[{"role":"assistant","content":"Hi","refusal":"No"}]"#, "Hi, OTHER FIELDS, No"),
+        (r#"[{"role":"user","content":[{"type":"file","mediaType":"text/plain","data":{"type":"reference","reference":{"openai":"file-7"}}}]}]"#, "file-7"),
+        (r#"[{"role":"user","content":[{"type":"tool-call","toolName":"a","input":1,"title":"Look"}]}]"#, "Look"),
+        (r#"{"messages":[{"role":"user","content":"Hi"}],"topic":"boats"}"#, "Hi, boats"),
+        (r#"{"prompt":"Hi","topic":"boats"}"#, "Hi, boats"),
+    ]
+    for (prompt, words) in messages {
+        let shown = std.text.join(said(prompt), "\n")
+        for word in words.split(", ") { assert shown.contains(word) }
+    }
+    // Nor does a message without anything in it.
+    assert said(r#"[{"role":"assistant","content":null}]"#) == ["assistant: EMPTY  | "]
+    // What the SDK adds for a provider says nothing about the conversation.
+    assert said(r#"[{"role":"user","content":[{"type":"text","text":"Hi","providerOptions":{"anthropic":{"cacheControl":{"type":"ephemeral"}}}}]}]"#) == ["user: USER  | Hi"]
+}

@@ -1,0 +1,343 @@
+namespace botel.tui
+
+// Reads what was sent to a language model, in any form that an AI SDK gives it. The rules are those of `web/src/messages.ts`,
+// so that both interfaces show the same conversation. What isn't understood is shown as it is.
+
+priv const TEXT_KEYS: [str; 2] = ["text", "content"]
+priv const NAME_KEYS: [str; 2] = ["toolName", "name"]
+priv const ID_KEYS: [str; 2] = ["toolCallId", "id"]
+priv const MEDIA_TYPE_KEYS: [str; 3] = ["mediaType", "mimeType", "mime_type"]
+/// Fields that say nothing about the conversation, only how a provider treats it.
+priv const METADATA: [str; 4] = ["type", "providerOptions", "providerMetadata", "experimental_providerMetadata"]
+priv const FILE_TYPES: [str; 12] = ["image", "file", "reasoning-file", "blob", "uri", "image-data", "image-url", "file-data", "file-url", "media", "audio", "video"]
+
+priv fn has(keys: [str], wanted: str) -> bool {
+    for key in keys { if key == wanted { return true } }
+    false
+}
+
+/// The first field of `keys` that has a text, because versions of the AI SDK name them differently.
+priv fn text_key(fields: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys { if fields.get_view(key) is .Some(value) && value.is_str() { return .Some(key.clone()) } }
+    .None
+}
+
+/// The text of the first field of `keys` that has one.
+priv fn text_in(fields: std.json.Value, keys: [str]) -> Option<str> {
+    let .Some(key) = text_key(fields, keys) else { return .None }
+    match fields.get_view(key) { .Some(value) => value.as_str(), .None => .None }
+}
+
+/// The first field of `keys` that has any value.
+priv fn value_key(fields: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys { if fields.get_view(key) is .Some(value) && !value.is_null() { return .Some(key.clone()) } }
+    .None
+}
+
+/// The fields that were not read, as one more chunk, so that nothing disappears.
+priv fn unread(fields: std.json.Value, read: Vec<Option<str>>) -> Vec<Chunk> {
+    let .Object { keys, values } = fields else { return [] }
+    let rest: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if values.get(i).is_null() || has(METADATA, key) || read.contains(.Some(key.clone())) { continue }
+        rest.push("${std.json.encode(key)}:${std.json.encode(values.get(i))}")
+    }
+    if rest.is_empty() { [] } else { [Chunk { kind: .Other, name: "Other fields", body: pretty_json("{${std.text.join(rest, ",")}}") }] }
+}
+
+/// Whether `byte` can be in base64, in one of its two alphabets.
+priv fn is_base64(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' || byte is '+' | '/' | '=' | '-' | '_'
+}
+
+/// Where the base64 that starts at `from` ends.
+priv fn base64_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && is_base64(text.byte(end)) { end += 1 }
+    end
+}
+
+/// The size of a file from its base64.
+priv fn bytes_of(base64: str) -> u64 {
+    let length = base64.len()
+    let padding: u64 = if base64.ends_with("==") { 2 } else if base64.ends_with("=") { 1 } else { 0 }
+    (length - padding) * 3 / 4
+}
+
+/// A size such as `512 B`, `3 kB` or `1.4 MB`.
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    if bytes < 1_000_000 { return "${(bytes + 500) / 1000} kB" }
+    let tenths = (bytes + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// `text` with the type and size of each file inside it, such as an image in Markdown, instead of its base64.
+priv fn without_files(text: str) -> str {
+    let shown = ""
+    let (done, at): (u64, u64) = (0, 0)
+    while (try text.find_from("data:", at)).ok() is .Some(start) {
+        at = start + "data:".len()
+        let type_end = at
+        while type_end < text.len() && (is_base64(text.byte(type_end)) || text.byte(type_end) == '.') { type_end += 1 }
+        let rest: view str = text[type_end..]
+        if type_end == at || type_end - at > 100 || !rest.starts_with(";base64,") { continue }
+        let from = type_end + ";base64,".len()
+        let end = base64_end(text, from)
+        if end - from < 100 { continue }
+        shown.push(text[done..start])
+        shown.push("[${text[at..type_end]}, ${format_bytes(bytes_of(text[from..end]))}]")
+        done = end
+        at = end
+    }
+    shown.push(text[done..])
+    shown
+}
+
+/// `json` on many lines, with the size of each text that is only base64 instead of it.
+priv fn pretty_json(json: str) -> str {
+    let text = std.json.format_pretty(json) catch { std.json.Bad { .. } => json.clone() }
+    let shown = ""
+    let (done, at): (u64, u64) = (0, 0)
+    while (try text.find_from("\"", at)).ok() is .Some(quote) {
+        at = quote + 1
+        let end = base64_end(text, at)
+        if end - at < 1000 || end == text.len() || text.byte(end) != '"' { continue }
+        shown.push(text[done..at])
+        shown.push("[base64, ${format_bytes(bytes_of(text[at..end]))}]")
+        done = end
+        at = end + 1
+    }
+    shown.push(text[done..])
+    without_files(shown)
+}
+
+/// A value for somebody to read. Some providers send JSON inside a text.
+priv fn pretty(value: std.json.Value) -> str {
+    let .Some(text) = value.as_str_view() else { return pretty_json(std.json.encode(value)) }
+    match json_in(text) { .Some(inner) => pretty_json(std.json.encode(inner)), .None => without_files(text) }
+}
+
+/// The object or list that a text holds.
+priv fn json_in(text: str) -> Option<std.json.Value> {
+    let start = text.trim_start_view()
+    if start.starts_with("{") || start.starts_with("[") { (try std.json.decode<std.json.Value>(text)).ok() } else { .None }
+}
+
+/// What is known about the data of a file.
+priv struct Source {
+    bytes: Option<u64> = .None,
+    url: Option<str> = .None,
+    media_type: Option<str> = .None,
+}
+
+/// Whether `text` starts like `https://`.
+priv fn is_url(text: str) -> bool {
+    let end = text.find("://") catch { NotFound => return false }
+    for i in 0..end { if !is_base64(text.byte(i)) && text.byte(i) != '.' { return false } }
+    end > 0 && !(text.byte(0) >= '0' && text.byte(0) <= '9')
+}
+
+/// Where the data of a file is: an address, base64, or bytes that JavaScript wrote as a list or as `{"0":137,"1":80}`.
+priv fn source_of(data: std.json.Value, key: str) -> Option<Source> {
+    if data is .List { items } { return .Some(Source { bytes: .Some(items.len()) }) }
+    let .Some(text) = data.as_str_view() else { return if data.get_view("0") is .Some(_) { .Some(Source { bytes: .Some(data.len()) }) } else { .None } }
+    if text.starts_with("data:") && (try text.find(",")).ok() is .Some(comma) {
+        let head: view str = text["data:".len()..comma]
+        let type_end = head.find(";") catch { NotFound => head.len() }
+        if type_end > 0 && comma < 200 { return .Some(Source { bytes: .Some(bytes_of(text[comma + 1..])), media_type: .Some(head[..type_end].clone()) }) }
+    }
+    if key is "uri" | "url" || is_url(text) { return .Some(Source { url: .Some(text.to_owned()) }) }
+    for i in 0..text.len() { if !is_base64(text.byte(i)) && !(text.byte(i) is '\r' | '\n') { return .None } }
+    .Some(Source { bytes: .Some(bytes_of(text)) })
+}
+
+/// The file in a part, or `.None` if the part doesn't say where the file is. A tool can call anything a file, such as a line
+/// of a directory.
+priv fn file_of(part: std.json.Value, kind: str) -> Option<Vec<Chunk>> {
+    let keys: Vec<str> = if kind == "blob" { ["image", "data", "content", "uri", "url"] } else { ["image", "data", "uri", "url"] }
+    let .Some(key) = value_key(part, keys) else { return .None }
+    let .Some(data) = part.get_view(key) else { return .None }
+    // Version 7 also has `{"type":"data","data":...}` and `{"type":"url","url":...}`.
+    let inner = value_key(data, ["data", "url"])
+    let found = if inner is .Some(name) && data.get_view(name) is .Some(value) { source_of(value, key) } else { source_of(data, key) }
+    let .Some(source) = found else { return .None }
+    let said_type = text_in(part, MEDIA_TYPE_KEYS)
+    let media_type = if said_type is .Some(_) { said_type } else { source.media_type }
+    // The SDK also calls a PDF an image, so its type comes first.
+    let said = std.text.lower(media_type ?? text_in(part, ["modality"]) ?? kind)
+    let name = if said.starts_with("image") { "Image" } else if said.starts_with("audio") { "Audio" } else if said.starts_with("video") { "Video" } else { "File" }
+    let facts: Vec<str> = []
+    if media_type is .Some(known) { facts.push(known.clone()) }
+    if source.bytes is .Some(bytes) { facts.push(format_bytes(bytes)) }
+    if text_in(part, ["filename", "name"]) is .Some(file_name) { facts.push(file_name.clone()) }
+    let chunks: Vec<Chunk> = [Chunk { kind: .File, name, summary: std.text.join(facts, ", "), body: source.url ?? "" }]
+    let read: Vec<Option<str>> = [.Some(key), .Some("modality"), text_key(part, ["filename", "name"])]
+    for known in MEDIA_TYPE_KEYS { read.push(.Some(known.clone())) }
+    chunks.append_move(unread(part, read))
+    .Some(chunks)
+}
+
+/// The type of a part of a message, or `.None` if `value` isn't one.
+priv fn type_of(value: std.json.Value) -> Option<str> { text_in(value, ["type"]) }
+
+/// Whether an object has no fields but `keys`.
+priv fn has_only(value: std.json.Value, keys: [str]) -> bool {
+    let .Object { keys: found, .. } = value else { return false }
+    for i in 0..found.len() { if !has(keys, found.get(i)) { return false } }
+    true
+}
+
+/// What a tool answered, and whether it is an error. Versions 5 and 6 say what kind of value it is, and MCP servers send a
+/// list of parts.
+priv fn result_of(output: std.json.Value) -> (bool, Vec<Chunk>) {
+    let kind = type_of(output) ?? ""
+    let is_wrapped = output.get_view("value") is .Some(_) && has_only(output, ["value", METADATA[0], METADATA[1], METADATA[2], METADATA[3]])
+    let is_typed = is_wrapped && kind is "text" | "json" | "error-text" | "error-json" | "content"
+    let value: view std.json.Value = if is_typed && output.get_view("value") is .Some(inner) { inner } else { output }
+    let is_error = is_wrapped && kind.starts_with("error-") || value.get_view("isError") is .Some(flag) && flag.as_bool() == .Some(true)
+    let list: view std.json.Value = if has_only(value, ["content", "isError"]) && value.get_view("content") is .Some(content) { content } else { value }
+    if list is .List { items } && items.len() > 0 {
+        let chunks: Vec<Chunk> = []
+        let are_parts = true
+        for i in 0..items.len() {
+            are_parts = are_parts && type_of(items.get(i)) is .Some(_)
+            if are_parts { chunks.append_move(chunks_in(items.get(i))) }
+        }
+        if are_parts { return (is_error, chunks) }
+    }
+    if has(FILE_TYPES, type_of(value) ?? "") && file_of(value, type_of(value) ?? "") is .Some(file) { return (is_error, file.clone()) }
+    let text = if value.is_null() { "" } else { pretty(value) }
+    (is_error, if text.is_empty() { [] } else { [Chunk { kind: .Text, body: text }] })
+}
+
+/// The chunks of one part of a message. Versions 4 to 6 of the AI SDK write `text`, `toolCallId` and `input` or `args`, version
+/// 7 `content`, `id` and `arguments`.
+priv fn chunks_in(part: std.json.Value) -> Vec<Chunk> {
+    if part.as_str_view() is .Some(text) { return if text.is_empty() { [] } else { [Chunk { kind: .Text, body: without_files(text) }] } }
+    let .Some(kind) = type_of(part) else { return [Chunk { kind: .Other, name: "unknown", body: pretty(part) }] }
+    let name = text_key(part, NAME_KEYS)
+    let call_id = text_in(part, ID_KEYS) ?? ""
+    let (id, other_id): (Option<str>, Option<str>) = (.Some(ID_KEYS[0].clone()), .Some(ID_KEYS[1].clone()))
+    if kind is "text" | "reasoning" && text_in(part, TEXT_KEYS) is .Some(text) {
+        let chunks: Vec<Chunk> = if text.is_empty() { [] } else { [Chunk { kind: if kind == "text" { .Text } else { .Reasoning }, body: without_files(text) }] }
+        chunks.append_move(unread(part, [text_key(part, TEXT_KEYS)]))
+        return chunks
+    }
+    if kind is "tool-call" | "tool_call" {
+        let key = value_key(part, ["input", "args", "arguments"])
+        let nothing = std.json.Value.Null
+        let input: view std.json.Value = if key is .Some(found) && part.get_view(found) is .Some(value) { value } else { nothing }
+        let tool = text_in(part, NAME_KEYS) ?? ""
+        let body = if input.is_null() || input.is_object() && input.len() == 0 { "" } else { pretty(input) }
+        let chunks: Vec<Chunk> = [Chunk { kind: .ToolCall, name: tool, summary: summary_of(tool, input), body, call_id }]
+        chunks.append_move(unread(part, [key, name, id, other_id]))
+        return chunks
+    }
+    if kind is "tool-result" | "tool_call_response" {
+        let key = value_key(part, ["output", "result", "response"])
+        let (is_error, parts): (bool, Vec<Chunk>) = if key is .Some(found) && part.get_view(found) is .Some(value) { result_of(value) } else { (false, []) }
+        let is_marked = part.get_view("isError") is .Some(flag) && flag.as_bool() == .Some(true)
+        let chunks: Vec<Chunk> = [Chunk {
+            kind: .ToolResult,
+            name: text_in(part, NAME_KEYS) ?? "",
+            body: std.text.join([inner.text() for inner in parts], "\n"),
+            call_id,
+            is_error: is_error || is_marked,
+        }]
+        chunks.append_move(unread(part, [key, name, .Some("isError"), id, other_id]))
+        return chunks
+    }
+    if has(FILE_TYPES, kind) && file_of(part, kind) is .Some(file) { return file.clone() }
+    let rest = unread(part, [])
+    [Chunk { kind: .Other, name: kind, body: if rest.is_empty() { "" } else { rest[0].body.clone() } }]
+}
+
+/// Fields that rarely say what a tool was asked for.
+priv const NOISY_KEYS: [str; 6] = ["timeout", "workdir", "description", "filter", "outputFormat", "heredoc_delimiter"]
+
+/// What matters of the arguments of a tool, on one line: how much there is to do, a path, a command or the like.
+priv fn summary_of(tool: str, input: std.json.Value) -> str {
+    if input.as_str_view() is .Some(text) { return match json_in(text) { .Some(inner) => summary_of(tool, inner), .None => without_files(text) } }
+    let .Object { keys, values } = input else { return if input.is_null() { "" } else { std.json.encode(input) } }
+    if tool == "todowrite" && input.get_view("todos") is .Some(todos) && todos.is_array() { return "${todos.len()} todo${if todos.len() == 1 { "" } else { "s" }}" }
+    if tool == "task" && text_in(input, ["description"]) is .Some(task) {
+        return if text_in(input, ["subagent_type"]) is .Some(agent) { "$task [$agent]" } else { task.clone() }
+    }
+    if tool is "read" | "write" | "edit" && text_in(input, ["filePath", "file_path", "path"]) is .Some(path) {
+        let offset = if input.get_view("offset") is .Some(from) && from.is_number() { " @${std.json.encode(from)}" } else { "" }
+        let limit = if input.get_view("limit") is .Some(count) && count.is_number() { " +${std.json.encode(count)}" } else { "" }
+        return "$path$offset$limit"
+    }
+    for key in ["command", "filePath", "file_path", "path", "url", "query", "pattern", "title", "name", "prompt"] {
+        if input.get_view(key) is .Some(value) && value.as_str() is .Some(text) && !text.is_empty() { return without_files(text) }
+    }
+    let rest: Vec<str> = []
+    for i in 0..keys.len() {
+        if !has(NOISY_KEYS, keys.get(i)) { rest.push("${std.json.encode(keys.get(i))}:${std.json.encode(values.get(i))}") }
+    }
+    if rest.is_empty() { "" } else { without_files("{${std.text.join(rest, ",")}}") }
+}
+
+/// The chunks of a conversation while its messages are read.
+priv struct Reader {
+    chunks: Vec<Chunk> = [],
+    messages: u64 = 0,
+}
+
+/// Ends a message with `parts`. One without any still says that it was there.
+priv fn add_message(mut reader: Reader, role: str, move parts: Vec<Chunk>) {
+    if parts.is_empty() { parts.push(Chunk { kind: .Empty }) }
+    let at: u64 = 0
+    for part in move parts {
+        reader.chunks.push(Chunk { id: "m${reader.messages}p$at", role: role.clone(), message: reader.messages, ..part })
+        at += 1
+    }
+    reader.messages += 1
+}
+
+priv fn Reader.read_message(mut reader: Reader, message: std.json.Value) {
+    let .Some(role) = text_in(message, ["role"]) else {
+        add_message(mut reader, if message.is_object() { "unknown" } else { "user" }, chunks_in(message))
+        return
+    }
+    let key = value_key(message, ["parts", "content"])
+    let parts: Vec<Chunk> = []
+    if key is .Some(found) && message.get_view(found) is .Some(content) {
+        if content is .List { items } { for i in 0..items.len() { parts.append_move(chunks_in(items.get(i))) } } else { parts = chunks_in(content) }
+    }
+    parts.append_move(unread(message, [.Some("role"), key]))
+    add_message(mut reader, role, parts)
+}
+
+/// Reads a text of `role`, one message or several. `system` and `prompt` can be any of them.
+priv fn Reader.read_any(mut reader: Reader, role: str, value: Option<view std.json.Value>) {
+    let .Some(found) = value else { return }
+    if found is .List { items } {
+        for i in 0..items.len() { reader.read_message(items.get(i)) }
+    } else if found.is_str() {
+        add_message(mut reader, role, chunks_in(found))
+    } else if !found.is_null() {
+        reader.read_message(found)
+    }
+}
+
+/// The chunks of the messages in what was sent to a model.
+priv fn read_prompt(prompt: std.json.Value) -> Reader {
+    let reader = Reader {}
+    let is_bundle = prompt.is_object() && prompt.get_view("role") is .None
+        && (prompt.get_view("system") is .Some(_) || prompt.get_view("prompt") is .Some(_) || prompt.get_view("messages") is .Some(_))
+    if is_bundle {
+        reader.read_any("system", prompt.get_view("system"))
+        reader.read_any("user", prompt.get_view("prompt"))
+        reader.read_any("user", prompt.get_view("messages"))
+        let rest = unread(prompt, [.Some("system"), .Some("prompt"), .Some("messages")])
+        if !rest.is_empty() { add_message(mut reader, "unknown", rest) }
+    } else if prompt.as_str_view() is .Some(text) {
+        add_message(mut reader, "user", [Chunk { kind: .RawPrompt, body: without_files(text) }])
+    } else {
+        reader.read_any("user", .Some(prompt))
+    }
+    reader
+}

@@ -77,6 +77,8 @@ pub enum Wanted {
     Traces(Query),
     /// The logs of a trace, and its spans too if they aren't known.
     Trace { row: Row, with_spans: bool },
+    /// The conversation of a span.
+    Call { trace_id: str, span_id: str },
     Logs(str),
     Facets(FacetQuery),
 }
@@ -91,6 +93,9 @@ pub enum Msg {
     /// The spans and the logs of a trace, and its row as it is in the database now.
     TraceLoaded { row: Row, spans: Spans, logs: Vec<botel.Log> },
     TraceFailed { row: Row, message: str },
+    /// Without a call the database has no such span, or it isn't one.
+    CallLoaded { trace_id: str, span_id: str, call: Option<Call> },
+    CallFailed { trace_id: str, span_id: str, message: str },
     LogsLoaded { service: str, result: Result<Vec<botel.Log>, str> },
     FacetsLoaded { query: FacetQuery, result: Result<Vec<botel.Facet>, str> },
     Notice(str),
@@ -98,8 +103,10 @@ pub enum Msg {
     Due,
     SelectRow(u64),
     SelectSpan(u64),
+    SelectChunk(u64),
     SelectLog(u64),
     CloseHelp,
+    CloseChunk,
     ClosePicker,
 }
 
@@ -357,6 +364,21 @@ priv fn App.finish_trace(mut app: App, row: Row) -> bool {
     false
 }
 
+/// Asks for the conversation of the open span, if it is a call to a language model. The one that is there stays until then.
+priv fn App.load_call(mut app: App) {
+    let is_open = app.place == .Span || app.place == .Logs && app.before_logs == .Span
+    let (.Some(trace_id), .Some(span)) = (app.trace.id(), app.trace.selected_span()) else { return }
+    if !is_open || !is_call(span.operation_name, app.trace.content.entries) { return }
+    let span_id = span.span_id.clone()
+    if app.trace.content.chat.status == .Absent { app.trace.content.chat.status = .Loading }
+    app.effects.push(.Load(.Call { trace_id, span_id }))
+}
+
+/// Whether the conversation of this span is wanted.
+priv fn App.is_open_call(app: App, trace_id: str, span_id: str) -> bool {
+    app.trace.content.chat.status != .Absent && app.trace.id() == .Some(trace_id.clone()) && app.trace.selected_span() is .Some(span) && span.span_id == span_id
+}
+
 /// Shows the logs of the service, at once if they are known, and asks for the latest.
 priv fn App.load_logs(mut app: App) {
     let (service, page) = (app.service.clone(), app.log_page())
@@ -445,7 +467,10 @@ pub fn App.on_message(mut app: App, move msg: Msg, now: u64) {
                     // It has changed, or somebody has left it and come back since then.
                     if app.trace.is_old() { app.load_trace(true) }
                 },
-                .Loaded(loaded) => app.trace.take(.Some(loaded), logs, row, page),
+                .Loaded(loaded) => {
+                    app.trace.take(.Some(loaded), logs, row, page)
+                    app.load_call()
+                },
                 .Gone => app.trace.lose(),
             }
         },
@@ -453,6 +478,20 @@ pub fn App.on_message(mut app: App, move msg: Msg, now: u64) {
             if !app.finish_trace(row) { return }
             // What is there is better than an error.
             if app.trace.loaded is .Some(_) { app.say(message, now) } else { app.trace.error = .Some(message) }
+        },
+        .CallLoaded { trace_id, span_id, call } => {
+            if !app.is_open_call(trace_id, span_id) { return }
+            // Without one the attributes are all there is.
+            match move call { .Some(loaded) => app.trace.content.take_call(loaded), .None => app.trace.content.take_call(Call {}) }
+        },
+        .CallFailed { trace_id, span_id, message } => {
+            if !app.is_open_call(trace_id, span_id) { return }
+            if app.trace.content.chat.status == .Loaded {
+                app.say(message, now)
+            } else {
+                app.trace.content.chat.status = .Failed
+                app.trace.content.chat.error = message
+            }
         },
         .LogsLoaded { service, result } => {
             let is_wanted = service == app.service && app.place == .Logs
@@ -492,11 +531,16 @@ pub fn App.on_message(mut app: App, move msg: Msg, now: u64) {
             let page = app.span_page()
             app.trace.select(index, page)
         },
+        .SelectChunk(index) => {
+            let (by, page) = (index.to_i64() - app.trace.content.selected.to_i64(), app.content_page())
+            app.trace.content.move_by(by, page)
+        },
         .SelectLog(index) => {
             let page = app.log_page()
             app.logs.select(index, page)
         },
         .CloseHelp => app.is_help_open = false,
+        .CloseChunk => app.trace.content.chat.is_reading = false,
         .ClosePicker => app.picker = Picker {},
     }
 }
@@ -624,8 +668,12 @@ priv fn App.follow_log(mut app: App, now: u64) {
 priv fn App.go_in(mut app: App, now: u64) {
     match app.place {
         .Traces => if app.is_list_current() && app.visible_row() is .Some(_) { app.enter_trace() },
-        .Waterfall => if app.trace.selected_span() is .Some(_) { app.place = .Span },
-        .Span => (),
+        .Waterfall => if app.trace.selected_span() is .Some(_) {
+            app.place = .Span
+            app.trace.content.chat.is_reading = false
+            app.load_call()
+        },
+        .Span => app.trace.content.read(),
         .Logs => app.follow_log(now),
     }
 }
@@ -643,7 +691,7 @@ priv fn App.go_out(mut app: App, now: u64) {
             app.trace.set_filter("")
             app.reveal_span()
         },
-        .Span => app.place = .Waterfall,
+        .Span => if app.trace.content.chat.is_reading { app.trace.content.chat.is_reading = false } else { app.place = .Waterfall },
         .Logs => app.toggle_logs(),
     }
 }
@@ -687,8 +735,7 @@ priv fn App.scroll_at(mut app: App, x: u64, y: u64, by: i64) {
         let (count, page) = (app.trace.rows.len(), app.span_page())
         app.trace.scroll.move_by(by, count, page)
     } else if app.place == .Span {
-        let page = app.content_page()
-        app.trace.content.scroll_by(by, page)
+        app.scroll_span(by)
     } else if app.place == .Logs {
         let (count, page) = (app.logs.logs.len(), app.log_page())
         app.logs.scroll.move_by(by, count, page)
@@ -830,6 +877,12 @@ priv fn App.on_help_key(mut app: App, code: u32, mods: u8) {
     }
 }
 
+/// Moves the lines of the span, or those of the dialog.
+priv fn App.scroll_span(mut app: App, by: i64) {
+    let page = app.content_page()
+    if app.trace.content.chat.is_reading { app.trace.content.chat.scroll_by(by) } else { app.trace.content.scroll_by(by, page) }
+}
+
 /// Moves the selection of the place by `by`.
 priv fn App.move_by(mut app: App, by: i64) {
     match app.place {
@@ -838,7 +891,9 @@ priv fn App.move_by(mut app: App, by: i64) {
             let page = app.span_page()
             app.trace.move_by(by, page)
         },
-        .Span => {
+        .Span => if app.trace.content.chat.is_reading {
+            app.scroll_span(by)
+        } else {
             let page = app.content_page()
             app.trace.content.move_by(by, page)
         },
@@ -851,11 +906,16 @@ priv fn App.move_by(mut app: App, by: i64) {
 
 /// Moves by a page.
 priv fn App.page_by(mut app: App, is_down: bool) {
-    let page = match app.place { .Traces => app.page(), .Waterfall => app.span_page(), .Span => app.content_page(), .Logs => app.log_page() }
+    let page = match app.place {
+        .Traces => app.page(),
+        .Waterfall => app.span_page(),
+        .Span => if app.trace.content.chat.is_reading { app.trace.content.chat.page } else { app.content_page() },
+        .Logs => app.log_page(),
+    }
     let step = std.num.max(page.to_i64() - 1, 1)
     let by = if is_down { step } else { -step }
     // An attribute can be longer than the screen.
-    if app.place == .Span { app.trace.content.scroll_by(by, page) } else { app.move_by(by) }
+    if app.place == .Span { app.scroll_span(by) } else { app.move_by(by) }
 }
 
 /// Goes to the first or the last one.
@@ -940,6 +1000,11 @@ priv fn App.on_trace_key(mut app: App, code: u32, now: u64) {
         let page = app.span_page()
         if code == 'h' || code == terminal.KEY_LEFT { app.trace.step(false, page) }
         else if code == 'l' || code == terminal.KEY_RIGHT { app.trace.step(true, page) }
+    } else if code == 'v' {
+        app.trace.content.switch()
+    } else if !app.trace.content.chat.is_reading {
+        if code == 'h' || code == terminal.KEY_LEFT { app.trace.content.fold(false) }
+        else if code == 'l' || code == terminal.KEY_RIGHT { app.trace.content.fold(true) }
     }
 }
 
@@ -959,6 +1024,12 @@ priv fn App.target(app: App) -> Result<(str, Option<str>), str> {
 }
 
 priv fn App.copy_selected(mut app: App, now: u64) {
+    if app.place == .Span && app.trace.content.is_chat() {
+        let .Some(chunk) = app.trace.content.selected_chunk() else { return }
+        let text = copied(chunk.whole())
+        app.effects.push(.Copy { text, done: "Copied ${std.text.lower(one_line(chunk.title()))} (${format_size(text)})" })
+        return
+    }
     if app.place == .Span {
         let .Some(entry) = app.trace.content.entries.get_cloned(app.trace.content.selected) else { return }
         let text = entry.text()

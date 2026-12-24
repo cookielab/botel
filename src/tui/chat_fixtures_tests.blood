@@ -1,0 +1,108 @@
+namespace botel.tui
+
+// The conversations of Motel's storybook, one message on each line. A name between @ stands for a long text.
+
+priv const CHAT_SHORT: str = r###"{"messages":[
+{"role":"system","content":"You are a helpful assistant. Keep replies concise."},
+{"role":"user","content":[{"type":"text","text":"Hey, can you explain what SQLite WAL mode means in one paragraph?"}]},
+{"role":"assistant","content":[{"type":"text","text":"WAL (write-ahead log) is a journaling mode in SQLite where writes are appended to a separate `.wal` file instead of rewriting the main database in place. Readers can keep reading the last committed snapshot from the main file while a writer is appending to the WAL, which means concurrent reads and writes don't block each other. Periodically SQLite checkpoints the WAL back into the main database. The upside: much higher concurrency than the default rollback journal. The downside: you get an extra file per database and slightly more complex crash recovery."}]}
+]}"###
+
+priv const CHAT_TOOLS: str = r###"{"messages":[
+{"role":"system","content":"@RULES@"},
+{"role":"user","content":[{"type":"text","text":"Can you review the formatter changes in PR 23020 and tell me if it looks like a regression?"}]},
+{"role":"assistant","content":[{"type":"reasoning","text":"I should inspect the current worktree state and compare it against the PR diff. Starting with `git status` and then grabbing the diff from GitHub."},{"type":"tool-call","toolCallId":"tc-1","toolName":"bash","input":{"command":"git status --short --branch","timeout":120000,"workdir":"/Users/kit/code/open-source/opencode","description":"Show branch state"}},{"type":"tool-call","toolCallId":"tc-2","toolName":"bash","input":{"command":"git worktree list","timeout":120000,"workdir":"/Users/kit/code/open-source/opencode"}},{"type":"tool-call","toolCallId":"tc-3","toolName":"bash","input":{"command":"gh pr view 23020 --json title,headRefName,baseRefName,author,url,files","timeout":120000}}]},
+{"role":"tool","content":[{"type":"tool-result","toolCallId":"tc-1","toolName":"bash","output":{"type":"text","value":"## dev...origin/dev [ahead 8, behind 11]\n M packages/opencode/specs/effect/loose-ends.md"}},{"type":"tool-result","toolCallId":"tc-2","toolName":"bash","output":{"type":"text","value":"/Users/kit/code/open-source/opencode                       6b7f34df2 [dev]\n/private/tmp/oc-repro-22872                                69f7182f0 [kit/repro-write-lsp-hang]\n/private/tmp/opencode-pr22385-base                         87b2a9d74 (detached HEAD)\n/Users/kit/code/open-source/opencode-1.4.7                 9f201d637 (detached HEAD)\n/Users/kit/code/open-source/opencode-await-thenable        343a56418 [kit/oxlint-await-thenable]\n/Users/kit/code/open-source/opencode-config-httpapi        df7e2fe63 [kit/config-httpapi]"}},{"type":"tool-result","toolCallId":"tc-3","toolName":"bash","output":{"type":"text","value":"{\"title\":\"fix: add formatter\",\"headRefName\":\"pr-23020\",\"baseRefName\":\"dev\",\"url\":\"https://github.com/anomalyco/opencode/pull/23020\",\"files\":[{\"path\":\"packages/opencode/src/formatter.ts\",\"additions\":43,\"deletions\":12}]}"}}]},
+{"role":"assistant","content":[{"type":"text","text":"Let me read the actual formatter diff to see what changed in detail."},{"type":"tool-call","toolCallId":"tc-4","toolName":"read","input":{"filePath":"/Users/kit/code/open-source/opencode/packages/opencode/src/formatter.ts"}},{"type":"tool-call","toolCallId":"tc-5","toolName":"read","input":{"filePath":"/Users/kit/code/open-source/opencode/packages/opencode/src/formatter.test.ts","offset":1,"limit":200}}]},
+{"role":"tool","content":[{"type":"tool-result","toolCallId":"tc-4","toolName":"read","output":{"type":"text","value":"@SOURCE@"}},{"type":"tool-result","toolCallId":"tc-5","toolName":"read","output":{"type":"text","value":"@TESTS@"}}]},
+{"role":"assistant","content":[{"type":"text","text":"The diff changes how trailing newlines are emitted. It looks intentional — they're aligning the output with what prettier does downstream. I wouldn't flag it as a regression."},{"type":"tool-call","toolCallId":"tc-6","toolName":"todowrite","input":{"todos":[{"title":"verify tests still pass"},{"title":"comment on the PR"},{"title":"merge if CI green"}]}}]}
+]}"###
+
+priv const CHAT_KITCHEN_SINK: str = r###"{"messages":[
+{"role":"system","content":"@SYSTEM@"},
+{"role":"user","content":[{"type":"text","text":"I'd like to refactor the formatter and add a todo list."}]},
+{"role":"assistant","content":[{"type":"reasoning","text":"I should start by inspecting the current formatter and the test file, then plan the changes in a todo list before touching any code."},{"type":"text","text":"Plan: check current state, build a todo list, then delegate the heavy read to a subagent."},{"type":"tool-call","toolCallId":"tc-1","toolName":"bash","input":{"command":"git status --short --branch","timeout":120000,"workdir":"/Users/kit/code/open-source/opencode","description":"ignored"}},{"type":"tool-call","toolCallId":"tc-2","toolName":"read","input":{"filePath":"/src/formatter.ts","offset":40,"limit":80}},{"type":"tool-call","toolCallId":"tc-3","toolName":"todowrite","input":{"todos":[{},{},{},{},{}]}},{"type":"tool-call","toolCallId":"tc-4","toolName":"task","input":{"description":"Find every caller of formatDocument and summarise their shape","subagent_type":"explore"}}]},
+{"role":"tool","content":[{"type":"tool-result","toolCallId":"tc-1","toolName":"bash","output":{"type":"text","value":"## dev...origin/dev [ahead 8, behind 11]\n M src/formatter.ts"}},{"type":"tool-result","toolCallId":"tc-2","toolName":"read","output":{"type":"text","value":"@BODY@"}},{"type":"tool-result","toolCallId":"tc-3","toolName":"todowrite","output":{"type":"text","value":"ok (5 todos)"}},{"type":"tool-result","toolCallId":"tc-4","toolName":"task","output":{"error":"rate-limited","code":429,"retryable":true}}]},
+{"role":"assistant","content":[{"type":"text","text":"Now the edit itself, then a quick doc fetch for context:"},{"type":"tool-call","toolCallId":"tc-5","toolName":"edit","input":{"filePath":"/src/formatter.ts","oldString":"function format(doc: Doc)","newString":"export function format(doc: Doc)"}},{"type":"tool-call","toolCallId":"tc-6","toolName":"webfetch","input":{"url":"https://effect.website/docs/observability/tracing","format":"markdown"}},{"type":"tool-call","toolCallId":"tc-7","toolName":"novel-tool-unknown-to-us","input":{"foo":"bar","count":3}},{"type":"future-thing","payload":{"a":1,"b":"x"}}]},
+{"role":"user","content":[{"type":"text","text":"Here's the bug screenshot: data:image/png;base64,@PNG400@\n\nCan you tell me what's wrong with the spacing?"}]},
+{"role":"assistant","content":[{"type":"text","text":"The padding token on row 3 is using `spacing.md` instead of `spacing.sm`. Swapping it fixes the alignment."}]},
+{"role":"user","content":[{"type":"text","text":"Can you also check the border color on the warning banner?"}]},
+{"role":"assistant","content":[{"type":"text","text":"Yep — I’ll inspect the banner component and its token mapping."},{"type":"tool-call","toolCallId":"tc-8","toolName":"read","input":{"filePath":"/src/components/WarningBanner.tsx","offset":1,"limit":120}}]},
+{"role":"tool","content":[{"type":"tool-result","toolCallId":"tc-8","toolName":"read","output":{"type":"text","value":"@BANNER@"}}]},
+{"role":"assistant","content":[{"type":"text","text":"The banner is using the right border token, but the hover state swaps in the generic accent border. That’s why it feels inconsistent."}]},
+{"role":"user","content":[{"type":"text","text":"What about the empty state in the sidebar — too much top padding there too?"}]},
+{"role":"assistant","content":[{"type":"reasoning","text":"This is another quick component read. I should keep the answer short and just point to the token causing the extra top space."},{"type":"tool-call","toolCallId":"tc-9","toolName":"grep","input":{"pattern":"empty state|paddingTop|padding-top","path":"/src"}}]},
+{"role":"tool","content":[{"type":"tool-result","toolCallId":"tc-9","toolName":"grep","output":{"type":"text","value":"src/ui/Sidebar.tsx:44: const paddingTop = tokens.spacing.xl\nsrc/ui/Sidebar.tsx:72: <EmptyState style={{ paddingTop }} />"}}]},
+{"role":"assistant","content":[{"type":"text","text":"Yes — the sidebar empty state is using `spacing.xl`. Dropping it to `spacing.lg` would align it with the rest of the panel chrome."}]},
+{"role":"user","content":[{"type":"text","text":"Could you sketch the three fixes as a compact todo list?"}]},
+{"role":"assistant","content":[{"type":"tool-call","toolCallId":"tc-10","toolName":"todowrite","input":{"todos":[{"title":"fix row-3 padding token"},{"title":"fix warning banner hover border"},{"title":"reduce sidebar empty-state top padding"}]}}]},
+{"role":"tool","content":[{"type":"tool-result","toolCallId":"tc-10","toolName":"todowrite","output":{"type":"text","value":"ok (3 todos)"}}]},
+{"role":"assistant","content":[{"type":"text","text":"1. Fix row 3 padding token. 2. Keep warning banner hover on the warning border token. 3. Reduce sidebar empty-state top padding from `xl` to `lg`."}]}
+]}"###
+
+priv const CHAT_IMAGE: str = r###"{"messages":[
+{"role":"system","content":"You are a code review assistant."},
+{"role":"user","content":[{"type":"text","text":"I captured this screenshot of the bug: data:image/png;base64,@PNG1000@\n\nCan you tell me what's off about the formatting here?"}]},
+{"role":"assistant","content":[{"type":"text","text":"Based on the image, the top padding looks inconsistent between rows. Let me open the component to check."},{"type":"tool-call","toolCallId":"tc-1","toolName":"read","input":{"filePath":"/src/ui/Row.tsx"}}]}
+]}"###
+
+priv const CHAT_ERROR: str = r###"{"messages":[
+{"role":"user","content":[{"type":"text","text":"Grab the latest commits from main."}]},
+{"role":"assistant","content":[{"type":"tool-call","toolCallId":"tc-1","toolName":"bash","input":{"command":"git fetch origin main && git log --oneline -5 origin/main"}}]},
+{"role":"tool","content":[{"type":"tool-result","toolCallId":"tc-1","toolName":"bash","output":{"error":"HTTP 429 rate limited","code":429,"retryable":true}}]},
+{"role":"assistant","content":[{"type":"text","text":"The request was rate-limited. I'll retry after a delay — or you can rerun manually."}]}
+]}"###
+
+priv const CHAT_RAW: str = r###""Summarise the following: a long bare prompt with no message structure. Imagine this is how an older ai-sdk version captured the conversation. It's just one opaque text blob that used to flow into the model.""###
+
+/// `count` lines that a string in JSON can hold. `#` is the number from 0 and `##` the one from 1.
+priv fn numbered(count: u64, line: str) -> str { std.text.join([line.replace("##", "${i + 1}").replace("#", "$i") for i in 0..count], "\\n") }
+
+/// A call with this prompt, which is JSON.
+priv fn detail_of(prompt: str, response: Option<str> = .None) -> botel.AiCallDetail {
+    botel.AiCallDetail {
+        trace_id: "t",
+        span_id: "call",
+        operation: "streamText",
+        service: "shop",
+        function_id: .Some("story.demo"),
+        provider: .Some("anthropic"),
+        model: .Some("example-chat-model"),
+        status: "ok",
+        started_at: "1970-01-01T00:00:00.000Z",
+        duration_ms: 2400,
+        session_id: .Some("ses_fixture"),
+        user_id: .Some("kit"),
+        finish_reason: .Some("stop"),
+        prompt_messages: prompt.clone(),
+        response_text: response.clone(),
+        tool_calls: [],
+        tools_available: "null",
+        provider_metadata: "null",
+        usage: botel.AiUsage { input_tokens: .Some(1234.0), output_tokens: .Some(321.0), total_tokens: .Some(1555.0), cached_input_tokens: .Some(0.0), reasoning_tokens: .None },
+        timing: botel.AiTiming { ms_to_first_chunk: .None, ms_to_finish: .None, avg_output_tokens_per_second: .None },
+        logs: [],
+    }
+}
+
+/// Motel's fixtures with their names.
+priv fn fixtures() -> Vec<(str, botel.AiCallDetail)> {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAD"
+    let tools = CHAT_TOOLS
+        .replace("@RULES@", numbered(120, "System rule #: long boilerplate content goes here that nobody usually needs to read inline"))
+        .replace("@SOURCE@", numbered(60, "##: // formatter source line #"))
+        .replace("@TESTS@", numbered(30, "##: test(\\\"case #\\\", () => { expect(x).toBe(y) })"))
+    let kitchen_sink = CHAT_KITCHEN_SINK
+        .replace("@SYSTEM@", numbered(120, "System instruction #: long boilerplate that nobody reads inline"))
+        .replace("@BODY@", numbered(80, "##: // formatter line # — some body content"))
+        .replace("@BANNER@", numbered(25, "##: const borderColor = tokens.warning.border // sample #"))
+        .replace("@PNG400@", png.repeat(400))
+    [
+        ("short", detail_of(CHAT_SHORT, .Some("WAL (write-ahead log) is a journaling mode in SQLite where writes are appended to a separate `.wal` file instead of rewriting the main database in place. Readers can keep reading the last committed snapshot from the main file while a writer is appending to the WAL, which means concurrent reads and writes don't block each other."))),
+        ("tool-heavy", botel.AiCallDetail { finish_reason: .Some("tool-calls"), ..detail_of(tools, .Some("Not a regression. The formatter change aligns with how prettier emits trailing newlines; the test still covers the behaviour. I'd approve it.")) }),
+        ("kitchen-sink", botel.AiCallDetail { finish_reason: .Some("tool-calls"), ..detail_of(kitchen_sink, .Some("The padding token on row 3 is using `spacing.md` instead of `spacing.sm`. Swapping it fixes the alignment.")) }),
+        ("image-paste", detail_of(CHAT_IMAGE.replace("@PNG1000@", png.repeat(1000)), .Some("The padding comes from two different tokens; we should unify them."))),
+        ("error", botel.AiCallDetail { status: "error", finish_reason: .Some("error"), ..detail_of(CHAT_ERROR) }),
+        ("raw-prompt", detail_of(CHAT_RAW, .Some("Here's a one-line summary."))),
+    ]
+}

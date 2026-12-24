@@ -78,7 +78,7 @@ Same endpoints, JSON shapes, commands, keys and tests. Names change to `botel`, 
 | Store | Same tables and results. Search indexes, page reclaim and database access differ where the engine requires it |
 | HTTP API, daemon, CLI, MCP, AI calls, docs endpoints | As they are |
 | `/trace/<id>` | The web UI serves it, replacing Motel's plain HTML page |
-| TUI | As it is, on Blood's `tui`. Repro tests always run |
+| TUI | As it is, on Blood's `tui`, but conversations can be read without opening each message. Repro tests always run |
 | Web UI | Same pages, rewritten in Effect UI and UI Kit |
 | Agent skill | Renamed. Gains a Blood reference in 2.2 |
 | Benchmarks | Ingest and search kept. Cold start dropped, because it measures Bun |

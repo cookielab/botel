@@ -1,0 +1,183 @@
+namespace botel.tui
+
+// Motel's `aiChatModel.test.ts`, with its names.
+
+priv fn build(prompt: str, response: Option<str> = .None) -> Vec<Chunk> { Call.new(detail_of(prompt, response)).chunks }
+
+/// A prompt with one message.
+priv fn one(role: str, content: str) -> Vec<Chunk> { build("[{\"role\":\"$role\",\"content\":$content}]") }
+
+priv const HI_HELLO: str = r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]"#
+
+/// The lines of `kind` in a conversation of 80 columns that nobody has touched.
+priv fn lines_of(chunks: [Chunk], kind: LineKind) -> Vec<SpanLine> {
+    let lines = chat_lines(chunks, Set.new(), 80)
+    lines.retain { line => line.kind == kind }
+    lines
+}
+
+test "returns no chunks for a null detail" {
+    assert build("null").is_empty()
+}
+
+test "unwraps the `{ messages: [...] }` Vercel AI SDK shape" {
+    let chunks = build(r#"{"messages":[{"role":"user","content":"hi"}]}"#)
+    assert chunks.len() == 1 && chunks[0].kind == .Text && chunks[0].role == "user" && chunks[0].body == "hi"
+}
+
+test "accepts a bare message array" {
+    let chunks = one("assistant", "\"hello\"")
+    assert chunks[0].kind == .Text && chunks[0].role == "assistant" && chunks[0].body == "hello"
+}
+
+test "marks system prompts collapsible + default-collapsed" {
+    let chunks = one("system", "\"you are helpful\"")
+    assert chunks[0].is_foldable() && !chunks[0].is_open(Set.new())
+}
+
+test "builds a tool-call chunk with inline summary in the header" {
+    let chunks = one("assistant", r#"[{"type":"tool-call","toolName":"read","input":{"filePath":"/tmp/x.ts"}}]"#)
+    assert chunks[0].kind == .ToolCall && chunks[0].row(false) == ("read", "/tmp/x.ts", "")
+}
+
+test "strips noisy infra fields from bash tool summaries" {
+    let input = r#"{"command":"git status --short","timeout":120000,"workdir":"/home/me","description":"ignored"}"#
+    assert one("assistant", "[{\"type\":\"tool-call\",\"toolName\":\"bash\",\"input\":$input}]")[0].row(false) == ("bash", "git status --short", "")
+    // Also where nothing says what matters most.
+    let other = one("assistant", r#"[{"type":"tool-call","toolName":"wait","input":{"seconds":5,"timeout":9}}]"#)
+    assert other[0].summary == "{\"seconds\":5}"
+}
+
+test "summarises todowrite with a count" {
+    assert one("assistant", r#"[{"type":"tool-call","toolName":"todowrite","input":{"todos":[{},{},{}]}}]"#)[0].summary == "3 todos"
+}
+
+test "scrubs base64 data URLs from user content" {
+    let chunks = one("user", "[{\"type\":\"text\",\"text\":\"look at data:image/png;base64,${"a".repeat(400)} thanks\"}]")
+    // Motel writes `[data:image/png base64 422]`.
+    assert chunks[0].body == "look at [image/png, 300 B] thanks"
+}
+
+priv fn result(value: str) -> Vec<Chunk> { one("tool", "[{\"type\":\"tool-result\",\"toolName\":\"bash\",\"output\":{\"type\":\"text\",\"value\":\"$value\"}}]") }
+
+test "collapses long tool results by default" {
+    let chunks = result(numbered(50, "line #"))
+    assert chunks[0].kind == .ToolResult && chunks[0].is_foldable() && !chunks[0].is_open(Set.new())
+}
+
+test "keeps short tool results expanded by default" {
+    assert result("ok")[0].is_open(Set.new())
+}
+
+test "appends a response chunk when responseText is set" {
+    let chunks = build(HI_HELLO, .Some("final answer"))
+    assert chunks.len() == 3 && chunks[2].kind == .Response && chunks[2].body == "final answer"
+}
+
+test "falls back to a raw-prompt chunk when messages is a plain string" {
+    let chunks = build("\"bare prompt string\"")
+    assert chunks.len() == 1 && chunks[0].kind == .RawPrompt && chunks[0].body == "bare prompt string"
+}
+
+test "gives each chunk a stable id keyed by message + part index" {
+    let chunks = build(r#"[{"role":"user","content":"a"},{"role":"assistant","content":[
+        {"type":"tool-call","toolName":"read","input":{"filePath":"/x"}},{"type":"tool-call","toolName":"read","input":{"filePath":"/y"}}]}]"#)
+    assert [chunk.id.clone() for chunk in chunks] == ["m0p0", "m1p0", "m1p1"]
+}
+
+priv fn toggled(ids: [str]) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for id in ids { let _ = set.insert(id.clone()) }
+    set
+}
+
+test "non-collapsible chunks are always expanded" {
+    let chunk = Chunk { id: "x", kind: .Text, body: "short" }
+    assert !chunk.is_foldable() && chunk.is_open(toggled([])) && chunk.is_open(toggled(["x"]))
+}
+
+test "default-collapsed chunks need a positive override to expand" {
+    let chunk = Chunk { id: "x", kind: .Reasoning, body: "thinking" }
+    assert !chunk.is_open(toggled([])) && chunk.is_open(toggled(["x"]))
+}
+
+test "default-open chunks need a negative override to collapse" {
+    let chunk = Chunk { id: "x", kind: .ToolResult, body: "ok" }
+    assert chunk.is_open(toggled([])) && !chunk.is_open(toggled(["x"]))
+}
+
+test "toggleChunkExpansion flips visibility per chunk" {
+    let content = SpanContent {}
+    content.take_call(Call { chunks: [Chunk { id: "x", kind: .Reasoning, body: "thinking" }, Chunk { id: "y", kind: .Reasoning, body: "more" }] })
+    for is_open in [true, false, false, true] {
+        content.fold(is_open)
+        assert content.chat.call.chunks[0].is_open(content.chat.toggled) == is_open && !content.chat.call.chunks[1].is_open(content.chat.toggled)
+    }
+}
+
+test "emits a role divider when the role changes" {
+    assert lines_of(build(HI_HELLO), .Title).len() == 2
+}
+
+test "hides bodies for collapsed chunks (no per-chunk expand hint)" {
+    let chunks = build("[{\"role\":\"system\",\"content\":\"${"long system prompt here ".repeat(5)}\"},{\"role\":\"user\",\"content\":\"hi\"}]")
+    let rows = lines_of(chunks, .Row)
+    assert rows.len() == 1 && rows[0].entry == .Some(0)
+    // Only what the user said has a text.
+    let texts = lines_of(chunks, .Value)
+    assert texts.len() == 1 && texts[0].entry == .Some(1)
+}
+
+test "renders role dividers on turn boundaries" {
+    let chunks = build(r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"thanks"}]"#)
+    assert [line.text.clone() for line in lines_of(chunks, .Title)] == ["USER", "ASSISTANT", "USER"]
+}
+
+test "omits chunk-header rows for plain text chunks (user/assistant/response)" {
+    assert lines_of(build(HI_HELLO, .Some("final")), .Row).is_empty()
+}
+
+test "annotates each line with its chunkId so selection can find it" {
+    let lines = lines_of(build(HI_HELLO), .Value)
+    assert lines.len() == 2 && lines[0].entry == .Some(0) && lines[1].entry == .Some(1)
+}
+
+test "emits one role divider per turn and one chunk row per chunk" {
+    // Motel's list has everything folded.
+    let long = "word ".repeat(60)
+    let chunks = build("[{\"role\":\"system\",\"content\":\"$long\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"$long\"},{\"type\":\"tool-call\",\"toolName\":\"read\",\"input\":{\"filePath\":\"/x\"}}]}]")
+    assert [line.text.clone() for line in lines_of(chunks, .Title)] == ["SYSTEM", "ASSISTANT"]
+    assert lines_of(chunks, .Row).len() == chunks.len() && lines_of(chunks, .Value).is_empty() && lines_of(chunks, .Attribute).is_empty()
+}
+
+test "uses first body line for plain text chunks and header text for structured chunks" {
+    let chunks = build(r#"[{"role":"user","content":"\n  hello there\nmore"},{"role":"assistant","content":[{"type":"tool-call","toolName":"bash","input":{"command":"git status"}}]}]"#)
+    assert chunks[0].row(false).1 == "hello there" && chunks[1].row(false).0 == "bash"
+}
+
+/// The row of an answer that follows its call.
+priv fn answer_row(tool: str, input: str, value: str) -> (str, str, str) {
+    build("[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"tc\",\"toolName\":\"$tool\",\"input\":$input}]},{\"role\":\"tool\",\"content\":[{\"type\":\"tool-result\",\"toolCallId\":\"tc\",\"toolName\":\"$tool\",\"output\":{\"type\":\"text\",\"value\":\"$value\"}}]}]")[1].row(false)
+}
+
+test "uses matching tool-call context for tool-result rows" {
+    let row = answer_row("bash", r#"{"command":"git status --short --branch"}"#, "## dev...origin/dev [ahead 8, behind 11]\\n M src/file.ts")
+    assert row == ("bash", "git status --short --branch", "55 chars · ## dev...origin/dev [ahead 8, behind 11]")
+}
+
+test "shows read result rows with the originating file path inline" {
+    let row = answer_row("read", r#"{"filePath":"/src/formatter.ts","offset":40,"limit":80}"#, "1: export const x = 1")
+    assert row == ("read", "/src/formatter.ts @40 +80", "21 chars · 1: export const x = 1")
+}
+
+test "returns a readable modal title per kind" {
+    assert one("assistant", r#"[{"type":"tool-call","toolName":"bash","input":{"command":"git status"}}]"#)[0].title() == "TOOL CALL · bash"
+    assert one("system", "\"x\"")[0].title() == "SYSTEM PROMPT" && build("\"x\"")[0].title() == "RAW PROMPT"
+}
+
+test "wraps full detail lines for the modal" {
+    let chat = Chat { call: Call { chunks: [Chunk { kind: .Text, body: "a ".repeat(200) }] } }
+    chat.lay_out(0, 40, 9)
+    assert chat.text.len() > 1
+    for line in chat.text { assert line.str_width() <= 40 }
+}

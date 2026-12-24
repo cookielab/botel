@@ -1,0 +1,116 @@
+namespace botel.tui
+
+/// What stands before the line of a chunk.
+priv fn chunk_mark(kind: ChunkKind) -> str {
+    match kind {
+        .ToolCall => "→ ",
+        .ToolResult => "← ",
+        .Reasoning => "• ",
+        .File => "▣ ",
+        .Other => "? ",
+        .Text | .Response | .RawPrompt | .Empty => "",
+    }
+}
+
+priv fn role_color(role: str, theme: Theme) -> tui.Color {
+    match role {
+        "user" | "response" => theme.accent,
+        "assistant" => theme.text,
+        "tool" => theme.passing,
+        _ => theme.muted,
+    }
+}
+
+/// The conversation of the selected span.
+priv fn draw_chat(content: SpanContent, pane: Pane, page: u64, theme: Theme, mut v: tui.View<Msg>) {
+    let chat = content.chat
+    let call = chat.call
+    v.col(width: .fixed(pane.width.to_u16()), height: .fixed(pane.height.to_u16()), clip: true) { v =>
+        let position = if call.chunks.is_empty() { "" } else { "${format_duration(call.duration_ms)}$DOT${content.selected + 1}/${call.chunks.len()}" }
+        let color = if call.is_error { theme.error } else { theme.count }
+        if pane.head() > 1 {
+            draw_ends("AI CHAT", theme.accent, if call.operation.is_empty() { position } else { "${call.operation}$DOT$position" }, color, true, mut v)
+            let facts: Vec<(str, tui.Color)> = [("✦ ${fact.clone()}", theme.text) for fact in call.facts]
+            for i in 1..facts.len() { facts[i] = (call.facts[i].clone(), theme.muted) }
+            v.box(width: .Fill, height: .fixed(1), padding: .x(1)) { v => draw_parts(facts, theme, mut v) }
+            draw_ends(call.tokens, theme.muted, "", theme.muted, false, mut v)
+            divider(mut v, theme)
+        } else {
+            draw_ends(if call.facts.is_empty() { "AI CHAT" } else { "✦ ${call.facts[0]}" }, theme.text, position, color, false, mut v)
+        }
+        if chat.status == .Failed {
+            draw_note(chat.error, theme.error, mut v)
+            return
+        }
+        if chat.status == .Loading {
+            draw_note("Loading conversation...", theme.count, mut v)
+            return
+        }
+        v.col(width: .Fill, height: .Fill, padding: .x(1), clip: true) { v =>
+            for i in content.offset..std.num.min(content.offset + page, content.lines.len()) { draw_chat_line(content, content.lines[i], pane.inner(), theme, mut v) }
+        }
+    }
+}
+
+priv fn draw_chat_line(content: SpanContent, shown: SpanLine, width: u64, theme: Theme, mut v: tui.View<Msg>) {
+    let .Some(index) = shown.entry else {
+        // The name of who speaks, or an empty line.
+        v.text(shown.text, width: .Fill, height: .fixed(1), foreground: role_color(std.text.lower(shown.text), theme), bold: true)
+        return
+    }
+    let chunk = content.chat.call.chunks[index]
+    let is_selected = index == content.selected
+    let is_row = shown.kind == .Row
+    v.row(width: .Fill, height: .fixed(1), selected: is_selected && is_row, background: if is_selected && is_row { theme.selected_row } else { theme.screen }) { v =>
+        v.text(if is_selected { "▎ " } else { "  " }, foreground: role_color(chunk.role, theme))
+        if is_row {
+            draw_chunk_row(chunk, chunk.is_open(content.chat.toggled), is_selected, width, theme, mut v)
+        } else {
+            let color = if is_selected { theme.selected_text } else if chunk.kind is .Reasoning | .ToolCall | .ToolResult | .Other { theme.muted } else { theme.text }
+            v.text(if shown.kind == .Attribute { "  ${shown.text}" } else { shown.text }, width: .Fill, height: .fixed(1), foreground: color)
+        }
+    }
+    v.on_click(.SelectChunk(index))
+}
+
+/// The tool or the kind, what matters of it, and at the end how much more there is and whether it is folded.
+priv fn draw_chunk_row(chunk: Chunk, is_open: bool, is_selected: bool, width: u64, theme: Theme, mut v: tui.View<Msg>) {
+    let (name, summary, meta) = chunk.row(is_open)
+    let color = if chunk.is_error { theme.error } else {
+        match chunk.kind { .ToolCall => theme.count, .ToolResult => theme.passing, .Reasoning | .Empty | .Other => theme.muted, _ => theme.text }
+    }
+    v.rich(width: .Fill, height: .fixed(1)) { v =>
+        v.span("${chunk_mark(chunk.kind)}${one_line(name)}", foreground: if is_selected && !chunk.is_error { theme.selected_text } else { color }, bold: is_selected)
+        if !summary.is_empty() { v.span("${if name.is_empty() { "" } else { "  " }}${one_line(summary)}", foreground: if chunk.is_plain() { theme.text } else { theme.muted }) }
+    }
+    // The left side is what somebody looks for.
+    let fold = if !chunk.is_foldable() { " " } else if is_open { "▾" } else { "▸" }
+    v.text("  ${ui.tokens.fit(one_line(meta), width / 3, .Right)} $fold", foreground: theme.muted)
+}
+
+/// The dialog with all of the selected chunk.
+priv fn draw_chunk(mut content: SpanContent, theme: Theme, columns: u64, lines: u64, mut v: tui.View<Msg>) {
+    if content.selected_chunk() is .None { return }
+    // A low screen has no room for empty lines.
+    let is_low = lines < 16
+    let page = std.num.max(lines.saturating_sub(if is_low { 4 } else { 8 }), 1)
+    let panel = std.num.min(columns - std.num.min(columns / 10, 8), 120)
+    let is_plain = is_low_color(v.color_depth())
+    let (padding, border): (tui.Insets, tui.Border) = if is_plain { (.x(1), .Single) } else { (.xy(2, if is_low { 0 } else { 1 }), .None) }
+    let at = content.selected
+    content.chat.lay_out(at, std.num.max(panel.saturating_sub(4), 1), page)
+    let chat = content.chat
+    let chunk = chat.call.chunks[at]
+    let last = std.num.min(chat.scroll.offset + page, chat.text.len())
+    v.overlay("chunk", width: .fixed(panel.to_u16()), background: theme.panel, padding: padding, border: border, backdrop_alpha: 110) { v =>
+        v.row(width: .Fill, height: .fixed(1)) { v =>
+            v.text(one_line(chunk.title()), width: .Fill, height: .fixed(1), foreground: if chunk.is_error { theme.error } else { theme.count }, bold: true)
+            v.text("  ${chat.scroll.offset + 1}-$last/${chat.text.len()}${DOT}esc close", foreground: theme.muted)
+        }
+        if !is_low { v.spacer(.Fill, .fixed(1)) }
+        v.col(width: .Fill, height: .fixed((last - chat.scroll.offset).to_u16()), clip: true) { v =>
+            for i in chat.scroll.offset..last { v.text(chat.text[i], width: .Fill, height: .fixed(1), foreground: theme.text) }
+        }
+        v.on_backdrop_click(.CloseChunk)
+    }
+}

@@ -51,8 +51,8 @@ priv enum Job {
     Run { program: Program, done: str },
 }
 
-/// Enough that none waits for another kind: the list, the logs, and two for the attributes, which are the slowest.
-priv const QUERY_WORKERS: u64 = 4
+/// Enough that none waits for another kind: the list, the logs, a conversation, and two for the attributes, which are the slowest.
+priv const QUERY_WORKERS: u64 = 5
 /// As many as `App` loads at once. Not more, because each keeps the memory that its largest trace took.
 priv const TRACE_WORKERS: u64 = MAX_TRACE_LOADS
 /// A program that opens a browser can stay for two seconds.
