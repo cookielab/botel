@@ -1,0 +1,53 @@
+namespace botel.tui
+
+priv struct Cached<K, V> {
+    key: K,
+    value: Option<V>,
+    is_loading: bool,
+}
+
+/// Remembers what was loaded, and what is being loaded so that nothing is loaded twice at once. It loads nothing itself:
+/// `ensure` and `refresh` say whether the caller has to, and `finish` takes the result.
+pub struct CachedLoader<K, V> {
+    priv entries: Vec<Cached<K, V>> = [],
+}
+
+/// Whether `key` must be loaded now, because it neither is nor is being loaded.
+pub fn CachedLoader.ensure<K: std.Eq + std.Clone, V: std.Clone>(mut loader: CachedLoader<K, V>, key: K) -> bool {
+    if loader.get(key) is .Some(_) { return false }
+    loader.refresh(key)
+}
+
+/// Whether `key` must be loaded now to get its latest value. That isn't so while it is being loaded.
+pub fn CachedLoader.refresh<K: std.Eq + std.Clone, V: std.Clone>(mut loader: CachedLoader<K, V>, key: K) -> bool {
+    for entry in mut loader.entries {
+        if entry.key == key {
+            let is_new = !entry.is_loading
+            entry.is_loading = true
+            return is_new
+        }
+    }
+    loader.entries.push(Cached { key: key.clone(), value: .None, is_loading: true })
+    true
+}
+
+/// Ends the loading of `key`. Without a value the one from before stays.
+pub fn CachedLoader.finish<K: std.Eq + std.Clone, V: std.Clone>(mut loader: CachedLoader<K, V>, key: K, value: Option<V>) {
+    for entry in mut loader.entries {
+        if entry.key == key {
+            entry.is_loading = false
+            if value is .Some(_) { entry.value = value.clone() }
+        }
+    }
+}
+
+pub fn CachedLoader.get<K: std.Eq + std.Clone, V: std.Clone>(loader: CachedLoader<K, V>, key: K) -> Option<V> {
+    for entry in loader.entries { if entry.key == key { return entry.value.clone() } }
+    .None
+}
+
+/// Forgets all values. What is being loaded still is.
+pub fn CachedLoader.invalidate<K: std.Eq + std.Clone, V: std.Clone>(mut loader: CachedLoader<K, V>) {
+    loader.entries.retain { entry => entry.is_loading }
+    for entry in mut loader.entries { entry.value = .None }
+}

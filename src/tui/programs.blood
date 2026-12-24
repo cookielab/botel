@@ -1,0 +1,67 @@
+namespace botel.tui
+
+/// A program that this machine has, with what it gets.
+pub struct Program {
+    pub path: str,
+    pub args: Vec<str>,
+    pub input: str,
+}
+
+/// Starts `program` directly, without a shell. Fails if it cannot start, or ends with an error within two seconds. One that
+/// still runs then goes on by itself, also after Botel has ended.
+pub fn Program.start(program: Program) -> Result<(), str> needs { std.sys.Process } {
+    let path = program.path
+    let command = std.sys.command(path)
+    for arg in program.args { std.sys.arg(mut command, arg) }
+    try {
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+        defer {
+            match move child.detach() {
+                .Ok(_) => (),
+                // Only on Windows.
+                .Err(std.sys.IoDetachError { child, .. }) => child.abort(),
+            }
+        }
+        child.write_all(program.input)?
+        child.close_stdin()
+        match child.wait_within(2 * SECOND)? {
+            .None | .Some(.Code { code: 0 }) => .Ok(()),
+            .Some(.Code { code }) => .Err("$path failed with status $code"),
+            .Some(_) => .Err("$path was ended by a signal"),
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot run $path: ${kind.message()}"),
+    }
+}
+
+/// The program that copies `text` on this machine, or why there is none.
+priv fn copier(text: str) -> Result<Program, str> needs { std.sys.Env, std.sys.Fs } {
+    let programs: Vec<(str, Vec<str>)> = []
+    if std.os.macos() { programs.push(("pbcopy", [])) }
+    if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_) { programs.push(("wl-copy", [])) }
+    if std.sys.Env.var("DISPLAY") is .Some(_) {
+        programs.push(("xclip", ["-selection", "clipboard"]))
+        programs.push(("xsel", ["--clipboard", "--input"]))
+    }
+    if programs.is_empty() { return .Err("Cannot copy: there is no Wayland or X display") }
+    for (name, args) in programs {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) { return .Ok(Program { path, args: args.clone(), input: text.clone() }) }
+    }
+    .Err("Cannot copy: install ${std.text.join([program.0.clone() for program in programs], " or ")}")
+}
+
+/// The program that opens `url` in the browser, or why there is none.
+priv fn opener(url: str) -> Result<Program, str> needs { std.sys.Env, std.sys.Fs } {
+    let name = if std.os.macos() { "open" } else { "xdg-open" }
+    match std.sys.which(name, .BinaryOnly) {
+        .Some(path) => .Ok(Program { path, args: [url.clone()], input: "" }),
+        .None => .Err("Cannot open $url: there is no $name"),
+    }
+}

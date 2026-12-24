@@ -1,0 +1,114 @@
+namespace botel.tui
+
+// "trace navigation after changing sort" in Motel, whose tests share one session. It reads the selected trace from the
+// details, and these read it from the selected row.
+
+/// Traces A to O, the oldest first, 100 ms apart. Their durations give another order.
+priv const DURATIONS: [i64; 15] = [10, 50, 5, 100, 25, 75, 3, 200, 15, 60, 1, 150, 40, 20, 7]
+priv const SLOWEST: str = "opH opL opD opF opJ opB opM opE opN opI opA opO opC opG opK"
+
+priv fn seed_database(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError, sqlite.OpenFailed, botel.store.WrongDatabase } {
+    let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
+    let spans: Vec<str> = []
+    for i in 0..DURATIONS.len() {
+        let letter = "ABCDEFGHIJKLMNO"[i..i + 1].clone()
+        let start = now_ms - 1500 + i.to_i64() * 100
+        spans.push("{\"traceId\":\"trace-$letter\",\"spanId\":\"span-$letter\",\"name\":\"op$letter\",\"startTimeUnixNano\":\"${start}000000\",\"endTimeUnixNano\":\"${start + DURATIONS[i]}000000\"}")
+    }
+    let body = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"shop\"}}]},\"scopeSpans\":[{\"spans\":[${std.text.join(spans, ",")}]}]}]}"
+    provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        botel.store.set_up()?
+        let _ = botel.store.ingest_spans(std.json.decode<botel.otlp.TraceExport>(body)?.records()?)?
+    }
+}
+
+/// The interface with these traces from a real database, after `keys`. Its 20 lines show 15 of them, and `short` ones 7.
+priv fn navigate(keys: str, lines: u16 = 20) -> Screen
+    needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { sql.Error, std.json.Bad, std.sys.IoError, sqlite.OpenFailed, botel.store.WrongDatabase, botel.InvalidConfig }
+{
+    let dir = std.test.TempDir.with_prefix("botel-tui")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let config = botel.Config { database_path: dir.join("t.sqlite")?, ..botel.Config.load("/")? }
+    seed_database(config.database_path)?
+    let screen = open_screen(120, lines)
+    for query in take_queries(mut screen) {
+        screen.app.on_message(.Loaded { query: query.clone(), result: load_traces(query, config) }, screen.now)
+    }
+    paint(mut screen)
+    send(mut screen, keys)
+    screen
+}
+
+/// The operations on the screen, from the top.
+priv fn operations(screen: Screen) -> str {
+    let found: Vec<str> = []
+    for y in 0..screen.terminal_app.rt.grid.rows {
+        let text = screen.terminal_app.row(y)
+        if text.starts_with(" · op") { found.push(text[4..7].clone()) }
+    }
+    std.text.join(found, " ")
+}
+
+priv fn selected_operation(screen: Screen) -> str {
+    let text = selected_line(screen)
+    if text.starts_with(" · op") { text[4..7].clone() } else { text }
+}
+
+test "default sort is 'recent' (most recent first), selection starts at the top" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = navigate("")?
+        assert operations(screen) == "opO opN opM opL opK opJ opI opH opG opF opE opD opC opB opA"
+        assert selected_operation(screen) == "opO"
+    }
+}
+
+test "after `s`, the visible order is `slowest` and selection stays on the same trace" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = navigate("s")?
+        assert operations(screen) == SLOWEST
+        assert selected_operation(screen) == "opO"
+    }
+}
+
+test "j moves through the SORTED order (not raw data order)" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = navigate("s")?
+        for next in ["opC", "opG", "opK"] {
+            send(mut screen, "j")
+            assert selected_operation(screen) == next
+        }
+    }
+}
+
+test "k moves backward through the sorted order" {
+    provide { std.sys.Host, sqlite.Sys } {
+        assert selected_operation(navigate("sjjjkkk")?) == "opO"
+    }
+}
+
+test "G jumps to the bottom of the sorted list, gg to the top" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = navigate("sG")?
+        assert selected_operation(screen) == "opK"
+        send(mut screen, "gg")
+        assert selected_operation(screen) == "opH"
+    }
+}
+
+test "switching sort back to 'recent' restores recency order and keeps selection on the same trace" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = navigate("sggss")?
+        assert operations(screen).starts_with("opO opN opM")
+        assert selected_operation(screen) == "opH"
+    }
+}
+
+test "scrolling: selecting a trace near the bottom brings it into view, and changing sort keeps it in view" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let screen = navigate("G", 12)?
+        assert operations(screen) == "opG opF opE opD opC opB opA" && selected_operation(screen) == "opA"
+        send(mut screen, "s")
+        assert operations(screen).contains("opA") && selected_operation(screen) == "opA"
+    }
+}

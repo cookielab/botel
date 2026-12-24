@@ -1,0 +1,537 @@
+namespace botel.tui
+
+/// Which traces the list shows. `:error` and names are not part of it, because they only leave out rows that are loaded.
+@derive(std.Eq)
+pub struct Query {
+    pub service: str,
+    pub ai_text: Option<str>,
+}
+
+pub struct Row {
+    pub trace_id: str,
+    /// The name of the root span as it was sent.
+    pub name: str,
+    /// The same, safe to show.
+    pub title: str,
+    pub started_ms: i64,
+    pub duration_ms: i64,
+    pub is_running: bool,
+    pub span_count: i64,
+    pub error_count: i64,
+}
+
+pub struct TraceList {
+    pub services: Vec<str>,
+    /// Newest first.
+    pub rows: Vec<Row>,
+    /// The time of day, for the header.
+    pub loaded_at: str,
+}
+
+@derive(Copy, std.Eq)
+pub enum Sort { Recent, Slowest, Errors }
+
+pub fn Sort.label(sort: Sort) -> str {
+    match sort {
+        .Recent => "recent",
+        .Slowest => "slowest",
+        .Errors => "errors",
+    }
+}
+
+/// A daemon that has the address but serves another database.
+pub struct OtherDaemon {
+    pub pid: u32,
+    pub url: str,
+    pub workdir: str,
+    pub database_path: str,
+}
+
+/// Why the interface has no data yet.
+pub struct Failure {
+    pub message: str,
+    pub other: Option<OtherDaemon>,
+}
+
+/// How far the start is.
+pub enum Stage {
+    /// Waits for the daemon. The text says for what.
+    Starting(str),
+    Failed(Failure),
+    Ready,
+}
+
+/// What `App` learns from a task or from a click.
+pub enum Msg {
+    /// The daemon still isn't ready.
+    Starting(str),
+    Started,
+    Failed(Failure),
+    Loaded { query: Query, result: Result<TraceList, str> },
+    Notice(str),
+    /// A deadline has passed.
+    Due,
+    SelectRow(u64),
+    CloseHelp,
+}
+
+/// What `App` wants to happen outside of it.
+pub enum Effect {
+    Start,
+    Stop(OtherDaemon),
+    Load(Query),
+    /// Copy the text, and say `done` if it worked.
+    Copy { text: str, done: str },
+    CopyInstructions,
+    /// Open the address in the browser, and say `done` if it worked.
+    Open { url: str, done: str },
+    RememberService(str),
+    RememberTheme(str),
+    Suspend,
+    Quit,
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const REFRESH_INTERVAL: u64 = 5 * SECOND
+priv const NOTICE_TIME: u64 = 5 * SECOND / 2
+priv const AI_TEXT_DELAY: u64 = SECOND / 4
+/// How soon the second `g` must follow the first.
+priv const SECOND_G_WAIT: u64 = SECOND / 2
+/// The lines around the rows: the header, two dividers, the line with the counts and the footer.
+priv const FRAME_ROWS: u64 = 5
+
+/// The whole state of the interface. `now` is always the monotonic time.
+pub struct App {
+    pub stage: Stage = .Starting(CHECKING),
+    /// The address of the server.
+    pub url: str,
+    pub service: str,
+    pub theme: ThemeName,
+    pub list: Option<TraceList> = .None,
+    /// Why the last loading failed.
+    pub error: Option<str> = .None,
+    /// Indexes of the rows that the filter leaves, in the order on the screen.
+    pub shown: Vec<u64> = [],
+    /// Index of the selected row in `list`.
+    pub selected: u64 = 0,
+    /// How many of `shown` are above the screen.
+    pub offset: u64 = 0,
+    pub sort: Sort = .Recent,
+    pub is_live: bool = true,
+    pub filter_text: str = "",
+    pub is_filter_open: bool = false,
+    pub is_help_open: bool = false,
+    /// The first line of the help on the screen.
+    pub help_offset: u64 = 0,
+    pub notice: Option<str> = .None,
+    /// The selected action after a failure.
+    pub choice: u64 = 0,
+    /// What must happen now. Whoever changes the state takes them out.
+    pub effects: Vec<Effect> = [],
+    priv columns: u64 = 80,
+    priv lines: u64 = 24,
+    priv loader: CachedLoader<Query, TraceList> = CachedLoader {},
+    /// The service that `list` is of.
+    priv listed_service: str = "",
+    /// The words after `:ai` that the query has. Those in `filter_text` follow after a pause.
+    priv ai_text: Option<str> = .None,
+    /// The selected trace and its place in `shown` when the rows were last placed.
+    priv placed: Option<(str, u64)> = .None,
+    priv first_g_at: Option<u64> = .None,
+    priv refresh_at: Option<u64> = .None,
+    priv ai_text_at: Option<u64> = .None,
+    priv notice_until: Option<u64> = .None,
+}
+
+priv const CHECKING: str = "Checking managed daemon..."
+
+/// The state before the daemon is known to run.
+pub fn App.new(url: str, service: str, theme: ThemeName) -> App {
+    let app = App { url: url.clone(), service: service.clone(), theme }
+    app.effects.push(.Start)
+    app.effects.push(.RememberService(service.clone()))
+    app
+}
+
+/// When `Msg.Due` must arrive next, if ever.
+pub fn App.deadline(app: App) -> Option<u64> {
+    let next: Option<u64> = .None
+    for at in [app.refresh_at, app.ai_text_at, app.notice_until] {
+        if at is .Some(time) { next = .Some(std.num.min(next ?? time, time)) }
+    }
+    next
+}
+
+priv fn is_past(at: Option<u64>, now: u64) -> bool { at is .Some(time) && time <= now }
+
+/// Shows `text` in the footer for a moment.
+priv fn App.say(mut app: App, text: str, now: u64) {
+    app.notice = .Some(one_line(text))
+    app.notice_until = .Some(now + NOTICE_TIME)
+}
+
+priv fn App.query(app: App) -> Query { Query { service: app.service.clone(), ai_text: app.ai_text.clone() } }
+
+pub fn App.selected_row(app: App) -> Option<Row> {
+    match app.list { .Some(list) => list.rows.get_cloned(app.selected), .None => .None }
+}
+
+/// How many rows fit on the screen.
+pub fn App.page(app: App) -> u64 {
+    std.num.max(app.lines.saturating_sub(if app.is_filter_open { FRAME_ROWS + 1 } else { FRAME_ROWS }), 1)
+}
+
+/// Takes the size of the terminal in cells.
+pub fn App.resize(mut app: App, columns: u64, lines: u64) {
+    if app.columns == columns && app.lines == lines { return }
+    app.columns = columns
+    app.lines = lines
+    app.place_rows()
+}
+
+/// The place of the selected trace in `shown`.
+priv fn App.selected_place(app: App) -> Option<u64> {
+    for i in 0..app.shown.len() { if app.shown[i] == app.selected { return .Some(i) } }
+    .None
+}
+
+/// Keeps the selected row on the screen. If other rows came or went above it, it stays on its line.
+priv fn App.place_rows(mut app: App) {
+    let page = app.page()
+    match app.selected_place() {
+        .None => app.placed = .None,
+        .Some(place) => {
+            let id = match app.selected_row() { .Some(row) => row.trace_id, .None => "" }
+            let before = match app.placed { .Some((last, at)) if last == id => at, _ => place }
+            if before != place {
+                app.offset = (app.offset + place).saturating_sub(before)
+            } else if place < app.offset {
+                app.offset = place
+            } else if place >= app.offset + page {
+                app.offset = place + 1 - page
+            }
+            app.placed = .Some((id, place))
+        },
+    }
+    app.offset = std.num.min(app.offset, app.shown.len().saturating_sub(page))
+}
+
+/// Filters and sorts the rows.
+priv fn App.arrange(mut app: App) {
+    app.shown = []
+    if app.list is .Some(list) {
+        let filter = Filter.parse(app.filter_text)
+        for i in 0..list.rows.len() {
+            let row = list.rows[i]
+            if filter.errors_only && row.error_count == 0 { continue }
+            if filter.name.is_empty() || std.text.lower(row.name).contains(filter.name) { app.shown.push(i) }
+        }
+        let rows = list.rows.view_of()
+        // Equal ones stay in the order of the list, newest first.
+        match app.sort {
+            .Recent => (),
+            .Slowest => app.shown.sort_by { a, b => rows[b].duration_ms.cmp(rows[a].duration_ms) },
+            .Errors => app.shown.sort_by { a, b => rows[b].error_count.cmp(rows[a].error_count) },
+        }
+    }
+    app.place_rows()
+}
+
+priv fn App.show(mut app: App, list: TraceList) {
+    let is_same_service = app.listed_service == app.service
+    let selected = app.selected_row()
+    app.listed_service = app.service.clone()
+    app.error = .None
+    // A trace that is gone leaves its place to the next one.
+    app.selected = if is_same_service { std.num.min(app.selected, list.rows.len().saturating_sub(1)) } else { 0 }
+    if selected is .Some(row) {
+        for i in 0..list.rows.len() { if list.rows[i].trace_id == row.trace_id { app.selected = i } }
+    }
+    if !is_same_service {
+        app.offset = 0
+        app.placed = .None
+    }
+    app.list = .Some(list.clone())
+    app.arrange()
+}
+
+/// Shows the list for the service and words that were just chosen, at once if it is known.
+priv fn App.open_query(mut app: App) {
+    app.error = .None
+    let query = app.query()
+    if app.loader.ensure(query) {
+        app.effects.push(.Load(query))
+    } else if app.loader.get(query) is .Some(list) {
+        app.show(list)
+    }
+}
+
+/// Loads the list again, unless that is happening already.
+priv fn App.refresh(mut app: App, now: u64) {
+    app.loader.invalidate()
+    let query = app.query()
+    if app.loader.refresh(query) { app.effects.push(.Load(query)) }
+    app.refresh_at = if app.is_live { .Some(now + REFRESH_INTERVAL) } else { .None }
+}
+
+pub fn App.on_message(mut app: App, msg: Msg, now: u64) {
+    match msg {
+        .Starting(text) => if app.stage is .Starting(_) { app.stage = .Starting(text.clone()) },
+        .Started => {
+            app.stage = .Ready
+            app.refresh(now)
+        },
+        .Failed(failure) => {
+            app.stage = .Failed(failure.clone())
+            app.choice = 0
+        },
+        .Loaded { query, result } => {
+            let is_wanted = query == app.query()
+            match result {
+                .Ok(list) => {
+                    app.loader.finish(query, .Some(list.clone()))
+                    if is_wanted { app.show(list) }
+                },
+                .Err(message) => {
+                    app.loader.finish(query, .None)
+                    if is_wanted { app.error = .Some(message.clone()) }
+                },
+            }
+        },
+        .Notice(text) => app.say(text, now),
+        .Due => app.on_due(now),
+        .SelectRow(index) => app.select(index),
+        .CloseHelp => app.is_help_open = false,
+    }
+}
+
+priv fn App.on_due(mut app: App, now: u64) {
+    if is_past(app.notice_until, now) {
+        app.notice = .None
+        app.notice_until = .None
+    }
+    if is_past(app.ai_text_at, now) {
+        app.ai_text_at = .None
+        app.ai_text = Filter.parse(app.filter_text).ai_text
+        app.open_query()
+    }
+    if is_past(app.refresh_at, now) { app.refresh(now) }
+}
+
+/// Selects the row at `index` of `list`.
+priv fn App.select(mut app: App, index: u64) {
+    app.selected = index
+    app.placed = .None
+    app.place_rows()
+}
+
+/// Moves the selection down by `by`, or up. If the filter hides the selected trace, it goes to the first one.
+priv fn App.move_by(mut app: App, by: i64) {
+    if app.shown.is_empty() { return }
+    let last = app.shown.len().to_i64() - 1
+    let place = match app.selected_place() {
+        .Some(at) => std.num.clamp(at.to_i64().saturating_add(by), 0, last).to_u64(),
+        .None => 0,
+    }
+    app.select(app.shown[place])
+}
+
+/// Moves the rows without the selection.
+priv fn App.scroll_by(mut app: App, by: i64) {
+    let most = app.shown.len().saturating_sub(app.page()).to_i64()
+    app.offset = std.num.clamp(app.offset.to_i64() + by, 0, most).to_u64()
+}
+
+priv fn App.move_service(mut app: App, is_forward: bool) {
+    let .Some(list) = app.list else { return }
+    let count = list.services.len()
+    if count == 0 { return }
+    // The first one if the current one isn't in the list.
+    let next: u64 = 0
+    for i in 0..count { if list.services[i] == app.service { next = (i + if is_forward { 1 } else { count - 1 }) % count } }
+    app.service = list.services[next].clone()
+    app.effects.push(.RememberService(app.service.clone()))
+    app.open_query()
+}
+
+priv fn App.set_filter(mut app: App, text: str, now: u64) {
+    app.filter_text = text.clone()
+    app.ai_text_at = if Filter.parse(text).ai_text == app.ai_text { .None } else { .Some(now + AI_TEXT_DELAY) }
+    app.arrange()
+}
+
+priv fn App.open_filter(mut app: App, is_open: bool) {
+    app.is_filter_open = is_open
+    app.place_rows()
+}
+
+/// Whether `code` is a character that somebody typed, and safe to show.
+priv fn is_printable(code: u32) -> bool {
+    let is_key = code >= 0xe000 && code <= 0xf8ff
+    let is_surrogate = code >= 0xd800 && code <= 0xdfff
+    code < 0x110000 && !is_key && !is_surrogate && !terminal.is_term_hazard(code)
+}
+
+priv const COMMAND_MODS: u8 = terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER
+
+priv fn is_ctrl(code: u32, mods: u8, letter: u32) -> bool { code == letter && mods & COMMAND_MODS == terminal.MOD_CTRL }
+
+/// Takes what the terminal sent, and says whether it can have changed anything. `input` holds pasted texts.
+pub fn App.on_event(mut app: App, event: terminal.Event, input: [u8], now: u64) -> bool {
+    match event {
+        .Key { code, mods, kind, .. } if kind != terminal.KEY_RELEASE => app.on_key(code, mods, now),
+        // Only the filter wants a text.
+        .Paste { span } if app.is_filter_open => {
+            let text = one_line(std.text.from_utf8_lossy(input[span.off..span.off + span.len]))
+            app.set_filter("${app.filter_text}$text", now)
+        },
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_UP => app.scroll_by(-1),
+        .Mouse { kind, .. } if kind == terminal.MOUSE_SCROLL_DOWN => app.scroll_by(1),
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.on_key(mut app: App, code: u32, mods: u8, now: u64) {
+    if is_ctrl(code, mods, 'z') {
+        app.effects.push(.Suspend)
+        return
+    }
+    if !(app.stage is .Ready) {
+        app.on_start_key(code, mods)
+    } else if app.is_filter_open {
+        app.on_filter_key(code, mods, now)
+    } else if app.is_help_open {
+        app.on_help_key(code, mods)
+    } else {
+        app.on_list_key(code, mods, now)
+    }
+}
+
+/// The keys and names of what can be done after a failure.
+pub fn Failure.actions(failure: Failure) -> Vec<(u32, str)> {
+    let actions: Vec<(u32, str)> = [('r', "[r] Retry startup")]
+    if failure.other is .Some(other) { actions.push(('k', "[k] Stop incompatible daemon (${other.pid})")) }
+    actions.push(('q', "[q] Quit"))
+    actions
+}
+
+priv fn App.on_start_key(mut app: App, code: u32, mods: u8) {
+    if code == 'q' || is_ctrl(code, mods, 'c') {
+        app.effects.push(.Quit)
+        return
+    }
+    let .Failed(failure) = app.stage.clone() else { return }
+    let actions = failure.actions()
+    let action = if code == terminal.KEY_ENTER { actions[app.choice].0 } else { code }
+    if action == 'r' {
+        app.stage = .Starting(CHECKING)
+        app.effects.push(.Start)
+    } else if action == 'k' && failure.other is .Some(other) {
+        app.stage = .Starting("Stopping daemon ${other.pid}...")
+        app.effects.push(.Stop(other.clone()))
+    } else if action == 'q' {
+        app.effects.push(.Quit)
+    } else if code == terminal.KEY_UP || code == 'k' {
+        app.choice = (app.choice + actions.len() - 1) % actions.len()
+    } else if code == terminal.KEY_DOWN || code == 'j' {
+        app.choice = (app.choice + 1) % actions.len()
+    }
+}
+
+priv fn App.on_filter_key(mut app: App, code: u32, mods: u8, now: u64) {
+    if code == terminal.KEY_ESCAPE {
+        app.set_filter("", now)
+        app.open_filter(false)
+    } else if code == terminal.KEY_ENTER || is_ctrl(code, mods, 'c') && app.filter_text.is_empty() {
+        app.open_filter(false)
+    } else if is_ctrl(code, mods, 'c') {
+        app.set_filter("", now)
+    } else if code == terminal.KEY_BACKSPACE {
+        let end = app.filter_text.len()
+        app.set_filter(app.filter_text[..std.text.floor_char_boundary(app.filter_text, end.saturating_sub(1))].clone(), now)
+    } else if mods & COMMAND_MODS == 0 && is_printable(code) {
+        let text = app.filter_text.clone()
+        text.push_char(std.text.Char(code))
+        app.set_filter(text, now)
+    }
+}
+
+priv fn App.on_help_key(mut app: App, code: u32, mods: u8) {
+    if code == '?' || code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || is_ctrl(code, mods, 'c') {
+        app.is_help_open = false
+    } else if code == 'j' || code == terminal.KEY_DOWN {
+        app.help_offset += 1
+    } else if code == 'k' || code == terminal.KEY_UP {
+        app.help_offset = app.help_offset.saturating_sub(1)
+    }
+}
+
+priv fn App.on_list_key(mut app: App, code: u32, mods: u8, now: u64) {
+    let is_second_g = app.first_g_at is .Some(at) && now - at < SECOND_G_WAIT
+    app.first_g_at = .None
+    let page = app.page().to_i64()
+    let step = std.num.max(page - 1, 1)
+    let all = app.shown.len().to_i64()
+    if mods & COMMAND_MODS != 0 {
+        if is_ctrl(code, mods, 'c') { app.effects.push(.Quit) }
+        else if is_ctrl(code, mods, 'n') { app.move_by(1) }
+        else if is_ctrl(code, mods, 'p') { app.move_by(-1) }
+        else if is_ctrl(code, mods, 'd') { app.move_by(step) }
+        else if is_ctrl(code, mods, 'u') { app.move_by(-step) }
+        return
+    }
+    if code == 'q' { app.effects.push(.Quit) }
+    else if code == '?' {
+        app.is_help_open = true
+        app.help_offset = 0
+    }
+    else if code == 'j' || code == terminal.KEY_DOWN { app.move_by(1) }
+    else if code == 'k' || code == terminal.KEY_UP { app.move_by(-1) }
+    else if code == terminal.KEY_PAGE_DOWN { app.move_by(step) }
+    else if code == terminal.KEY_PAGE_UP { app.move_by(-step) }
+    else if code == 'G' || code == terminal.KEY_END { app.move_by(all) }
+    else if code == terminal.KEY_HOME || code == 'g' && is_second_g { app.move_by(-all) }
+    else if code == 'g' { app.first_g_at = .Some(now) }
+    else if code == '[' { app.move_service(false) }
+    else if code == ']' { app.move_service(true) }
+    else if code == '/' { app.open_filter(true) }
+    else if code == 's' {
+        app.sort = match app.sort { .Recent => .Slowest, .Slowest => .Errors, .Errors => .Recent }
+        app.arrange()
+        app.say("Sort: ${app.sort.label()}", now)
+    }
+    else if code == 't' {
+        app.theme = app.theme.next()
+        let theme = app.theme.theme()
+        app.effects.push(.RememberTheme(theme.id))
+        app.say("Theme: ${theme.label}", now)
+    }
+    else if code == 'a' {
+        app.is_live = !app.is_live
+        app.refresh_at = if app.is_live { .Some(now + REFRESH_INTERVAL) } else { .None }
+        app.say(if app.is_live { "Auto-refresh resumed" } else { "Auto-refresh paused" }, now)
+    }
+    else if code == 'r' {
+        app.refresh(now)
+        app.say("Refreshing traces...", now)
+    }
+    else if code == 'c' { app.effects.push(.CopyInstructions) }
+    else if code == 'O' { app.effects.push(.Open { url: "${app.url}/traces", done: "Opened web UI" }) }
+    else if code == 'y' || code == 'o' {
+        // The filter can hide the selected one.
+        let visible: Option<Row> = if app.selected_place() is .Some(_) { app.selected_row() } else { .None }
+        let .Some(row) = visible else {
+            app.say("No trace selected", now)
+            return
+        }
+        if code == 'y' {
+            app.effects.push(.Copy { text: "traceId=${row.trace_id}", done: "Copied trace id" })
+        } else {
+            let url = "${app.url}/trace/"
+            std.url.encode_component(mut url, row.trace_id)
+            let short: view str = row.trace_id[std.text.floor_char_boundary(row.trace_id, row.trace_id.len().saturating_sub(8))..]
+            app.effects.push(.Open { url, done: "Opened trace $short" })
+        }
+    }
+}

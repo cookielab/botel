@@ -1,7 +1,7 @@
 namespace botel
 
 /// A text for agents: the addresses of the server and how to debug with it. Motel's, for Botel.
-priv fn instructions(config: Config) -> str {
+pub fn instructions(config: Config) -> str {
     let url = address(config.host, config.port)
     """
     Botel is a local OpenTelemetry server for traces and logs. Use it for OTLP/HTTP ingestion and as a runtime evidence loop for debugging.

@@ -1,0 +1,91 @@
+namespace botel.tui
+
+/// Names that would clear the screen, set the title, ring, break the line, turn the direction or take more or fewer cells
+/// than characters.
+priv const NAMES: [str; 10] = [
+    "a\x1b[2J\x1b[Hb",
+    "a\x1b]0;title\x07b",
+    "a\x1b]52;c;cGF5\x1b\\b",
+    "a\r\n\t\x07\x08\0b",
+    "a\u{9b}2Jb\u{85}",
+    "a\u{202e}evil\u{202c}\u{2066}b\u{200f}\u{2028}",
+    "日本語のとても長い名前 日本語のとても長い名前 日本語のとても長い名前 日本語のとても長い名前",
+    "e\u{301}\u{302}\u{303}\u{304}\u{305} 👩‍👩‍👧‍👦 🇨🇿 ❤️",
+    "\u{200b}\u{feff}",
+    "",
+]
+
+priv fn hostile_screen(columns: u16, lines: u16) -> Screen {
+    let screen = open_screen(columns, lines)
+    let rows: Vec<Row> = [row("t$i", NAMES[i]) for i in 0..NAMES.len()]
+    let list = TraceList { services: ["a\x1b[2J", "shop"], rows, loaded_at: "3:05 pm" }
+    answer(mut screen, Query { service: "shop", ai_text: .None }, list)
+    screen
+}
+
+test "names cannot control the terminal or move the columns" {
+    let screen = hostile_screen(60, 20)
+    let sent = screen.terminal_app.ansi_str()
+    for bad in ["\x1b[2J", "\x1b]", "\x07", "\x08", "\t", "\u{9b}", "\u{85}", "\u{202e}", "\u{2066}", "\u{200f}", "\u{2028}"] { assert !sent.contains(bad) }
+    for i in 0..NAMES.len() {
+        let line = screen.terminal_app.row(i + 3)
+        assert line.ends_with("5ms    1sp   0s") && line.str_width() == 59
+    }
+    // The name of a service is shown in the header.
+    send(mut screen, "[")
+    assert screen.terminal_app.row(0).starts_with(" BOTEL · a ") && !screen.terminal_app.ansi_str().contains("\x1b[2J")
+}
+
+test "every screen fits every size" {
+    let failure = Failure {
+        message: "the daemon stopped while it was starting. /s/daemon.log says:\n${std.text.join([NAMES[i % 10].clone() for i in 0..40], "\n")}",
+        other: .Some(OtherDaemon { pid: 7, url: "http://127.0.0.1:1", workdir: "/a/very/long/path/${NAMES[6]}", database_path: "/b" }),
+    }
+    let sizes: Vec<(u16, u16)> = [(40, 8), (41, 9), (80, 24), (100, 10), (300, 100), (1, 1), (20, 4)]
+    for (columns, lines) in sizes {
+        for keys in ["", "?", "?jjjjjjjjjjjjjjjjjjjj", "/a very long filter that no small terminal can show :error", "sG", "r", "?\x1b[27ut"] {
+            let screen = hostile_screen(columns, lines)
+            send(mut screen, keys)
+            assert tui.lint_layout(screen.terminal_app.rt.view.decl, screen.terminal_app.rt.laid).is_empty()
+        }
+        let screen = hostile_screen(columns, lines)
+        for stage in [Stage.Starting("pid 7 runs but isn't ready after 10 s."), Stage.Failed(failure.clone())] {
+            screen.app.stage = stage.clone()
+            paint(mut screen)
+            assert tui.lint_layout(screen.terminal_app.rt.view.decl, screen.terminal_app.rt.laid).is_empty()
+        }
+        // What can be done must stay on the screen.
+        if lines >= 24 { assert screen.terminal_app.contains("[q] Quit") }
+    }
+}
+
+test "the smallest terminal shows traces, and all of the help by scrolling" {
+    let screen = hostile_screen(40, 8)
+    assert screen.terminal_app.row(3).ends_with("5ms    1sp   0s")
+    assert screen.terminal_app.row(7) == " j/k move · ? help · q quit"
+    send(mut screen, "?")
+    assert screen.terminal_app.contains("move selection")
+    send(mut screen, "jjjjjjjjjjjjjjjjjjjj")
+    assert screen.terminal_app.contains("quit") && !screen.terminal_app.contains("move selection")
+}
+
+test "resizing keeps the selected row on the screen" {
+    let screen = open_screen(80, 30)
+    let rows: Vec<Row> = [row("t$i", "op$i") for i in 0..60]
+    answer(mut screen, Query { service: "shop", ai_text: .None }, list_of(rows))
+    send(mut screen, "G")
+    let sizes: Vec<(u16, u16)> = [(40, 8), (300, 100), (80, 12), (60, 24)]
+    for (columns, lines) in sizes {
+        screen.terminal_app.resize(columns, lines)
+        paint(mut screen)
+        assert selected_line(screen).starts_with(" · op59")
+    }
+}
+
+test "the selected row is inverted where there are too few colors for its background" {
+    let screen = Screen { terminal_app: tui.TestApp.new_mono(80, 12), app: App.new("", "shop", .TokyoNight), now: SECOND }
+    screen.app.on_message(.Started, screen.now)
+    answer(mut screen, Query { service: "shop", ai_text: .None }, list_of([row("a", "first"), row("b", "second")]))
+    let sent = screen.terminal_app.ansi_str()
+    assert sent.contains("\x1b[1;7m") || sent.contains("\x1b[0;1;7m")
+}

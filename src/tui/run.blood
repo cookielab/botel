@@ -1,0 +1,190 @@
+namespace botel.tui
+
+/// Shows what the daemon is waiting for on the screen, which isn't for others to write on.
+priv layer OnScreen(messages: view std.sync.Channel<Msg>, waker: view terminal.Waker): botel.daemon.Report needs { terminal.TermWakeSys } {
+    fn say(text: str) { tell(.Starting(text.clone()), messages, waker) }
+}
+
+priv fn tell(move msg: Msg, messages: std.sync.Channel<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let _ = messages.send(move msg)
+    let _ = waker.wake()
+}
+
+/// Why the daemon didn't start, and which one is in the way.
+priv fn failure(message: str, config: botel.Config) -> Failure
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let failure = Failure { message: message.clone(), other: .None }
+    if (try botel.daemon.status(config)) is .Ok(status)
+        && status.service == .Some(botel.server.SERVICE_ID) && status.database_path != config.database_path
+        && status.pid is .Some(pid) {
+        failure.other = .Some(OtherDaemon { pid, url: status.url.clone(), workdir: status.workdir ?? "", database_path: status.database_path.clone() })
+    }
+    failure
+}
+
+/// Starts the daemon like `botel start`, after stopping `other` if there is one.
+priv fn start(other: Option<OtherDaemon>, config: botel.Config) -> Msg
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, botel.daemon.Report, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
+{
+    try {
+        if other is .Some(daemon) {
+            let its_config = config.clone()
+            its_config.database_path = daemon.database_path.clone()
+            let _ = botel.daemon.stop(its_config)?
+        }
+        let _ = botel.daemon.start(config)?
+        .Started
+    } catch {
+        botel.daemon.DaemonFailed { message } => .Failed(failure(message, config)),
+        std.sys.IoError { kind, path } => .Failed(failure("$path: ${kind.message()}", config)),
+        std.os.Errno { code } => .Failed(failure((std.os.Errno { code }).message(), config)),
+    }
+}
+
+/// What takes too long for the task that draws.
+priv enum Job {
+    Start,
+    Stop(OtherDaemon),
+    Load(Query),
+    /// Say `done` if it worked.
+    Run { program: Program, done: str },
+}
+
+/// Does jobs until there are no more to come.
+priv fn work(jobs: std.sync.Channel<Job>, messages: std.sync.Channel<Msg>, waker: terminal.Waker, config: botel.Config)
+    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    while (try jobs.recv()).ok() is .Some(job) {
+        let answer: Msg = match job {
+            .Start => provide { OnScreen(messages, waker) } { start(.None, config) },
+            .Stop(other) => provide { OnScreen(messages, waker) } { start(.Some(other.clone()), config) },
+            .Load(query) => .Loaded { query: query.clone(), result: load_traces(query, config) },
+            .Run { program, done } => .Notice(match program.start() { .Ok(_) => done.clone(), .Err(message) => message.clone() }),
+        }
+        tell(move answer, messages, waker)
+    }
+}
+
+/// Sends `Msg.Due` at the last time that came through `alarms`.
+priv fn ring(alarms: std.sync.Channel<Option<u64>>, messages: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Clock, terminal.TermWakeSys } {
+    let next: Option<u64> = .None
+    loop {
+        if next is .Some(at) {
+            match alarms.recv_timeout(at.saturating_sub(std.sys.Clock.now())) {
+                .Ok(changed) => next = changed,
+                .Err(.Timeout) => {
+                    next = .None
+                    tell(.Due, messages, waker)
+                },
+                .Err(.Closed) => return,
+            }
+        } else {
+            next = alarms.recv() catch { std.sync.ChannelClosed { .. } => return }
+        }
+    }
+}
+
+priv struct Session {
+    app: App,
+    /// What `ring` was told last.
+    alarm: Option<u64> = .None,
+}
+
+/// Does what `app` wants after a change, and says how the screen goes on.
+priv fn act(mut session: Session, jobs: std.sync.Channel<Job>, alarms: std.sync.Channel<Option<u64>>, config: botel.Config) -> tui.Action
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    for effect in std.mem.take(mut session.app.effects) {
+        let job: Result<Job, str> = match effect {
+            .Start => .Ok(.Start),
+            .Stop(other) => .Ok(.Stop(other.clone())),
+            .Load(query) => .Ok(.Load(query.clone())),
+            .Copy { text, done } => run_job(copier(text), done),
+            .CopyInstructions => run_job(copier(botel.instructions(config)), "Copied instructions"),
+            .Open { url, done } => run_job(opener(url), done),
+            .RememberService(service) => {
+                remember(config, SERVICE_FILE, service)
+                continue
+            },
+            .RememberTheme(theme) => {
+                remember(config, THEME_FILE, theme)
+                continue
+            },
+            .Suspend => {
+                // The terminal has no key for it while the interface runs. `terminal` restores the screen before and after.
+                std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTSTP) ?? ()
+                continue
+            },
+            .Quit => return .Quit,
+        }
+        match job {
+            .Ok(ready) => { let _ = jobs.send(ready.clone()) },
+            .Err(message) => session.app.on_message(.Notice(message.clone()), std.sys.Clock.now()),
+        }
+    }
+    let next = session.app.deadline()
+    if next != session.alarm {
+        session.alarm = next
+        let _ = alarms.send(next)
+    }
+    .Redraw
+}
+
+priv fn run_job(found: Result<Program, str>, done: str) -> Result<Job, str> {
+    match found { .Ok(program) => .Ok(.Run { program: program.clone(), done: done.clone() }), .Err(message) => .Err(message.clone()) }
+}
+
+/// Whether there is somebody to show the interface to.
+pub fn has_terminal() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) }
+
+/// Shows the interface until it is closed, and then ends the process, because queries and the start of the daemon can
+/// take longer than somebody wants to wait. The daemon goes on.
+pub fn run(config: botel.Config)
+    needs { sqlite.Sys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+{
+    let options = tui.RunConfig {}
+    let runtime: tui.Runtime<Msg> = tui.Runtime.new(80, 24, .Dark, terminal.caps_from_env(), options)
+    let session = Session { app: App.new(botel.address(config.host, config.port), first_service(config), first_theme(config)) }
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let messages: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
+    let alarms: std.sync.Channel<Option<u64>> = std.sync.Channel.unbounded()
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    scope {
+        // Two, so that a slow query doesn't hold up a copy.
+        let first = fork { work(jobs, messages, waker, config) }
+        let second = fork { work(jobs, messages, waker, config) }
+        let clock = fork { ring(alarms, messages, waker) }
+        let _ = act(mut session, jobs, alarms, config)
+        let status = tui.run(
+            mut runtime,
+            mut session,
+            options,
+            wake,
+            messages,
+            { mut session, mut v => draw(mut session.app, std.sys.Clock.wall().ns / botel.NS_PER_MS, mut v) },
+            { mut session, move msg =>
+                if msg is .Due { session.alarm = .None }
+                session.app.on_message(msg, std.sys.Clock.now())
+                act(mut session, jobs, alarms, config)
+            },
+            { mut session, event, input =>
+                if !session.app.on_event(event, input, std.sys.Clock.now()) { return .None }
+                act(mut session, jobs, alarms, config)
+            },
+        )
+        if status != 0 { std.sys.Stdio.eprintln("botel: the terminal is gone: ${(std.os.Errno { code: status }).message()}") }
+        std.sys.Process.exit(if status == 0 { 0 } else { 1 })
+        // Not reached.
+        jobs.close()
+        alarms.close()
+        first.join_ok()
+        second.join_ok()
+        clock.join_ok()
+    }
+    jobs.release()
+    messages.release()
+    alarms.release()
+    wake.close()
+}

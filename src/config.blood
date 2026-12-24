@@ -11,6 +11,8 @@ pub struct Config {
     pub database_path: str,
     /// The service that the query commands ask about if they get none.
     pub service_name: str,
+    /// The environment names it. The TUI then doesn't open the last one.
+    pub is_service_set: bool,
     /// How far back `/api/services` and the query commands look.
     pub trace_lookback_minutes: u64,
     /// The most traces that a query command prints.
@@ -101,6 +103,7 @@ pub fn Config.load(workdir: str) -> Config needs { std.sys.Env } fails { Invalid
         database_path: std.path.normalize(std.path.join(workdir, database)),
         state_dir: state,
         service_name: setting("BOTEL_OTEL_SERVICE_NAME") ?? "botel-otel-tui",
+        is_service_set: setting("BOTEL_OTEL_SERVICE_NAME") is .Some(_),
         trace_lookback_minutes: amount("BOTEL_OTEL_TRACE_LOOKBACK_MINUTES", 1440),
         trace_limit: amount("BOTEL_OTEL_TRACE_LIMIT", 100),
         log_limit: amount("BOTEL_OTEL_LOG_LIMIT", 80),

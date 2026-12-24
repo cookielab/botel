@@ -1,0 +1,49 @@
+namespace botel.tui
+
+/// The server gives its queries as long.
+priv const DEADLINE: std.time.Duration = std.time.seconds(8)
+
+priv fn to_row(summary: botel.TraceSummary) -> Row {
+    let started = std.time.parse_rfc3339(summary.started_at) ?? std.time.Timestamp { ns: 0 }
+    Row {
+        trace_id: summary.trace_id.clone(),
+        name: summary.root_operation_name.clone(),
+        title: one_line(summary.root_operation_name),
+        started_ms: started.ns / botel.NS_PER_MS,
+        duration_ms: summary.duration_ms,
+        is_running: summary.is_running,
+        span_count: summary.span_count,
+        error_count: summary.error_count,
+    }
+}
+
+priv fn list_traces(query: Query, config: botel.Config) -> TraceList needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
+    let since_ms = now_ms - config.trace_lookback_minutes.to_i64() * 60_000
+    let filter = botel.store.TraceFilter { since_ms, service: .Some(query.service.clone()), ai_text: query.ai_text.clone() }
+    TraceList {
+        services: botel.store.list_services(since_ms)?,
+        rows: [to_row(summary) for summary in botel.store.search_traces(filter, config.trace_limit, now_ms)?],
+        loaded_at: format_time(now_ms),
+    }
+}
+
+/// Reads the list from the database file, or says why that isn't possible.
+pub fn load_traces(query: Query, config: botel.Config) -> Result<TraceList, str> needs { sqlite.Sys, std.sys.Clock } {
+    let path = config.database_path
+    try {
+        provide { sqlite.File.Open(path, read_only: true, readers: 1, deadline: DEADLINE) } {
+            provide { sqlite.Connection(.Reader) } {
+                botel.check_version(path)?
+                .Ok(list_traces(query, config)?)
+            }
+        }
+    } catch {
+        botel.QueryFailed { message } => .Err(message),
+        botel.store.WrongDatabase { message } => .Err("cannot use $path: $message"),
+        sqlite.OpenFailed { message } => .Err("cannot open $path: $message"),
+        sql.Error.Busy => .Err("$path is locked by another program"),
+        sql.Error.Timeout => .Err("the query took longer than ${DEADLINE.ns / 1_000_000_000} s"),
+        error => .Err("cannot read $path: $error"),
+    }
+}

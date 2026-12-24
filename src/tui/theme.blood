@@ -1,0 +1,104 @@
+namespace botel.tui
+
+@derive(Copy, std.Eq)
+pub enum ThemeName { TokyoNight, Catppuccin, BotelDefault }
+
+pub struct Theme {
+    pub label: str,
+    /// What `last-theme.txt` holds.
+    pub id: str,
+    pub screen: tui.Color,
+    pub text: tui.Color,
+    pub muted: tui.Color,
+    pub separator: tui.Color,
+    pub accent: tui.Color,
+    pub error: tui.Color,
+    pub selected_row: tui.Color,
+    pub warning: tui.Color,
+    pub selected_text: tui.Color,
+    pub count: tui.Color,
+    pub passing: tui.Color,
+    /// Behind the help.
+    pub panel: tui.Color = tui.Color.rgb(20, 20, 28),
+}
+
+/// `theme` for a terminal with 16 colors or none, on which its own would turn into others that cannot be read together.
+/// These are the terminal's, so they fit its background. The selected row is inverted.
+pub fn Theme.plain(theme: Theme) -> Theme {
+    let normal = tui.Color.default()
+    Theme {
+        label: theme.label.clone(),
+        id: theme.id.clone(),
+        screen: normal,
+        text: normal,
+        muted: normal,
+        separator: normal,
+        accent: tui.Color.ansi(6),
+        error: tui.Color.ansi(1),
+        selected_row: normal,
+        warning: tui.Color.ansi(3),
+        selected_text: normal,
+        count: normal,
+        passing: tui.Color.ansi(2),
+        panel: normal,
+    }
+}
+
+/// In the order of the key `t`. The first is the default.
+pub const THEMES: [ThemeName; 3] = [.TokyoNight, .Catppuccin, .BotelDefault]
+
+/// The colors are Motel's.
+pub fn ThemeName.theme(name: ThemeName) -> Theme {
+    match name {
+        .TokyoNight => Theme {
+            label: "Tokyo Night",
+            id: "tokyo-night",
+            screen: tui.Color.hex(0x1a1b26),
+            text: tui.Color.hex(0xc0caf5),
+            muted: tui.Color.hex(0x7a88b6),
+            separator: tui.Color.hex(0x565f89),
+            accent: tui.Color.hex(0x7aa2f7),
+            error: tui.Color.hex(0xf7768e),
+            selected_row: tui.Color.hex(0x283457),
+            warning: tui.Color.hex(0xe0af68),
+            selected_text: tui.Color.hex(0xf8fbff),
+            count: tui.Color.hex(0xbb9af7),
+            passing: tui.Color.hex(0x9ece6a),
+        },
+        .Catppuccin => Theme {
+            label: "Catppuccin Mocha",
+            id: "catppuccin",
+            screen: tui.Color.hex(0x11111b),
+            text: tui.Color.hex(0xcdd6f4),
+            muted: tui.Color.hex(0xa6adc8),
+            separator: tui.Color.hex(0x6c7086),
+            accent: tui.Color.hex(0xf5c2e7),
+            error: tui.Color.hex(0xf38ba8),
+            selected_row: tui.Color.hex(0x313244),
+            warning: tui.Color.hex(0xf9e2af),
+            selected_text: tui.Color.hex(0xf5f7ff),
+            count: tui.Color.hex(0xfab387),
+            passing: tui.Color.hex(0xa6e3a1),
+        },
+        .BotelDefault => Theme {
+            label: "Botel Default",
+            id: "botel-default",
+            screen: tui.Color.hex(0x111120),
+            text: tui.Color.hex(0xeee5d6),
+            muted: tui.Color.hex(0x9a9181),
+            separator: tui.Color.hex(0x686155),
+            accent: tui.Color.hex(0xf5a41a),
+            error: tui.Color.hex(0xf97312),
+            selected_row: tui.Color.hex(0x2b2c48),
+            warning: tui.Color.hex(0xfacc16),
+            selected_text: tui.Color.hex(0xf8fafc),
+            count: tui.Color.hex(0xd7c5a1),
+            passing: tui.Color.hex(0x7ed5a4),
+        },
+    }
+}
+
+pub fn ThemeName.next(name: ThemeName) -> ThemeName {
+    for i in 0..THEMES.len() { if THEMES[i] == name { return THEMES[(i + 1) % THEMES.len()] } }
+    THEMES[0]
+}

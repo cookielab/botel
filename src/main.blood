@@ -4,6 +4,8 @@ namespace botel
 @derive(cli.Command)
 @cli.Command(name: "botel", about: "A local OpenTelemetry store")
 pub enum Command {
+    @cli.Command(alias: "ui", help: "Open the terminal interface, also without a command")
+    Tui,
     @cli.Command(help: "Run the server in the foreground")
     Server,
     @cli.Command(alias: "daemon", help: "Start the server in the background, or find the one that runs")
@@ -12,7 +14,7 @@ pub enum Command {
     Status,
     @cli.Command(help: "Stop the server in the background")
     Stop,
-    @cli.Command(help: "Stop the server in the background and start it again")
+    @cli.Command(help: "Stop the server in the background and start it again. In a terminal, open the interface")
     Restart,
     @cli.Command(help: "Serve the Model Context Protocol on stdin and stdout, for coding agents")
     Mcp,
@@ -100,20 +102,29 @@ priv fn print_json(text: str) needs { std.sys.Stdio } fails { std.sys.IoError, Q
 priv fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, InvalidConfig } { Config.load(std.sys.Fs.resolve(".")?)? }
 
 priv fn run(args: Vec<str>) -> u8
-    needs { sqlite.Sys, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, daemon.Report }
+    needs { sqlite.Sys, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, daemon.Report, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     try {
-        let command = cli.parse_versioned<Command>("botel", server.VERSION, args)?
+        let command: Command = if args.is_empty() { .Tui } else { cli.parse_versioned("botel", server.VERSION, args)? }
         // Before the settings, which could be what somebody needs help with.
         if command is .Help { return run(["--help"]) }
         check_required(command)?
         let config = load_config()?
         match command {
+            .Tui => {
+                if !tui.has_terminal() { fail QueryFailed { message: "the interface needs a terminal. See botel --help for the other commands" } }
+                tui.run(config)
+            },
             .Server => server.serve(config)?,
             .Start => print_json(std.json.encode(daemon.start(config)?))?,
             .Status => print_json(std.json.encode(daemon.status(config)?))?,
             .Stop => print_json(std.json.encode(daemon.stop(config)?))?,
-            .Restart => print_json(std.json.encode(daemon.restart(config)?))?,
+            .Restart => if tui.has_terminal() {
+                daemon.stop_for_restart(config)?
+                tui.run(config)
+            } else {
+                print_json(std.json.encode(daemon.restart(config)?))?
+            },
             .Mcp => mcp.serve(config)?,
             .Span { span_id } => print_json(span(span_id, config)?)?,
             .Instructions => std.sys.Stdio.write_out("${instructions(config)}\n")?,
@@ -166,5 +177,10 @@ priv fn run(args: Vec<str>) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, sqlite.Sys, std.tasks.PoolTasks, daemon.Report.Stderr } { run(std.os.args()) }
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, sqlite.Sys, std.tasks.PoolTasks, daemon.Report.Stderr,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        run(std.os.args())
+    }
 }

@@ -1,0 +1,236 @@
+namespace botel.tui
+
+priv const NAME: str = "BOTEL"
+priv const DOT: str = " · "
+/// Whether the terminal has too few colors for a theme. `tui` then inverts what is selected.
+priv fn is_low_color(depth: terminal.ColorDepth) -> bool { depth == .Mono || depth == .C16 }
+
+/// One line in one color.
+priv fn line(mut v: tui.View<Msg>, text: str, color: tui.Color) { v.text(one_line(text), width: .Fill, height: .fixed(1), foreground: color) }
+
+priv fn divider(mut v: tui.View<Msg>, theme: Theme) { v.divider(foreground: theme.separator) }
+
+/// Draws the whole screen. `now_ms` is the time of day, for the age of the traces.
+pub fn draw(mut app: App, now_ms: i64, mut v: tui.View<Msg>) {
+    let (columns, lines) = (v.width().to_u64(), v.height().to_u64())
+    app.resize(columns, lines)
+    let full = app.theme.theme()
+    let theme = if is_low_color(v.color_depth()) { full.plain() } else { full }
+    v.col(width: .Fill, height: .Fill, background: theme.screen) { v =>
+        match app.stage {
+            .Starting(text) => draw_start(text, theme, columns, mut v),
+            .Failed(failure) => draw_failure(failure, app.choice, theme, columns, lines, mut v),
+            .Ready => draw_list(app, theme, now_ms, columns, mut v),
+        }
+    }
+    if app.stage is .Ready && app.is_help_open { draw_help(mut app, theme, columns, lines, mut v) }
+}
+
+/// The title of the screens before the list: the name and what it is about.
+priv fn draw_title(text: str, color: tui.Color, theme: Theme, mut v: tui.View<Msg>) {
+    v.rich(width: .Fill, height: .fixed(1)) { v =>
+        v.span(NAME, foreground: theme.accent, bold: true)
+        v.span(DOT, foreground: theme.separator)
+        v.span(text, foreground: color)
+    }
+    divider(mut v, theme)
+}
+
+/// The width of a panel in the middle, at most `most`. Its margin gets smaller with the screen.
+priv fn panel_width(columns: u64, most: u64) -> tui.Sizing { .fixed(std.num.min(columns - std.num.min(columns / 10, 8), most).to_u16()) }
+
+priv fn draw_start(text: str, theme: Theme, columns: u64, mut v: tui.View<Msg>) {
+    v.row(width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+        v.col(width: panel_width(columns, 76)) { v =>
+            draw_title("starting up...", theme.muted, theme, mut v)
+            v.text_untrusted(text, width: .Fill, foreground: theme.count, wrap: true)
+        }
+    }
+}
+
+priv fn draw_failure(failure: Failure, choice: u64, theme: Theme, columns: u64, lines: u64, mut v: tui.View<Msg>) {
+    let actions = failure.actions()
+    let details: Vec<str> = match failure.other {
+        .Some(other) => [
+            "Port: ${other.url}",
+            "Daemon workdir: ${other.workdir}",
+            "Daemon pid: ${other.pid}",
+            "Incompatible database: ${other.database_path}",
+        ],
+        .None => [],
+    }
+    // The title, two empty lines, the hint, and what is always there. The message gets the rest.
+    let around = 5 + details.len() + actions.len()
+    v.row(width: .Fill, height: .Fill, align: .Center, justify: .Center) { v =>
+        v.col(width: panel_width(columns, 96)) { v =>
+            draw_title(if failure.other is .Some(_) { "Daemon Configuration Conflict" } else { "Startup Error" }, theme.error, theme, mut v)
+            v.box(width: .Fill, max_height: std.num.max(lines.saturating_sub(around), 1).to_u16(), clip: true) { v =>
+                v.text_untrusted(failure.message, width: .Fill, foreground: theme.text, wrap: true)
+            }
+            for detail in details { line(mut v, detail, theme.muted) }
+            v.spacer(.Fill, .fixed(1))
+            for i in 0..actions.len() {
+                let name = actions[i].1
+                let is_selected = i == choice
+                v.row(width: .Fill, height: .fixed(1), selected: is_selected, background: if is_selected { theme.selected_row } else { theme.screen }) { v =>
+                    let mark = if is_selected { ">" } else { " " }
+                    line(mut v, "$mark $name", if is_selected { theme.selected_text } else { theme.text })
+                }
+            }
+            v.spacer(.Fill, .fixed(1))
+            line(mut v, "↑↓ select · enter run", theme.count)
+        }
+    }
+}
+
+priv fn draw_list(app: App, theme: Theme, now_ms: i64, columns: u64, mut v: tui.View<Msg>) {
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+        v.text(NAME, foreground: theme.muted, bold: true)
+        v.text(DOT, foreground: theme.separator)
+        line(mut v, app.service, theme.muted)
+        let state = match app.list {
+            .Some(list) => "${if app.is_live { "● live" } else { "○ paused" }}  ${list.loaded_at}",
+            .None => if app.error is .Some(_) { "" } else { "loading traces..." },
+        }
+        v.text("  $state", foreground: theme.muted, bold: true)
+    }
+    divider(mut v, theme)
+    v.col(width: .Fill, height: .Fill, padding: .x(1), clip: true) { v =>
+        draw_counts(app, theme, mut v)
+        if app.is_filter_open { draw_filter(app.filter_text, theme, columns, mut v) }
+        draw_rows(app, theme, now_ms, mut v)
+    }
+    divider(mut v, theme)
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+        if app.notice is .Some(notice) { line(mut v, notice, theme.count) } else { draw_hints(app.is_live, theme, columns.saturating_sub(2), mut v) }
+    }
+}
+
+/// `TRACES 12/100 · filter: x · sort: slowest`, and the number of services.
+priv fn draw_counts(app: App, theme: Theme, mut v: tui.View<Msg>) {
+    v.row(width: .Fill, height: .fixed(1)) { v =>
+        v.text("TRACES", foreground: theme.accent, bold: true)
+        let (all, services): (u64, u64) = match app.list { .Some(list) => (list.rows.len(), list.services.len()), .None => (0, 0) }
+        let shown = app.shown.len()
+        let count = if shown != all { " $shown/$all" } else if all > 0 { " $all" } else { "" }
+        let filter = if app.filter_text.is_empty() { "" } else { "${DOT}filter: ${app.filter_text}" }
+        let sort = if app.sort == .Recent { "" } else { "${DOT}sort: ${app.sort.label()}" }
+        line(mut v, "$count$sort$filter", theme.muted)
+        if services > 1 { v.text("  $services services", foreground: theme.muted) }
+    }
+}
+
+priv fn draw_filter(text: str, theme: Theme, columns: u64, mut v: tui.View<Msg>) {
+    v.row(width: .Fill, height: .fixed(1)) { v =>
+        v.text("/", foreground: theme.muted)
+        // The end is where somebody types. Two cells are padding, one the slash and one the cursor.
+        v.text(ui.tokens.fit(text, columns.saturating_sub(4), .Left), foreground: theme.text)
+        v.text("█", foreground: theme.accent)
+        if text.is_empty() { line(mut v, "  name · :error · :ai <words>", theme.muted) }
+    }
+}
+
+priv fn draw_rows(app: App, theme: Theme, now_ms: i64, mut v: tui.View<Msg>) {
+    if app.error is .Some(message) {
+        v.text_untrusted(message, width: .Fill, foreground: theme.error, wrap: true)
+        return
+    }
+    let .Some(list) = app.list else {
+        line(mut v, "Loading traces...", theme.muted)
+        return
+    }
+    if list.services.is_empty() {
+        line(mut v, "No services reporting yet. Start your app and emit a span.", theme.muted)
+        return
+    }
+    if list.rows.is_empty() {
+        line(mut v, "No traces in the current lookback window.", theme.muted)
+        return
+    }
+    let last = std.num.min(app.offset + app.page(), app.shown.len())
+    for i in app.offset..last {
+        let index = app.shown[i]
+        draw_row(list.rows[index], index == app.selected, theme, now_ms, mut v)
+        v.on_click(.SelectRow(index))
+    }
+}
+
+priv fn draw_row(row: Row, is_selected: bool, theme: Theme, now_ms: i64, mut v: tui.View<Msg>) {
+    let title = if is_selected { theme.selected_text } else if row.is_running { theme.warning } else { theme.text }
+    let mark = if row.error_count > 0 { theme.error } else { theme.passing }
+    // An inverted row would turn the color of the mark into a background.
+    let is_inverted = is_selected && is_low_color(v.color_depth())
+    v.row(width: .Fill, height: .fixed(1), selected: is_selected, background: if is_selected { theme.selected_row } else { theme.screen }) { v =>
+        v.text(if row.error_count > 0 { "!" } else { "·" }, width: .fixed(2), foreground: if is_inverted { title } else { mark })
+        if row.is_running {
+            v.text_with_suffix(row.title, " [open]", width: .Fill, height: .fixed(1), foreground: title)
+        } else {
+            v.text(row.title, width: .Fill, height: .fixed(1), foreground: title)
+        }
+        v.text(format_duration(row.duration_ms), width: .fixed(8), align: .End, foreground: theme.muted)
+        v.text("${row.span_count}sp", width: .fixed(7), align: .End, foreground: theme.muted)
+        v.text(relative_time(row.started_ms, now_ms), width: .fixed(5), align: .End, foreground: theme.muted)
+    }
+}
+
+/// The most important keys. If they don't fit, those before the last two go first.
+priv fn draw_hints(is_live: bool, theme: Theme, width: u64, mut v: tui.View<Msg>) {
+    let hints = [("j/k", "move"), ("[ ]", "service"), ("t", "theme"), ("/", "filter"), ("s", "sort"), ("a", if is_live { "live" } else { "paused" }), ("?", "help"), ("q", "quit")]
+    let total: u64 = 0
+    for (key, name) in hints { total += key.len() + 1 + name.len() + 3 }
+    let left_out: u64 = 0
+    while total > width + 3 && left_out < hints.len() - 2 {
+        let (key, name) = hints[hints.len() - 3 - left_out]
+        total -= key.len() + 1 + name.len() + 3
+        left_out += 1
+    }
+    v.rich(width: .Fill, height: .fixed(1)) { v =>
+        for i in 0..hints.len() {
+            if i >= hints.len() - 2 - left_out && i < hints.len() - 2 { continue }
+            let (key, name) = hints[i]
+            if i > 0 { v.span(DOT, foreground: theme.separator) }
+            v.span(key, foreground: theme.count, bold: true)
+            v.span(" $name", foreground: theme.muted)
+        }
+    }
+}
+
+/// The keys over the list. On a low screen they scroll.
+priv fn draw_help(mut app: App, theme: Theme, columns: u64, lines: u64, mut v: tui.View<Msg>) {
+    let rows = [
+        ("j k  ↑ ↓", "move selection"),
+        ("gg / G", "jump to first / last"),
+        ("^d / ^u", "page down / up"),
+        ("[ ]", "switch service"),
+        ("/", "filter by root operation (:error, :ai <words>)"),
+        ("s", "cycle sort mode"),
+        ("t", "cycle theme (${theme.label})"),
+        ("a", "auto refresh ${if app.is_live { "on" } else { "off" }}"),
+        ("r", "refresh traces"),
+        ("y", "copy selected trace id"),
+        ("c", "copy instructions for agents"),
+        ("o / O", "open trace / open web UI"),
+        ("^z", "suspend"),
+        ("q", "quit"),
+    ]
+    // Two empty lines at the edges, the title and the empty line below it.
+    let page = std.num.max(std.num.min(lines.saturating_sub(4), rows.len()), 1)
+    app.help_offset = std.num.min(app.help_offset, rows.len().saturating_sub(page))
+    // Without a background of its own it needs an edge, which takes the place of the padding.
+    let (padding, border): (tui.Insets, tui.Border) = if is_low_color(v.color_depth()) { (.x(1), .Single) } else { (.xy(2, 1), .None) }
+    v.overlay("help", width: panel_width(columns, 76), background: theme.panel, padding: padding, border: border, backdrop_alpha: 110) { v =>
+        v.row(width: .Fill, height: .fixed(1)) { v =>
+            v.text("Help", width: .Fill, foreground: theme.count, bold: true)
+            v.text(if page < rows.len() { "j/k scroll · esc close" } else { "esc / enter / ? close" }, foreground: theme.muted)
+        }
+        v.spacer(.Fill, .fixed(1))
+        for (key, name) in rows[app.help_offset..app.help_offset + page] {
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text(key, width: .fixed(11), foreground: theme.count, bold: true)
+                line(mut v, name, theme.muted)
+            }
+        }
+        v.on_backdrop_click(.CloseHelp)
+    }
+    v.on_click(.CloseHelp)
+}

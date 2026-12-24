@@ -1,0 +1,32 @@
+namespace botel.tui
+
+priv const SERVICE_FILE: str = "last-service.txt"
+priv const THEME_FILE: str = "last-theme.txt"
+
+/// The path of `file` beside the database, where Motel has it.
+priv fn beside_database(config: botel.Config, file: str) -> str {
+    std.path.join(std.path.parent(config.database_path) ?? "/", file)
+}
+
+/// What `remember` wrote, or an empty text.
+priv fn remembered(config: botel.Config, file: str) -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_text(beside_database(config, file)) ?? "").trim()
+}
+
+/// Keeps `text` for the next start. Doing without it is better than an error.
+priv fn remember(config: botel.Config, file: str, text: str) needs { std.sys.Fs } {
+    std.sys.write_text(beside_database(config, file), text) ?? ()
+}
+
+/// The service to show first: the one in the environment, the last one, or the default.
+priv fn first_service(config: botel.Config) -> str needs { std.sys.Fs } {
+    let last = remembered(config, SERVICE_FILE)
+    if config.is_service_set || last.is_empty() { config.service_name.clone() } else { last }
+}
+
+/// The last theme, or the default.
+priv fn first_theme(config: botel.Config) -> ThemeName needs { std.sys.Fs } {
+    let last = remembered(config, THEME_FILE)
+    for name in THEMES { if name.theme().id == last { return name } }
+    THEMES[0]
+}

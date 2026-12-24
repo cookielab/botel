@@ -1,0 +1,67 @@
+namespace botel.tui
+
+// What the tests of the interface share: the interface without a terminal and without tasks.
+
+priv struct Screen {
+    terminal_app: tui.TestApp<Msg>,
+    app: App,
+    now: u64,
+}
+
+priv fn paint(mut screen: Screen, now_ms: i64 = 0) {
+    let _ = screen.terminal_app.draw { mut v => draw(mut screen.app, now_ms, mut v) }
+}
+
+/// The interface with a daemon that runs, for a terminal of this size.
+priv fn open_screen(columns: u16, lines: u16) -> Screen {
+    let screen = Screen { terminal_app: tui.TestApp.new(columns, lines), app: App.new("http://127.0.0.1:1", "shop", .TokyoNight), now: SECOND }
+    screen.app.effects.clear()
+    screen.app.on_message(.Started, screen.now)
+    paint(mut screen)
+    screen
+}
+
+/// Sends `bytes` as the terminal does.
+priv fn send(mut screen: Screen, bytes: [u8]) {
+    for event in screen.terminal_app.feed_bytes(bytes) {
+        let clicked = screen.terminal_app.rt.route_event(event)
+        if clicked is .Some(index) && screen.terminal_app.rt.msg_at(index) is .Some(msg) { screen.app.on_message(msg, screen.now) }
+        let _ = screen.app.on_event(event, screen.terminal_app.rt.rx.view_of(), screen.now)
+    }
+    paint(mut screen)
+}
+
+/// Lets time pass until `now` has grown by `by`.
+priv fn wait(mut screen: Screen, by: u64) {
+    screen.now += by
+    if screen.app.deadline() is .Some(at) && at <= screen.now { screen.app.on_message(.Due, screen.now) }
+    paint(mut screen)
+}
+
+/// The queries that the interface wants answered now.
+priv fn take_queries(mut screen: Screen) -> Vec<Query> {
+    let queries: Vec<Query> = []
+    for effect in std.mem.take(mut screen.app.effects) { if effect is .Load(query) { queries.push(query.clone()) } }
+    queries
+}
+
+priv fn answer(mut screen: Screen, query: Query, list: TraceList) {
+    screen.app.on_message(.Loaded { query: query.clone(), result: .Ok(list.clone()) }, screen.now)
+    paint(mut screen)
+}
+
+/// The text of a line with the background of the selected row, or an empty one.
+priv fn selected_line(screen: Screen) -> str {
+    let grid = screen.terminal_app.rt.grid
+    let wanted = screen.app.theme.theme().selected_row.raw()
+    for y in 0..grid.rows { if (grid.next_b.get(y * grid.cols + 1) >> 32).to_u32() == wanted { return screen.terminal_app.row(y) } }
+    ""
+}
+
+priv fn row(id: str, name: str) -> Row {
+    Row { trace_id: id.clone(), name: name.clone(), title: one_line(name), started_ms: 0, duration_ms: 5, is_running: false, span_count: 1, error_count: 0 }
+}
+
+priv fn list_of(rows: [Row]) -> TraceList {
+    TraceList { services: ["blog", "shop"], rows: [r.clone() for r in rows], loaded_at: "3:05 pm" }
+}

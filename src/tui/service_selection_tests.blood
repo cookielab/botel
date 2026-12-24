@@ -1,0 +1,26 @@
+namespace botel.tui
+
+// "initial TUI service selection" in Motel, with its 18 cases.
+test "the service in the environment wins over the remembered one, and blank texts count as none" {
+    let remembered_texts: Vec<Option<str>> = [.None, .Some("svc-b"), .Some(" \n")]
+    let environments: Vec<Option<str>> = [.None, .Some(""), .Some(" \t "), .Some("svc-a"), .Some(" svc-a "), .Some("botel-otel-tui")]
+    for last in remembered_texts {
+        for wanted in environments {
+            provide { std.sys.Env.Test, std.sys.MemFs } {
+                std.sys.Env.Test.set("BOTEL_RUNTIME_DIR", "/state")
+                if wanted is .Some(name) { std.sys.Env.Test.set("BOTEL_OTEL_SERVICE_NAME", name) }
+                std.sys.Fs.make_dir_all("/state")?
+                if last is .Some(name) { std.sys.write_text("/state/last-service.txt", name)? }
+                let config = botel.Config.load("/")?
+
+                let explicit = (wanted ?? "").trim()
+                let expected = if !explicit.is_empty() { explicit.clone() } else if last == .Some("svc-b") { "svc-b" } else { "botel-otel-tui" }
+                assert first_service(config) == expected
+                assert config.service_name == (if explicit.is_empty() { "botel-otel-tui" } else { explicit })
+
+                remember(config, SERVICE_FILE, "switched-service")
+                assert remembered(config, SERVICE_FILE) == "switched-service"
+            }
+        }
+    }
+}

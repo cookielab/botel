@@ -1,0 +1,19 @@
+namespace botel.tui
+
+test "ensures cached values without loading twice" {
+    let loader: CachedLoader<str, u64> = CachedLoader {}
+    assert loader.ensure("key")
+    // It is being loaded.
+    assert !loader.ensure("key") && !loader.refresh("key")
+    loader.finish("key", .Some(1))
+    assert !loader.ensure("key") && loader.get("key") == .Some(1)
+}
+
+test "refreshes stale values while publishing the updated cache" {
+    let loader: CachedLoader<str, u64> = CachedLoader {}
+    assert loader.ensure("key")
+    loader.finish("key", .Some(1))
+    assert loader.refresh("key") && loader.get("key") == .Some(1)
+    loader.finish("key", .Some(2))
+    assert loader.get("key") == .Some(2)
+}

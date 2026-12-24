@@ -1,0 +1,43 @@
+namespace botel.tui
+
+test "returns empty state for empty input" {
+    assert Filter.parse("") == Filter {}
+}
+
+test "extracts a bare operation-name needle" {
+    assert Filter.parse("streamText") == Filter { name: "streamtext" }
+}
+
+test "recognizes :error modifier" {
+    assert Filter.parse(":error") == Filter { errors_only: true }
+}
+
+test "composes :error with an operation needle" {
+    assert Filter.parse("llm :error") == Filter { errors_only: true, name: "llm" }
+}
+
+test "extracts :ai query up to end of string" {
+    assert Filter.parse(":ai rate limit") == Filter { ai_text: .Some("rate limit") }
+}
+
+test "extracts :ai query stopping at the next modifier" {
+    assert Filter.parse(":ai tool_use :error") == Filter { ai_text: .Some("tool_use"), errors_only: true }
+}
+
+test "composes operation needle + :ai + :error" {
+    assert Filter.parse("stream :ai rate :error") == Filter { ai_text: .Some("rate"), errors_only: true, name: "stream" }
+}
+
+test "ignores :ai with empty query" {
+    assert Filter.parse(":ai ") == Filter {}
+}
+
+test "is case-insensitive for modifiers" {
+    assert Filter.parse(":AI foo :ERROR") == Filter { ai_text: .Some("foo"), errors_only: true }
+}
+
+// Motel takes both as part of a name.
+test "understands :ai without a space after it, and a colon in its query" {
+    assert Filter.parse(":ai") == Filter {}
+    assert Filter.parse(":ai key:value") == Filter { ai_text: .Some("key:value") }
+}

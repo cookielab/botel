@@ -1,0 +1,40 @@
+namespace botel.tui
+
+/// A duration as Motel writes it: `12s`, `1.5s` or `250ms`.
+pub fn format_duration(ms: i64) -> str {
+    let shown = std.num.max(ms, 0)
+    if shown >= 10_000 { return "${(shown - 10_000 + 500) / 1000 + 10}s" }
+    if shown < 1000 { return "${shown}ms" }
+    let tenths = (shown + 50) / 100
+    if tenths % 10 == 0 { "${tenths / 10}s" } else { "${tenths / 10}.${tenths % 10}s" }
+}
+
+/// How long ago `ms` was, in its largest unit.
+pub fn relative_time(ms: i64, now_ms: i64) -> str {
+    let seconds = std.num.max(now_ms.saturating_sub(ms), 0) / 1000
+    if seconds < 60 { return "${seconds}s" }
+    if seconds < 3600 { return "${seconds / 60}m" }
+    if seconds < 86_400 { return "${seconds / 3600}h" }
+    "${seconds / 86_400}d"
+}
+
+/// The time of day, such as `3:05 pm`, in the time zone of this machine.
+pub fn format_time(ms: i64) -> str needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: ms.saturating_mul(botel.NS_PER_MS) }
+    let time = (std.time.local(at) ?? std.time.utc(at)).time
+    let (hour, minute) = (time.hour.to_u64(), time.minute.to_u64())
+    let shown = if hour % 12 == 0 { 12 } else { hour % 12 }
+    "$shown:${if minute < 10 { "0" } else { "" }}$minute ${if hour < 12 { "am" } else { "pm" }}"
+}
+
+/// The most of a text that a line can need. A terminal has at most 1,024 columns.
+priv const MAX_LINE_BYTES: u64 = 4096
+
+/// `text`, which anybody can have sent, as one line that is safe to show: without escape sequences, control characters
+/// and marks for the direction of text, and cut if it is very long.
+pub fn one_line(text: str) -> str {
+    let start: view str = text[..std.text.floor_char_boundary(text, MAX_LINE_BYTES)]
+    let line = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut line, start, false)
+    std.bytes.Bytes.into_str_lossy(move line)
+}

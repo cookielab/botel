@@ -1,0 +1,144 @@
+namespace botel.tui
+
+priv fn query(service: str) -> Query { Query { service: service.clone(), ai_text: .None } }
+
+test "a result for a service that is no longer shown doesn't appear, and is there when it is chosen again" {
+    let screen = open_screen(80, 12)
+    assert take_queries(mut screen) == [query("shop")]
+    answer(mut screen, query("shop"), list_of([row("a", "from shop")]))
+    send(mut screen, "[")
+    assert take_queries(mut screen) == [query("blog")]
+    send(mut screen, "]")
+    // It is known, so nothing is loaded.
+    assert take_queries(mut screen).is_empty()
+
+    answer(mut screen, query("blog"), list_of([row("b", "from blog")]))
+    assert screen.terminal_app.contains("from shop") && !screen.terminal_app.contains("from blog")
+    send(mut screen, "[")
+    assert take_queries(mut screen).is_empty()
+    assert screen.terminal_app.contains("from blog") && !screen.terminal_app.contains("from shop")
+}
+
+test "the list is loaded again every 5 s, but never twice at once, until it is paused" {
+    let screen = open_screen(80, 12)
+    assert take_queries(mut screen).len() == 1
+    // The first one takes longer than that.
+    wait(mut screen, 5 * SECOND)
+    assert take_queries(mut screen).is_empty()
+    answer(mut screen, query("shop"), list_of([]))
+    wait(mut screen, 5 * SECOND)
+    assert take_queries(mut screen).len() == 1
+    answer(mut screen, query("shop"), list_of([]))
+
+    send(mut screen, "a")
+    assert screen.terminal_app.contains("○ paused") && screen.terminal_app.contains("Auto-refresh paused")
+    wait(mut screen, 5 * SECOND)
+    assert !screen.terminal_app.contains("Auto-refresh paused")
+    // Nothing is left that could wake the interface.
+    assert take_queries(mut screen).is_empty() && screen.app.deadline() is .None
+}
+
+test "a selected row stays on its line when new traces arrive" {
+    let screen = open_screen(80, 9)
+    let old: Vec<Row> = [row("t$i", "old$i") for i in 0..9]
+    answer(mut screen, query("shop"), list_of(old))
+    send(mut screen, "jj")
+    let line = selected_line(screen)
+    assert line.starts_with(" · old2") && screen.terminal_app.row(5) == line
+    let more: Vec<Row> = [row("n0", "new0"), row("n1", "new1"), row("n2", "new2")]
+    for r in old { more.push(r.clone()) }
+    answer(mut screen, query("shop"), list_of(more))
+    assert selected_line(screen) == line && screen.terminal_app.row(5) == line
+}
+
+test "words after :ai are asked for once somebody stops typing, and names filter at once" {
+    let screen = open_screen(100, 12)
+    answer(mut screen, query("shop"), list_of([row("a", "GET /users"), row("b", "ai.streamText")]))
+    let _ = take_queries(mut screen)
+    send(mut screen, "/STREAM")
+    assert screen.terminal_app.contains("TRACES 1/2") && !screen.terminal_app.contains("GET /users")
+    send(mut screen, " :ai rate")
+    wait(mut screen, SECOND / 5)
+    send(mut screen, " limit")
+    wait(mut screen, SECOND / 5)
+    assert take_queries(mut screen).is_empty()
+    wait(mut screen, SECOND / 20)
+    let asked = Query { service: "shop", ai_text: .Some("rate limit") }
+    assert take_queries(mut screen) == [asked.clone()]
+    // Escape takes them back, and the answer comes too late.
+    send(mut screen, "\x1b[27u")
+    wait(mut screen, SECOND / 4)
+    answer(mut screen, asked, list_of([row("c", "found by words")]))
+    assert screen.app.filter_text.is_empty() && !screen.terminal_app.contains("found by words") && screen.terminal_app.contains("GET /users")
+}
+
+test "an error stays until loading works again" {
+    let screen = open_screen(80, 12)
+    screen.app.on_message(.Loaded { query: query("shop"), result: .Err("cannot open /a/path/that/takes/most/of/the/line/of/this/terminal/telemetry.sqlite: the disk is gone") }, screen.now)
+    wait(mut screen, 5 * SECOND)
+    // It is longer than the line.
+    assert screen.terminal_app.contains("gone")
+    answer(mut screen, query("shop"), list_of([row("a", "back")]))
+    assert !screen.terminal_app.contains("gone") && screen.terminal_app.contains("back")
+}
+
+test "a pasted text goes to the filter as one line" {
+    let screen = open_screen(80, 12)
+    send(mut screen, "/\x1b[200~one\ntwo\x1b[201~")
+    assert screen.app.filter_text == "one two"
+    send(mut screen, "\x7f\x7f")
+    assert screen.app.filter_text == "one t"
+}
+
+test "a trace is copied and opened by its ID, which cannot become another address" {
+    let screen = open_screen(80, 12)
+    answer(mut screen, query("shop"), list_of([row("../x?y", "odd")]))
+    screen.app.effects.clear()
+    send(mut screen, "yo")
+    let texts: Vec<str> = []
+    for effect in screen.app.effects {
+        match effect { .Copy { text, .. } => texts.push(text.clone()), .Open { url, .. } => texts.push(url.clone()), _ => () }
+    }
+    assert texts == ["traceId=../x?y", "http://127.0.0.1:1/trace/..%2Fx%3Fy"]
+    // Not while the filter hides it.
+    screen.app.effects.clear()
+    send(mut screen, "/else\ryo")
+    assert screen.app.effects.is_empty() && screen.terminal_app.contains("No trace selected")
+}
+
+test "a daemon that is in the way can be stopped, and another failure only tried again" {
+    let screen = Screen { terminal_app: tui.TestApp.new(80, 24), app: App.new("http://127.0.0.1:1", "shop", .TokyoNight), now: SECOND }
+    let other = OtherDaemon { pid: 7, url: "http://127.0.0.1:1", workdir: "/w", database_path: "/other.sqlite" }
+    screen.app.on_message(.Failed(Failure { message: "in use", other: .Some(other) }), screen.now)
+    screen.app.effects.clear()
+    paint(mut screen)
+    assert screen.terminal_app.contains("Daemon Configuration Conflict") && screen.terminal_app.contains("/other.sqlite")
+    send(mut screen, "k")
+    assert screen.app.effects.len() == 1 && screen.app.effects[0] is .Stop(_)
+
+    screen.app.on_message(.Failed(Failure { message: "no disk", other: .None }), screen.now)
+    screen.app.effects.clear()
+    paint(mut screen)
+    assert screen.terminal_app.contains("Startup Error") && screen.terminal_app.contains("no disk")
+    // Down to the last action, which quits, and up again.
+    send(mut screen, "jkk\r")
+    assert screen.app.effects.len() == 1 && screen.app.effects[0] is .Quit
+}
+
+test "a click selects a row, the wheel moves only the rows, and a click closes the help" {
+    let screen = open_screen(80, 9)
+    let rows: Vec<Row> = [row("t$i", "op$i") for i in 0..9]
+    answer(mut screen, query("shop"), list_of(rows))
+    send(mut screen, "\x1b[<0;10;5M")
+    assert selected_line(screen).starts_with(" · op1")
+    send(mut screen, "\x1b[<65;10;5M\x1b[<65;10;5M")
+    assert screen.terminal_app.row(3).starts_with(" · op2") && screen.app.selected == 1
+    send(mut screen, "\x1b[<64;10;5M")
+    assert screen.terminal_app.row(3).starts_with(" · op1") && selected_line(screen) == screen.terminal_app.row(3)
+    for place in ["\x1b[<0;40;5M", "\x1b[<0;1;1M"] {
+        send(mut screen, "?")
+        assert screen.app.is_help_open
+        send(mut screen, place)
+        assert !screen.app.is_help_open && screen.app.selected == 1
+    }
+}

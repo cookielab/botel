@@ -138,7 +138,7 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
 }
 
 /// Fails unless this Botel can read the open database, which only a server creates and upgrades.
-priv fn check_version(path: str) needs { sql.Db } fails { sql.Error, store.WrongDatabase, QueryFailed } {
+pub fn check_version(path: str) needs { sql.Db } fails { sql.Error, store.WrongDatabase, QueryFailed } {
     let version = store.schema_version()?
     if version == 0 { fail QueryFailed { message: "$path is empty. Run botel start and send telemetry to it" } }
     if version < store.SCHEMA_VERSION {

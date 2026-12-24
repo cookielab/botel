@@ -1,0 +1,34 @@
+namespace botel.tui
+
+/// What somebody typed after `/` in the trace list.
+@derive(std.Eq)
+pub struct Filter {
+    /// Words that a prompt or an answer must have, from `:ai <words>`. They end at the next word that begins with `:`.
+    pub ai_text: Option<str> = .None,
+    /// Only traces with an error, from `:error`.
+    pub errors_only: bool = false,
+    /// Part of the root span's name, in lower case. Everything else.
+    pub name: str = "",
+}
+
+/// Reads a filter. Every text is one, also while it is still being typed.
+pub fn Filter.parse(text: str) -> Filter {
+    let filter = Filter {}
+    let (name, ai_text): (Vec<str>, Vec<str>) = ([], [])
+    let is_ai = false
+    for word in text.split(" ") {
+        if word.is_empty() { continue }
+        let lower = std.text.lower(word)
+        if word.starts_with(":") { is_ai = lower == ":ai" }
+        if lower == ":error" {
+            filter.errors_only = true
+        } else if is_ai {
+            if lower != ":ai" { ai_text.push(word.clone()) }
+        } else {
+            name.push(lower)
+        }
+    }
+    if !ai_text.is_empty() { filter.ai_text = .Some(std.text.join(ai_text, " ")) }
+    filter.name = std.text.join(name, " ")
+    filter
+}
