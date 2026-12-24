@@ -8,6 +8,9 @@ Package {
         Dep { name: "proto", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sqlite", caps: [.Clock], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
     ]
     // No C of our own. Functions other than `main` need this to provide the layers of `sqlite`.
     ffi: Ffi {}
