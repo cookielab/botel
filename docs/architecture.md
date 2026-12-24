@@ -88,7 +88,7 @@ Metrics, since [3.1](specs/3.1-metrics-store.md):
 - `metrics` has a row for each resource, scope and metric, with type, unit, temporality and the attributes of the resource. `metric_series` has one for each set of attributes of such a metric. A million series would store the resource a million times otherwise.
 - `metric_points(period, series_id, time_ms, variant, start_time_ms, value, count, sum, min, max, distribution_json)` has no `rowid`, and its first four columns are the key. A period is ten minutes. So the oldest points are next to each other, and deleting them frees whole pages. That took 44 bytes per point instead of 77 with an index on series and time and one on time.
 - `distribution_json` holds histogram buckets or summary quantiles. Rates, resets and percentiles are computed in Blood, per series first and then per group.
-- A point that is sent again is stored once. Others of the same series and millisecond get a `variant` of their own, because Sentry can send several increments in one.
+- A point that is sent again is stored once. Others of the same series and millisecond get a `variant` of their own, made from what they hold. So equal increments in one millisecond, which Sentry can send, would be one point. 4.2 has to add them up or tell them apart.
 
 Errors, in 4.1:
 
@@ -114,6 +114,8 @@ Which traces go, since [1.15](specs/1.15-store-limits.md):
 - Over the size limit, what is dated more than 14 hours ahead, the largest offset of a time zone, goes before all else.
 
 Points of metrics go by the same rules, in periods of ten minutes. Over the size limit, metrics that have more than half of it lose their oldest points before other live data, because an application that sends a thousand series fills that half in a day.
+
+Each step chooses, counts and deletes in one write transaction, because two servers may use the same file.
 
 Rejected: one generic table for all signals. It would rewrite phase 1 and lose the useful indexes.
 

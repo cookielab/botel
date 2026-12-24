@@ -71,6 +71,7 @@ Not included: PromQL, scraping, alerts, saved dashboards, exemplars, metrics in 
 
 - Stored items: `event`, `transaction`, `span`, `log`, `trace_metric`. Every other type is accepted, counted and discarded.
 - Tested with `@sentry/browser` and `@sentry/node` 11.29.0 in both `stream` and `static` trace modes, because version 11 streams spans by default, and with `@sentry/browser` 10.78.2 for the previous major version.
+- For 4.2: metrics store equal points of one series and millisecond once, as a retried export needs it. Equal increments from Sentry have to be added up or told apart first, see [3.1](specs/3.1-metrics-store.md#values).
 - Not included: `/store/`, source maps, issue states, alerts, releases, users, replay and profiling.
 
 ## What "1:1" means

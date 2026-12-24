@@ -107,7 +107,7 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 | `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui`. The service that query commands ask about if they get none, and that the terminal interface opens with instead of the last one |
 | `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints and the terminal interface lists |
 | `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints, and most logs of a service in the terminal interface |
-| `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs and traces are deleted. The age of a trace counts from its last span |
+| `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs, traces and points of metrics are deleted. The age of a trace counts from its last span, and points go up to ten minutes later |
 | `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs, traces and points of metrics are deleted, and metrics that have more than half of it go first. The write-ahead log beside the database is not part of it |
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
