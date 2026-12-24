@@ -179,16 +179,18 @@ pub fn Outbox.send(outbox: Outbox, endpoint: str, sends_last: bool, stop: std.sy
     loop {
         let is_last = stop.wait_timeout(PAUSE_NS)
         if is_last && !sends_last { return }
-        let (sent, lost) = (outbox.spans.stats().exported, outbox.logs.failed())
+        let (before, lost) = (outbox.spans.stats(), outbox.logs.failed())
         let count = log.otlp.drain_once(outbox.logs, logs)
         let problem: Option<str> = if outbox.logs.failed() > lost { outbox.logs.last_error() } else { .None }
         if (try exporter.flush_shared_all(outbox.spans)) is .Err(error) {
             problem = .Some(match error { .Http { detail, .. } => detail.clone(), other => "$other" })
         }
+        let after = outbox.spans.stats()
+        if after.rejected > before.rejected { problem = .Some("it rejected ${after.rejected - before.rejected} spans") }
         if problem is .Some(message) {
             if !is_failing { std.sys.Stdio.eprintln("botel: cannot send its own telemetry to $endpoint, so it is dropped: $message") }
             is_failing = true
-        } else if count > 0 || outbox.spans.stats().exported > sent {
+        } else if count > 0 || after.exported > before.exported {
             is_failing = false
         }
         if is_last { return }

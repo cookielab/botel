@@ -173,3 +173,16 @@ test("a server that lets nobody connect does not delay the stop", async () => {
 	}))
 	expect(Math.max(...times)).toBeLessThan(2500)
 }, 30_000)
+
+test("spans and logs that another server rejects are reported", async () => {
+	// Field 1 is the partial success, whose field 1 is the number of rejected items.
+	const reject = (path: string) => listen(createHttpServer((request, response) => {
+		request.resume().on("end", () => response.setHeader("content-type", "application/x-protobuf").end(request.url === path ? Uint8Array.of(0x0a, 2, 0x08, 1) : undefined))
+	}))
+	for (const [path, message] of [["/v1/traces", "it rejected 1 spans"], ["/v1/logs", "OTLP partial rejection (1 rejected)"]] as const) {
+		const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: await reject(path) })
+		await fetch(`${botel.url}/api/services`)
+		expect(await botel.stop()).toBe(0)
+		expect(botel.output.stderr).toContain(message)
+	}
+})
