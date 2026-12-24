@@ -54,6 +54,10 @@ test("every query command answers from the file, with a server and without one",
 		expect(ids(await query("search-traces", "", "attr.tenant=acme"))).toEqual(["t1"])
 		expect(ids(await query("search-traces", "shop", "status=error"))).toEqual(["t2"])
 		expect(ids(await query("search-traces", "shop", "POST", "status=ok"))).toEqual([])
+		// The service is that of the settings.
+		expect(ids(await query("search-traces", "status=error"))).toEqual(["t2"])
+		expect(ids(await query("search-spans", "attr.tenant=acme"))).toEqual(["s1"])
+		expect(ids(await query("search-logs", "attr.tenant=acme"))).toHaveLength(2)
 		expect(await query("trace-stats", "service", "error_rate")).toEqual([{ group: "shop", value: 0.5, count: 2 }])
 		expect(await query("trace-stats", "operation", "count", "status=error")).toEqual([{ group: "POST /order", value: 1, count: 1 }])
 		expect(await query("trace-stats", "operation", "count", "shop", "attr.tenant=acme")).toEqual([{ group: "GET /cart", value: 1, count: 1 }])
@@ -117,6 +121,12 @@ test("wrong arguments end with status 1 and nothing on stdout", async () => {
 	}
 	for (const [args, known] of [
 		[["search-traces", "shop", "state=error"], "status=<value>, attr.<key>=<value>"],
+		[["search-traces", "state=error"], "status=<value>, attr.<key>=<value>"],
+		[["search-spans", "state=error"], "parent=<value>, status=<value>"],
+		[["search-logs", "x=1"], "attr.<key>=<value>"],
+		[["traces", "status=error"], "takes only a service"],
+		[["logs", "attr.a=1"], "takes only a service"],
+		[["metrics", "x=1"], "takes only a service"],
 		[["search-traces", "shop", "status=bad"], "status must be ok or error"],
 		[["search-spans", "shop", "cart", "service=shop"], "parent=<value>, status=<value>"],
 		[["search-logs", "shop", "user_id=5"], "write a space instead of ="],

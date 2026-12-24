@@ -42,6 +42,25 @@ priv fn service_or_default(name: Option<str>, config: Config) -> Option<str> {
     if service.is_empty() { .None } else { .Some(service.clone()) }
 }
 
+/// The service and the filters of a command. Somebody who leaves out the service begins with a filter.
+priv fn split_service(service: Option<str>, filters: [str]) -> (Option<str>, Vec<str>) {
+    let (name, rest): (Option<str>, Vec<str>) = (service.clone(), [])
+    if service is .Some(text) && (is_filter(text) || filter_name(text) is .Some(_)) {
+        name = .None
+        rest.push(text.clone())
+    }
+    for filter in filters { rest.push(filter.clone()) }
+    (name, rest)
+}
+
+/// The service of a command that has no filters.
+priv fn only_service(service: Option<str>) -> Option<str> fails { BadFilter } {
+    if split_service(service, []).1.get_cloned(0) is .Some(text) {
+        fail BadFilter { message: "${std.json.encode(text)} is a filter, and this command takes only a service. botel help says which ones take filters" }
+    }
+    service.clone()
+}
+
 /// The first of `args` if it isn't a filter.
 priv fn leading(args: [str]) -> Option<str> {
     if args.len() > 0 && !args[0].is_empty() && !is_filter(args[0]) && filter_name(args[0]) is .None { .Some(args[0].clone()) } else { .None }
@@ -96,12 +115,13 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
     match command {
         .Services => std.json.encode(store.list_services(since_ms)?),
         .Traces { service, limit } => {
-            let filter = store.TraceFilter { since_ms, service: service_or_default(service, config) }
+            let filter = store.TraceFilter { since_ms, service: service_or_default(only_service(service)?, config) }
             std.json.encode(store.search_whole_traces(filter, std.num.min(limit ?? config.trace_limit, MAX_AMOUNT), now)?)
         },
         .Trace { trace_id } => std.json.encode(store.find_trace(trace_id, now, store.MAX_READ)?),
         .TraceSpans { trace_id } => std.json.encode(store.list_trace_spans(trace_id, now, store.MAX_READ)?),
-        .SearchSpans { service, filters } => {
+        .SearchSpans { service: given, filters: rest } => {
+            let (service, filters) = split_service(given, rest)
             let named = named_filters(filters, ["parent", "status"])?
             let filter = store.SpanFilter {
                 since_ms,
@@ -113,7 +133,8 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
             }
             std.json.encode(store.search_spans(filter, config.log_limit, now)?)
         },
-        .SearchTraces { service, filters } => {
+        .SearchTraces { service: given, filters: rest } => {
+            let (service, filters) = split_service(given, rest)
             let filter = store.TraceFilter {
                 since_ms,
                 service: service_or_default(service, config),
@@ -131,8 +152,9 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
             let filter = store.TraceFilter { since_ms, service: leading(filters), status, attributes: filters_from_args(filters)? }
             std.json.encode(store.trace_stats(filter, group_by, aggregate, GROUP_LIMIT, now)?)
         },
-        .Logs { service } => std.json.encode(store.search_logs(store.LogFilter { service: service_or_default(service, config), ..all_logs }, config.log_limit)?),
-        .SearchLogs { service, filters } => {
+        .Logs { service } => std.json.encode(store.search_logs(store.LogFilter { service: service_or_default(only_service(service)?, config), ..all_logs }, config.log_limit)?),
+        .SearchLogs { service: given, filters: rest } => {
+            let (service, filters) = split_service(given, rest)
             let _ = named_filters(filters, [])?
             let filter = store.LogFilter {
                 service: service_or_default(service, config),
@@ -153,7 +175,7 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
             let .Some(counted) = store.FacetType.parse(facet_type) else { fail QueryFailed { message: "the type must be traces or logs" } }
             std.json.encode(store.list_facets(counted, field, .None, .None, since_ms, GROUP_LIMIT, now)?)
         },
-        .Metrics { service } => std.json.encode(store.list_metrics(since_ms, if service == .Some("") { .None } else { service.clone() }, .None, store.MAX_METRICS)?),
+        .Metrics { service } => std.json.encode(store.list_metrics(since_ms, if service == .Some("") { .None } else { only_service(service)? }, .None, store.MAX_METRICS)?),
         .MetricAttributes { name, filters } => {
             let named = named_filters(filters, ["key", "lookback", "limit"])?
             let params = list_params(server.ATTRIBUTE_LIST, named)?
