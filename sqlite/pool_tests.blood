@@ -226,16 +226,16 @@ test "a reader answers while another process holds the write lock, and the write
             let lock = sql.Db.begin(.Immediate)?
             // Opening needs no lock either, because the file already has its settings.
             provide { File.Open(path, .{}) } {
-                let wrote: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+                let wrote = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move wrote)
                 let _ = all {
                     {
                         insert_as_writer(1)?
-                        wrote.store(true, .Release)
+                        wrote.notify_all()
                     },
                     {
-                        std.sys.Clock.sleep(std.time.millis(100))
+                        assert !wrote.wait_timeout(100_000_000)
                         assert count_as_reader()? == 0
-                        assert !wrote.load(.Acquire)
                         sql.Db.rollback(lock)?
                     },
                 }
