@@ -73,7 +73,7 @@ Not included: PromQL, scraping, alerts, saved dashboards, exemplars, metrics in 
 
 - Stored items: `event`, `transaction`, `span`, `log`, `trace_metric`. Every other type is accepted, counted and discarded.
 - Tested with `@sentry/browser` and `@sentry/node` 11.29.0 in both `stream` and `static` trace modes, because version 11 streams spans by default, and with `@sentry/browser` 10.78.2 for the previous major version.
-- A web page may fill at most a quarter of the size limit with everything it sends, together with all errors, see [4.2](specs/4.2-sentry-telemetry.md#what-limits-a-web-page).
+- Services lose nothing because of web pages, as long as they need at most three quarters of the size limit, see [4.2](specs/4.2-sentry-telemetry.md#what-limits-a-web-page).
 - Not included: `/store/`, source maps, issue states, alerts, releases, users, replay and profiling.
 
 ## What "1:1" means

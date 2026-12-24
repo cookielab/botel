@@ -99,7 +99,7 @@ Errors, since [4.1](specs/4.1-sentry-errors.md):
 Transactions, spans, logs and metrics of Sentry, since [4.2](specs/4.2-sentry-telemetry.md):
 
 - They become the records that the OTLP decoders make, in the shared tables. The spec has every field.
-- `page_bytes` of `spans`, `trace_summaries` and `logs` is about what a row takes if a page in a browser has sent it, and 0 otherwise. Metrics and series of pages have negative IDs, so that their points are next to each other in each period.
+- `page_bytes` of `spans`, `trace_summaries`, `logs` and `error_events` is about what a row takes if a page in a browser has sent it, and 0 otherwise. Metrics and series of pages have negative IDs, so that their points are next to each other in each period.
 - A trace is called after its earliest root. Motel's lists take the first name of the alphabet, but a page has a root for each interaction.
 
 Rules for all tables:
@@ -119,7 +119,7 @@ Which traces go, since [1.15](specs/1.15-store-limits.md):
 - Logs go by their own time, never with their trace, because a trace that looks finished may still be running.
 - Over the size limit, what is dated more than 14 hours ahead, the largest offset of a time zone, goes before all else.
 
-Points of metrics go by the same rules, in periods of ten minutes. Over the size limit, metrics that have more than half of it lose their oldest points before other live data, because an application that sends a thousand series fills that half in a day. Errors go by their own time. **Errors and everything that pages in a browser have sent may keep a quarter of the limit together**, and what is beyond that goes first, because a page can send without a pause.
+Points of metrics go by the same rules, in periods of ten minutes. Over the size limit, metrics that have more than half of it lose their oldest points before other live data, because an application that sends a thousand series fills that half in a day. Errors go by their own time. Those beyond a quarter of the limit go first too, because an application can send them without a pause. **What pages in a browser have sent goes before all else**, as far as it has more than a quarter together with all errors, and down to an eighth if the database is still too large. So a service loses nothing because of pages up to three quarters of the limit. A page makes room in the request that it sends.
 
 Each step chooses, counts and deletes in one write transaction, because two servers may use the same file.
 
