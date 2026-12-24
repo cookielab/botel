@@ -18,6 +18,8 @@ pub struct Envelope {
     pub event_id: Option<str>,
     /// The key in its DSN.
     pub key: Option<str>,
+    /// The name of the SDK and its version.
+    pub sdk: (Option<str>, Option<str>),
     pub items: Vec<Item>,
 }
 
@@ -62,7 +64,8 @@ priv fn key_of(dsn: str) -> Option<str> {
 pub fn Envelope.parse(body: [u8]) -> Envelope fails { Malformed } {
     let end = line_end(body, 0)
     let head = header(body, 0, end)?
-    let envelope = Envelope { event_id: text(head, "event_id"), key: key_of(text(head, "dsn") ?? ""), items: [] }
+    let sdk = field(head, "sdk") ?? std.json.Cursor.new("{}")
+    let envelope = Envelope { event_id: text(head, "event_id"), key: key_of(text(head, "dsn") ?? ""), sdk: (text(sdk, "name"), text(sdk, "version")), items: [] }
     let at = end + 1
     while at < body.len {
         end = line_end(body, at)

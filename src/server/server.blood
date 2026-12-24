@@ -275,8 +275,8 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: 
         if is_observed {
             outbox.count_request(req, response.status, waited_ns + std.sys.Clock.now().saturating_sub(started_ns))
             if meta.route_id == ENVELOPE_ROUTE {
-                outbox.count_items("errors", counts.stored_errors, 0, counts.refused_errors)
-                for (signal, dropped) in [("traces", counts.traces), ("logs", counts.logs), ("metrics", counts.metrics), ("other", counts.other)] { outbox.count_items(signal, 0, dropped, 0) }
+                for (signal, outcome) in [("errors", counts.errors), ("traces", counts.traces), ("logs", counts.logs), ("metrics", counts.metrics)] { outbox.count_items(signal, outcome.stored, 0, outcome.refused) }
+                outbox.count_items("other", 0, counts.other, 0)
             }
             let left = items.sent.saturating_sub(items.stored)
             if items.sent > 0 { outbox.count_items(signal_name(meta), items.stored, if response.status == 200 { left } else { 0 }, if response.status == 200 { 0 } else { left }) }

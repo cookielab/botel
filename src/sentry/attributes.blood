@@ -1,0 +1,108 @@
+namespace botel.sentry
+
+/// Who has sent an envelope.
+pub struct Sender {
+    /// The key of the DSN. Its items can name another service.
+    pub service_name: str,
+    /// The page in a browser that sent it, as the browser says.
+    pub origin: Option<str>,
+    pub sdk: (Option<str>, Option<str>),
+}
+
+/// What an item becomes, and how many of its spans, logs or points can't be stored.
+pub struct Decoded<T> {
+    /// One for each service.
+    pub records: Vec<T> = [],
+    priv places: std.SecureMap<str, u64>,
+    pub count: u64 = 0,
+    pub left_out: u64 = 0,
+    /// Why the first of them can't.
+    pub reason: str = "",
+}
+
+/// Where the records of the service are, or will be if it is new. The place of that is the length of the list.
+pub fn Decoded.place<T>(mut decoded: Decoded<T>, service_name: str) -> u64 {
+    if decoded.places.get_cloned(service_name) is .Some(at) { return at }
+    decoded.places.insert(service_name.clone(), decoded.records.len())
+    decoded.records.len()
+}
+
+pub fn Decoded.leave_out<T>(mut decoded: Decoded<T>, reason: str) {
+    if decoded.left_out == 0 { decoded.reason = reason.clone() }
+    decoded.left_out += 1
+}
+
+/// The attribute that Botel adds to all that a page has sent, whatever the page says there.
+priv const ORIGIN: str = "botel.page.origin"
+
+/// Attributes that aren't stored: the name of the service, which its resource has, those of the SDK, which are the same
+/// everywhere, and the place of a log or metric in its millisecond.
+priv fn is_skipped(key: str) -> bool { key == ORIGIN || key is "service.name" | "sentry.sdk.name" | "sentry.sdk.version" | "sentry.sdk.integrations" | "sentry.trace_lifecycle" | "sentry.timestamp.sequence" }
+
+/// The most bytes of a name that every record repeats. Otherwise a small envelope could fill the memory.
+priv const MAX_REPEATED: u64 = 200
+
+priv fn cut(text: str) -> str { text[..std.text.floor_char_boundary(text, MAX_REPEATED)].clone() }
+
+pub fn Sender.scope_name(sender: Sender) -> Option<str> { if sender.sdk.0 is .Some(name) { .Some(cut(name)) } else { .None } }
+
+priv fn new_map<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { Unusable } {
+    std.SecureMap.new() catch { std.sys.IoError { .. } => fail Unusable { reason: "the system gives no random numbers" } }
+}
+
+/// The attributes that all records of one service in an envelope share.
+pub fn Sender.resource(sender: Sender, service_name: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { Unusable } {
+    let attributes = new_map()?
+    attributes.insert("service.name", service_name.clone())
+    if sender.origin is .Some(origin) { attributes.insert(ORIGIN.clone(), cut(origin)) }
+    attributes
+}
+
+/// A value as one line of text, or `.None` for `null`. Lists of lists and objects stay JSON.
+priv fn scalar_text(value: std.json.Cursor) -> Option<str> {
+    match (try value.kind()).ok()? {
+        .Str => (try value.as_str()).ok(),
+        .Null => .None,
+        _ => (try std.text.from_utf8_slice(value.raw() ?? [])).ok(),
+    }
+}
+
+/// The same with spaces between the items of a list, as OTLP's have them.
+priv fn value_text(value: std.json.Cursor) -> Option<str> {
+    if !((try value.kind()).ok()? is .Array) { return scalar_text(value) }
+    let parts: Vec<str> = []
+    let list = value
+    while next(mut list) is .Some(item) { if scalar_text(item) is .Some(part) && !part.is_empty() { parts.push(part) } }
+    .Some(std.text.join(parts, " "))
+}
+
+/// The next field of an object, or `.None` at its end and for anything else.
+priv fn next_field(mut object: std.json.Cursor) -> Option<std.json.Field> from { object } {
+    match try object.next_field() {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+/// Adds the fields of an object as attributes. A value can be in an object with its type.
+priv fn add_attributes(mut attributes: std.SecureMap<str, str>, object: Option<std.json.Cursor>, prefix: str = "") {
+    let .Some(fields) = object else { return }
+    while next_field(mut fields) is .Some(pair) {
+        let key = "$prefix${pair.key_str() ?? ""}"
+        if is_skipped(key) { continue }
+        if value_text(field(pair.value, "value") ?? pair.value) is .Some(value) { attributes.insert(key, value) }
+    }
+}
+
+/// The attribute `key` of an object with attributes, unless it is empty.
+priv fn attribute(object: Option<std.json.Cursor>, key: str) -> Option<str> {
+    let found = field(object?, key)?
+    let value = value_text(field(found, "value") ?? found)?
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// The service that `name` means, or that of the DSN if it is empty.
+pub fn Sender.service(sender: Sender, name: str) -> str {
+    let service_name = service_of(name)
+    if service_name.is_empty() { sender.service_name.clone() } else { service_name }
+}

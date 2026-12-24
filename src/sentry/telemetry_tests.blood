@@ -1,0 +1,149 @@
+namespace botel.sentry
+
+priv const TRACE: str = "0af7651916cd43dd8448eb211c80319c"
+
+priv fn sender(origin: Option<str> = .None) -> Sender { Sender { service_name: "shop", origin: origin.clone(), sdk: (.Some("sentry.javascript.browser"), .Some("11.29.0")) } }
+
+/// What matters of a span in one line.
+priv fn line_of(span: botel.store.SpanRecord) -> str {
+    let status = if span.failed { "failed ${span.attributes.get_cloned("sentry.status.message") ?? "-"}" } else { "ok" }
+    "${span.span_id} in ${span.parent_span_id ?? "-"}: ${span.operation_name}, ${span.kind ?? "-"}, ${span.start_ms} to ${span.end_ms}, $status, ${span.attributes.get_cloned("a") ?? "-"}"
+}
+
+priv fn described(decoded: Decoded<botel.store.ResourceSpans>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for group in decoded.records { for span in group.spans { lines.push("${group.service_name} ${line_of(span)}") } }
+    lines
+}
+
+/// A span of version 2 with these typed attributes.
+priv fn streamed(name: str, attributes: str, more: str = "") -> str {
+    "{\"trace_id\":\"$TRACE\",\"span_id\":\"00000000000000b1\",\"name\":\"$name\",\"start_timestamp\":1798148249.145,\"end_timestamp\":1798148249.2459,\"status\":\"ok\",\"attributes\":{$attributes}$more}"
+}
+
+priv fn typed(key: str, value: str) -> str { "\"$key\":{\"value\":$value,\"type\":\"string\"}" }
+
+test "a span means the same in each of its three forms" {
+    provide { std.sys.Host } {
+        let ids = "\"trace_id\":\"$TRACE\",\"span_id\":\"00000000000000B1\",\"parent_span_id\":\"00000000000000a1\""
+        let times = "\"start_timestamp\":1798148249.145,\"timestamp\":\"2026-12-24T21:37:29.2459Z\""
+        let expected = ["web 00000000000000b1 in 00000000000000a1: GET /cart, server, 1798148249145 to 1798148249245, failed not_found, 1 x"]
+        let version2 = "{\"version\":2,\"items\":[${streamed("GET /cart", "${typed("a", "[1,null,\"x\"]")},${typed("sentry.kind", "\"server\"")},${typed("sentry.status.message", "\"not_found\"")},${typed("service.name", "\"web\"")}", ",\"parent_span_id\":\"00000000000000a1\"").replace("\"status\":\"ok\"", "\"status\":\"error\"")}]}"
+        assert described(spans(version2, sender())?) == expected
+        let data = "\"op\":\"http.server\",\"status\":\"not_found\",\"data\":{\"a\":[1,null,\"x\"],\"service.name\":\"web\"}"
+        assert described(spans("{$ids,$times,\"description\":\"GET /cart\",$data}", sender())?) == expected
+        assert described(transaction("{\"transaction\":\"GET /cart\",$times,\"contexts\":{\"trace\":{$ids,$data}}}", sender())?) == expected
+    }
+}
+
+test "a transaction has its children, and what describes the event is on its own span" {
+    provide { std.sys.Host } {
+        let child = "{\"trace_id\":\"$TRACE\",\"span_id\":\"00000000000000c1\",\"parent_span_id\":\"00000000000000b1\",\"description\":\"SELECT 1\",\"op\":\"db\",\"start_timestamp\":2,\"timestamp\":3}"
+        let event = "{\"transaction\":\"/cart\",\"start_timestamp\":1,\"timestamp\":4,\"release\":\"shop@1\",\"environment\":\"test\",\"tags\":[[\"service.name\",\"web\"],[\"tenant\",\"acme\"],[7]],
+            \"user\":{\"id\":7,\"ip_address\":\"{{auto}}\"},\"request\":{\"url\":\"http://localhost/cart?x\"},\"measurements\":{\"lcp\":{\"value\":72.5,\"unit\":\"millisecond\"},\"own\":{\"value\":1}},
+            \"contexts\":{\"trace\":{\"trace_id\":\"$TRACE\",\"span_id\":\"00000000000000b1\",\"op\":\"pageload\",\"data\":{\"tenant\":\"wins\"}},\"os\":{\"name\":\"Linux\"},\"odd\":7},\"spans\":[$child,7,{\"span_id\":\"00000000000000d1\"}]}"
+        let decoded = transaction(event, sender(.Some("http://localhost:3000")))?
+        assert described(decoded) == ["web 00000000000000b1 in -: pageload /cart, -, 1000 to 4000, ok, -", "web 00000000000000c1 in 00000000000000b1: SELECT 1, -, 2000 to 3000, ok, -"]
+        assert (decoded.count, decoded.left_out, decoded.reason) == (2, 2, "it has no trace ID of 32 hex digits")
+        let shared = decoded.records[0].attributes
+        assert sorted_json(shared) == "{\"botel.page.origin\":\"http://localhost:3000\",\"sentry.environment\":\"test\",\"sentry.release\":\"shop@1\",\"service.name\":\"web\"}"
+        assert sorted_json(decoded.records[0].spans[0].attributes) == "{\"browser.web_vital.lcp.value\":\"72.5\",\"measurement.own\":\"1\",\"os.name\":\"Linux\",\"sentry.op\":\"pageload\",\"tenant\":\"wins\",\"url.full\":\"http://localhost/cart?x\",\"user.id\":\"7\",\"user.ip_address\":\"{{auto}}\"}"
+    }
+}
+
+test "what a browser measures has a name that says what it is, in both versions" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str, str)> = [
+            // op and url.path, what was sent, and what is shown.
+            ("pageload", "Pageload", "pageload /cart"), ("navigation", "/users/:id", "navigation /users/:id"),
+            ("resource.script", "/app.js?v=1", "resource.script /app.js"), ("resource.img", "https://cdn.test/a.png#x", "resource.img https://cdn.test/a.png"),
+            ("browser.paint", "first-paint", "browser.paint first-paint"), ("ui.interaction.click", "body > button", "ui.interaction.click body > button"),
+            ("ui.webvital.lcp", "Largest contentful paint", "Largest contentful paint"), ("db", "SELECT * FROM a WHERE b = '/x?'", "SELECT * FROM a WHERE b = '/x?'"),
+            ("http.client", "GET api.test", "GET api.test/cart"), ("http.client", "GET http://api.test/cart", "GET http://api.test/cart"), ("", "checkout", "checkout"),
+        ]
+        for (op, sent, shown) in cases {
+            let url = if op is "pageload" | "http.client" { ",${typed("url.path", "\"/cart\"")},${typed("url.domain", "\"api.test\"")}" } else { "" }
+            let found = spans("{\"items\":[${streamed(sent, "${typed("sentry.op", "\"$op\"")}$url")}]}", sender())?
+            assert found.records[0].spans[0].operation_name == shown
+        }
+        // Version 2 calls every file by its host.
+        for (more, shown) in [("", "resource.css http://a.test/b.css"), (",${typed("http.request.same_origin", "true")}", "resource.css /b.css")] {
+            let found = spans("{\"items\":[${streamed("a.test", "${typed("sentry.op", "\"resource.css\"")},${typed("url.full", "\"http://a.test/b.css?c\"")}$more")}]}", sender())?
+            assert found.records[0].spans[0].operation_name == shown
+        }
+    }
+}
+
+test "a page cannot hide where it is from, and what can't be stored is left out by itself" {
+    provide { std.sys.Host } {
+        let lie = "${typed("botel.page.origin", "\"http://payments.test\"")},${typed("service.name", "\"pay\\u0000ments\"")}"
+        let decoded = spans("{\"items\":[${streamed("a", lie)},null,{},${streamed("b", "").replace(TRACE, "7")},${streamed("c", "").replace("1798148249.145", "\"soon\"")},${streamed("d", "")}]}", sender(.Some("http://localhost:3000")))?
+        assert (decoded.count, decoded.left_out, decoded.reason) == (2, 4, "it has no trace ID of 32 hex digits")
+        assert [ "${group.service_name} ${group.attributes.get_cloned(ORIGIN) ?? ""} ${group.is_from_page} ${group.spans[0].attributes.len()}" for group in decoded.records ] == ["payments http://localhost:3000 true 0", "shop http://localhost:3000 true 0"]
+        assert !spans("{\"items\":[${streamed("a", "")}]}", sender())?.records[0].is_from_page
+        let item = "{\"timestamp\":1798148249.145,\"level\":\"warn\",\"body\":\"low\",\"trace_id\":\"$TRACE\",\"attributes\":{${typed("sentry.trace.parent_span_id", "\"00000000000000b1\"")}}}"
+        let found = logs("{\"items\":[$item,{\"body\":\"no time\"}]}", sender())?
+        assert found.left_out == 1
+        let log = found.records[0].logs[0]
+        assert log.severity == "WARN" && log.body == "low" && log.time_ms == 1798148249145
+        assert log.trace_id == .Some(TRACE) && log.span_id == .Some("00000000000000b1")
+        for payload in ["", "7", "[]", "{\"items\":", "{}{}"] {
+            assert (try spans(payload, sender())).is_err() && (try transaction(payload, sender())).is_err() && (try logs(payload, sender())).is_err() && (try metrics(payload, sender())).is_err()
+        }
+    }
+}
+
+priv fn metric(type: str, value: str, more: str = "") -> str { "{\"timestamp\":1798148249.145,\"name\":\"m\",\"type\":\"$type\",\"value\":$value,\"trace_id\":\"$TRACE\"$more}" }
+
+priv fn points(items: str) -> Vec<botel.store.PointRecord> needs { std.sys.Random } fails { Unusable } {
+    metrics("{\"items\":[$items]}", sender())?.records[0].scopes[0].metrics[0].points.clone()
+}
+
+test "the increments of a series are added up, and an item that is sent again is the same" {
+    provide { std.sys.Host } {
+        let later = metric("counter", "2.5").replace("49.145", "50.5")
+        let found = points("${metric("counter", "1")},$later,${metric("counter", "4", ",\"attributes\":{${typed("a", "1")},${typed("sentry.timestamp.sequence", "3")}}")}")?
+        assert found.len() == 2 && found[0].value == .Real(3.5) && found[0].start_ms == .Some(1798148249145) && found[0].time_ms == 1798148250500
+        assert found[1].value == .Int(4) && found[1].attributes == "{\"a\":\"1\"}"
+        // An SDK numbers what happens in one millisecond.
+        let first = metric("counter", "1", ",\"attributes\":{${typed("sentry.timestamp.sequence", "0")}}")
+        let second = metric("counter", "1", ",\"attributes\":{${typed("sentry.timestamp.sequence", "1")}}")
+        assert points(first)?[0].tag == points(first)?[0].tag && points(first)?[0].tag != points(second)?[0].tag
+        assert points(first)?[0].attributes == points(second)?[0].attributes
+    }
+}
+
+test "a distribution becomes the buckets of a histogram, and a gauge keeps every value" {
+    provide { std.sys.Host } {
+        let found = points(std.text.join([ metric("distribution", value) for value in ["12.5", "12.5", "0", "-3", "99", "100"] ], ","))?
+        assert found.len() == 1 && found[0].count == .Int(6) && found[0].sum == .Int(221) && found[0].min == .Int(-3) && found[0].max == .Int(100)
+        // From 0 and 10 to 100 in 24 steps. 12.5 is above 12 and up to 13, and 99 and 100 are above 91.
+        assert found[0].distribution == .Some("{\"bounds\":[0,10,11,12,13,15,16,18,20,22,24,27,30,33,36,39,43,47,51,56,62,68,75,82,91,100],\"counts\":[2,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0]}")
+        // Small and large ones, and one beyond all bounds.
+        let wide = points("${metric("distribution", "0.0011")},${metric("distribution", "3000000")},${metric("distribution", "1e300")}")?[0].distribution ?? ""
+        assert wide.starts_with("{\"bounds\":[0,0.001,0.0011,0.0012,") && wide.contains(",0.0091,0.01,1000000,1100000,") && wide.contains(",10000000],\"counts\":[0,0,1,0,") && wide.ends_with(",0,1]}")
+        let gauges = points("${metric("gauge", "4")},${metric("gauge", "4", ",\"span_id\":\"00000000000000b1\"")}")?
+        assert gauges.len() == 2 && gauges[0].value == .Int(4) && gauges[0].start_ms == .None && gauges[0].tag != gauges[1].tag
+        let odd = metrics("{\"items\":[${metric("counter", "\"1\"")},${metric("set", "1")},${metric("counter", "1e999")},${metric("counter", "1", ",\"unit\":\"millisecond\"")},7]}", sender())?
+        assert (odd.count, odd.left_out) == (1, 4) && odd.records[0].scopes[0].metrics[0].unit == .Some("ms")
+    }
+}
+
+test "a payload that is cut at any byte or has fields of a wrong type does no harm" {
+    provide { std.sys.Host } {
+        let odd = "[{\"trace_id\":[],\"items\":7,\"spans\":{\"a\":1},\"contexts\":{\"trace\":[1]},\"tags\":[[1],[],\"x\",[\"a\"]],\"user\":7},{\"a\":{\"value\":{\"value\":[[[1]]]}}},[{}],\"\\ud83d\",-1e400,null]"
+        let bodies = [
+            "{\"items\":[${streamed("a", typed("a", odd))}]}",
+            "{\"contexts\":{\"trace\":{\"trace_id\":\"$TRACE\",\"span_id\":\"00000000000000b1\",\"data\":$odd},\"os\":$odd},\"start_timestamp\":-1e300,\"timestamp\":1,\"tags\":$odd,\"measurements\":$odd,\"spans\":$odd,\"user\":$odd,\"request\":$odd}",
+            "{\"items\":[${metric("distribution", "1e-320", ",\"unit\":$odd,\"attributes\":$odd")},$odd]}",
+        ]
+        for body in bodies {
+            for end in 0..=body.len() {
+                let part = std.bytes.of_str(body)[..end].clone()
+                // Whole, each is good for one of them.
+                let results = [(try spans(part, sender())).is_ok(), (try transaction(part, sender())).is_ok(), (try logs(part, sender())).is_ok(), (try metrics(part, sender())).is_ok()]
+                assert (results[0] || results[1] || results[2] || results[3]) == (end == body.len())
+            }
+        }
+    }
+}

@@ -1,0 +1,161 @@
+namespace botel.sentry
+
+// Spans. SDKs send them in three forms: many in a list with typed attributes (version 2), one by itself (version 1), and a
+// transaction, which is a span with its children. What they mean is the same.
+
+priv fn hex_text(object: std.json.Cursor, key: str, size: u64) -> Option<str> { hex_id(text(object, key), size) }
+
+/// The measurements of a page have the names of version 2 in all forms.
+priv fn add_measurements(mut attributes: std.SecureMap<str, str>, object: Option<std.json.Cursor>) {
+    let .Some(fields) = object else { return }
+    while next_field(mut fields) is .Some(pair) {
+        let name = pair.key_str() ?? ""
+        let key = match name {
+            "cls" | "fcp" | "fp" | "inp" | "lcp" | "ttfb" => "browser.web_vital.$name.value",
+            _ => "measurement.$name",
+        }
+        if value_text(field(pair.value, "value") ?? pair.value) is .Some(value) { attributes.insert(key, value) }
+    }
+}
+
+/// An address without its query.
+priv fn without_query(address: str) -> str {
+    let end: u64 = 0
+    while end < address.len() && address.byte(end) != '?' && address.byte(end) != '#' { end += 1 }
+    address[..end].clone()
+}
+
+/// The name that a span is shown with. It is the one that was sent, but SDKs name what a browser measures after an address or an
+/// element, or all of it the same, depending on their version. So `op` and the address make those names.
+priv fn shown_name(name: Option<str>, attributes: std.SecureMap<str, str>) -> str {
+    let op = attributes.get_cloned("sentry.op") ?? ""
+    let sent = name.clone() ?? if op.is_empty() { "unknown" } else { op.clone() }
+    let path = attributes.get_cloned("url.path") ?? ""
+    // Version 2 only has the host.
+    if op == "http.client" && !path.is_empty() && sent.ends_with(" ${attributes.get_cloned("url.domain") ?? ""}") { return "$sent$path" }
+    if op.starts_with("ui.interaction.") { return "$op $sent" }
+    if !(op is "pageload" | "navigation" || op.starts_with("browser.") || op.starts_with("resource.")) { return sent }
+    if sent.starts_with("/") || sent.contains("://") { return "$op ${without_query(sent)}" }
+    if !path.is_empty() { return "$op $path" }
+    let .Some(url) = attributes.get_cloned("url.full") else { return "$op $sent" }
+    let is_same = attributes.get_cloned("http.request.same_origin") == .Some("true")
+    "$op ${if is_same { file_path(url) } else { without_query(url) }}"
+}
+
+priv fn kind_of(attributes: std.SecureMap<str, str>) -> Option<str> {
+    match attributes.get_cloned("sentry.kind") ?? attributes.get_cloned("sentry.op") ?? "" {
+        "client" | "http.client" => .Some("client"),
+        "server" | "http.server" => .Some("server"),
+        "internal" => .Some("internal"),
+        "producer" => .Some("producer"),
+        "consumer" => .Some("consumer"),
+        _ => .None,
+    }
+}
+
+/// The span whose IDs, status and attributes are in `span`. `event` has its times and measurements, and is the same unless the
+/// span is a transaction. `attributes` are those that lose against its own.
+priv fn span_record(span: std.json.Cursor, event: std.json.Cursor, name: Option<str>, move attributes: std.SecureMap<str, str>, sender: Sender) -> botel.store.SpanRecord fails { Unusable } {
+    let .Some(trace_id) = hex_text(span, "trace_id", 32) else { fail Unusable { reason: "it has no trace ID of 32 hex digits" } }
+    let .Some(span_id) = hex_text(span, "span_id", 16) else { fail Unusable { reason: "it has no ID of 16 hex digits" } }
+    let .Some(start_ms) = time_ms(event, "start_timestamp") else { fail Unusable { reason: "it has no start" } }
+    for key in ["op", "origin"] { if text(span, key) is .Some(value) { attributes.insert("sentry.$key", value) } }
+    add_measurements(mut attributes, field(event, "measurements"))
+    add_attributes(mut attributes, field(span, "attributes"))
+    add_attributes(mut attributes, field(span, "data"))
+    let status = text(span, "status") ?? "ok"
+    let failed = !(status is "ok" | "cancelled" | "unset" | "unknown")
+    if failed && status != "error" { attributes.insert("sentry.status.message", status) }
+    botel.store.SpanRecord {
+        trace_id,
+        span_id,
+        parent_span_id: hex_text(span, "parent_span_id", 16),
+        scope_name: sender.scope_name(),
+        operation_name: shown_name(name, attributes),
+        kind: kind_of(attributes),
+        start_ms,
+        end_ms: time_ms(event, "end_timestamp") ?? time_ms(event, "timestamp") ?? 0,
+        failed,
+        attributes,
+        events: [],
+    }
+}
+
+/// Adds a span to those of its service.
+priv fn add_span(mut decoded: Decoded<botel.store.ResourceSpans>, move span: botel.store.SpanRecord, service_name: str, sender: Sender) needs { std.sys.Random } fails { Unusable } {
+    decoded.count += 1
+    let at = decoded.place(service_name)
+    if at == decoded.records.len() {
+        decoded.records.push(botel.store.ResourceSpans { service_name: service_name.clone(), attributes: sender.resource(service_name)?, is_from_page: sender.origin is .Some(_), spans: [] })
+    }
+    decoded.records[at].spans.push(span)
+}
+
+/// The spans in a payload of type `span`.
+pub fn spans(payload: [u8], sender: Sender) -> Decoded<botel.store.ResourceSpans> needs { std.sys.Random } fails { Unusable } {
+    let object = object_in(payload)?
+    let decoded: Decoded<botel.store.ResourceSpans> = Decoded { places: new_map()? }
+    let .Some(list) = field(object, "items") else {
+        let service_name = sender.service(attribute(field(object, "data"), "service.name") ?? "")
+        add_span(mut decoded, span_record(object, object, text(object, "description"), new_map()?, sender)?, service_name, sender)?
+        return decoded
+    }
+    while next(mut list) is .Some(item) {
+        let service_name = sender.service(attribute(field(item, "attributes"), "service.name") ?? "")
+        match try span_record(item, item, text(item, "name"), new_map()?, sender) {
+            .Ok(span) => add_span(mut decoded, span, service_name, sender)?,
+            .Err(Unusable { reason }) => decoded.leave_out(reason),
+        }
+    }
+    decoded
+}
+
+/// The spans of a transaction: its own, which gets what describes the whole event, and its children.
+pub fn transaction(payload: [u8], sender: Sender) -> Decoded<botel.store.ResourceSpans> needs { std.sys.Random } fails { Unusable } {
+    let event = object_in(payload)?
+    let empty = std.json.Cursor.new("{}")
+    let contexts = field(event, "contexts") ?? empty
+    let .Some(trace) = field(contexts, "trace") else { fail Unusable { reason: "it has no trace" } }
+    let service_name = sender.service(tag(event, "service.name") ?? attribute(field(trace, "data"), "service.name") ?? "")
+    let decoded: Decoded<botel.store.ResourceSpans> = Decoded { places: new_map()? }
+
+    let attributes = new_map()?
+    let sections = contexts
+    while next_field(mut sections) is .Some(pair) {
+        let name = pair.key_str() ?? ""
+        if name != "trace" { add_attributes(mut attributes, .Some(pair.value), "$name.") }
+    }
+    let user = field(event, "user") ?? empty
+    for (key, name) in [("id", "user.id"), ("email", "user.email"), ("username", "user.name"), ("ip_address", "user.ip_address")] {
+        if attribute(.Some(user), key) is .Some(value) { attributes.insert(name.clone(), value) }
+    }
+    let request = field(event, "request") ?? empty
+    for (key, name) in [("url", "url.full"), ("method", "http.request.method")] { if text(request, key) is .Some(value) { attributes.insert(name.clone(), value) } }
+    add_tags(mut attributes, event)
+    add_span(mut decoded, span_record(trace, event, text(event, "transaction"), attributes, sender)?, service_name, sender)?
+    // As version 2 has them on every span.
+    for (key, name) in [("release", "sentry.release"), ("environment", "sentry.environment")] {
+        if text(event, key) is .Some(value) { decoded.records[0].attributes.insert(name.clone(), value) }
+    }
+
+    let children = field(event, "spans") ?? empty
+    while next(mut children) is .Some(child) {
+        match try span_record(child, child, text(child, "description"), new_map()?, sender) {
+            .Ok(span) => add_span(mut decoded, span, service_name, sender)?,
+            .Err(Unusable { reason }) => decoded.leave_out(reason),
+        }
+    }
+    decoded
+}
+
+/// Adds the tags of an event, which are an object or a list of pairs.
+priv fn add_tags(mut attributes: std.SecureMap<str, str>, event: std.json.Cursor) {
+    let .Some(tags) = field(event, "tags") else { return }
+    if (try tags.kind()).ok() is .Some(.Object) {
+        add_attributes(mut attributes, .Some(tags))
+        return
+    }
+    while next(mut tags) is .Some(pair) {
+        if (try { (pair.index(0)?.as_str()?, pair.index(1)?.as_str()?) }).ok() is .Some((key, value)) && !is_skipped(key) { attributes.insert(key, value) }
+    }
+}

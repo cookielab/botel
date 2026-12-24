@@ -2,15 +2,31 @@ namespace botel.server
 
 // Envelopes of Sentry's SDKs.
 
-/// What was in an envelope. Everything but errors is only counted until 4.2.
-@derive(Copy)
+/// How many errors, spans, logs or points of an envelope were stored, and how many not.
+priv struct Outcome {
+    stored: u64 = 0,
+    refused: u64 = 0,
+    /// Why the first of them wasn't. An envelope can have a million, so there is one line on stderr for all.
+    reason: str = "",
+}
+
+/// What was in an envelope.
 priv struct EnvelopeCounts {
-    stored_errors: u64 = 0,
-    refused_errors: u64 = 0,
-    traces: u64 = 0,
-    logs: u64 = 0,
-    metrics: u64 = 0,
+    errors: Outcome = Outcome {},
+    traces: Outcome = Outcome {},
+    logs: Outcome = Outcome {},
+    metrics: Outcome = Outcome {},
     other: u64 = 0,
+}
+
+/// What an envelope has besides its error. All of a kind are stored at once, because it can have a million items.
+priv struct Telemetry {
+    spans: Vec<botel.store.ResourceSpans> = [],
+    logs: Vec<botel.store.ResourceLogs> = [],
+    metrics: Vec<botel.store.ResourceMetrics> = [],
+    /// What it would write, as for OTLP.
+    bytes: u64 = 0,
+    objects: u64 = 0,
 }
 
 @derive(std.Json)
@@ -32,8 +48,7 @@ priv fn sent_key(req: http.Request) -> Option<str> {
     .None
 }
 
-/// Stores the error in an envelope and counts everything else. What it refuses by itself doesn't fail the envelope, because SDKs
-/// drop all of it then.
+/// Stores what is in an envelope. What it refuses by itself doesn't fail the envelope, because SDKs drop all of it then.
 priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held>, mut counts: EnvelopeCounts) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     try {
         match unpack(req, conn, held, ["gzip", "deflate", "zstd", "br"])? {
@@ -43,42 +58,119 @@ priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held
     } catch {
         Refused { response } => response,
         botel.sentry.Malformed { at, expected } => failure(400, "invalid envelope at byte $at: expected $expected"),
+        std.sys.IoError { kind, .. } => failure(500, kind.message()),
         error => database_failure(error),
     }
 }
 
+priv fn Outcome.refuse(mut outcome: Outcome, count: u64, reason: str) {
+    if outcome.refused == 0 { outcome.reason = reason.clone() }
+    outcome.refused += count
+}
+
+/// SDKs don't show what is missing.
+priv fn Outcome.report(outcome: Outcome, what: str) needs { std.sys.Stdio } {
+    if outcome.refused > 0 { std.sys.Stdio.eprintln("botel: refused ${outcome.refused} $what of an envelope: ${outcome.reason}") }
+}
+
+/// Notes what of an item can't be stored, and adds the rest to `records`.
+priv fn take<T>(mut records: Vec<T>, mut outcome: Outcome, move decoded: Result<botel.sentry.Decoded<T>, botel.sentry.Unusable>) {
+    match move decoded {
+        .Ok(found) => {
+            outcome.refuse(found.left_out, found.reason)
+            for one in move found.records { records.push(one) }
+        },
+        .Err(botel.sentry.Unusable { reason }) => outcome.refuse(1, reason),
+    }
+}
+
+priv const TOO_MANY: botel.sentry.Unusable = botel.sentry.Unusable { reason: "the envelope holds over ${botel.otlp.MAX_MESSAGES} objects" }
+
+/// Whether there is room for `bytes` more. Otherwise the item is refused.
+priv fn Telemetry.admit(mut telemetry: Telemetry, bytes: u64) fails { botel.sentry.Unusable } {
+    if telemetry.bytes + bytes > MAX_STORED_MB * 1024 * 1024 { fail botel.sentry.Unusable { reason: "the envelope would store over $MAX_STORED_MB MB" } }
+    telemetry.bytes += bytes
+}
+
+/// Adds an item that isn't an error.
+priv fn Telemetry.add(mut telemetry: Telemetry, type: botel.sentry.ItemType, payload: [u8], sender: botel.sentry.Sender, mut counts: EnvelopeCounts) needs { std.sys.Random } {
+    telemetry.objects += std.bytes.count_byte(payload, '{')
+    let is_too_much = telemetry.objects > botel.otlp.MAX_MESSAGES
+    match type {
+        .Transaction | .Span => {
+            let decoded = try {
+                if is_too_much { fail TOO_MANY }
+                let found = if type is .Span { botel.sentry.spans(payload, sender)? } else { botel.sentry.transaction(payload, sender)? }
+                telemetry.admit(botel.store.spans_bytes(found.records))?
+                found
+            }
+            take(mut telemetry.spans, mut counts.traces, decoded)
+        },
+        .Log => {
+            let decoded = try {
+                if is_too_much { fail TOO_MANY }
+                let found = botel.sentry.logs(payload, sender)?
+                telemetry.admit(botel.store.logs_bytes(found.records))?
+                found
+            }
+            take(mut telemetry.logs, mut counts.logs, decoded)
+        },
+        .TraceMetric => {
+            let decoded = try {
+                if is_too_much { fail TOO_MANY }
+                let found = botel.sentry.metrics(payload, sender)?
+                telemetry.admit(botel.store.metrics_bytes(found.records))?
+                found
+            }
+            take(mut telemetry.metrics, mut counts.metrics, decoded)
+        },
+        .Event | .Other => (),
+    }
+}
+
+/// Stores all that was added.
+priv fn Telemetry.store(telemetry: Telemetry, mut counts: EnvelopeCounts) needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    if !telemetry.spans.is_empty() { counts.traces.stored = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_spans(telemetry.spans)? } }
+    if !telemetry.logs.is_empty() { counts.logs.stored = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_logs(telemetry.logs)? } }
+    if !telemetry.metrics.is_empty() { counts.metrics.stored = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_metrics(telemetry.metrics)? } }
+}
+
 priv fn post_envelope(req: http.Request, body: [u8], mut counts: EnvelopeCounts) -> http.Response
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { botel.sentry.Malformed, sql.Error }
+    fails { botel.sentry.Malformed, sql.Error, std.sys.IoError }
 {
     if body.len > LARGE_BODY { let _ = std.mem.trim_heap() }
     let envelope = botel.sentry.Envelope.parse(body)?
     let service_name = botel.sentry.service_of(sent_key(req) ?? envelope.key.clone() ?? "")
     if service_name.is_empty() { return failure(403, "the key is missing. A DSN is like http://<service>@127.0.0.1:27686/1") }
+    let sender = botel.sentry.Sender { service_name, origin: req.header("origin"), sdk: envelope.sdk.clone() }
+    let telemetry = Telemetry {}
     for item in envelope.items {
         match item.type {
             .Event => {
                 // Until it is stored.
-                counts.refused_errors += 1
-                if counts.refused_errors + counts.stored_errors > 1 {
+                counts.errors.refused += 1
+                if counts.errors.refused + counts.errors.stored > 1 {
                     std.sys.Stdio.eprintln("botel: refused an error: its envelope has another one")
                     continue
                 }
-                let record = botel.sentry.error_record(item.payload(body), envelope.event_id, service_name, now_ms()) catch {
+                let record = botel.sentry.error_record(item.payload(body), envelope.event_id, sender.service_name, now_ms()) catch {
                     botel.sentry.Unusable { reason } => {
                         std.sys.Stdio.eprintln("botel: refused an error: $reason")
                         continue
                     },
                 }
                 let _ = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_error(record)? }
-                counts.refused_errors -= 1
-                counts.stored_errors += 1
+                counts.errors.refused -= 1
+                counts.errors.stored += 1
             },
-            .Transaction | .Span => counts.traces += 1,
-            .Log => counts.logs += 1,
-            .TraceMetric => counts.metrics += 1,
             .Other => counts.other += 1,
+            _ => telemetry.add(item.type, item.payload(body), sender, mut counts),
         }
     }
+    counts.traces.report("spans")
+    counts.logs.report("logs")
+    counts.metrics.report("metrics")
+    telemetry.store(mut counts)?
     http.Response.json(200, ReceivedEnvelope { id: envelope.event_id.clone() })
 }

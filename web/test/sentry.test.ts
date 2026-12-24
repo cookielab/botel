@@ -94,11 +94,12 @@ test("the key comes from the query, the header or the DSN in the envelope, and i
 	expect((await errorsOf(botel)).map(({ serviceName }) => serviceName).sort()).toEqual(["abc", "first", "second", "third", "web-shop"])
 })
 
-test("other items don't matter, an error that can't be stored is refused by itself, and Botel says so without its content", async () => {
+test("what can't be stored doesn't matter to the rest, an error that can't be stored is refused by itself, and Botel says so without its content", async () => {
 	const database = temporaryDatabase()
 	const botel = await startBotel(database, { BOTEL_OTEL_ENABLED: "1" })
 	const id = newId()
-	const items = [["session", {}], ["transaction", {}], ["span", {}], ["log", {}], ["trace_metric", {}], ["brand_new", "no JSON"]].map(([type, payload]) => [{ type: type as string }, payload] as const)
+	const span = { trace_id: newId(), span_id: "1".repeat(16), start_timestamp: Date.now() / 1000 }
+	const items = [["session", {}], ["transaction", {}], ["span", {}], ["span", { items: [span] }], ["log", {}], ["trace_metric", {}], ["brand_new", "no JSON"]].map(([type, payload]) => [{ type: type as string }, payload] as const)
 	expect(await sendEnvelope(botel.url, envelope({ event_id: id }, ...items, [{ type: "event" }, { message: "stored" }], [{ type: "event" }, { message: "a second one" }]))).toEqual([200, { id }])
 	// Sent again, also with other content.
 	expect(await sendEnvelope(botel.url, envelope({ event_id: id }, [{ type: "event" }, { message: "again" }]))).toEqual([200, { id }])
@@ -116,7 +117,7 @@ test("other items don't matter, an error that can't be stored is refused by itse
 	const counted = () => probe.prepare(`SELECT s.attributes_json AS attributes, max(p.value) AS value FROM metrics m JOIN metric_series s ON s.metric_id = m.id JOIN metric_points p ON p.series_id = s.id
 		WHERE m.name = 'botel.ingest.items' GROUP BY s.id`).all().filter(({ value }) => (value as number) > 0).map(({ attributes, value }) => `${Object.values(JSON.parse(attributes as string)).join(" ")} ${value}`).sort()
 	await expect.poll(counted, { timeout: 20_000 }).toContain("refused errors 8")
-	expect(counted()).toEqual(expect.arrayContaining(["dropped logs 1", "dropped metrics 1", "dropped other 2", "dropped traces 2", "refused errors 8", "stored errors 2"]))
+	expect(counted()).toEqual(expect.arrayContaining(["dropped other 2", "refused errors 8", "refused logs 1", "refused metrics 1", "refused traces 2", "stored errors 2", "stored traces 1"]))
 	for (const text of ["stored", "secret", "envelope"]) {
 		expect(probe.prepare("SELECT count(*) AS count FROM spans WHERE attributes_json LIKE ? OR operation_name LIKE ?").get(`%${text}"%`, `%${text}%`)).toEqual({ count: 0 })
 		expect(probe.prepare("SELECT count(*) AS count FROM logs WHERE body LIKE ?").get(`%${text}%`)).toEqual({ count: 0 })

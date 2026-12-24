@@ -14,11 +14,12 @@ priv fn hex_id(id: Option<str>, size: u64) -> Option<str> {
     if digits.len() == size && (try std.enc.hex_decode_vec(digits)).is_ok() { .Some(digits) } else { .None }
 }
 
-/// Seconds since 1970, or a time as in RFC 3339.
-priv fn time_ms(event: std.json.Cursor) -> Option<i64> {
-    let sent = field(event, "timestamp")?
+/// Milliseconds from seconds since 1970, or from a time as in RFC 3339.
+priv fn time_ms(object: std.json.Cursor, key: str) -> Option<i64> {
+    let sent = field(object, key)?
     let ms = if (try sent.as_f64()).ok() is .Some(seconds) {
-        seconds * 1000.0
+        // Seconds with three decimals can be a hair below their millisecond.
+        seconds * 1000.0 + 0.0005
     } else {
         let written = (try sent.as_str()).ok()?
         ((try std.time.parse_rfc3339(written)).ok()?.ns / botel.NS_PER_MS).to_f64()
@@ -208,15 +209,21 @@ priv fn tag(event: std.json.Cursor, name: str) -> Option<str> {
     .None
 }
 
-/// Makes the record of the event in `payload`. `event_id` is the one of its envelope, which wins, and `key` that of the DSN.
-pub fn error_record(payload: [u8], event_id: Option<str>, key: str, now_ms: i64) -> botel.store.ErrorRecord needs { std.sys.Random } fails { Unusable } {
-    let json = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail Unusable { reason: "it is not UTF-8" } }
+/// The JSON object that an item has as its payload.
+priv fn object_in(payload: [u8]) -> std.json.Cursor from { payload } fails { Unusable } {
+    if !std.bytes.is_valid_utf8(payload) { fail Unusable { reason: "it is not UTF-8" } }
     let at = std.json.skip_ws(payload, 0)
     if at == payload.len || payload[at] != '{' { fail Unusable { reason: "it is no JSON object" } }
     let start = at
     std.json.skip_value_at(payload, mut at, 0) catch { std.json.Bad { .. } => fail Unusable { reason: "it is broken JSON, or nested over ${std.json.MAX_DEPTH} deep" } }
     if std.json.skip_ws(payload, at) != payload.len { fail Unusable { reason: "something follows its JSON" } }
-    let event = std.json.Cursor.new(payload[start..at])
+    std.json.Cursor.new(payload[start..at])
+}
+
+/// Makes the record of the event in `payload`. `event_id` is the one of its envelope, which wins, and `key` that of the DSN.
+pub fn error_record(payload: [u8], event_id: Option<str>, key: str, now_ms: i64) -> botel.store.ErrorRecord needs { std.sys.Random } fails { Unusable } {
+    let json = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail Unusable { reason: "it is not UTF-8" } }
+    let event = object_in(payload)?
     let .Some(id) = hex_id(if hex_id(event_id, 32) is .Some(id) { .Some(id) } else { text(event, "event_id") }, 32) else { fail Unusable { reason: "it has no ID of 32 hex digits" } }
 
     let service_name = service_of(tag(event, "service.name") ?? "")
@@ -250,7 +257,7 @@ pub fn error_record(payload: [u8], event_id: Option<str>, key: str, now_ms: i64)
         trace_id,
         span_id,
         service_name,
-        time_ms: time_ms(event) ?? now_ms,
+        time_ms: time_ms(event, "timestamp") ?? now_ms,
         level: text(event, "level") ?? "error",
         type,
         value: if value is .Some(_) { value } else { message(event, false) },

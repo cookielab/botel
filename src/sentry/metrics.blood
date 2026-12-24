@@ -1,0 +1,202 @@
+namespace botel.sentry
+
+// Metrics. SDKs send every increment, level and value by itself. The increments of a series in one item are added up, and so are
+// its values, as an SDK of OpenTelemetry does before it sends them. Otherwise a counter in a loop would be a million points.
+
+/// What an item has of one series, or one value of a gauge.
+priv struct Tally {
+    attributes: str,
+    first_ms: i64,
+    last_ms: i64,
+    sum: f64 = 0.0,
+    /// Of a distribution.
+    values: Vec<f64> = [],
+    /// Made from all that was added up. So another item with an equal sum isn't the same one, sent again.
+    tag: u64 = 0,
+}
+
+priv struct Tallies {
+    service_name: str,
+    name: str,
+    type: str,
+    unit: Option<str>,
+    series: Vec<Tally> = [],
+}
+
+/// The unit as OpenTelemetry writes it, which is what charts know.
+priv fn unit_of(unit: str) -> str {
+    match unit {
+        "nanosecond" => "ns",
+        "microsecond" => "us",
+        "millisecond" => "ms",
+        "second" => "s",
+        "minute" => "min",
+        "hour" => "h",
+        "day" => "d",
+        "week" => "wk",
+        "bit" => "bit",
+        "byte" => "By",
+        "kilobyte" => "kBy",
+        "kibibyte" => "KiBy",
+        "megabyte" => "MBy",
+        "mebibyte" => "MiBy",
+        "gigabyte" => "GBy",
+        "gibibyte" => "GiBy",
+        "ratio" => "1",
+        "percent" => "%",
+        _ => unit.clone(),
+    }
+}
+
+/// Whole numbers as such, as everywhere in the database.
+priv fn number(x: f64) -> sql.Val {
+    match botel.otlp.Number.from_f64(x) {
+        .Int(n) => .Int(n),
+        _ => .Real(x),
+    }
+}
+
+/// The attributes as one JSON object, sorted by key, so that their order makes no other series.
+priv fn sorted_json(attributes: std.SecureMap<str, str>) -> str {
+    let keys = attributes.keys()
+    keys.sort()
+    let pairs = [ "${std.json.encode(key)}:${std.json.encode(attributes.get_cloned(key) ?? "")}" for key in keys ]
+    "{${std.text.join(pairs, ",")}}"
+}
+
+/// The upper bounds of the buckets between 1 and 10, in tenths. The highest value of a bucket is at most 16% above the lowest.
+priv const STEPS: [i64; 24] = [11, 12, 13, 15, 16, 18, 20, 22, 24, 27, 30, 33, 36, 39, 43, 47, 51, 56, 62, 68, 75, 82, 91, 100]
+/// The powers of ten that have buckets. What is smaller counts as 0, and what is larger has no upper bound.
+priv const LOWEST_POWER: i64 = -12
+priv const HIGHEST_POWER: i64 = 17
+
+/// `tenths` / 10 * 10^`power`, as the nearest number.
+priv fn bound(tenths: i64, power: i64) -> f64 { std.num.parse_f64("${tenths}e${power - 1}") ?? 0.0 }
+
+/// The values as the buckets of a histogram, `{"bounds":[..],"counts":[..]}`. Only the powers of ten that have a value have
+/// buckets, but always the same ones, so that points add up.
+priv fn buckets_json(move values: Vec<f64>) -> str {
+    values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let (bounds, counts, at): (Vec<str>, Vec<str>, u64) = (["0"], [], 0)
+    while at < values.len() && values[at] <= bound(10, LOWEST_POWER) { at += 1 }
+    counts.push("$at")
+    for power in LOWEST_POWER..=HIGHEST_POWER {
+        if at == values.len() || values[at] > bound(100, power) { continue }
+        let lowest = botel.otlp.Number.from_f64(bound(10, power)).text()
+        if bounds[bounds.len() - 1] != lowest {
+            bounds.push(lowest)
+            counts.push("0")
+        }
+        for tenths in STEPS {
+            let (upper, first) = (bound(tenths, power), at)
+            while at < values.len() && values[at] <= upper { at += 1 }
+            bounds.push(botel.otlp.Number.from_f64(upper).text())
+            counts.push("${at - first}")
+        }
+    }
+    counts.push("${values.len() - at}")
+    "{\"bounds\":[${std.text.join(bounds, ",")}],\"counts\":[${std.text.join(counts, ",")}]}"
+}
+
+priv fn point_record(move tally: Tally, type: str) -> botel.store.PointRecord {
+    let point = botel.store.PointRecord { attributes: tally.attributes, start_ms: .None, time_ms: tally.last_ms, tag: .Some(tally.tag) }
+    if type == "gauge" {
+        point.value = number(tally.sum)
+        return point
+    }
+    point.start_ms = .Some(tally.first_ms)
+    if type == "counter" {
+        point.value = number(tally.sum)
+        return point
+    }
+    let (min, max) = (tally.values[0], tally.values[0])
+    for value in tally.values {
+        min = std.num.min(min, value)
+        max = std.num.max(max, value)
+    }
+    point.count = .Int(tally.values.len().to_i64())
+    point.sum = number(tally.sum)
+    point.min = number(min)
+    point.max = number(max)
+    point.distribution = .Some(buckets_json(tally.values))
+    point
+}
+
+priv fn Tallies.record(move metric: Tallies) -> botel.store.MetricRecord {
+    let (type, temporality, is_monotonic): (botel.store.MetricType, Option<str>, Option<bool>) = match metric.type {
+        "gauge" => (.Gauge, .None, .None),
+        "counter" => (.Sum, .Some("delta"), .Some(true)),
+        _ => (.Histogram, .Some("delta"), .None),
+    }
+    let points: Vec<botel.store.PointRecord> = []
+    for tally in move metric.series { points.push(point_record(tally, metric.type)) }
+    botel.store.MetricRecord { name: metric.name, type, unit: metric.unit, description: .None, temporality, is_monotonic, points }
+}
+
+/// The points in a payload of type `trace_metric`.
+pub fn metrics(payload: [u8], sender: Sender) -> Decoded<botel.store.ResourceMetrics> needs { std.sys.Random } fails { Unusable } {
+    let decoded: Decoded<botel.store.ResourceMetrics> = Decoded { places: new_map()? }
+    let .Some(list) = field(object_in(payload)?, "items") else { fail Unusable { reason: "it has no items" } }
+    let metrics: Vec<Tallies> = []
+    // Where a metric is in the list, and a series in its metric.
+    let (known, series): (std.SecureMap<str, u64>, std.SecureMap<str, u64>) = (new_map()?, new_map()?)
+    while next(mut list) is .Some(item) {
+        let (type, value) = (text(item, "type") ?? "", (try item.opt_f64("value")).ok() ?? .None)
+        let problem = if text(item, "name") is .None {
+            "it has no name"
+        } else if !(type is "counter" | "gauge" | "distribution") {
+            "it is no counter, gauge or distribution"
+        } else if !(value ?? std.f64.NAN).is_finite() {
+            "its value is no number"
+        } else if time_ms(item, "timestamp") is .None {
+            "it has no time"
+        } else {
+            ""
+        }
+        if !problem.is_empty() {
+            decoded.leave_out(problem)
+            continue
+        }
+        let (name, time_ms, value) = (text(item, "name") ?? "", time_ms(item, "timestamp") ?? 0, value ?? 0.0)
+        let sent = field(item, "attributes")
+        let attributes = new_map()?
+        add_attributes(mut attributes, sent)
+        let service_name = sender.service(attribute(sent, "service.name") ?? "")
+        let unit: Option<str> = if text(item, "unit") is .Some(found) { .Some(unit_of(found)) } else { .None }
+        let key = "${service_name.len()} $service_name${name.len()} $name$type ${unit ?? ""}"
+        let at = known.get_cloned(key) ?? metrics.len()
+        if at == metrics.len() {
+            known.insert(key, at)
+            metrics.push(Tallies { service_name, name, type: type.clone(), unit })
+        }
+        let tally = Tally { attributes: sorted_json(attributes), first_ms: time_ms, last_ms: time_ms }
+        let place = "$at ${tally.attributes}"
+        // Values of a gauge don't add up.
+        let index = if type == "gauge" { metrics[at].series.len() } else { series.get_cloned(place) ?? metrics[at].series.len() }
+        if index == metrics[at].series.len() {
+            series.insert(place, index)
+            metrics[at].series.push(tally)
+        }
+        metrics[at].series[index].add(value, time_ms, type == "distribution", item.raw() ?? [])
+    }
+    for metric in move metrics {
+        let service_name = metric.service_name.clone()
+        let record = metric.record()
+        decoded.count += record.points.len()
+        let at = decoded.place(service_name)
+        if at == decoded.records.len() {
+            let scope = botel.store.ScopeMetrics { name: sender.scope_name(), version: if sender.sdk.1 is .Some(version) { .Some(cut(version)) } else { .None }, attributes: "{}", metrics: [] }
+            decoded.records.push(botel.store.ResourceMetrics { attributes: sorted_json(sender.resource(service_name)?), service_name, is_from_page: sender.origin is .Some(_), scopes: [scope] })
+        }
+        decoded.records[at].scopes[0].metrics.push(record)
+    }
+    decoded
+}
+
+pub fn Tally.add(mut tally: Tally, value: f64, time_ms: i64, is_distribution: bool, item: [u8]) {
+    tally.first_ms = std.num.min(tally.first_ms, time_ms)
+    tally.last_ms = std.num.max(tally.last_ms, time_ms)
+    tally.sum += value
+    if is_distribution { tally.values.push(value) }
+    tally.tag = std.hash.xxh64(item, tally.tag)
+}
