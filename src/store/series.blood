@@ -417,40 +417,92 @@ priv fn Group.finish(move group: Group, name: Option<str>, window: Window, readi
     .Some(botel.MetricGroup { group: name.clone(), series_count: group.series_count, is_estimate: if total.p50 is .Some(_) { .Some(true) } else { .None }, total, in_gaps: if in_gaps == 0.0 { .None } else { shown(in_gaps) }, complete_until: botel.iso_timestamp(group.complete_ms), points })
 }
 
-/// When applications sent something, by one of their metrics and by period, in rising order.
-priv struct Exports {
-    times: std.Map<(i64, i64), Vec<i64>>,
+/// An application is a service with its resource.
+priv struct App {
+    /// When it sent something, with any of its metrics, in rising order.
+    times: Vec<i64>,
 }
 
-/// The times at which the application that sends `metric_id` sent something in a period. Up to 100 of its series are asked, those
-/// that were stored first, because they have been there for the longest time.
-priv fn list_exports(metric_id: i64, period: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    sql.column<i64>(sql"
-        SELECT time_ms FROM (
-            SELECT DISTINCT time_ms FROM (
-                SELECT s.id FROM metrics m
-                CROSS JOIN metrics other ON other.service_name = m.service_name AND other.resource_json = m.resource_json
-                CROSS JOIN metric_series s ON s.metric_id = other.id
-                WHERE m.id = $metric_id AND s.first_period <= $period AND s.last_period >= $period ORDER BY s.id LIMIT 100
-            ) CROSS JOIN metric_points ON period = $period AND series_id = id LIMIT 10000
-        ) ORDER BY time_ms
-    ")?
+/// The applications that send a metric.
+priv struct Apps {
+    all: std.Map<i64, App>,
+    /// The application of each row in `metrics`.
+    of_metrics: std.Map<i64, i64>,
+    unknown: App,
 }
 
-/// When the application that sends `metric_id` sent something before `time_ms`, in the last ten to twenty minutes. Applications
-/// send all they have at once, so what was not there then had counted nothing.
-priv fn Exports.before(mut exports: Exports, metric_id: i64, time_ms: i64, budget: Budget) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
-    for period in [period_of(time_ms), period_of(time_ms) - 1] {
-        if !exports.times.contains((metric_id, period)) {
-            budget.check()?
-            exports.times.insert((metric_id, period), list_exports(metric_id, period)?)
-        }
-        let .Some(times) = exports.times.get_view((metric_id, period)) else { continue }
-        // The metrics of one export can differ by some milliseconds.
-        let count = std.slice.partition_point(times.view_of()) { time => time <= time_ms - 500 }
-        if count > 0 { return .Some(times[count - 1]) }
+priv fn Apps.of(apps: Apps, metric_id: i64) -> view App from { apps } {
+    let .Some(id) = apps.of_metrics.lookup(metric_id) else { return apps.unknown }
+    apps.all.get_view(id) ?? apps.unknown
+}
+
+/// When the application sent something before `time_ms`, in the last 20 minutes. It sends all it has at once, so what was not
+/// there then had counted nothing.
+priv fn App.export_before(app: App, time_ms: i64) -> Option<i64> {
+    // The metrics of one export can differ by some milliseconds.
+    let count = std.slice.partition_point(app.times.view_of()) { time => time <= time_ms - 500 }
+    if count > 0 && time_ms - app.times[count - 1] <= 2 * PERIOD_MS { .Some(app.times[count - 1]) } else { .None }
+}
+
+/// A table of the metrics of a service with their application, which has the ID of its first metric.
+priv fn apps_table(service: str, first_period: i64) -> sql.Query {
+    sql"
+        apps AS MATERIALIZED (
+            SELECT id, name, type, unit, temporality, is_monotonic, min(id) OVER (PARTITION BY resource_json) AS app
+            FROM metrics WHERE service_name = $service AND last_time_ms >= ${first_period * PERIOD_MS}
+        )
+    "
+}
+
+@derive(sql.Row, Copy)
+priv struct AppRow {
+    pub id: i64,
+    pub app: i64,
+}
+
+@derive(sql.Row, Copy)
+priv struct TimeRow {
+    pub app: i64,
+    pub time_ms: i64,
+}
+
+/// About how many times of all applications are in memory. Those of one step can need twice as many.
+priv const MAX_TIMES: i64 = 200_000
+
+/// The applications that send `metric`, with the times in `periods`.
+priv fn list_apps(metric: botel.Metric, window: Window, periods: Vec<i64>) -> Apps needs { sql.Db } fails { sql.Error, TooLarge } {
+    let apps = Apps { all: std.Map.new(), of_metrics: std.Map.new(), unknown: App { times: [] } }
+    if periods.is_empty() { return apps }
+    let table = apps_table(metric.service_name, periods[0])
+    for row in sql"WITH $table SELECT id, app FROM apps WHERE ${is_metric(metric)}".query_as<AppRow>()? {
+        apps.of_metrics.insert(row.id, row.app)
+        apps.all.insert(row.app, App { times: [] })
     }
-    .None
+    let length_ms = (periods[periods.len() - 1] - periods[0] + 1) * PERIOD_MS
+    let grain_ms = std.num.clamp(length_ms * apps.all.len().to_i64() / MAX_TIMES, 1, window.step_ms)
+    // Cumulative series are always sent.
+    let times = sql"
+        WITH $table, asked AS (
+            SELECT s.id, app, first_period, last_period, row_number() OVER (begun ORDER BY temporality IS NOT 'cumulative', last_period DESC, s.id) AS lasting,
+                row_number() OVER (begun ORDER BY temporality IS NOT 'cumulative', s.id) AS oldest, min(temporality IS NOT 'cumulative') OVER begun AS is_quiet
+            FROM apps CROSS JOIN metric_series s ON s.id IN (SELECT id FROM metric_series WHERE metric_id = apps.id AND last_period >= ${periods[0]} LIMIT 10000)
+            WHERE app IN (SELECT app FROM apps WHERE ${is_metric(metric)})
+            WINDOW begun AS (PARTITION BY app, max(first_period, ${periods[0]}))
+        )
+        SELECT app, max(p.time_ms) AS time_ms FROM asked
+        CROSS JOIN json_each(${std.json.encode(periods)}) q ON q.value BETWEEN first_period AND last_period
+        CROSS JOIN metric_points p ON p.period = q.value AND p.series_id = asked.id AND p.time_ms <= ${window.now_ms}
+        WHERE min(lasting, oldest) <= iif(is_quiet, 100, 3) GROUP BY app, p.time_ms / ${window.step_ms}, p.time_ms % ${window.step_ms} / $grain_ms ORDER BY app, time_ms LIMIT ${2 * MAX_TIMES + 1}
+    ".query_as<TimeRow>()?
+    if times.len().to_i64() > 2 * MAX_TIMES { fail TooLarge { message: "Too many applications have sent this metric for so many steps. Ask for less time with lookback, or for a longer step." } }
+    let (id, sent): (i64, Vec<i64>) = (0, [])
+    for row in times {
+        if row.app != id && !sent.is_empty() { apps.all.insert(id, App { times: std.mem.take(mut sent) }) }
+        id = row.app
+        sent.push(row.time_ms)
+    }
+    if !sent.is_empty() { apps.all.insert(id, App { times: sent }) }
+    apps
 }
 
 /// Before the time and variant of any point.
@@ -482,7 +534,8 @@ priv fn Reader.read(mut reader: Reader, reading: Reading, now_ms: i64, mut budge
         // The order of the joins is that of the rows, by which nothing has to be sorted.
         let result = try sql"
             SELECT s.key AS at, p.time_ms, p.variant, p.start_time_ms, ${sql.frag(columns)}
-            FROM json_each(${std.json.encode(ids)}) s CROSS JOIN json_each(${reader.periods}) q
+            FROM json_each(${std.json.encode(ids)}) s CROSS JOIN metric_series r ON r.id = s.value
+            CROSS JOIN json_each(${reader.periods}) q ON q.value BETWEEN r.first_period AND r.last_period
             CROSS JOIN metric_points p ON p.period = q.value AND p.series_id = s.value AND p.time_ms >= iif(s.key = 0, $time_ms, ${std.i64.MIN}) AND p.time_ms <= $now_ms
             WHERE s.key > 0 OR (p.time_ms, p.variant) > ($time_ms, $variant)
             LIMIT ${reader.rows}
@@ -526,9 +579,9 @@ priv fn more_buckets(new: Option<Buckets>, old: Option<Buckets>) -> Option<Bucke
 }
 
 /// Since when the value of the first point of a stream was counted, if that is known.
-priv fn counted_since(point: Stream, is_first: bool, series: SeriesRow, window: Window, mut exports: Exports, budget: Budget) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
+priv fn counted_since(point: Stream, is_first: bool, series: SeriesRow, window: Window, app: App) -> Option<i64> {
     let start: Option<i64> = if point.start_ms is .Some(ms) && ms < point.time_ms { .Some(ms) } else { .None }
-    if is_first && series.first_period == period_of(point.time_ms) && exports.before(series.metric_id, point.time_ms, budget)? is .Some(export) {
+    if is_first && series.first_period == period_of(point.time_ms) && app.export_before(point.time_ms) is .Some(export) {
         return .Some(std.num.max(start ?? export, export))
     }
     // It isn't known when something was counted that began before the window.
@@ -557,9 +610,9 @@ priv fn Stream.flow_to(old: Stream, new: Stream, has_resets: bool, is_gap: bool)
 }
 
 /// Adds what the next point of a series says. `streams` has the ones before it.
-priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: SeriesRow, place: u64, move row: PointRow, mut streams: Vec<Stream>, mut exports: Exports, mut budget: Budget)
-    needs { sql.Db, std.sys.Clock }
-    fails { sql.Error, TooLarge }
+priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: SeriesRow, place: u64, move row: PointRow, mut streams: Vec<Stream>, app: App, mut budget: Budget)
+    needs { std.sys.Clock }
+    fails { TooLarge }
 {
     let step = window.step(row.time_ms)
     let new = Stream {
@@ -586,7 +639,7 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
     if found is .None && !streams.is_empty() && (new.start_ms ?? new.time_ms) >= new.time_ms { found = .Some(streams.len() - 1) }
     let .Some(at) = found else {
         if !reading.is_delta && !(reading.type is .Gauge) && row.time_ms > window.start_ms {
-            if counted_since(new, streams.is_empty(), series, window, mut exports, budget)? is .Some(from_ms) { group.add(window, new.flow_since(from_ms, false), mut budget)? }
+            if counted_since(new, streams.is_empty(), series, window, app) is .Some(from_ms) { group.add(window, new.flow_since(from_ms, false), mut budget)? }
         }
         let size = if new.buckets is .Some(buckets) { buckets.counts.len() } else { 0 }
         if streams.len() >= std.num.clamp(MAX_COUNTS / std.num.max(size, 1), 1, MAX_STREAMS) { let _ = streams.try_remove(0) }
@@ -638,18 +691,19 @@ priv fn metrics_table(matches: sql.Query, keys: [str]) -> sql.Query {
     "
 }
 
+/// Condition for the rows that are listed as `metric`, of its service.
+priv fn is_metric(metric: botel.Metric) -> sql.Query {
+    sql"name = ${metric.name} AND type = ${metric.type} AND unit IS ${metric.unit} AND temporality IS ${metric.temporality} AND is_monotonic IS ${metric.is_monotonic}"
+}
+
 /// The series of `metric` that match, by group.
 priv fn list_series(metric: botel.Metric, filter: SeriesFilter, first_period: i64) -> Vec<SeriesRow> needs { sql.Db } fails { sql.Error, TooLarge } {
     let keys: Vec<str> = [filter.group_by.clone() ?? ""]
     let conditions = match_attributes(filter.attributes, mut keys)
     conditions.push(sql"s.last_period >= $first_period")
-    let is_metric = sql"
-        name = ${metric.name} AND service_name = ${metric.service_name} AND type = ${metric.type}
-            AND unit IS ${metric.unit} AND temporality IS ${metric.temporality} AND is_monotonic IS ${metric.is_monotonic}
-    "
     let group = if filter.group_by is .Some(key) { sql"substr(${attribute_of(key, "r0")}, 1, 500)" } else { sql"NULL" }
     let series = sql"
-        WITH ${metrics_table(is_metric, keys)}
+        WITH ${metrics_table(sql"service_name = ${metric.service_name} AND ${is_metric(metric)}", keys)}
         SELECT s.id, s.metric_id, s.first_period, $group AS group_name FROM m CROSS JOIN metric_series s ON s.metric_id = m.id
         ${sql.where_all(conditions)} ORDER BY group_name, s.id LIMIT ${MAX_SERIES + 1}
     ".query_as<SeriesRow>()?
@@ -696,7 +750,8 @@ priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, move window
     let limit = std.num.max(std.num.min(filter.limit, MAX_ANSWER_POINTS / window.steps.to_u64()), 1)
     let (groups, found, skipped): (Vec<botel.MetricGroup>, u64, u64) = ([], 0, 0)
     let (group, streams): (Group, Vec<Stream>) = (Group.new(window), [])
-    let exports = Exports { times: std.Map.new() }
+    let apps = list_apps(metric, window, periods)?
+    budget.check()?
     let place: u64 = 0
     loop {
         let points = reader.read(reading, filter.now_ms, mut budget)?
@@ -708,7 +763,7 @@ priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, move window
             match point.value {
                 .Absent => for stream in mut streams { stream.is_cut = true },
                 value if value.finite() is .None => if point.time_ms >= window.start_ms { skipped += 1 },
-                _ => group.take(window, reading, reader.series[place], place, point, mut streams, mut exports, mut budget)?,
+                _ => group.take(window, reading, reader.series[place], place, point, mut streams, apps.of(reader.series[place].metric_id), mut budget)?,
             }
         }
         if is_end { break }
