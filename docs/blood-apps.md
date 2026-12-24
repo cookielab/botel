@@ -114,16 +114,24 @@ pub fn log_context(span: otel.Span) -> Option<std.log.SpanContext> {
     })
 }
 
-/// Sends what waits once a second until `stop` is set, and then the rest. Says on stderr what got lost.
+/// Sends what waits once a second until `stop` is set, and then the rest. Says on stderr that something got lost the first time,
+/// and at the end how much.
 pub fn Telemetry.send(telemetry: Telemetry, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint: log.otlp.traces_url(telemetry.config.endpoint), max_retries: 0, timeout_ms: 5000 })
+    let (is_reported, problem) = (false, "a queue was full, or the server refused them")
     loop {
         let is_last = stop.wait_timeout(1_000_000_000)
         while telemetry.logs.len() > 0 { let _ = log.otlp.drain_once(telemetry.logs, telemetry.config) }
-        if (try exporter.flush_shared_all(telemetry.spans)) is .Err(error) { std.sys.Stdio.eprintln("telemetry: cannot send spans to ${telemetry.config.endpoint}: $error") }
-        if is_last { break }
+        if telemetry.logs.last_error() is .Some(error) { problem = error }
+        if (try exporter.flush_shared_all(telemetry.spans)) is .Err(error) { problem = "$error" }
+        let spans = telemetry.spans.stats()
+        let lost = telemetry.logs.dropped() + telemetry.logs.failed() + spans.dropped + spans.rejected + if is_last { telemetry.spans.len() } else { 0 }
+        if lost > 0 && (is_last || !is_reported) {
+            std.sys.Stdio.eprintln("telemetry: lost $lost spans and logs so far, sending to ${telemetry.config.endpoint}: $problem")
+            is_reported = true
+        }
+        if is_last { return }
     }
-    if telemetry.logs.last_error() is .Some(error) { std.sys.Stdio.eprintln("telemetry: could not send ${telemetry.logs.failed()} logs to ${telemetry.config.endpoint}: $error") }
 }
 ```
 
@@ -161,16 +169,20 @@ pub fn main() fails { std.os.Errno } {
         defer telemetry.close()
         let stop = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move stop)
-        provide { http.DnsLookup, http.ClientFetch(log.otlp.client_fetch_config(telemetry.config.endpoint)) } {
-            scope {
-                let sender = fork { telemetry.send(stop) }
-                provide { log.otlp.Exporter(telemetry.logs, telemetry.config.min_level) } {
-                    // Your app runs here.
-                    take_order(telemetry, 1, 20)
-                    take_order(telemetry, 2, 500)
-                }
+        scope {
+            let sender = fork {
+                // Only for sending, because it allows HTTP without TLS.
+                provide { http.DnsLookup, http.ClientFetch(log.otlp.client_fetch_config(telemetry.config.endpoint)) } { telemetry.send(stop) }
+            }
+            defer {
+                telemetry.logs.shutdown()
                 stop.notify_all()
                 let _ = std.tasks.Task.join(move sender)
+            }
+            provide { log.otlp.Exporter(telemetry.logs, telemetry.config.min_level) } {
+                // Your app runs here.
+                take_order(telemetry, 1, 20)
+                take_order(telemetry, 2, 500)
             }
         }
     }
@@ -190,12 +202,13 @@ It prints nothing if all went well. `botel traces shop` now prints two traces, o
 Good to know:
 
 - **Only spans that end are sent.** With `defer`, as above, a span ends on every way out of the function.
-- **Handle the errors of your code before they leave the inner `provide`**, as `take_order` does. Blood refuses a `?` there, because the task that sends must be joined.
+- **What a signal or a trap ends sends nothing more**, so the last second is lost. A server should call `std.sys.Signals.open([.Int, .Term])` before the `fork` and serve with `http.serve_on_signals`. Then Ctrl-C and SIGTERM lose nothing.
+- **The handlers of a server** get `telemetry` as a `view` parameter of their layer: `layer Shop(telemetry: view Telemetry): http.App needs { std.sys.Clock, std.Log }`. Then `provide { Shop(telemetry) } { .. }` around the call that serves replaces the orders.
 - Pass `span.context` as the parent of the spans inside it, and `log_context(span)` to logs, so that Botel shows them together. `std.Log.info("...")` works too, but such a log belongs to no trace.
 - Put what you want to search for into attributes, such as `order.id`, and not into names. Whole numbers are `i64`, so a length needs `.to_i64()`.
 - Log why something failed. Botel keeps the status of a span, but not the text that `set_status` also takes.
 - `OTEL_EXPORTER_OTLP_ENDPOINT` changes the address and `OTEL_SERVICE_NAME` the name of the service. Write `127.0.0.1` and not `localhost`: `log.otlp` allows HTTP without TLS only for that address.
-- **Without Botel the app works as before.** It says on stderr what got lost. If Botel runs but doesn't answer, the app can end 10 s later, because each of the last two requests waits for 5 s.
+- **Without Botel the app works as before.** It says on stderr how much got lost. If Botel runs but doesn't answer, the app can end up to 17 s later.
 
 ## Look at them
 
