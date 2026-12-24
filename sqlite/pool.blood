@@ -10,6 +10,8 @@ pub struct Options {
     pub reader_wait: std.time.Duration = std.time.millis(250),
     /// How long one statement or script may run.
     pub deadline: std.time.Duration = std.time.seconds(8),
+    /// The most bytes of texts and blobs that one statement may return. More fails with `Usage`.
+    pub max_result: u64 = 128_000_000,
 }
 
 @derive(Copy)
@@ -70,7 +72,7 @@ priv fn set_up_writer_waiting(mut conn: Conn, wait: std.time.Duration) -> bool n
 }
 
 priv fn open_writer(path: str, options: Options) -> Conn needs { Sys, std.sys.Clock } fails { OpenFailed } {
-    let conn = open_conn(path, OPEN_READWRITE | OPEN_CREATE, options.writer_wait, options.deadline)?
+    let conn = open_conn(path, OPEN_READWRITE | OPEN_CREATE, options.writer_wait, options.deadline, options.max_result)?
     errdefer close_conn(move conn)
     // SQLite opens a file it may not write as read-only, without an error.
     if Sys.db_readonly(conn.db, c"main") != 0 { fail OpenFailed { message: "the database file is not writable" } }
@@ -80,7 +82,7 @@ priv fn open_writer(path: str, options: Options) -> Conn needs { Sys, std.sys.Cl
 }
 
 priv fn open_reader(path: str, options: Options) -> Conn needs { Sys, std.sys.Clock } fails { OpenFailed } {
-    let conn = open_conn(path, OPEN_READONLY, options.writer_wait, options.deadline)?
+    let conn = open_conn(path, OPEN_READONLY, options.writer_wait, options.deadline, options.max_result)?
     errdefer close_conn(move conn)
     // SQLite reads the file on first use. Do it now, so a file that is no database fails here.
     let _ = setting(mut conn, "PRAGMA schema_version") catch { _ => fail last_failure(conn) }

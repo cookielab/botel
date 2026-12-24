@@ -236,3 +236,17 @@ test "a deadline does not depend on the caller's clock" {
         }
     }
 }
+
+test "a statement that returns too much fails, and the next one works" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, max_result: 1000), Connection(.Writer) } {
+            let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT ?) SELECT zeroblob(50), printf('%050d', i) FROM n"
+            assert (try sql.Db.run(.Auto, .Query, rows, [sql.int(10)], 1)).is_ok()
+            assert (try sql.Db.run(.Auto, .Query, rows, [sql.int(11)], 1)) is .Err(sql.Error.Usage)
+            assert sql"SELECT 1".scalar<i64>()? == 1
+        }
+    }
+}
