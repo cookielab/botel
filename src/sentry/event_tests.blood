@@ -1,0 +1,132 @@
+namespace botel.sentry
+
+priv const ID: str = "0123456789abcdef0123456789abcdef"
+
+/// The record of an event with these fields besides its ID.
+priv fn record(fields: str) -> botel.store.ErrorRecord fails { Unusable } { error_record("{\"event_id\":\"$ID\"$fields}", .None, "shop", 7)? }
+
+priv fn frame(file: str, function: str, line: u64, more: str = "") -> str { "{\"filename\":\"$file\",\"function\":\"$function\",\"lineno\":$line,\"colno\":3,\"in_app\":true$more}" }
+
+/// `frames` are separated by commas.
+priv fn exception(type: str, value: str, frames: str) -> str { "{\"type\":\"$type\",\"value\":\"$value\",\"stacktrace\":{\"frames\":[$frames]}}" }
+
+/// The group of an event with these exceptions.
+priv fn group(exceptions: str, more: str = "") -> str fails { Unusable } { record(",\"exception\":{\"values\":[$exceptions]}$more")?.fingerprint }
+
+test "an error from the same place is the same, whatever its message, server and query" {
+    let first = group(exception("Error", "no user 5", frame("http://localhost:3000/src/a.js?t=1", "load", 7)))?
+    assert group(exception("Error", "no user 6", frame("http://127.0.0.1:4000/src/a.js#x", "load", 7)))? == first
+    // Libraries around it, and the rounds of a recursion.
+    let library = "{\"filename\":\"node:internal/timers\",\"function\":\"run\",\"in_app\":false}"
+    let own = frame("/src/a.js", "load", 7)
+    assert group(exception("Error", "", "$library,$own,$own,$own,$library,${frame("http://localhost/node_modules/.vite/deps/react.js", "call", 9)}"))? == first
+    // Some SDKs leave out the object around the list.
+    assert record(",\"exception\":[${exception("Error", "", own)}]")?.fingerprint == first
+}
+
+test "two different errors are in two groups" {
+    let own = frame("/a.js", "check", 7)
+    let events: Vec<str> = [
+        group(exception("Error", "a", own))?,
+        group(exception("TypeError", "a", own))?,
+        // Another place in the same function, another file, another function.
+        group(exception("Error", "a", frame("/a.js", "check", 8)))?,
+        group(exception("Error", "a", frame("/b.js", "check", 7)))?,
+        group(exception("Error", "a", frame("/a.js", "test", 7)))?,
+        // The same function, called from two places without a name, as in a minified build.
+        group(exception("Error", "a", "${frame("/a.js", "?", 1)},$own"))?,
+        group(exception("Error", "a", "${frame("/a.js", "?", 2)},$own"))?,
+        // Other causes.
+        group("${exception("Error", "c", own)},${exception("Error", "a", "$own,$own")}")?,
+        group("${exception("RangeError", "c", own)},${exception("Error", "a", "$own,$own")}")?,
+        // Without a stack, the message tells them apart.
+        group(exception("Error", "a", ""))?,
+        group(exception("Error", "b", ""))?,
+        group("{\"type\":\"Error\",\"value\":\"c\"}")?,
+        // Messages.
+        group("{\"value\":\"a\",\"stacktrace\":{\"frames\":[$own]}}", ",\"message\":\"a\"")?,
+        group("{\"value\":\"b\",\"stacktrace\":{\"frames\":[$own]}}", ",\"message\":\"b\"")?,
+        record("")?.fingerprint,
+        error_record("{\"event_id\":\"$ID\"}", .None, "other", 7)?.fingerprint,
+        // Only libraries. Their frames count then.
+        group(exception("Error", "a", "{\"filename\":\"x.js\",\"lineno\":1}"))?,
+        group(exception("Error", "a", "{\"filename\":\"x.js\",\"lineno\":2}"))?,
+    ]
+    let unique: Set<str> = Set.new()
+    for id in events { unique.insert(id.clone()) }
+    assert unique.len() == events.len()
+}
+
+test "a source line keeps an error in its group when it moves" {
+    let line = ",\"context_line\":\"  throw new Error(id)\""
+    let first = group(exception("Error", "", frame("/a.js", "load", 7, line)))?
+    assert group(exception("Error", "", frame("/a.js", "load", 9, line)))? == first
+    assert group(exception("Error", "", frame("/a.js", "load", 7, ",\"context_line\":\"  throw new Error()\"")))? != first
+}
+
+test "a message is the same with and without a stack, and from one template" {
+    let alone = record(",\"message\":\"a\"")?.fingerprint
+    for line in 1..3 { assert group("{\"value\":\"a\",\"stacktrace\":{\"frames\":[${frame("/a.js", "load", line)}]}}", ",\"message\":\"a\"")? == alone }
+    let one = record(",\"logentry\":{\"message\":\"no user %s\",\"formatted\":\"no user 5\"}")?
+    assert one.value == .Some("no user 5")
+    assert record(",\"logentry\":{\"message\":\"no user %s\",\"formatted\":\"no user 6\"}")?.fingerprint == one.fingerprint
+}
+
+test "the fingerprint of the application wins, and its default is the rest" {
+    let error = exception("Error", "a", frame("/a.js", "load", 7))
+    let other = exception("Error", "a", frame("/a.js", "load", 8))
+    let own = ",\"fingerprint\":[\"payment\",\"timeout\"]"
+    assert group(error, own)? == group(other, own)? && group(error, own)? != group(error, ",\"fingerprint\":[\"payment\"]")?
+    // A text can't be moved from one part to the next.
+    assert group(error, own)? != group(error, ",\"fingerprint\":[\"paymenttimeout\"]")?
+    for same in ["", ",\"fingerprint\":[]", ",\"fingerprint\":null", ",\"fingerprint\":7", ",\"fingerprint\":[\"{{ default }}\"]"] { assert group(error, same)? == group(error)? }
+    let more = ",\"fingerprint\":[\"{{ default }}\",\"eu\"]"
+    assert group(error, more)? != group(other, more)? && group(error, more)? != group(error)?
+}
+
+test "an event becomes a record" {
+    let trace = "\"contexts\":{\"trace\":{\"trace_id\":\"${"AB".repeat(16)}\",\"span_id\":\"${"cd".repeat(8)}\"}}"
+    let cause = "{\"type\":\"Cause\",\"value\":\"c\",\"mechanism\":{\"handled\":true}}"
+    let thrown = "{\"type\":\"Error\",\"value\":\"half \\ud83d\",\"mechanism\":{\"handled\":false},\"stacktrace\":{\"frames\":[${frame("https://h/a.js?x", "load", 7)},{\"filename\":\"lib.js\"}]}}"
+    let sent = ",\"timestamp\":1798135101.0525,\"level\":\"fatal\",\"release\":\"r\",\"environment\":\"dev\",\"tags\":{\"service.name\":\"web-shop\"},$trace,\"exception\":{\"values\":[$cause,$thrown]}"
+    let found = record(sent)?
+    assert found.type == .Some("Error") && found.value == .Some("half \u{fffd}") && found.culprit == .Some("load (/a.js:7)") && found.handled == .Some(false)
+    assert found.time_ms == 1_798_135_101_052 && found.level == "fatal" && found.service_name == "web-shop"
+    assert found.trace_id == .Some("ab".repeat(16)) && found.span_id == .Some("cd".repeat(8)) && found.release == .Some("r") && found.environment == .Some("dev")
+    // As it was sent.
+    assert found.payload == "{\"event_id\":\"$ID\"$sent}"
+}
+
+test "fields of a wrong type count as absent, and a time that can't be is now" {
+    for times in ["1e300", "-5", "\"yesterday\"", "null", "[]", "9223372036855", "\"0001-01-01T00:00:00Z\""] { assert record(",\"timestamp\":$times")?.time_ms == 7 }
+    assert record(",\"timestamp\":\"2026-12-24T17:58:21.5Z\"")?.time_ms == 1_798_135_101_500
+    let odd = record(",\"level\":5,\"message\":[],\"release\":{},\"tags\":[[\"service.name\",\"x\"]],\"transaction\":\"GET /\",\"contexts\":[],\"exception\":{\"values\":[1,null,{\"type\":7,\"mechanism\":[],\"stacktrace\":{\"frames\":{}}}]}")?
+    assert odd.level == "error" && odd.service_name == "shop" && odd.type is .None && odd.value is .None && odd.handled is .None && odd.culprit == .Some("GET /")
+    assert record(",\"tags\":{\"service.name\":\"\\u001b[2Ja\\n\"}")?.service_name == "[2Ja" && record(",\"tags\":{\"service.name\":\"\\n\"}")?.service_name == "shop"
+    let ids = record(",\"contexts\":{\"trace\":{\"trace_id\":\"xyz\",\"span_id\":\"\\n\"}}")?
+    assert ids.trace_id is .None && ids.span_id is .None
+}
+
+/// Why the event can't be stored, or its ID.
+priv fn attempt(payload: [u8], event_id: Option<str> = .None) -> str {
+    try { error_record(payload, event_id, "shop", 7)?.event_id } catch { Unusable { reason } => reason }
+}
+
+test "an event needs an ID, and that of the envelope wins" {
+    let other = "f".repeat(32)
+    assert attempt("{\"event_id\":\"$ID\"}", .Some(other.clone())) == other
+    assert attempt("{\"event_id\":\"$ID\"}", .Some("odd")) == ID
+    assert attempt("{\"event_id\":\"01234567-89AB-cdef-0123-456789abcdef\"}") == ID
+    for none in ["{}", "{\"event_id\":\"../x\"}", "{\"event_id\":7}"] { assert attempt(none) == "it has no ID of 32 hex digits" }
+}
+
+test "what is no JSON object is refused, however deep, and cut anywhere" {
+    assert attempt([0xff]) == "it is not UTF-8"
+    // Half of an emoji, in its bytes.
+    assert attempt([123, 34, 0xf0, 0x9f, 34, 58, 49, 125]) == "it is not UTF-8"
+    for bad in ["", " ", "[]", "\"a\"", "null"] { assert attempt(bad) == "it is no JSON object" }
+    assert attempt("{\"a\":${"[".repeat(50_000)}${"]".repeat(50_000)}}") == "it is broken JSON, or nested over 128 deep"
+    assert attempt("{\"event_id\":\"$ID\"} {}") == "something follows its JSON"
+    let whole = "{\"event_id\":\"$ID\",\"exception\":{\"values\":[${exception("Error", "\\ud83d", frame("/a.js", "load", 7))}]}}"
+    for end in 1..whole.len() { assert attempt(whole[..end]) == "it is broken JSON, or nested over 128 deep" }
+}

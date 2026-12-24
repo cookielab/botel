@@ -1,0 +1,97 @@
+/// Sentry's envelopes, and the records made from their items. Everything in them is from outside, so what doesn't have the
+/// expected type counts as absent.
+namespace botel.sentry
+
+@derive(Copy, Eq)
+pub enum ItemType { Event, Transaction, Span, Log, TraceMetric, Other }
+
+/// An item. Its payload is between two places in the envelope.
+@derive(Copy)
+pub struct Item {
+    pub type: ItemType,
+    priv start: u64,
+    priv end: u64,
+}
+
+pub struct Envelope {
+    /// Of its event.
+    pub event_id: Option<str>,
+    /// The key in its DSN.
+    pub key: Option<str>,
+    pub items: Vec<Item>,
+}
+
+/// The envelope isn't one. At byte `at` it has no `expected`.
+pub struct Malformed {
+    pub at: u64,
+    pub expected: str,
+}
+
+priv fn line_end(body: [u8], start: u64) -> u64 { std.bytes.find_byte(body, start, body.len, '\n') }
+
+/// The JSON object on the line from `start` to `end`.
+priv fn header(body: [u8], start: u64, end: u64) -> std.json.Cursor from { body } fails { Malformed } {
+    let line = body[start..end]
+    let at = std.json.skip_ws(line, 0)
+    if at == line.len || line[at] != '{' { fail Malformed { at: start, expected: "a header" } }
+    let first = at
+    std.json.skip_value_at(line, mut at, 0) catch { std.json.Bad { at, .. } => fail Malformed { at: start + at, expected: "a header in JSON" } }
+    let rest = std.json.skip_ws(line, at)
+    if rest != line.len { fail Malformed { at: start + rest, expected: "the end of a header" } }
+    std.json.Cursor.new(line[first..at])
+}
+
+priv fn item_type(name: str) -> ItemType {
+    match name {
+        "event" => .Event,
+        "transaction" => .Transaction,
+        "span" => .Span,
+        "log" => .Log,
+        "trace_metric" => .TraceMetric,
+        _ => .Other,
+    }
+}
+
+/// The key of a DSN like `http://key@host/1`.
+priv fn key_of(dsn: str) -> Option<str> {
+    let userinfo = (try std.url.parse(dsn)).ok()?.userinfo
+    let end = (try userinfo.find(":")).ok() ?? userinfo.len()
+    .Some(userinfo[..end].clone())
+}
+
+pub fn Envelope.parse(body: [u8]) -> Envelope fails { Malformed } {
+    let end = line_end(body, 0)
+    let head = header(body, 0, end)?
+    let envelope = Envelope { event_id: text(head, "event_id"), key: key_of(text(head, "dsn") ?? ""), items: [] }
+    let at = end + 1
+    while at < body.len {
+        end = line_end(body, at)
+        // The envelope may end with a newline.
+        if end == at {
+            at += 1
+            continue
+        }
+        let item = header(body, at, end)?
+        let .Some(name) = text(item, "type") else { fail Malformed { at, expected: "the type of an item" } }
+        if end == body.len { fail Malformed { at: end, expected: "the payload of an item" } }
+        let start = end + 1
+        end = line_end(body, start)
+        if field(item, "length") is .Some(length) {
+            let .Ok(count) = try length.as_u64() else { fail Malformed { at, expected: "the length of an item" } }
+            if count > body.len - start { fail Malformed { at: body.len, expected: "the rest of an item" } }
+            end = start + count
+            if end < body.len && body[end] != '\n' { fail Malformed { at: end, expected: "a newline after an item" } }
+        }
+        envelope.items.push(Item { type: item_type(name), start, end })
+        at = end + 1
+    }
+    envelope
+}
+
+pub fn Item.payload(item: Item, body: [u8]) -> [u8] from { body } { body[item.start..item.end] }
+
+/// The text at `key` of an object, unless it is empty.
+priv fn text(object: std.json.Cursor, key: str) -> Option<str> {
+    let found = ((try object.opt_str(key)).ok()?)?
+    if found.is_empty() { .None } else { .Some(found) }
+}

@@ -1,0 +1,246 @@
+namespace botel.sentry
+
+/// The event cannot be stored.
+pub struct Unusable {
+    pub reason: str,
+}
+
+/// The latest time that Botel can write, in the year 2262. Nanoseconds end there.
+priv const MAX_MS: i64 = std.i64.MAX / botel.NS_PER_MS
+
+/// `id` as `size` digits in lower-case hex, also if it was sent as a UUID with dashes. `.None` for anything else.
+priv fn hex_id(id: Option<str>, size: u64) -> Option<str> {
+    let digits = std.text.ascii_lower_str((id ?? return .None).replace("-", ""))
+    if digits.len() == size && (try std.enc.hex_decode_vec(digits)).is_ok() { .Some(digits) } else { .None }
+}
+
+/// Seconds since 1970, or a time as in RFC 3339.
+priv fn time_ms(event: std.json.Cursor) -> Option<i64> {
+    let sent = field(event, "timestamp")?
+    let ms = if (try sent.as_f64()).ok() is .Some(seconds) {
+        seconds * 1000.0
+    } else {
+        let written = (try sent.as_str()).ok()?
+        ((try std.time.parse_rfc3339(written)).ok()?.ns / botel.NS_PER_MS).to_f64()
+    }
+    if ms > 0.0 && ms < MAX_MS.to_f64() { .Some(ms.to_i64()) } else { .None }
+}
+
+/// The value at `key` of an object, unless it is `null`.
+priv fn field(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { object } {
+    match try object.opt_field(key) {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+/// The next value of a list, or `.None` at its end and for anything else.
+priv fn next(mut list: std.json.Cursor) -> Option<std.json.Cursor> from { list } {
+    match try list.next_elem() {
+        .Ok(item) => item,
+        .Err(_) => .None,
+    }
+}
+
+/// The message of an event without an exception: the text, or the template that it was made from.
+priv fn message(event: std.json.Cursor, wants_template: bool) -> Option<str> {
+    for name in ["logentry", "message"] {
+        let .Some(entry) = field(event, name) else { continue }
+        for part in if wants_template { ["message", "formatted"] } else { ["formatted", "message"] } {
+            if text(entry, part) is .Some(found) { return .Some(found) }
+        }
+    }
+    text(event, "message")
+}
+
+/// The path of a file without the server that it came from and without its query.
+priv fn file_path(filename: str) -> str {
+    let start: u64 = 0
+    if (try filename.find("://")).ok() is .Some(scheme) { start = (try filename.find_from("/", scheme + 3)).ok() ?? filename.len() }
+    let end = start
+    while end < filename.len() && filename.byte(end) != '?' && filename.byte(end) != '#' { end += 1 }
+    filename[start..end].clone()
+}
+
+priv fn is_app(frame: std.json.Cursor) -> bool {
+    (try frame.opt_bool("in_app")).ok() == .Some(.Some(true)) && !(text(frame, "filename") ?? "").contains("/node_modules/")
+}
+
+/// `line:column`, as far as they were sent.
+priv fn position(frame: std.json.Cursor) -> str {
+    let line = (try frame.opt_u64("lineno")).ok() ?? .None
+    let column = (try frame.opt_u64("colno")).ok() ?? .None
+    match (line, column) {
+        (.Some(l), .Some(c)) => "$l:$c",
+        (.Some(l), .None) => "$l",
+        _ => "",
+    }
+}
+
+/// Adds a text to what makes two errors the same. Without its length, a letter could move from one text to the next.
+priv fn add(mut hash: std.hash.Blake3, part: str) {
+    hash.update("${part.len()} ")
+    hash.update(part)
+}
+
+/// Adds the way through the code of the application to where the exception was thrown. Returns whether it has any frame.
+priv fn add_frames(mut hash: std.hash.Blake3, exception: std.json.Cursor) -> bool {
+    let .Some(stack) = field(exception, "stacktrace") else { return false }
+    let .Some(frames) = field(stack, "frames") else { return false }
+    let has_app = false
+    let list = frames
+    while next(mut list) is .Some(frame) { if is_app(frame) { has_app = true; break } }
+    let last: Option<[u8; 32]> = .None
+    list = frames
+    while next(mut list) is .Some(frame) {
+        if has_app && !is_app(frame) { continue }
+        let own = std.hash.Blake3.new()
+        add(mut own, text(frame, "module") ?? "")
+        add(mut own, file_path(text(frame, "filename") ?? ""))
+        add(mut own, text(frame, "function") ?? "")
+        add(mut own, text(frame, "context_line") ?? position(frame))
+        let digest = own.finish()
+        // A recursion has one frame for each round.
+        if last != .Some(digest) { hash.update(digest) }
+        last = .Some(digest)
+    }
+    last is .Some(_)
+}
+
+/// What makes two errors the same if the application doesn't say so. The spec of 4.1 explains it.
+priv fn default_fingerprint(event: std.json.Cursor, exceptions: Option<std.json.Cursor>) -> [u8; 32] {
+    let hash = std.hash.Blake3.new()
+    let has_exception = false
+    if exceptions is .Some(found) {
+        let list = found
+        while next(mut list) is .Some(exception) {
+            has_exception = true
+            let value = text(exception, "value") ?? ""
+            let .Some(type) = text(exception, "type") else {
+                // A message, which some SDKs send as an exception to give it a stack.
+                add(mut hash, "")
+                add(mut hash, message(event, true) ?? value)
+                continue
+            }
+            add(mut hash, type)
+            if !add_frames(mut hash, exception) { add(mut hash, value) }
+        }
+    }
+    if !has_exception {
+        add(mut hash, "")
+        add(mut hash, message(event, true) ?? "")
+    }
+    hash.finish()
+}
+
+/// The ID of the group.
+priv fn fingerprint(event: std.json.Cursor, exceptions: Option<std.json.Cursor>, service_name: str) -> str {
+    let hash = std.hash.Blake3.new()
+    add(mut hash, service_name)
+    // Once, because a list can name it a million times.
+    let rest = default_fingerprint(event, exceptions)
+    let is_set = false
+    if field(event, "fingerprint") is .Some(found) {
+        let parts = found
+        while next(mut parts) is .Some(part) {
+            is_set = true
+            // Only a text is meant to be here.
+            let value = (try part.as_str()).ok() ?? ""
+            if value == "{{ default }}" || value == "{{default}}" { hash.update(rest) } else { add(mut hash, value) }
+        }
+    }
+    if !is_set { hash.update(rest) }
+    let digest = hash.finish()
+    std.enc.hex_str(digest[0..8])
+}
+
+/// A frame as `function (file:line)`, as far as they were sent.
+priv fn describe(frame: std.json.Cursor) -> Option<str> {
+    let file = file_path(text(frame, "filename") ?? text(frame, "module") ?? "")
+    let line = (try frame.opt_u64("lineno")).ok() ?? .None
+    let at = if line is .Some(n) { "$file:$n" } else { file }
+    match text(frame, "function") {
+        .Some(name) if name != "?" && name != "<anonymous>" => .Some("$name ($at)"),
+        _ => if at.is_empty() { .None } else { .Some(at) },
+    }
+}
+
+/// Where the exception was thrown: the last frame of the application, or the last one of all.
+priv fn place(exception: std.json.Cursor) -> Option<str> {
+    let stack = field(exception, "stacktrace")?
+    let frames = field(stack, "frames")?
+    let (count, last_app): (u64, u64) = (0, 0)
+    let list = frames
+    while next(mut list) is .Some(frame) {
+        count += 1
+        if is_app(frame) { last_app = count }
+    }
+    let (at, wanted): (u64, u64) = (0, if last_app > 0 { last_app } else { count })
+    list = frames
+    while next(mut list) is .Some(frame) {
+        at += 1
+        if at == wanted { return describe(frame) }
+    }
+    .None
+}
+
+/// `text` as the name of a service. It can be copied from lists, so it has no control characters.
+pub fn service_of(text: str) -> str {
+    let name = ""
+    for c in text.chars() { if c >= 32 && (c < 127 || c >= 160) { std.text.push_char(mut name, c) } }
+    name.trim()
+}
+
+/// Makes the record of the event in `payload`. `event_id` is the one of its envelope, which wins, and `key` that of the DSN.
+pub fn error_record(payload: [u8], event_id: Option<str>, key: str, now_ms: i64) -> botel.store.ErrorRecord fails { Unusable } {
+    let json = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => fail Unusable { reason: "it is not UTF-8" } }
+    let at = std.json.skip_ws(payload, 0)
+    if at == payload.len || payload[at] != '{' { fail Unusable { reason: "it is no JSON object" } }
+    let start = at
+    std.json.skip_value_at(payload, mut at, 0) catch { std.json.Bad { .. } => fail Unusable { reason: "it is broken JSON, or nested over ${std.json.MAX_DEPTH} deep" } }
+    if std.json.skip_ws(payload, at) != payload.len { fail Unusable { reason: "something follows its JSON" } }
+    let event = std.json.Cursor.new(payload[start..at])
+    let .Some(id) = hex_id(if hex_id(event_id, 32) is .Some(id) { .Some(id) } else { text(event, "event_id") }, 32) else { fail Unusable { reason: "it has no ID of 32 hex digits" } }
+
+    let service_name = if field(event, "tags") is .Some(tags) { service_of(text(tags, "service.name") ?? "") } else { "" }
+    if service_name.is_empty() { service_name = key.clone() }
+    // Some SDKs send the list without an object around it.
+    let exception = field(event, "exception")
+    let exceptions = exception
+    if exception is .Some(object) && field(object, "values") is .Some(values) { exceptions = .Some(values) }
+    // The cause comes before what it caused, so the last one counts.
+    let handled: Option<bool> = .None
+    let (type, value, culprit): (Option<str>, Option<str>, Option<str>) = (.None, .None, .None)
+    if exceptions is .Some(found) {
+        let list = found
+        while next(mut list) is .Some(exception) {
+            type = text(exception, "type")
+            value = text(exception, "value")
+            culprit = place(exception)
+            if field(exception, "mechanism") is .Some(mechanism) && (try mechanism.opt_bool("handled")).ok() is .Some(.Some(is_handled)) {
+                handled = .Some(is_handled && (handled ?? true))
+            }
+        }
+    }
+    let (trace_id, span_id): (Option<str>, Option<str>) = (.None, .None)
+    if field(event, "contexts") is .Some(contexts) && field(contexts, "trace") is .Some(trace) {
+        trace_id = hex_id(text(trace, "trace_id"), 32)
+        span_id = hex_id(text(trace, "span_id"), 16)
+    }
+    botel.store.ErrorRecord {
+        event_id: id,
+        fingerprint: fingerprint(event, exceptions, service_name),
+        trace_id,
+        span_id,
+        service_name,
+        time_ms: time_ms(event) ?? now_ms,
+        level: text(event, "level") ?? "error",
+        type,
+        value: if value is .Some(_) { value } else { message(event, false) },
+        culprit: if culprit is .Some(_) { culprit } else { text(event, "transaction") },
+        handled,
+        environment: text(event, "environment"),
+        release: text(event, "release"),
+        payload: json,
+    }
+}

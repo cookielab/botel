@@ -1,0 +1,71 @@
+namespace botel.sentry
+
+/// The items of an envelope as `<type> <payload>`, or where it is broken and what is missing there.
+priv fn read(body: str) -> str {
+    try {
+        let envelope = Envelope.parse(body)?
+        let items: Vec<str> = []
+        for item in envelope.items {
+            let type = match item.type { .Event => "event", .Transaction => "transaction", .Span => "span", .Log => "log", .TraceMetric => "metric", .Other => "other" }
+            items.push("$type ${std.text.from_utf8_lossy(item.payload(body))}")
+        }
+        std.text.join(items, "|")
+    } catch {
+        Malformed { at, expected } => "$at: $expected",
+    }
+}
+
+test "an envelope has items with and without a length, and may end with a newline" {
+    let cases: [(str, str); 9] = [
+        ("{}", ""),
+        ("{}\n", ""),
+        ("{}\n{\"type\":\"event\"}\n{\"a\":1}", "event {\"a\":1}"),
+        ("{}\n{\"type\":\"event\"}\n{\"a\":1}\n{\"type\":\"log\",\"length\":3}\n{\n}\n", "event {\"a\":1}|log {\n}"),
+        // Nothing is a payload too.
+        ("{}\n{\"type\":\"attachment\",\"length\":0}\n\n{\"type\":\"span\"}\n[]", "other |span []"),
+        ("{}\n{\"type\":\"attachment\",\"length\":0}\n", "other "),
+        ("{}\r\n{\"type\":\"transaction\",\"more\":[1]}\r\n1\n\n\n", "transaction 1"),
+        ("{}\n{\"type\":\"trace_metric\",\"length\":null}\n1", "metric 1"),
+        ("{}\n{\"type\":\"new\"}\n\u{fffd}", "other \u{fffd}"),
+    ]
+    for (body, expected) in cases { assert read(body) == expected }
+}
+
+test "a broken envelope says where" {
+    let deep = "[".repeat(50_000)
+    let cases: Vec<(str, str)> = [
+        ("", "0: a header"),
+        ("\n{}", "0: a header"),
+        ("[]", "0: a header"),
+        ("{\"a\":}", "5: a header in JSON"),
+        ("{} {}", "3: the end of a header"),
+        ("{\"a\":$deep", "132: a header in JSON"),
+        ("{}\nevent", "3: a header"),
+        ("{}\n{\"length\":1}\n1", "3: the type of an item"),
+        ("{}\n{\"type\":1}\n1", "3: the type of an item"),
+        ("{}\n{\"type\":\"event\"}", "19: the payload of an item"),
+        ("{}\n{\"type\":\"event\",\"length\":\"2\"}\n{}", "3: the length of an item"),
+        ("{}\n{\"type\":\"event\",\"length\":-1}\n{}", "3: the length of an item"),
+        ("{}\n{\"type\":\"event\",\"length\":3}\n{}", "33: the rest of an item"),
+        ("{}\n{\"type\":\"event\",\"length\":18446744073709551615}\n{}", "52: the rest of an item"),
+        ("{}\n{\"type\":\"event\",\"length\":1}\n{}", "32: a newline after an item"),
+    ]
+    for (body, expected) in cases { assert read(body) == expected }
+}
+
+test "any part of an envelope is read or refused" {
+    let whole = "{\"event_id\":\"a\"}\n{\"type\":\"event\",\"length\":14}\n{\"a\":\"\\ud83d\"}\n{\"type\":\"log\"}\n{}\n"
+    for end in 0..=whole.len() {
+        match try Envelope.parse(whole[..end]) {
+            .Ok(envelope) => for item in envelope.items { assert item.payload(whole[..end]).len <= 14 },
+            .Err(Malformed { at, .. }) => { assert at <= end },
+        }
+    }
+    assert read(whole) == "event {\"a\":\"\\ud83d\"}|log {}"
+}
+
+test "the key is the user in the DSN of the envelope" {
+    for (dsn, key) in [("http://shop@127.0.0.1:27686/1", "shop"), ("http://shop:old@h/1", "shop"), ("http://h/1", ""), ("shop", "")] {
+        assert (Envelope.parse("{\"dsn\":\"$dsn\"}")?.key ?? "") == key
+    }
+}
