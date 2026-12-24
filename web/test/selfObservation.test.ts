@@ -123,11 +123,11 @@ test("another server gets the telemetry, also that of the last second", async ()
 		got.push(`${request.method} ${request.url} ${request.headers["x-botel-self"]} ${request.headers["content-type"]}`)
 		request.resume().on("end", () => response.end())
 	}))
-	// The slash at the end changes nothing.
-	const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: `${target}/` })
+	// The slash at the end changes nothing, and neither does a path that looks like that of a signal.
+	const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: `${target}/v1/logstore/` })
 	await fetch(`${botel.url}/api/services`)
 	expect(await botel.stop()).toBe(0)
-	expect(got.sort()).toEqual(["logs", "metrics", "traces"].map((signal) => `POST /v1/${signal} 1 application/x-protobuf`))
+	expect(got.sort()).toEqual(["logs", "metrics", "traces"].map((signal) => `POST /v1/logstore/v1/${signal} 1 application/x-protobuf`))
 })
 
 test("a server that never answers slows neither requests nor the stop", async () => {

@@ -191,7 +191,9 @@ priv fn encode(meters: Meters, resource: [(str, str)], memory_bytes: Option<i64>
 }
 
 priv fn metrics_request(endpoint: str, move body: Vec<u8>) -> http.ClientRequest fails { http.InvalidHeader } {
-    http.ClientRequest.post(log.otlp.logs_url(endpoint).replace("/v1/logs", "/v1/metrics"))
+    // `log.otlp` has none for metrics.
+    let logs_url = log.otlp.logs_url(endpoint)
+    http.ClientRequest.post("${logs_url[..logs_url.len() - "logs".len()]}metrics")
         .with_header("Content-Type", "application/x-protobuf")?
         .with_header(SELF_HEADER, "1")?
         .with_bytes_body(body)
