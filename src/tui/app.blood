@@ -128,6 +128,8 @@ pub struct App {
     pub choice: u64 = 0,
     /// What must happen now. Whoever changes the state takes them out.
     pub effects: Vec<Effect> = [],
+    /// Somebody chose `service`, or it was shown before. Otherwise it is only the default, until a service has data.
+    priv is_service_named: bool,
     priv columns: u64 = 80,
     priv lines: u64 = 24,
     priv loader: CachedLoader<Query, TraceList> = CachedLoader {},
@@ -146,8 +148,8 @@ pub struct App {
 priv const CHECKING: str = "Checking managed daemon..."
 
 /// The state before the daemon is known to run.
-pub fn App.new(url: str, service: str, theme: ThemeName) -> App {
-    let app = App { url: url.clone(), service: service.clone(), theme }
+pub fn App.new(url: str, service: str, theme: ThemeName, is_service_named: bool = true) -> App {
+    let app = App { url: url.clone(), service: service.clone(), theme, is_service_named }
     app.effects.push(.Start)
     app
 }
@@ -271,6 +273,16 @@ priv fn App.open_query(mut app: App) {
     }
 }
 
+/// If nobody named a service yet, settles for the default if it is in `services`, or for the first of them.
+priv fn App.name_service(mut app: App, services: [str]) {
+    if app.is_service_named || services.is_empty() { return }
+    app.is_service_named = true
+    let has_data = false
+    for service in services { if service == app.service { has_data = true } }
+    if !has_data { app.service = services[0].clone() }
+    app.effects.push(.RememberService(app.service.clone()))
+}
+
 /// Loads the list again, unless that is happening already.
 priv fn App.refresh(mut app: App, now: u64) {
     app.loader.invalidate()
@@ -285,7 +297,7 @@ pub fn App.on_message(mut app: App, msg: Msg, now: u64) {
         .Started => {
             app.stage = .Ready
             // Not before, because only the daemon creates the directory.
-            app.effects.push(.RememberService(app.service.clone()))
+            if app.is_service_named { app.effects.push(.RememberService(app.service.clone())) }
             app.refresh(now)
         },
         .Failed(failure) => {
@@ -297,7 +309,9 @@ pub fn App.on_message(mut app: App, msg: Msg, now: u64) {
             match result {
                 .Ok(list) => {
                     app.loader.finish(query, .Some(list.clone()))
-                    if is_wanted { app.show(list) }
+                    if !is_wanted { return }
+                    app.name_service(list.services)
+                    if query == app.query() { app.show(list) } else { app.open_query() }
                 },
                 .Err(message) => {
                     app.loader.finish(query, .None)

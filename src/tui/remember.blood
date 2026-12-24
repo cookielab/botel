@@ -24,6 +24,11 @@ priv fn first_service(config: botel.Config) -> str needs { std.sys.Fs } {
     if config.is_service_set || last.is_empty() { config.service_name.clone() } else { last }
 }
 
+/// Whether the environment or the last start named the first service, so that it isn't only the default.
+priv fn is_service_named(config: botel.Config) -> bool needs { std.sys.Fs } {
+    config.is_service_set || !remembered(config, SERVICE_FILE).is_empty()
+}
+
 /// The last theme, or the default.
 priv fn first_theme(config: botel.Config) -> ThemeName needs { std.sys.Fs } {
     let last = remembered(config, THEME_FILE)

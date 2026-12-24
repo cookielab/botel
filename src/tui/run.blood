@@ -145,7 +145,7 @@ pub fn run(config: botel.Config)
 {
     let options = tui.RunConfig {}
     let runtime: tui.Runtime<Msg> = tui.Runtime.new(80, 24, .Dark, terminal.caps_from_env(), options)
-    let session = Session { app: App.new(botel.address(config.host, config.port), first_service(config), first_theme(config)) }
+    let session = Session { app: App.new(botel.address(config.host, config.port), first_service(config), first_theme(config), is_service_named(config)) }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     let messages: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
     let alarms: std.sync.Channel<Option<u64>> = std.sync.Channel.unbounded()

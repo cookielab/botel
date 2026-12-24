@@ -177,3 +177,42 @@ test "rows that the wheel moved stay when the list is loaded again, and come bac
         assert !selected_line(screen).is_empty()
     }
 }
+
+/// The services that are remembered now, and the queries that are asked for.
+priv fn take_choices(mut app: App) -> str {
+    let found: Vec<str> = []
+    for effect in std.mem.take(mut app.effects) {
+        match effect { .RememberService(service) => found.push("remember $service"), .Load(query) => found.push("load ${query.service}"), _ => () }
+    }
+    std.text.join(found, ", ")
+}
+
+priv fn services_only(services: [str]) -> TraceList { TraceList { services: [s.clone() for s in services], rows: [], loaded_at: "" } }
+
+test "without a named service the first one with data is shown, once there is one" {
+    let app = App.new("", "default", .TokyoNight, false)
+    app.effects.clear()
+    app.on_message(.Started, 0)
+    // The default isn't remembered, or it would count as chosen the next time.
+    assert take_choices(mut app) == "load default"
+    app.on_message(.Loaded { query: query("default"), result: .Ok(services_only([])) }, 0)
+    assert app.service == "default" && take_choices(mut app).is_empty()
+
+    app.on_message(.Due, REFRESH_INTERVAL)
+    let _ = take_choices(mut app)
+    app.on_message(.Loaded { query: query("default"), result: .Ok(services_only(["blog", "shop"])) }, 0)
+    assert app.service == "blog" && take_choices(mut app) == "remember blog, load blog"
+    // It stays, also when its data is gone.
+    app.on_message(.Loaded { query: query("blog"), result: .Ok(services_only(["shop"])) }, 0)
+    assert app.service == "blog" && take_choices(mut app).is_empty()
+}
+
+test "a default service with data is shown, and a named one also without data" {
+    for (is_named, services, remembered) in [(false, "blog default", "remember default"), (true, "blog shop", "")] {
+        let app = App.new("", "default", .TokyoNight, is_named)
+        app.on_message(.Started, 0)
+        let _ = take_choices(mut app)
+        app.on_message(.Loaded { query: query("default"), result: .Ok(services_only(services.split(" "))) }, 0)
+        assert app.service == "default" && take_choices(mut app) == remembered
+    }
+}

@@ -24,3 +24,19 @@ test "the service in the environment wins over the remembered one, and blank tex
         }
     }
 }
+
+test "only a service from the environment or the last start counts as named" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BOTEL_RUNTIME_DIR", "/state")
+        std.sys.Fs.make_dir_all("/state")?
+        assert !is_service_named(botel.Config.load("/")?)
+        std.sys.write_text("/state/last-service.txt", " \n")?
+        assert !is_service_named(botel.Config.load("/")?)
+        // Also if it is the default.
+        std.sys.write_text("/state/last-service.txt", "botel-otel-tui")?
+        assert is_service_named(botel.Config.load("/")?)
+        std.sys.Fs.remove("/state/last-service.txt")?
+        std.sys.Env.Test.set("BOTEL_OTEL_SERVICE_NAME", "shop")
+        assert is_service_named(botel.Config.load("/")?)
+    }
+}
