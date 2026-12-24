@@ -118,20 +118,17 @@ test("a body in chunks counts with what marks them while it waits", async () => 
 	lock.exec("BEGIN IMMEDIATE")
 	// 25 MB for a body of 1 MB.
 	const body = `POST /v1/logs HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n${`${"1".padStart(16, "0")}\r\n \r\n`.repeat(1_200_000)}2\r\n{}\r\n0\r\n\r\n`
-	for (let i = 0; i < 4; i++) {
-		const socket = connect(Number(new URL(url).port), "127.0.0.1")
+	// These leave 32 of 128 MB, which is room for one such body and not for two.
+	await Promise.all([1, 2, 3].map(() => begin(url, "/v1/traces", `${32 * 1024 * 1024}`)))
+	const closed = [1, 2].map(() => new Promise<void>((resolve) => {
+		const socket = connect(Number(new URL(url).port), "127.0.0.1", () => socket.write(body)).on("error", () => {}).on("close", () => resolve())
 		onTestFinished(() => void socket.destroy())
-		await once(socket, "connect")
-		await new Promise((sent) => socket.write(body, sent))
-	}
-	// They have about 100 of 128 MB, so there is room for one more of 32 MB at most.
-	await expect.poll(async () => {
-		await begin(url, "/v1/traces", `${32 * 1024 * 1024}`)
-		return (await send(url, "/v1/traces", `${" ".repeat(5_000_000)}{}`)).status
-	}, { timeout: 4000 }).toBe(503)
+	}))
+	// The server breaks off the one that finds no more room.
+	await Promise.race(closed)
 	lock.exec("ROLLBACK")
 	lock.close()
-}, 30_000)
+}, 15_000)
 
 test("more connections than the limit are closed at once, and work again when others leave", async () => {
 	const { url } = await startBotel(temporaryDatabase())
