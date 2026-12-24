@@ -418,3 +418,14 @@ test "a lower terminal still shows the selected entry of a span" {
     paint(mut screen)
     assert screen.terminal_app.contains("▸ started") && screen.terminal_app.contains("1970-01-01T00:00:00.000Z")
 }
+
+test "a trace opens only from the list of the chosen service" {
+    let screen = open_screen(120, 20)
+    answer(mut screen, shop_query(), list_of([row("a", "one")]))
+    // The rows of `shop` stay until those of `blog` are there.
+    send(mut screen, "]\r")
+    assert screen.app.service == "blog" && screen.app.place == .Traces
+    answer(mut screen, Query { service: "blog", ..shop_query() }, list_of([row("b", "two")]))
+    send(mut screen, "\r")
+    assert screen.app.place == .Waterfall && screen.app.trace.id() == .Some("b")
+}

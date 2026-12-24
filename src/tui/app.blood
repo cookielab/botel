@@ -173,8 +173,8 @@ pub struct App {
     priv loading_traces: Vec<str> = [],
     /// Where `Tab` was pressed.
     priv before_logs: Place = .Traces,
-    /// The service that `list` is of.
-    priv listed_service: str = "",
+    /// The query that `list` answers.
+    priv listed: Option<Query> = .None,
     /// The words after `:ai` that the query has. Those in `filter_text` follow after a pause.
     priv ai_text: Option<str> = .None,
     priv first_g_at: Option<u64> = .None,
@@ -305,9 +305,9 @@ priv fn App.arrange(mut app: App) {
 }
 
 priv fn App.show(mut app: App, list: TraceList) {
-    let is_same_service = app.listed_service == app.service
+    let is_same_service = app.listed is .Some(last) && last.service == app.service
     let selected = app.selected_row()
-    app.listed_service = app.service.clone()
+    app.listed = .Some(app.query())
     app.error = .None
     // A trace that is gone leaves its place to the next one.
     app.selected = if is_same_service { std.num.min(app.selected, list.rows.len().saturating_sub(1)) } else { 0 }
@@ -319,6 +319,9 @@ priv fn App.show(mut app: App, list: TraceList) {
     app.arrange()
     app.follow_list(true)
 }
+
+/// Whether the list is what somebody chose last. Until that is loaded, the rows from before stay.
+priv fn App.is_list_current(app: App) -> bool { app.listed == .Some(app.query()) }
 
 /// The selected row, unless the filter hides it.
 priv fn App.visible_row(app: App) -> Option<Row> { if app.selected_place() is .Some(_) { app.selected_row() } else { .None } }
@@ -482,7 +485,10 @@ pub fn App.on_message(mut app: App, move msg: Msg, now: u64) {
         .Due => app.on_due(now),
         .SelectRow(index) => app.select(index),
         .SelectSpan(index) => {
-            if app.place == .Traces { app.enter_trace() }
+            if app.place == .Traces {
+                if !app.is_list_current() { return }
+                app.enter_trace()
+            }
             let page = app.span_page()
             app.trace.select(index, page)
         },
@@ -616,7 +622,7 @@ priv fn App.follow_log(mut app: App, now: u64) {
 
 priv fn App.go_in(mut app: App, now: u64) {
     match app.place {
-        .Traces => if app.visible_row() is .Some(_) { app.enter_trace() },
+        .Traces => if app.is_list_current() && app.visible_row() is .Some(_) { app.enter_trace() },
         .Waterfall => if app.trace.selected_span() is .Some(_) { app.place = .Span },
         .Span => (),
         .Logs => app.follow_log(now),
