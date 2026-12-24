@@ -66,11 +66,15 @@ priv fn pages() -> Pages needs { sql.Db } fails { sql.Error } {
     ".query_one<Pages>()?
 }
 
-/// How many bytes the database is over its limit. Free pages don't count, or a file that is yet to shrink would cost
-/// live data.
-priv fn excess(retention: Retention) -> i64 needs { sql.Db } fails { sql.Error } {
+/// How many bytes of the database are in use. Free pages don't count, or a file that is yet to shrink would cost live data.
+pub fn used_bytes() -> i64 needs { sql.Db } fails { sql.Error } {
     let pages = pages()?
-    std.num.max((pages.total - pages.free) * pages.size - retention.max_size_mb.to_i64() * 1024 * 1024, 0)
+    (pages.total - pages.free) * pages.size
+}
+
+/// How many bytes the database is over its limit.
+priv fn excess(retention: Retention) -> i64 needs { sql.Db } fails { sql.Error } {
+    std.num.max(used_bytes()? - retention.max_size_mb.to_i64() * 1024 * 1024, 0)
 }
 
 /// Writes the summaries that don't match their spans. Eviction goes by the summaries, so a trace without one would
