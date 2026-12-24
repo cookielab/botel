@@ -123,6 +123,8 @@ priv fn add_frames(mut hash: std.hash.Blake3, exception: std.json.Cursor) -> boo
 priv fn default_fingerprint(event: std.json.Cursor, exceptions: Option<std.json.Cursor>) -> [u8; 32] needs { std.sys.Random } fails { Unusable } {
     let hash = std.hash.Blake3.new()
     let has_exception = false
+    let message = message(event, true)
+    let has_message = false
     if exceptions is .Some(found) {
         let list = found
         while next(mut list) is .Some(exception) {
@@ -131,7 +133,9 @@ priv fn default_fingerprint(event: std.json.Cursor, exceptions: Option<std.json.
             let .Some(type) = text(exception, "type") else {
                 // A message, which some SDKs send as an exception to give it a stack.
                 add(mut hash, "")
-                add(mut hash, message(event, true) ?? value)
+                // Once, because there can be thousands of them and it can have a megabyte.
+                if !has_message || message is .None { add(mut hash, message ?? value) }
+                has_message = true
                 continue
             }
             add(mut hash, type)
@@ -140,7 +144,7 @@ priv fn default_fingerprint(event: std.json.Cursor, exceptions: Option<std.json.
     }
     if !has_exception {
         add(mut hash, "")
-        add(mut hash, message(event, true) ?? "")
+        add(mut hash, message ?? "")
     }
     hash.finish()
 }

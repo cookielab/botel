@@ -26,6 +26,15 @@ test "an error from the same place is the same, whatever its message, server and
     }
 }
 
+test "thousands of exceptions without a type read a long message once" {
+    provide { std.sys.Host } {
+        let exceptions = std.text.join([ "{}" for _ in 0..3000 ], ",")
+        let started_ns = std.sys.Clock.now()
+        let _ = record(",\"message\":\"${"x".repeat(300_000)}\",\"exception\":[$exceptions]")?
+        assert std.sys.Clock.now() - started_ns < 1_000_000_000
+    }
+}
+
 test "two different errors are in two groups" {
     provide { std.sys.Host } {
         let own = frame("/a.js", "check", 7)
