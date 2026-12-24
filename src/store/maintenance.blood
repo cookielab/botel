@@ -93,12 +93,12 @@ priv fn count_deleted(tx: sql.Tx, bytes: i64) needs { sql.Db } fails { sql.Error
 
 priv const LOG_BYTES: str = "$ROW_BYTES + octet_length(body) + 2 * (octet_length(attributes_json) + octet_length(resource_json))"
 
-/// Deletes the first `batch` finished traces that match `doomed`, with everything that belongs to them, up to
-/// about `max_bytes`. The first one always goes. Returns whether there was one.
+/// Deletes the first `batch` traces that match `doomed`, with everything that belongs to them, up to about `max_bytes`.
+/// The first one always goes. Returns whether there was one.
 priv fn delete_traces(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let ids: Vec<str> = []
     let bytes: i64 = 0
-    for id in sql.column<str>(sql"SELECT trace_id FROM trace_summaries WHERE active_span_count = 0 AND $doomed LIMIT $batch")? {
+    for id in sql.column<str>(sql"SELECT trace_id FROM trace_summaries WHERE $doomed LIMIT $batch")? {
         let size = trace_bytes(id)?
         if !ids.is_empty() && bytes + size > max_bytes { break }
         bytes += size
@@ -106,9 +106,11 @@ priv fn delete_traces(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool nee
     }
     if ids.is_empty() { return false }
     let chosen = sql"trace_id IN (SELECT value FROM json_each(${std.json.encode(ids)}))"
+    // A trace that is running may still get logs, although its spans are old. They go by their own time.
+    let finished = sql"trace_id IN (SELECT trace_id FROM trace_summaries WHERE active_span_count = 0 AND $chosen)"
     sql.tx_write { mut tx =>
-        let _ = tx.exec(sql"DELETE FROM log_attributes WHERE log_id IN (SELECT id FROM logs WHERE $chosen)")?
-        let _ = tx.exec(sql"DELETE FROM logs WHERE $chosen")?
+        let _ = tx.exec(sql"DELETE FROM log_attributes WHERE log_id IN (SELECT id FROM logs WHERE $finished)")?
+        let _ = tx.exec(sql"DELETE FROM logs WHERE $finished")?
         let _ = tx.exec(sql"DELETE FROM span_attributes WHERE $chosen")?
         let _ = tx.exec(sql"DELETE FROM spans WHERE $chosen")?
         let _ = tx.exec(sql"DELETE FROM trace_summaries WHERE $chosen")?
@@ -150,26 +152,25 @@ priv fn expire_logs(retention: Retention, cutoff_ms: i64) -> bool needs { sql.Db
     delete_logs(sql"timestamp_ms < $cutoff_ms", retention.log_batch, STEP_BYTES)?
 }
 
-// While the database is too large, the oldest traces and logs go. Neither gets more than a batch ahead of the other,
-// so that many logs don't cost a few recent traces. If the other has no more than a batch, its oldest row counts,
-// so one of the two can always go on.
+// While the database is too large, the oldest traces and logs go. The age of a trace is that of its last sign of life, so
+// one that still gets spans goes last, and one that never ends cannot push out newer data. Neither traces nor logs get
+// more than a batch ahead of the other, so that many logs don't cost a few recent traces. If the other has no more than
+// a batch, its oldest row counts, so one of the two can always go on.
 
 priv fn evict_traces(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
     let next_log = sql"SELECT timestamp_ms FROM logs ORDER BY timestamp_ms, id LIMIT 1 OFFSET ${retention.log_batch}"
     let oldest_log = sql"SELECT min(timestamp_ms) FROM logs"
-    let oldest = sql"started_at_ms <= coalesce(($next_log), ($oldest_log), ${std.i64.MAX}) ORDER BY started_at_ms"
+    let oldest = sql"ended_at_ms <= coalesce(($next_log), ($oldest_log), ${std.i64.MAX}) ORDER BY ended_at_ms"
     delete_traces(oldest, retention.trace_batch, std.num.min(excess, STEP_BYTES))?
 }
 
 priv fn evict_logs(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    // The `+` keeps SQLite from the index on finished traces, which it would have to sort.
-    let finished = sql"SELECT started_at_ms FROM trace_summaries WHERE +active_span_count = 0"
-    let next_trace = sql"$finished ORDER BY started_at_ms LIMIT 1 OFFSET ${retention.trace_batch}"
-    let oldest_trace = sql"$finished ORDER BY started_at_ms LIMIT 1"
+    let next_trace = sql"SELECT ended_at_ms FROM trace_summaries ORDER BY ended_at_ms LIMIT 1 OFFSET ${retention.trace_batch}"
+    let oldest_trace = sql"SELECT min(ended_at_ms) FROM trace_summaries"
     let oldest = sql"timestamp_ms <= coalesce(($next_trace), ($oldest_trace), ${std.i64.MAX})"
     delete_logs(oldest, retention.log_batch, std.num.min(excess, STEP_BYTES))?
 }

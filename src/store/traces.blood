@@ -57,7 +57,7 @@ priv fn merge_tags(resource_json: str, attributes_json: str) -> str needs { std.
     }
 }
 
-priv fn SpanRow.is_running(row: SpanRow) -> bool { row.end_time_ms <= 0 || row.end_time_ms < row.start_time_ms }
+priv fn SpanRow.is_running(row: SpanRow) -> bool { row.end_time_ms <= 0 }
 
 priv fn to_span(row: SpanRow, now_ms: i64) -> botel.Span needs { std.sys.Random } fails { sql.Error } {
     let is_running = row.is_running()

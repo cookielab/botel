@@ -17,7 +17,7 @@ const tracesAfterNextStart = async (database: string) => {
 	expect(await server.stop()).toBe(0)
 	const probe = new DatabaseSync(database, { readOnly: true })
 	const traces = probe.prepare("SELECT trace_id FROM spans ORDER BY 1").all().map((row) => row["trace_id"])
-	expect(probe.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 })
+	expect(probe.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 })
 	expect(probe.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" })
 	probe.close()
 	return traces

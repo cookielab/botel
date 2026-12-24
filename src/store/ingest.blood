@@ -15,7 +15,7 @@ pub struct SpanRecord {
     pub operation_name: str,
     pub kind: Option<str>,
     pub start_ms: i64,
-    /// 0 while the span is running.
+    /// 0 while the span is running. A clock that steps back can put it before the start, and the span has ended all the same.
     pub end_ms: i64,
     pub failed: bool,
     pub attributes: std.SecureMap<str, str>,
@@ -74,16 +74,17 @@ priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resour
     write_attributes(tx, span, resource.attributes)?
 }
 
-/// The summary of each trace, computed from its spans. Needs a `GROUP BY trace_id`.
+/// The summary of each trace, computed from its spans. Needs a `GROUP BY trace_id`. `ended_at_ms` is the last sign of
+/// life, also of a trace that is running.
 priv const SUMMARIES: str = """
     SELECT
         trace_id,
         COALESCE(MIN(CASE WHEN parent_span_id IS NULL THEN service_name END), MIN(service_name)) AS service_name,
         COALESCE(MIN(CASE WHEN parent_span_id IS NULL THEN operation_name END), MIN(operation_name)) AS root_operation_name,
         MIN(start_time_ms) AS started_at_ms,
-        MAX(end_time_ms) AS ended_at_ms,
-        SUM(CASE WHEN end_time_ms <= 0 OR end_time_ms < start_time_ms THEN 1 ELSE 0 END) AS active_span_count,
-        MAX(end_time_ms) - MIN(start_time_ms) AS duration_ms,
+        MAX(max(start_time_ms, end_time_ms)) AS ended_at_ms,
+        SUM(CASE WHEN end_time_ms <= 0 THEN 1 ELSE 0 END) AS active_span_count,
+        MAX(max(start_time_ms, end_time_ms)) - MIN(start_time_ms) AS duration_ms,
         COUNT(*) AS span_count,
         SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_count
     FROM spans

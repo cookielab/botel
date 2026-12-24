@@ -229,6 +229,27 @@ test "a running span grows until its end arrives" {
     }
 }
 
+test "a span that ends before it starts has ended and took no time" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = ingest("api", [span_json("t", "a", "", "op", -500, -502, "")])?
+            let summary = summary_of("t")?
+            assert !summary.is_running && summary.duration_ms == 0
+            let trace = trace_of("t")?
+            assert !trace.is_running && trace.duration_ms == 0
+            assert !trace.spans[0].is_running && trace.spans[0].duration_ms == 0
+            assert trace_stats(TraceFilter { since_ms: 0 }, "service", .AverageDuration, 10, NOW)?[0].value == 0.0
+            // It counts from its start in a trace too.
+            let _ = ingest("api", [span_json("t", "b", "a", "op", -600, -590, "")])?
+            assert summary_of("t")?.duration_ms == 100 && trace_of("t")?.duration_ms == 100
+        }
+    }
+}
+
 test "a span sent again is found by its new text only" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

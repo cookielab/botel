@@ -60,7 +60,7 @@ test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
             assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
             // Setting up again finds the tables and changes nothing.
             set_up()?
-            assert schema_version()? == 7
+            assert schema_version()? == 8
         }
     }
 }
@@ -79,7 +79,7 @@ test "incrementally backfills historical AI FTS content" {
             ")?
             assert schema_version()? == 2
             set_up()?
-            assert schema_version()? == 7
+            assert schema_version()? == 8
         }
         provide { sqlite.File.Open(path, .{}) } {
             assert found("historical")? == [1, 1, 1] && found("backfill")? == [0, 0, 1]
@@ -101,7 +101,7 @@ test "a database whose version was set back is repaired" {
                     let _ = ingest("api", [ai_span("t", "kept", 1)])?
                     sql.exec_script("PRAGMA user_version = $version")?
                     set_up()?
-                    assert schema_version()? == 7
+                    assert schema_version()? == 8
                 }
                 assert found("kept")? == [1, 0, 1]
                 check_integrity()?
@@ -126,6 +126,32 @@ test "gen_ai spans from before version 7 are listed" {
     }
 }
 
+test "traces that never finished before version 8 expire, and running ones stay" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                create_old([TRACES_SCHEMA, LOGS_SCHEMA, SEARCH_SCHEMA, FILTER_SCHEMA, LOG_FILTER_SCHEMA, AI_SCHEMA], 7)?
+                // More than a pass of maintenance checks. The others come after it.
+                let _ = ingest("api", [ span_json("large", "$i", "", "op", 0, 1, "") for i in 0..=CHECK_ROWS ])?
+                let old = -3 * DAY_MS
+                let _ = ingest("api", [
+                    span_json("never", "s", "", "op", old, 0, ""),
+                    span_json("skewed", "s", "", "op", old, old - 2, ""),
+                    span_json("running", "s", "", "op", -1000, 0, ""),
+                ])?
+                // As version 7 wrote them.
+                sql.exec_script("UPDATE trace_summaries SET active_span_count = 1, ended_at_ms = (SELECT max(end_time_ms) FROM spans s WHERE s.trace_id = trace_summaries.trace_id) WHERE trace_id != 'large'")?
+                set_up()?
+            }
+            maintain_now(default_retention())?
+            provide { sqlite.Connection(.Reader) } { assert sql.column<str>(sql"SELECT DISTINCT trace_id FROM spans ORDER BY trace_id")? == ["large", "running"] }
+        }
+    }
+}
+
 test "a database with other content is refused" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
@@ -134,7 +160,7 @@ test "a database with other content is refused" {
             ("CREATE TABLE notes(x)", "it is not a Botel database"),
             ("PRAGMA user_version = 5", "it is not a Botel database"),
             ("PRAGMA application_id = 5", "it is not a Botel database"),
-            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 8", "it has schema version 8, but this Botel needs 7"),
+            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 9", "it has schema version 9, but this Botel needs 8"),
         ]
         for i in 0..cases.len() {
             let path = dir.join("$i.sqlite")?

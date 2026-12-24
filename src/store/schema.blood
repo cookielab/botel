@@ -2,7 +2,7 @@ namespace botel.store
 
 /// "Botl", in the header of every Botel database.
 priv const APPLICATION_ID: i64 = 0x426f_746c
-pub const SCHEMA_VERSION: i64 = 7
+pub const SCHEMA_VERSION: i64 = 8
 
 /// Version 1: Motel's tables for traces. `duration_ms` is there for the queries that sort and aggregate by it.
 priv const TRACES_SCHEMA: [str; 10] = [
@@ -101,11 +101,9 @@ priv fn when_any(keys: [str]) -> str {
     text
 }
 
-/// Version 3: full-text indexes, and an index to find old traces. The full-text tables hold no text of
-/// their own but read it from the table they index. Ingest adds its new rows to them. A row that goes takes its
-/// entries along through a trigger, which knows the old text.
-priv const SEARCH_SCHEMA: [str; 13] = [
-    "CREATE INDEX idx_trace_summaries_finished ON trace_summaries(ended_at_ms) WHERE active_span_count = 0",
+/// Version 3: full-text indexes. They hold no text of their own but read it from the table they index. Ingest adds its
+/// new rows to them. A row that goes takes its entries along through a trigger, which knows the old text.
+priv const SEARCH_SCHEMA: [str; 12] = [
     "CREATE VIRTUAL TABLE span_operation_fts USING fts5(operation_name, content='spans', tokenize='unicode61')",
     """
     CREATE TRIGGER span_operation_fts_delete AFTER DELETE ON spans BEGIN
@@ -161,15 +159,23 @@ priv const AI_SCHEMA: [str; 7] = [
     "CREATE INDEX idx_span_attributes_ai_answer ON span_attributes(trace_id, span_id, key, $ANSWER_START) WHERE key = 'gen_ai.output.messages'",
 ]
 
+/// Version 8: an index to find old traces, whether they have finished or not. Before, the summary of a trace with a span
+/// that never ended, or ended before it started, had no time to go by.
+priv const RETENTION_SCHEMA: [str; 3] = [
+    "DROP INDEX IF EXISTS idx_trace_summaries_finished",
+    "CREATE INDEX idx_trace_summaries_ended_at ON trace_summaries(ended_at_ms)",
+    "INSERT OR REPLACE INTO trace_summaries ($SUMMARY_COLUMNS) $SUMMARIES WHERE trace_id IN (SELECT trace_id FROM trace_summaries WHERE active_span_count > 0) GROUP BY trace_id",
+]
+
 /// The database has content that this Botel cannot use.
 pub struct WrongDatabase {
     pub message: str,
 }
 
-/// Everything that versions 3 to 7 add. A database of version 1 or 2 can have it too: before 1.8b, two servers that created
+/// Everything that versions 3 to 8 add. A database of version 1 or 2 can have it too: before 1.8b, two servers that created
 /// one at once could set its version back. It holds nothing that isn't in the tables of versions 1 and 2, so it is built again.
 priv const LEFTOVERS: [str; 13] = [
-    "DROP INDEX IF EXISTS idx_trace_summaries_finished",
+    "DROP INDEX IF EXISTS idx_trace_summaries_ended_at",
     "DROP TRIGGER IF EXISTS span_operation_fts_delete",
     "DROP TRIGGER IF EXISTS span_attr_fts_delete",
     "DROP TRIGGER IF EXISTS log_body_fts_delete",
@@ -219,6 +225,7 @@ priv fn upgrade() needs { sql.Db } fails { sql.Error, WrongDatabase } {
     if version < 4 { run_all(FILTER_SCHEMA)? }
     if version < 5 { run_all(LOG_FILTER_SCHEMA)? }
     if version < 7 { run_all(AI_SCHEMA)? }
+    if version < 8 { run_all(RETENTION_SCHEMA)? }
     run_all(["PRAGMA user_version = $SCHEMA_VERSION"])?
 }
 
