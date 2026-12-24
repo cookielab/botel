@@ -18,7 +18,7 @@ test("health responds while ingest readiness waits for a write lock", async () =
 	expect((await ingest(first.post, "before")).status).toBe(200)
 	await first.stop()
 
-	const locker = new DatabaseSync(database)
+	const locker = new DatabaseSync(database, { timeout: 5_000 })
 	locker.exec("BEGIN IMMEDIATE")
 	const startedAt = performance.now()
 	const { url, api, post } = await startBotel(database)
@@ -45,7 +45,7 @@ test("an expensive retained-database query cannot block health", async () => {
 	expect((await ingest(first.post, "small")).status).toBe(200)
 	await first.stop()
 
-	const fixture = new DatabaseSync(database)
+	const fixture = new DatabaseSync(database, { timeout: 5_000 })
 	fixture.exec(`
 		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
 		INSERT INTO spans SELECT 'large', 'span-' || i, NULL, 'query-pressure', NULL, 'op', NULL, i, i + 1, 1, 'ok', '{"a":"b"}', '{}', '[]', 0 FROM n

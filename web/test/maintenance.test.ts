@@ -18,7 +18,7 @@ const prepare = async (sql: string) => {
 	const { url, stop } = await startBotel(database)
 	expect((await postLog(url, "kept")).status).toBe(200)
 	await stop()
-	const fixture = new DatabaseSync(database)
+	const fixture = new DatabaseSync(database, { timeout: 5_000 })
 	fixture.exec(sql)
 	fixture.close()
 	return database
@@ -34,7 +34,7 @@ const traces = (count: number, start: number) => `
 `
 
 const count = (database: string, sql: string) => {
-	const probe = new DatabaseSync(database, { readOnly: true })
+	const probe = new DatabaseSync(database, { readOnly: true, timeout: 5_000 })
 	try {
 		return Object.values(probe.prepare(sql).get()!)[0] as number
 	} finally {
@@ -141,7 +141,7 @@ test("maintenance that finds the database locked is logged and tried again", asy
 	const database = temporaryDatabase()
 	const { url, output } = await startBotel(database, { BOTEL_OTEL_RETENTION_INTERVAL_SECONDS: "1" })
 	expect((await postLog(url, "kept")).status).toBe(200)
-	const locker = new DatabaseSync(database)
+	const locker = new DatabaseSync(database, { timeout: 5_000 })
 	locker.exec(`BEGIN IMMEDIATE; INSERT INTO logs VALUES (NULL, NULL, NULL, 'api', NULL, 'INFO', 1, 'expired', '{}', '{}', 0)`)
 	// It waits 5 s for the lock.
 	await expect.poll(() => output.stderr, { timeout: 10_000 }).toContain("maintenance failed and will be tried again")

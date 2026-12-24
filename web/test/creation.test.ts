@@ -15,7 +15,7 @@ const tracesAfterNextStart = async (database: string) => {
 	const server = await startBotel(database)
 	await store(server, "next")
 	expect(await server.stop()).toBe(0)
-	const probe = new DatabaseSync(database, { readOnly: true })
+	const probe = new DatabaseSync(database, { readOnly: true, timeout: 5_000 })
 	const traces = probe.prepare("SELECT trace_id FROM spans ORDER BY 1").all().map((row) => row["trace_id"])
 	expect(probe.prepare("PRAGMA user_version").get()).toEqual({ user_version: 11 })
 	expect(probe.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" })
@@ -31,7 +31,7 @@ const databaseSetBack = async () => {
 	const server = await startBotel(database)
 	await store(server, "before")
 	await server.stop()
-	const fixture = new DatabaseSync(database)
+	const fixture = new DatabaseSync(database, { timeout: 5_000 })
 	// Those servers knew nothing of version 11, which can only be added once.
 	fixture.exec("DROP INDEX idx_trace_summaries_pages; DROP INDEX idx_logs_pages")
 	for (const table of ["spans", "trace_summaries", "logs"]) fixture.exec(`ALTER TABLE ${table} DROP COLUMN page_bytes`)
@@ -74,7 +74,7 @@ describe.each([["new", newDatabase], ["old", databaseSetBack]])("%s database", (
 test("a server waits for another one that is creating the database", async () => {
 	const database = temporaryDatabase()
 	mkdirSync(dirname(database))
-	const other = new DatabaseSync(database)
+	const other = new DatabaseSync(database, { timeout: 5_000 })
 	// Not in write-ahead mode yet, and about to write.
 	other.exec("PRAGMA user_version = 1; PRAGMA user_version = 0; BEGIN IMMEDIATE")
 	const server = await startBotel(database)
@@ -102,7 +102,7 @@ const journal = (pages: number) => {
 const firstPage = (script: string) => {
 	const path = temporaryDatabase()
 	mkdirSync(dirname(path))
-	const database = new DatabaseSync(path)
+	const database = new DatabaseSync(path, { timeout: 5_000 })
 	database.exec(script)
 	database.close()
 	return readFileSync(path).subarray(0, 4096)

@@ -89,7 +89,7 @@ test("applications with the official exporter lose nothing beside uploads in chu
 		provider.getTracer("test").startSpan("work").end()
 		await provider.shutdown()
 	}))
-	const probe = new DatabaseSync(database, { readOnly: true })
+	const probe = new DatabaseSync(database, { readOnly: true, timeout: 5_000 })
 	expect(probe.prepare("SELECT count(*) AS count FROM spans").get()).toEqual({ count: 10 })
 	probe.close()
 }, 20_000)
@@ -98,7 +98,7 @@ test("requests that find the queue full give their room back", async () => {
 	const database = temporaryDatabase()
 	const { url } = await startBotel(database)
 	expect((await send(url, "/v1/logs", log)).status).toBe(200)
-	const lock = new DatabaseSync(database)
+	const lock = new DatabaseSync(database, { timeout: 5_000 })
 	lock.exec("BEGIN IMMEDIATE")
 	const body = `${" ".repeat(1_000_000)}${log}`
 	const requests = Array.from({ length: 130 }, () => send(url, "/v1/logs", body).then(({ status }) => status))
@@ -114,7 +114,7 @@ test("a body in chunks counts with what marks them while it waits", async () => 
 	const database = temporaryDatabase()
 	const { url } = await startBotel(database)
 	expect((await send(url, "/v1/logs", log)).status).toBe(200)
-	const lock = new DatabaseSync(database)
+	const lock = new DatabaseSync(database, { timeout: 5_000 })
 	lock.exec("BEGIN IMMEDIATE")
 	// 25 MB for a body of 1 MB.
 	const body = `POST /v1/logs HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n${`${"1".padStart(16, "0")}\r\n \r\n`.repeat(1_200_000)}2\r\n{}\r\n0\r\n\r\n`

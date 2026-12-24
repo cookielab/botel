@@ -182,7 +182,7 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		const { url, database, succeed } = await setUp(context)
 		await succeed("start")
 		await succeed("stop")
-		const locker = new DatabaseSync(database)
+		const locker = new DatabaseSync(database, { timeout: 5_000 })
 		locker.exec("BEGIN IMMEDIATE")
 		const start = { settled: false }
 		const starting = succeed("start").finally(() => (start.settled = true))
@@ -232,7 +232,7 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		await succeed("start")
 		for (let index = 0; index < 10; index++) await post(url, index === 0 ? logs("recursion-fixture") : "{}")
 		await sleep(250)
-		const probe = new DatabaseSync(database, { readOnly: true })
+		const probe = new DatabaseSync(database, { readOnly: true, timeout: 5_000 })
 		expect(probe.prepare("SELECT service_name, count(*) AS count FROM logs GROUP BY 1").all()).toEqual([{ service_name: "recursion-fixture", count: 1 }])
 		expect(probe.prepare("SELECT count(*) AS count FROM spans").get()).toEqual({ count: 0 })
 		probe.close()
@@ -309,7 +309,7 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		const second = await succeed("start")
 		expect(second).toMatchObject({ running: true, managed: true })
 		expect(readdirSync(instances).sort()).toEqual([`${second.pid}.json`, "notes.txt"])
-		const probe = new DatabaseSync(database, { readOnly: true })
+		const probe = new DatabaseSync(database, { readOnly: true, timeout: 5_000 })
 		expect(probe.prepare("SELECT service_name FROM logs").all()).toEqual([{ service_name: "kept" }])
 		probe.close()
 	})
@@ -511,7 +511,7 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		const { url, database, run, succeed } = await setUp(context)
 		await succeed("start")
 		await succeed("stop")
-		const fixture = new DatabaseSync(database)
+		const fixture = new DatabaseSync(database, { timeout: 5_000 })
 		fixture.exec(`
 			WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
 			INSERT INTO spans SELECT 'large', 'span-' || i, NULL, 'pressure', NULL, 'op', NULL, i, i + 1, 1, 'ok', '{"a":"b"}', '{}', '[]', 0 FROM n
