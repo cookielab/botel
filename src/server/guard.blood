@@ -39,7 +39,7 @@ priv fn is_known_host(req: http.Request, trusted: Vec<str>) -> bool {
     name.starts_with("[") || is_local_name(name) || trusted.contains(name) || (try std.sys.Ipv4Addr.parse(name)).is_ok()
 }
 
-/// Whether the page of `origin` may send errors.
+/// Whether the page of `origin` may send envelopes.
 priv fn may_report(origin: str, trusted: Vec<str>) -> bool {
     let name = host_name(origin_authority(origin))
     if is_local_name(name) || name == "[::1]" || trusted.contains(name) { return true }
@@ -67,7 +67,7 @@ priv fn refusal(meta: http.RequestMeta, req: http.Request, trusted: Vec<str>) ->
     if is_envelope(meta) {
         // Every browser sends the origin with a `POST`, and programs don't.
         return match origin {
-            .Some(page) if !may_report(page, trusted) => .Some("pages of this host may not send errors. If it is yours, add its name to BOTEL_TRUSTED_HOSTS"),
+            .Some(page) if !may_report(page, trusted) => .Some("pages of this host may not send anything. If it is yours, add its name to BOTEL_TRUSTED_HOSTS"),
             _ => .None,
         }
     }
@@ -75,7 +75,7 @@ priv fn refusal(meta: http.RequestMeta, req: http.Request, trusted: Vec<str>) ->
     // each with a connection.
     let is_page = meta.route_id >= PAGE_ROUTES && meta.route_id != http.NO_ROUTE
     let is_link = is_page && req.header("sec-fetch-mode") == .Some("navigate") && req.header("sec-fetch-dest") == .Some("document")
-    if is_foreign(req) && !is_link { return .Some("pages of other origins may only send errors") }
+    if is_foreign(req) && !is_link { return .Some("pages of other origins may only send envelopes of a Sentry SDK") }
     // Containers use names of their own to send telemetry, but no browser does.
     if is_telemetry(meta) && origin is .None { return .None }
     if is_known_host(req, trusted) { .None } else { .Some("Botel is not known under this host. If it is yours, add its name to BOTEL_TRUSTED_HOSTS") }

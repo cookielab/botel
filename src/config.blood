@@ -27,7 +27,7 @@ pub struct Config {
     pub observes_itself: bool,
     /// The OTLP server that gets them, instead of this one.
     pub export_endpoint: Option<str>,
-    /// Hosts, besides this machine, whose pages may send errors, and under which Botel itself may be opened. In lower case.
+    /// Hosts, besides this machine, whose pages may send envelopes, and under which Botel itself may be opened. In lower case.
     pub trusted_hosts: Vec<str>,
     /// Set by `botel start` for the daemon that it launches.
     pub instance_id: Option<str>,
