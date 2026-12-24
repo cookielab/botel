@@ -566,16 +566,24 @@ priv fn attribute_of(key: str, of_resource: str) -> sql.Query {
     sql"coalesce((SELECT value FROM json_each(s.attributes_json) WHERE key = $key), m.${sql.frag(of_resource)})"
 }
 
-/// A table `m` with the metrics that are listed as `metric`. `keys` are attributes to look up in the resource, for the columns
-/// `r0`, `r1` and so on. Reading it for every series would take most of the time.
-priv fn metrics_table(metric: botel.Metric, keys: [str]) -> sql.Query {
-    let columns: Vec<sql.Query> = [sql"id"]
+/// Conditions on the series `s` for `attributes`. Adds their keys to `keys`, which are those of `metrics_table`.
+priv fn match_attributes(attributes: [(str, str)], mut keys: Vec<str>) -> Vec<sql.Query> {
+    let conditions: Vec<sql.Query> = []
+    for (key, value) in attributes {
+        conditions.push(sql"${attribute_of(key, "r${keys.len()}")} = $value")
+        keys.push(key.clone())
+    }
+    conditions
+}
+
+/// A table `m` with the metrics that match. `keys` are attributes to look up in the resource, for the columns `r0`, `r1` and so
+/// on. Reading it for every series would take most of the time.
+priv fn metrics_table(matches: sql.Query, keys: [str]) -> sql.Query {
+    let columns: Vec<sql.Query> = [sql"id, resource_json"]
     for i in 0..keys.len { columns.push(sql"(SELECT value FROM json_each(resource_json) WHERE key = ${keys[i]}) AS ${sql.frag("r$i")}") }
     sql"
         m AS MATERIALIZED (
-            SELECT ${sql.join_queries(columns, ", ")} FROM metrics
-            WHERE name = ${metric.name} AND service_name = ${metric.service_name} AND type = ${metric.type}
-                AND unit IS ${metric.unit} AND temporality IS ${metric.temporality} AND is_monotonic IS ${metric.is_monotonic}
+            SELECT ${sql.join_queries(columns, ", ")} FROM metrics WHERE $matches
         )
     "
 }
@@ -583,14 +591,15 @@ priv fn metrics_table(metric: botel.Metric, keys: [str]) -> sql.Query {
 /// The series of `metric` that match, by group.
 priv fn list_series(metric: botel.Metric, filter: SeriesFilter, first_period: i64) -> Vec<SeriesRow> needs { sql.Db } fails { sql.Error, TooLarge } {
     let keys: Vec<str> = [filter.group_by.clone() ?? ""]
-    let conditions: Vec<sql.Query> = [sql"s.last_period >= $first_period"]
-    for (key, value) in filter.attributes {
-        conditions.push(sql"${attribute_of(key, "r${keys.len()}")} = $value")
-        keys.push(key.clone())
-    }
+    let conditions = match_attributes(filter.attributes, mut keys)
+    conditions.push(sql"s.last_period >= $first_period")
+    let is_metric = sql"
+        name = ${metric.name} AND service_name = ${metric.service_name} AND type = ${metric.type}
+            AND unit IS ${metric.unit} AND temporality IS ${metric.temporality} AND is_monotonic IS ${metric.is_monotonic}
+    "
     let group = if filter.group_by is .Some(key) { sql"substr(${attribute_of(key, "r0")}, 1, 500)" } else { sql"NULL" }
     let series = sql"
-        WITH ${metrics_table(metric, keys)}
+        WITH ${metrics_table(is_metric, keys)}
         SELECT s.id, s.metric_id, s.first_period, $group AS group_name FROM m CROSS JOIN metric_series s ON s.metric_id = m.id
         ${sql.where_all(conditions)} ORDER BY group_name, s.id LIMIT ${MAX_SERIES + 1}
     ".query_as<SeriesRow>()?
@@ -698,21 +707,24 @@ priv struct ValueRow {
     pub value_count: i64,
 }
 
-/// The attributes of the series of a metric and their resources, or only `key`, at most one more than `MAX_KEYS`. Each has at most
+/// The attributes of the series of a metric that match and of their resources, or only `key`, at most one more than `MAX_KEYS`. Each has at most
 /// `limit` values. Those with several values come first.
-pub fn metric_attributes(name: str, service: Option<str>, key: Option<str>, since_ms: i64, limit: u64) -> Vec<botel.MetricAttribute> needs { sql.Db } fails { sql.Error } {
-    let of_service = sql.opt(service) { text => sql"AND service_name = ${cut(text)}" }
+pub fn metric_attributes(name: str, service: Option<str>, key: Option<str>, attributes: [(str, str)], since_ms: i64, limit: u64) -> Vec<botel.MetricAttribute> needs { sql.Db } fails { sql.Error } {
+    let is_metric = sql.and_all([sql"name = ${cut(name)}", sql"last_time_ms >= $since_ms", sql.opt(service) { text => sql"service_name = ${cut(text)}" }])
+    let keys: Vec<str> = []
+    let conditions = match_attributes(attributes, mut keys)
+    conditions.push(sql"s.last_period >= ${period_of(since_ms)}")
+    let matches = sql.and_all(conditions)
     let of_key = sql.opt(key) { text => sql"AND a.key = $text" }
     let rows = sql"
-        WITH m AS MATERIALIZED (
-            SELECT id, resource_json FROM metrics WHERE name = ${cut(name)} AND last_time_ms >= $since_ms $of_service
+        WITH ${metrics_table(is_metric, keys)}, sizes AS MATERIALIZED (
+            SELECT resource_json, (SELECT count(*) FROM metric_series s WHERE s.metric_id = m.id AND $matches) AS count FROM m
         ), counted(key, value, count) AS (
             SELECT a.key, substr(a.value, 1, 500), count(*)
             FROM m CROSS JOIN metric_series s ON s.metric_id = m.id CROSS JOIN json_each(s.attributes_json) a
-            WHERE s.last_period >= ${period_of(since_ms)} $of_key GROUP BY 1, 2
+            WHERE $matches $of_key GROUP BY 1, 2
             UNION ALL
-            SELECT a.key, substr(a.value, 1, 500), (SELECT count(*) FROM metric_series s WHERE s.metric_id = m.id AND s.last_period >= ${period_of(since_ms)})
-            FROM m CROSS JOIN json_each(m.resource_json) a WHERE true $of_key
+            SELECT a.key, substr(a.value, 1, 500), sizes.count FROM sizes CROSS JOIN json_each(resource_json) a WHERE true $of_key
         ), ranked AS (
             SELECT key, value, sum(count) AS count, count(*) OVER (PARTITION BY key) AS value_count, row_number() OVER (PARTITION BY key ORDER BY sum(count) DESC, value) AS place
             FROM counted WHERE count > 0 GROUP BY key, value
@@ -721,13 +733,13 @@ pub fn metric_attributes(name: str, service: Option<str>, key: Option<str>, sinc
         )
         SELECT key, value, count, value_count FROM keys JOIN ranked ON key = name WHERE place <= $limit ORDER BY value_count = 1, key, place
     ".query_as<ValueRow>()?
-    let attributes: Vec<botel.MetricAttribute> = []
+    let found: Vec<botel.MetricAttribute> = []
     for row in move rows {
-        if attributes.is_empty() || attributes[attributes.len() - 1].key != row.key {
-            attributes.push(botel.MetricAttribute { key: row.key, value_count: row.value_count, values: [] })
+        if found.is_empty() || found[found.len() - 1].key != row.key {
+            found.push(botel.MetricAttribute { key: row.key, value_count: row.value_count, values: [] })
         }
-        let last = attributes.len() - 1
-        attributes[last].values.push(botel.Facet { value: row.value, count: row.count })
+        let last = found.len() - 1
+        found[last].values.push(botel.Facet { value: row.value, count: row.count })
     }
-    attributes
+    found
 }

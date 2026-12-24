@@ -72,7 +72,8 @@ pub service Api {
 
     @http.get(path: "/api/metrics/attributes", body_plan: .Worker)
     @http.query_params(name, service, key, limit, lookback)
-    fn metric_attributes(name: Option<str>, service: Option<str>, key: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
+    @http.request(req)
+    fn metric_attributes(name: Option<str>, service: Option<str>, key: Option<str>, limit: Option<str>, lookback: Option<str>, req: http.Request) -> http.Response
 
     @http.get(path: "/api/metrics/series", body_plan: .Worker)
     @http.query_params(name, service, group_by: "groupBy", step, limit, lookback)
@@ -392,12 +393,14 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             error => database_failure(error),
         }
     }
-    fn metric_attributes(name: Option<str>, service: Option<str>, key: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response {
+    fn metric_attributes(name: Option<str>, service: Option<str>, key: Option<str>, limit: Option<str>, lookback: Option<str>, req: http.Request) -> http.Response {
         try {
             let params = list_params(ATTRIBUTE_LIST, limit, lookback, .None)?
             let metric = wanted_metric(name)?
+            let filters = attribute_filters(req)?
+            let attributes = botel.exact_filters(filters) catch { botel.BadFilter { message } => fail BadParameter { message } }
             let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } {
-                botel.store.metric_attributes(metric, wanted(service), wanted(key), params.since(now_ms()), params.limit)?
+                botel.store.metric_attributes(metric, wanted(service), wanted(key), attributes, params.since(now_ms()), params.limit)?
             }
             let truncated = found.len() > botel.store.MAX_KEYS
             found.truncate(botel.store.MAX_KEYS)

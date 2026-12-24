@@ -38,8 +38,13 @@ priv fn parse_step(text: str) -> Option<i64> {
     if amount == 0 { .None } else { .Some((std.num.min(amount, MAX_AMOUNT) * unit * 1000).to_i64()) }
 }
 
+/// The filters of a query for metrics.
+pub fn exact_filters(filters: AttributeFilters) -> Vec<(str, str)> fails { BadFilter } {
+    if !filters.contains.is_empty() { fail BadFilter { message: "metrics have no attrContains.<key>. Use attr.<key>=<value> with the whole value" } }
+    filters.exact.clone()
+}
+
 pub fn SeriesRequest.filter(request: SeriesRequest, now_ms: i64, max_ms: u64) -> store.SeriesFilter fails { BadFilter } {
-    if !request.attributes.contains.is_empty() { fail BadFilter { message: "metrics have no attrContains.<key>. Use attr.<key>=<value> with the whole value" } }
     let group_by: Option<str> = .None
     if request.group_by is .Some(text) {
         if !text.starts_with("attr.") || text == "attr." { fail BadFilter { message: "metrics are grouped by attr.<key>, not by ${std.json.encode(text)}" } }
@@ -55,7 +60,7 @@ pub fn SeriesRequest.filter(request: SeriesRequest, now_ms: i64, max_ms: u64) ->
         name: request.name.clone(),
         service: request.service.clone(),
         group_by,
-        attributes: request.attributes.exact.clone(),
+        attributes: exact_filters(request.attributes)?,
         since_ms: now_ms - length_ms,
         now_ms,
         step_ms: store.choose_step(length_ms, step),

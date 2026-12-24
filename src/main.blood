@@ -87,7 +87,7 @@ pub enum Command {
     @cli.Command(help: "Print the attributes that a metric can be filtered and grouped by")
     MetricAttributes {
         @cli.Command(positional: true, allow_hyphen_values: true) name: str,
-        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [key=<key>] [lookback=<time>] [limit=<values>]") filters: Vec<str>,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [key=<key>] [lookback=<time>] [limit=<values>] [attr.<key>=<value> ...]") filters: Vec<str>,
     },
     @cli.Command(help: "Print a metric over time")
     MetricSeries {

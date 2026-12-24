@@ -379,11 +379,13 @@ test "attributes make groups and filters, and those of the resource count unless
             let cut = metric_series(SeriesFilter { group_by: .Some("host"), limit: 1, ..all.clone() })?
             assert cut[0].left_out == 2 && cut[0].groups.len() == 1 && cut[0].groups[0].group == .Some("three")
 
-            let found = [ "${a.key} ${a.value_count} ${std.text.join([ "${v.value}:${v.count}" for v in a.values ], ",")}" for a in metric_attributes("m", .Some("api"), .None, ZERO, 2)? ]
+            let found = [ "${a.key} ${a.value_count} ${std.text.join([ "${v.value}:${v.count}" for v in a.values ], ",")}" for a in metric_attributes("m", .Some("api"), .None, [], ZERO, 2)? ]
             assert found == ["host 3 one:4,two:4", "route 2 /a:6,/b:2", "$odd 1 x:4", "service.name 1 api:8"]
-            let hosts = metric_attributes("m", .None, .Some("host"), ZERO, 20)?
+            let hosts = metric_attributes("m", .None, .Some("host"), [], ZERO, 20)?
             assert hosts.len() == 1 && hosts[0].values.len() == 3
-            assert metric_attributes("m", .Some("api"), .None, ZERO + 3_600_000, 20)?.is_empty()
+            assert metric_attributes("m", .Some("api"), .None, [], ZERO + 3_600_000, 20)?.is_empty()
+            let matching = [ "${a.key} ${std.text.join([ "${v.value}:${v.count}" for v in a.values ], ",")}" for a in metric_attributes("m", .Some("api"), .None, [(odd.clone(), "x"), ("host", "two")], ZERO, 20)? ]
+            assert matching == ["route /a:1,/b:1", "$odd x:2", "host two:2", "service.name api:2"]
         }
     }
 }

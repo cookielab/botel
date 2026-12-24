@@ -179,7 +179,7 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
         .MetricAttributes { name, filters } => {
             let named = named_filters(filters, ["key", "lookback", "limit"])?
             let params = list_params(server.ATTRIBUTE_LIST, named)?
-            std.json.encode(store.metric_attributes(name, leading(filters), filter_value(named, "key"), params.since(now), params.limit)?)
+            std.json.encode(store.metric_attributes(name, leading(filters), filter_value(named, "key"), exact_filters(filters_from_args(filters)?)?, params.since(now), params.limit)?)
         },
         .MetricSeries { name, filters } => {
             let named = named_filters(filters, ["groupBy", "step", "lookback", "limit"])?

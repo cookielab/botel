@@ -78,6 +78,10 @@ test.each([
 	expect(printed.meta).toMatchObject({ step: 3600, truncated: false })
 	expect(printed.data[0].groups.map(({ group, total }: MetricGroup) => [group, total.increase])).toEqual([["/pay", 15]])
 	expect(JSON.parse((await runBotel(["metric-attributes", "requests", "shop"], database)).stdout)).toEqual(attributes.data)
+	const pay = await (await fetch(`${url}/api/metrics/attributes?name=requests&key=route&attr.route=/pay`)).json()
+	expect(pay.data).toEqual([{ key: "route", valueCount: 1, values: [{ value: "/pay", count: 1 }] }])
+	expect(JSON.parse((await runBotel(["metric-attributes", "requests", "shop", "key=route", "attr.route=/pay"], database)).stdout)).toEqual(pay.data)
+	expect((await fetch(`${url}/api/metrics/attributes?name=requests&attrContains.route=pay`)).status).toBe(400)
 	expect(JSON.parse((await runBotel(["metric-attributes", "requests", "key=route", "limit=1"], database)).stdout)).toEqual([{ key: "route", valueCount: 3, values: [{ value: "/cart", count: 1 }] }])
 }, 20_000)
 

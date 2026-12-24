@@ -390,7 +390,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "List the attributes of a metric")
-					.annotate(OpenApi.Description, "Returns up to 100 keys to filter and group the metric by, with their most frequent values. Keys with several values come first. Attributes of the resource are included."),
+					.annotate(OpenApi.Description, "Returns up to 100 keys to filter and group the metric by, with their most frequent values. Keys with several values come first. Attributes of the resource are included. attr.<key>=<value> in the query string leaves the series that match."),
 
 				HttpApiEndpoint.get("metricSeries", "/api/metrics/series", {
 					query: {
