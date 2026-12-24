@@ -964,57 +964,104 @@ priv fn own_point(series: str, at: i64, is_from_page: bool) -> ResourceMetrics {
     ResourceMetrics { service_name: "shop", attributes: "{\"from\":\"$is_from_page\"}", is_from_page, scopes: [ScopeMetrics { name: .None, version: .None, attributes: "{}", metrics: [metric] }] }
 }
 
-/// How many traces, logs, points, series and errors there are, of services and of pages.
-priv fn rows_left() -> [[i64; 2]; 4] needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
-    [
-        [number(sql"SELECT count(*) FROM trace_summaries WHERE page_bytes = 0")?, number(sql"SELECT count(*) FROM trace_summaries WHERE page_bytes > 0")?],
-        [number(sql"SELECT count(*) FROM logs WHERE page_bytes = 0")?, number(sql"SELECT count(*) FROM logs WHERE page_bytes > 0")?],
-        [number(sql"SELECT count(*) FROM metric_points WHERE series_id > 0")?, number(sql"SELECT count(*) FROM metric_points WHERE series_id < 0")?],
-        [number(sql"SELECT count(*) FROM metric_series WHERE id > 0")?, number(sql"SELECT count(*) FROM metric_series WHERE id < 0")?],
-    ]
+/// An error with 4 KB.
+priv fn own_error(at: i64, is_from_page: bool) -> ErrorRecord {
+    let whose = if is_from_page { "page" } else { "service" }
+    ErrorRecord { event_id: "$whose $at", is_from_page, ..error(1, whose, at, "{\"a\":\"${"x".repeat(4000)}\"}") }
 }
 
-test "what pages send keeps a quarter of a database that is too large, together with errors, and pushes out nothing else" {
+/// How many traces, logs, errors, points and series there are, of services and of pages.
+priv fn rows_left() -> [[i64; 2]; 5] needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    let left: [[i64; 2]; 5] = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]
+    let tables = ["trace_summaries", "logs", "error_events", "metric_points", "metric_series"]
+    for i in 0..5 {
+        let of_page = if i < 3 { "page_bytes > 0" } else if i == 3 { "series_id < 0" } else { "id < 0" }
+        left[i] = [number(sql"SELECT count(*) FROM ${sql.frag("${tables[i]} WHERE NOT $of_page")}")?, number(sql"SELECT count(*) FROM ${sql.frag("${tables[i]} WHERE $of_page")}")?]
+    }
+    left
+}
+
+test "pages lose their oldest data until they have an eighth, and services nothing, whatever both have sent" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
-        // One kind at a time, and all of them.
-        for flood in ["spans", "logs", "points", "all"] {
+        for flood in ["spans", "logs", "points", "errors", "all"] {
             provide { sqlite.File.Open(dir.join("$flood.sqlite")?, .{}) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
-                        // Services sent theirs before, and less than what is left for them.
+                        // Services sent theirs before, some of everything and up to three quarters.
                         for i in 0..100 {
                             let at = i.to_i64() * 1000 - 40_000_000
                             let _ = ingest_spans([own_span("service$i", at, false)?])?
                             let _ = ingest_logs([own_log(at, false)?])?
                             let _ = ingest_metrics([own_point("$i", at, false)])?
+                            let _ = ingest_error(own_error(at, false))?
                         }
                         for i in 0..500 {
                             let at = (i.to_i64() - 500) * 10_000
                             if flood is "spans" | "all" { let _ = ingest_spans([own_span("page$i", at, true)?])? }
                             if flood is "logs" | "all" { let _ = ingest_logs([own_log(at, true)?])? }
                             if flood is "points" | "all" { for j in 0..4 { let _ = ingest_metrics([own_point("$i $j", at, true)])? } }
-                            if flood == "all" { let _ = ingest_error(error(i, "flood", at, "{\"a\":\"${"x".repeat(4000)}\"}"))? }
+                            if flood is "errors" | "all" { let _ = ingest_error(own_error(at, true))? }
                         }
                     } }?
                 }
-                maintain_now(Retention { max_size_mb: 4, trace_batch: 40, log_batch: 40, ..default_retention() })?
+                maintain_now(Retention { max_size_mb: 4, ..default_retention() })?
                 let left = rows_left()?
                 for kind in left { assert kind[0] == 100 }
                 assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 4 * 1024 * 1024
-                // The newest stay, and no series without a point.
-                assert left[2][1] == left[3][1]
-                let kept: [i64; 4] = [left[0][1], left[1][1], left[2][1] / 4, errors_of("flood")?]
-                if flood == "all" {
-                    // As much of each, because all began at the same time.
-                    for count in kept { assert count > 30 && count < 200 && (count - kept[0]).abs() <= 60 }
-                } else {
-                    assert kept[0] + kept[1] + kept[2] > 60 && kept[3] == 0
+                // The newest stay, some of each kind, and no series without a point. Points count as older, up to ten minutes.
+                assert left[3][1] == left[4][1]
+                for (table, time) in [("trace_summaries", "ended_at_ms"), ("logs", "timestamp_ms"), ("error_events", "timestamp_ms")] {
+                    assert number(sql"SELECT coalesce(max(${sql.frag(time)}), $NOW) FROM ${sql.frag(table)} WHERE page_bytes > 0")? >= NOW - 10_000
                 }
-                provide { sqlite.Connection(.Writer) } { assert metric_bytes()?.0 == metric_bytes()?.1 }
+                if flood == "all" { for i in 0..3 { assert left[i][1] > 0 } }
+                provide { sqlite.Connection(.Writer) } {
+                    assert metric_bytes()?.0 == metric_bytes()?.1
+                    let of_pages = metric_bytes_now()?.page_bytes + sql"SELECT (SELECT sum(page_bytes) FROM trace_summaries) + (SELECT sum(page_bytes) FROM logs) + (SELECT sum(page_bytes) FROM error_events)".scalar<i64>()?
+                    assert of_pages > 450_000
+                }
             }
+        }
+    }
+}
+
+test "a point of a page that is dated ahead leaves series with current points alone" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+                set_up()?
+                let _ = ingest_metrics([own_point("ahead", 2 * DAY_MS, true)])?
+                let _ = ingest_metrics([own_point("today", -1000, true)])?
+                for i in 0..150 { let _ = ingest_logs([own_log(i.to_i64() * 1000 - 9_000_000, true)?])? }
+            } }? }
+            // Once the first step has deleted what is ahead, there is still more to do.
+            for _ in 0..3 { let _ = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictPages, Retention { max_size_mb: 1, ..default_retention() }, NOW)? } }
+            assert number(sql"SELECT count(*) FROM metric_points WHERE period > ${period_of(NOW)}")? == 0
+            assert number(sql"SELECT count(*) FROM metric_points WHERE series_id NOT IN (SELECT id FROM metric_series)")? == 0
+        }
+    }
+}
+
+test "pages that send little don't make a full database compact its full-text indexes" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+                set_up()?
+                let _ = ingest_logs([own_log(-1000, true)?])?
+                // A little too much of a service.
+                while used_bytes()? < 4 * 1024 * 1024 + 100_000 { let _ = ingest_logs([own_log(-40_000_000 + used_bytes()? / 1000, false)?])? }
+            } }? }
+            let before = number(sql"SELECT count(*) FROM logs")?
+            maintain_now(Retention { max_size_mb: 4, log_batch: 2, ..default_retention() })?
+            let gone = before - number(sql"SELECT count(*) FROM logs")?
+            // Compacting would have set the count of what was deleted back. Each log has over 8,000 bytes.
+            assert gone >= 6 && number(sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'uncompacted_bytes'")? >= gone * 8000
         }
     }
 }
@@ -1065,7 +1112,7 @@ test "without data of pages, retention does what it did before there was any" {
 /// Words that come only once.
 priv fn rare_words(seed: u64, count: u64) -> str { std.text.join([ std.enc.hex_str(std.text.join([ "${std.hash.xxh64("$seed $i", 7) % 100_000_000}" ], "")) for i in 0..count ], " ") }
 
-test "a service that has three quarters of the limit loses nothing, whatever pages send" {
+test "a service that has three quarters of the limit loses nothing, however odd the data of pages is" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -1080,6 +1127,7 @@ test "a service that has three quarters of the limit loses nothing, whatever pag
                             let _ = ingest_spans([own_span("service$services", at, false)?])?
                             let _ = ingest_logs([own_log(at, false)?])?
                             let _ = ingest_metrics([own_point("$services", at, false)])?
+                            let _ = ingest_error(own_error(at, false))?
                             services += 1
                         }
                     }
@@ -1096,7 +1144,7 @@ test "a service that has three quarters of the limit loses nothing, whatever pag
                                     one.logs[0].severity = "$at ".repeat(5000)
                                     let _ = ingest_logs([one])?
                                 },
-                                "errors" => { let _ = ingest_error(ErrorRecord { is_from_page: true, ..error(sent, "flood", at, "{\"a\":\"${"x".repeat(4000)}\"}") })? },
+                                "errors" => { let _ = ingest_error(own_error(at, true))? },
                                 _ => {
                                     let one = own_span(std.enc.hex_str("page$sent"), at, true)?
                                     one.spans[0].attributes = std.SecureMap.new()?
@@ -1110,8 +1158,26 @@ test "a service that has three quarters of the limit loses nothing, whatever pag
                 }
                 let left = rows_left()?
                 for kind in left { assert kind[0] == services.to_i64() }
-                assert left[0][1] + left[1][1] + errors_of("flood")? > 0
+                assert left[0][1] + left[1][1] + left[2][1] > 0
                 assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 4 * 1024 * 1024
+            }
+        }
+    }
+}
+
+test "a page makes room for many small traces at once" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } { set_up()? }
+            let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
+            for round in 0..5 {
+                let started_ns = std.sys.Clock.now()
+                let spans = [ SpanRecord { trace_id: "$round $i", span_id: "s", parent_span_id: .None, scope_name: .None, operation_name: "tick", kind: .None, start_ms: now_ms + i.to_i64() - 100_000 + round.to_i64() * 1000, end_ms: now_ms, failed: false, attributes: std.SecureMap.new()?, events: [] } for i in 0..1000 ]
+                provide { sqlite.Connection(.Writer) } { let _ = ingest_spans([ResourceSpans { service_name: "shop", attributes: std.SecureMap.new()?, is_from_page: true, spans }])? }
+                make_room(Retention { max_size_mb: 1, ..default_retention() }, started_ns)?
+                assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 1024 * 1024 + 100_000
             }
         }
     }

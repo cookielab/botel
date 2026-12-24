@@ -136,6 +136,7 @@ priv fn post_envelope(req: http.Request, body: [u8], retention: botel.store.Rete
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { botel.sentry.Malformed, sql.Error, std.sys.IoError }
 {
+    let started_ns = std.sys.Clock.now()
     if body.len > LARGE_BODY { let _ = std.mem.trim_heap() }
     let envelope = botel.sentry.Envelope.parse(body)?
     let service_name = botel.sentry.service_of(sent_key(req) ?? envelope.key.clone() ?? "")
@@ -175,7 +176,7 @@ priv fn post_envelope(req: http.Request, body: [u8], retention: botel.store.Rete
     telemetry.store(mut counts)?
     // It is stored, whatever comes of this. Maintenance does the same later.
     if sender.origin is .Some(_) {
-        botel.store.make_room(retention, telemetry.size.bytes + body.len) catch { error => std.sys.Stdio.eprintln("botel: a page could not make room: $error") }
+        botel.store.make_room(retention, started_ns) catch { error => std.sys.Stdio.eprintln("botel: a page could not make room: $error") }
     }
     http.Response.json(200, ReceivedEnvelope { id: envelope.event_id.clone() })
 }

@@ -38,8 +38,15 @@ priv const POINT_BATCH: i64 = 20_000
 priv const METRICS_PART: i64 = 2
 /// The most errors that one step deletes.
 priv const ERROR_BATCH: i64 = 1000
-/// The same as `METRICS_PART` for errors and all that pages in a browser send, together. A page can send without a pause.
-priv const PAGES_PART: i64 = 4
+/// The same as `METRICS_PART` for errors. An application can send the same one without a pause.
+priv const ERRORS_PART: i64 = 4
+/// The same for all that pages in a browser have sent. It goes before all else, so this is what they keep in any case. The rest of
+/// the quarter that services leave them is for the gaps that deleting leaves.
+priv const PAGES_PART: i64 = 8
+/// The most traces and logs of pages that one step deletes, up to `STEP_BYTES`. Most traces of a loop have one span.
+priv const PAGE_BATCH: u64 = 2000
+/// By how many rows one kind of them may get ahead of the others.
+priv const PAGES_AHEAD: i64 = 100
 /// Rows that one step of a check reads.
 priv const CHECK_ROWS: i64 = 5000
 /// Pages that one step merges in a full-text index. It has to be more than requests add between two steps, or compacting
@@ -205,12 +212,14 @@ priv fn delete_points(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db 
         SELECT period, series_id, time_ms, variant, 0 AS bytes, 0 AS page_bytes FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT 1
     ".query_opt<ChosenPoint>()?
     let .Some(first) = first else { return false }
+    // Pages can send a metric for each series, which goes with it.
+    let metric_size = sql"iif(id > 0 OR EXISTS (SELECT 1 FROM metric_series o WHERE o.metric_id = s.metric_id AND o.id != s.id), 0, (SELECT ${sql.frag(METRIC_BYTES)} FROM metrics WHERE id = s.metric_id))"
     // In the order of the key, all that go are next to each other.
     let last = sql"
         SELECT period, series_id, time_ms, variant, bytes, page_bytes FROM (
             SELECT *, sum(size) OVER (ROWS UNBOUNDED PRECEDING) AS bytes, sum(iif(series_id < 0, size, 0)) OVER (ROWS UNBOUNDED PRECEDING) AS page_bytes, sum(size + coalesce(series_size, 0)) OVER (ROWS UNBOUNDED PRECEDING) AS total FROM (
                 SELECT period, series_id, time_ms, variant, ${sql.frag(POINT_BYTES)} AS size,
-                    (SELECT iif(last_period > period, 0, ${sql.frag(SERIES_BYTES)}) FROM metric_series WHERE id = series_id) AS series_size
+                    (SELECT iif(last_period > period, 0, ${sql.frag(SERIES_BYTES)} + $metric_size) FROM metric_series s WHERE id = series_id) AS series_size
                 FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT $POINT_BATCH
             )
         ) WHERE total <= $max_bytes OR bytes = size ORDER BY bytes DESC LIMIT 1
@@ -374,70 +383,44 @@ priv fn evict_excess_points(retention: Retention) -> bool needs { sql.Db } fails
 priv fn evict_excess_errors(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    let over = sql"SELECT coalesce(sum(bytes), 0) FROM error_events".scalar<i64>()? - retention.max_size_mb.to_i64() * 1024 * 1024 / PAGES_PART
+    let bytes = sql"SELECT (SELECT coalesce(sum(bytes), 0) FROM error_events) - (SELECT coalesce(sum(page_bytes), 0) FROM error_events WHERE page_bytes > 0)".scalar<i64>()?
+    let over = bytes - retention.max_size_mb.to_i64() * 1024 * 1024 / ERRORS_PART
     if over <= 0 { return false }
-    delete_errors(sql"1", std.num.min(std.num.min(excess, over), STEP_BYTES))?
+    delete_errors(sql"page_bytes = 0", std.num.min(std.num.min(excess, over), STEP_BYTES))?
 }
 
-/// What all errors take, and what pages have sent, errors too.
-@derive(sql.Row, Copy)
-priv struct PageBytes {
-    pub errors: i64,
-    pub page_errors: i64,
-    pub spans: i64,
-    pub logs: i64,
-    pub points: i64,
-}
-
-priv fn page_bytes_now() -> PageBytes needs { sql.Db } fails { sql.Error } {
-    sql"
-        SELECT (SELECT coalesce(sum(bytes), 0) FROM error_events) AS errors,
-            (SELECT coalesce(sum(page_bytes), 0) FROM error_events WHERE page_bytes > 0) AS page_errors,
-            (SELECT coalesce(sum(page_bytes), 0) FROM trace_summaries WHERE page_bytes > 0) AS spans,
-            (SELECT coalesce(sum(page_bytes), 0) FROM logs WHERE page_bytes > 0) AS logs,
-            ${metric_bytes_now()?.page_bytes} AS points
-    ".query_one<PageBytes>()?
-}
-
-/// While the database is too large, what pages have sent goes before all else: as far as it has more than its part together with
-/// all errors, and after that as far as it has more than half of that part by itself. The oldest goes first, whatever it is.
-/// Without data of pages it does nothing.
+/// While the database is too large, what pages have sent goes before all else until it has its part. The oldest goes first, whatever
+/// it is. Rows of services never go here, except for spans in a trace of a page.
 priv fn evict_pages(retention: Retention, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    let found = page_bytes_now()?
-    let of_pages = found.page_errors + found.spans + found.logs + found.points
-    if of_pages <= 0 { return false }
-    let part = retention.max_size_mb.to_i64() * 1024 * 1024 / PAGES_PART
-    // All errors share the part, but only those of pages pay for the gaps.
-    let over = of_pages - found.page_errors + found.errors - part
-    let is_shared = over > 0
-    if !is_shared { over = of_pages - part / 2 }
+    let bytes = metric_bytes_now()?.page_bytes + sql"
+        SELECT (SELECT coalesce(sum(page_bytes), 0) FROM trace_summaries WHERE page_bytes > 0)
+            + (SELECT coalesce(sum(page_bytes), 0) FROM logs WHERE page_bytes > 0)
+            + (SELECT coalesce(sum(page_bytes), 0) FROM error_events WHERE page_bytes > 0)
+    ".scalar<i64>()?
+    let over = bytes - retention.max_size_mb.to_i64() * 1024 * 1024 / PAGES_PART
     if over <= 0 { return false }
-    let of_errors = if is_shared { "error_events" } else { "error_events WHERE page_bytes > 0" }
     let max_bytes = std.num.min(std.num.min(excess, over), STEP_BYTES)
     let latest = now_ms + MAX_AHEAD_MS
-    if delete_traces(sql"page_bytes > 0 AND ended_at_ms > $latest ORDER BY ended_at_ms", retention.trace_batch, max_bytes)?
-        || delete_logs(sql"page_bytes > 0 AND timestamp_ms > $latest", retention.log_batch, max_bytes)?
+    if delete_traces(sql"page_bytes > 0 AND ended_at_ms > $latest ORDER BY ended_at_ms", PAGE_BATCH, max_bytes)?
+        || delete_logs(sql"page_bytes > 0 AND timestamp_ms > $latest", PAGE_BATCH, max_bytes)?
         || delete_errors(sql"page_bytes > 0 AND timestamp_ms > $latest", max_bytes)? { return true }
+    // Their series can have older points too. Those that don't expire, as for services.
+    if first_point(true, period_of(latest))? is .Some(ahead) { return delete_points(sql"period = ${ahead.period} AND series_id < 0", max_bytes)? }
     let first = first_point(true, std.i64.MIN)? ?? FirstPoint { period: std.i64.MAX, series_id: std.i64.MIN }
-    if delete_ended_of(true, first)? { return true }
-    if first_point(true, period_of(latest))? is .Some(ahead) { return delete_first_points(true, ahead, max_bytes)? }
     // As below, none of them gets more than a batch ahead of the others.
     let ends = sql"
-        SELECT ${batch_end("trace_summaries WHERE page_bytes > 0", "ended_at_ms", "ended_at_ms", retention.trace_batch.to_i64())} AS traces,
-            ${batch_end("logs WHERE page_bytes > 0", "timestamp_ms", "timestamp_ms, id", retention.log_batch.to_i64())} AS logs,
+        SELECT ${batch_end("trace_summaries WHERE page_bytes > 0", "ended_at_ms", "ended_at_ms", PAGES_AHEAD)} AS traces,
+            ${batch_end("logs WHERE page_bytes > 0", "timestamp_ms", "timestamp_ms, id", PAGES_AHEAD)} AS logs,
             ${first.period.saturating_mul(PERIOD_MS)} AS points,
-            ${batch_end(of_errors, "timestamp_ms", "timestamp_ms, event_id", ERROR_BATCH)} AS errors
+            ${batch_end("error_events WHERE page_bytes > 0", "timestamp_ms", "timestamp_ms, event_id", PAGES_AHEAD)} AS errors
     ".query_one<Ends>()?
-    let traces_end = std.num.min(std.num.min(ends.logs, ends.points), ends.errors)
-    let logs_end = std.num.min(std.num.min(ends.traces, ends.points), ends.errors)
-    let points_end = std.num.min(std.num.min(ends.traces, ends.logs), ends.errors)
-    let errors_end = std.num.min(std.num.min(ends.traces, ends.logs), ends.points)
-    delete_traces(sql"page_bytes > 0 AND ended_at_ms <= $traces_end ORDER BY ended_at_ms", retention.trace_batch, max_bytes)?
-        || delete_logs(sql"page_bytes > 0 AND timestamp_ms <= $logs_end", retention.log_batch, max_bytes)?
-        || ends.points <= points_end && delete_first_points(true, first, max_bytes)?
-        || delete_errors(sql"($is_shared OR page_bytes > 0) AND timestamp_ms <= $errors_end", max_bytes)?
+    delete_ended_of(true, first)?
+        || delete_traces(sql"page_bytes > 0 AND ended_at_ms <= min(${ends.logs}, ${ends.points}, ${ends.errors}) ORDER BY ended_at_ms", PAGE_BATCH, max_bytes)?
+        || delete_logs(sql"page_bytes > 0 AND timestamp_ms <= min(${ends.traces}, ${ends.points}, ${ends.errors})", PAGE_BATCH, max_bytes)?
+        || delete_points(sql"period = ${first.period} AND series_id < 0 AND ${ends.points} <= min(${ends.traces}, ${ends.logs}, ${ends.errors})", max_bytes)?
+        || delete_errors(sql"page_bytes > 0 AND timestamp_ms <= min(${ends.traces}, ${ends.logs}, ${ends.points})", max_bytes)?
 }
 
 /// The times where the first batch of each kind ends.
@@ -449,11 +432,16 @@ priv struct Ends {
     pub errors: i64,
 }
 
-/// Makes room after a page has sent about `bytes`, so that it cannot send faster than its older data goes. Otherwise the database
-/// would grow far over its limit, and what services have stored would be spread over pages that stay half empty.
-pub fn make_room(retention: Retention, bytes: u64) needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
-    // One more than it has filled, so that it catches up.
-    for _ in 0..bytes / STEP_BYTES.to_u64() + 2 {
+/// The least time in which a page makes room.
+priv const ROOM_NS: u64 = 1_000_000_000
+
+/// Makes room after what a page has sent since `started_ns` was stored, so that it cannot send faster than its older data goes.
+/// Otherwise the database would grow far over its limit, and what services have stored would be spread over pages that stay half
+/// empty. It takes as long as it needs, but not much longer than storing did, because other telemetry waits for the same worker.
+pub fn make_room(retention: Retention, started_ns: u64) needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    let stored_ns = std.sys.Clock.now()
+    let end_ns = stored_ns + 2 * stored_ns.saturating_sub(started_ns) + ROOM_NS
+    while std.sys.Clock.now() < end_ns {
         let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
         if !provide { sqlite.Connection(.PatientWriter) } { run_step(.EvictPages, retention, now_ms)? } { return }
     }
@@ -560,16 +548,6 @@ priv fn needs_compacting(retention: Retention) -> bool needs { sql.Db } fails { 
     // third of the excess, compacting would not free enough, and rows have to go anyway.
     let worth = std.num.max(excess / 3, retention.max_size_mb.to_i64() * 1024 * 1024 / UNCOMPACTED_PART)
     deleted >= if excess == 0 { MAX_UNCOMPACTED } else { std.num.min(worth, MAX_UNCOMPACTED) }
-}
-
-/// Whether the entries of deleted rows are why the database is still too large after pages have lost what they can. Services would
-/// pay for them otherwise.
-priv fn pages_left_entries(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
-    let excess = excess(retention)?
-    if excess == 0 { return false }
-    let deleted = sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'uncompacted_bytes'".scalar_opt<i64>()? ?? 0
-    let found = page_bytes_now()?
-    deleted > excess / 3 && found.page_errors + found.spans + found.logs + found.points > 0
 }
 
 priv fn reset_deleted() needs { sql.Db } fails { sql.Error } {
@@ -703,10 +681,6 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
         let errors = provide { sqlite.Connection(.Upkeep) } { run_step(.ExpireErrors, retention, now_ms)? }
         // Live data goes only once nothing old is left, neither rows nor many of their entries in the indexes.
         if !traces && !logs && !points && !errors { points = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictExcess, retention, now_ms)? } }
-        if !traces && !logs && !points && !errors && provide { sqlite.Connection(.Upkeep) } { pages_left_entries(retention)? } {
-            if !compact(mut progress, stop)? { return }
-            continue
-        }
         if !traces && !logs && !points && !errors {
             traces = provide { sqlite.Connection(.Upkeep) } { run_step(.EvictTraces, retention, now_ms)? }
             if stop.wait_timeout(PAUSE_NS) { return }
