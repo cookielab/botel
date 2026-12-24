@@ -68,8 +68,7 @@ test "a file that cannot be used fails with SQLite's message" {
             let message = try { provide { File.Open(path, read_only: read_only) } { "opened" } } catch { OpenFailed { message } => message }
             assert message == "file is not a database"
         }
-        let memory = ":memory:"
-        let message = try { provide { File.Open(memory, .{}) } { "opened" } } catch { OpenFailed { message } => message }
+        let message = try { provide { File.Open(":memory:", .{}) } { "opened" } } catch { OpenFailed { message } => message }
         assert message == "the database cannot use write-ahead logging"
     }
 }
