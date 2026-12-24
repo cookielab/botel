@@ -154,6 +154,8 @@ pub struct MetricGroup {
     pub total: MetricStats,
     /// What `total` has as its increase or count and no point has, because it was counted in a gap.
     @std.Json(omit_empty: true) pub in_gaps: Option<f64>,
+    /// Steps that end later can still change, because some series haven't reported yet.
+    pub complete_until: str,
     /// The steps that have something, in the order of time.
     pub points: Vec<MetricPoint>,
 }

@@ -331,10 +331,12 @@ priv struct Group {
     bounds: Vec<Bounds>,
     /// How many counts of buckets `cells` holds.
     counts: u64,
+    /// Up to here, no series is awaited.
+    complete_ms: i64,
 }
 
 priv fn Group.new(window: Window) -> Group {
-    Group { series_count: 0, cells: [ Cell {} for _ in 0..window.steps ], whole: Cell {}, bounds: [], counts: 0 }
+    Group { series_count: 0, cells: [ Cell {} for _ in 0..window.steps ], whole: Cell {}, bounds: [], counts: 0, complete_ms: window.now_ms }
 }
 
 /// Gives each step its share of `flow`.
@@ -385,6 +387,11 @@ priv fn Group.end_series(mut group: Group, window: Window, mut streams: Vec<Stre
         // Its next point is still to come.
         let is_awaited = next is .None && !stream.is_cut && stream.interval_ms > 0 && !stream.is_overdue(window.now_ms - stream.time_ms)
         is_present = is_present || is_awaited || stream.time_ms >= window.start_ms
+        if reading.is_delta {
+            group.complete_ms = window.last_ms
+        } else if is_awaited {
+            group.complete_ms = std.num.min(group.complete_ms, stream.time_ms)
+        }
         if !reading.is_level { continue }
         let until: Option<i64> = if next is .Some(first_ms) { .Some(window.step(first_ms)) } else if is_awaited { .Some(window.steps) } else { .None }
         group.hold(window, stream, until, !is_awaited, reading.type is .Gauge)
@@ -407,7 +414,7 @@ priv fn Group.finish(move group: Group, name: Option<str>, window: Window, readi
         points.push(botel.MetricPoint { time: botel.iso_timestamp(window.start_ms + i.to_i64() * window.step_ms), stats })
     }
     if points.is_empty() { return .None }
-    .Some(botel.MetricGroup { group: name.clone(), series_count: group.series_count, is_estimate: if total.p50 is .Some(_) { .Some(true) } else { .None }, total, in_gaps: if in_gaps == 0.0 { .None } else { shown(in_gaps) }, points })
+    .Some(botel.MetricGroup { group: name.clone(), series_count: group.series_count, is_estimate: if total.p50 is .Some(_) { .Some(true) } else { .None }, total, in_gaps: if in_gaps == 0.0 { .None } else { shown(in_gaps) }, complete_until: botel.iso_timestamp(group.complete_ms), points })
 }
 
 /// When the application that sends `metric_id` sent something before `time_ms`, in the last ten to twenty minutes. Applications

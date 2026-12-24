@@ -216,7 +216,8 @@ Each group has a `total` for the whole time and `points`, one for each step, wit
 - **Choose `lookback` and `step` for the run.** By default an hour has steps of 5 minutes, so a run of three minutes is one or two points. `lookback=5m&step=15s` shows when it changed. A step shorter than the time between two exports shows nothing more.
 - Percentiles of histograms are estimates, as `isEstimate` says: they can be anywhere in their bucket, and one that `atLeast` names can be much higher.
 - Restarts are taken care of. `increase` and `count` can have a fraction, because they are spread over the steps between two points.
-- A step without data is missing. The last step is still incomplete.
+- A step without data is missing. `inGaps` is what `total` has and no point does, because it was counted in such a gap.
+- Steps that end after `completeUntil` are still too low, because not every process has reported.
 - `attr.<key>=<value>` filters, `attrContains` doesn't work here. Attributes of the resource count too, such as `service.instance.id`.
 - `leftOut` says how many groups with lower totals are missing. Raise `limit`, up to 500, or filter. `skippedPoints` counts points with NaN or infinity as their value.
 - Applications send metrics once a minute by default. For a short run, set `OTEL_METRIC_EXPORT_INTERVAL=5000` or flush at the end.

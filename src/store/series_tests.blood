@@ -174,7 +174,9 @@ test "a delta series counts each point since its start" {
             set_up()?
             // 5 errors in the first 10 s, beside one request a second.
             send_points("sum", "$DELTA,\"isMonotonic\":true", "${counter(0, [(10, 5)], label("status", "error"))},${counter(0, [(290, 290)], label("status", "ok"))}")?
-            expect_lines(series_text(SeriesFilter { group_by: .Some("status"), step_ms: 300_000, ..five_minutes() })?, [
+            let by_status = SeriesFilter { group_by: .Some("status"), step_ms: 300_000, ..five_minutes() }
+            for group in metric_series(by_status)?[0].groups { assert group.complete_until == botel.iso_timestamp(ZERO + 290_000) }
+            expect_lines(series_text(by_status)?, [
                 "ok 1 {increase:290,rate:1}",
                 "0 {increase:290,rate:1}",
                 "error 1 {increase:5,rate:0.0172413793103}",
@@ -220,6 +222,10 @@ test "the last value of a series holds to the newest step, unless its next point
                 send_points("gauge", "\"x\":0", counter(UNKNOWN, values, name))?
             }
             let found = [ "${metric.metric.type} ${metric.groups[0].total.last ?? 0.0}: ${std.text.join([ "${point.stats.last ?? 0.0}" for point in metric.groups[0].points ], " ")}" for metric in metric_series(five_minutes())? ]
+            for metric in metric_series(five_minutes())? { assert metric.groups[0].complete_until == botel.iso_timestamp(ZERO + 230_000) }
+            // Later, nobody is awaited any more.
+            let later = metric_series(SeriesFilter { now_ms: ZERO + 899_000, ..five_minutes() })?
+            assert later[0].groups[0].complete_until == botel.iso_timestamp(ZERO + 899_000)
             expect_lines(found, ["gauge 200.0: 900.0 466.666666667 200.0 200.0 200.0", "sum 30.0: 10.0 30.0 30.0 30.0 30.0"])
         }
     }
