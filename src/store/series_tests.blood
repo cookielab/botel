@@ -460,6 +460,21 @@ test "a counter that has been idle since before the window counts nothing in it"
     }
 }
 
+test "a process that started right before the window counts in full" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Three processes count 2 a second each. The first point of the last one is in the window, its start 40 s before.
+            for pid in ["1", "2"] { send_points("sum", MONOTONIC, counter(-3600, [(0, 7200), (60, 7320)]), label("process.pid", pid))? }
+            send_points("sum", MONOTONIC, counter(-40, [(20, 120), (80, 240)]), label("process.pid", "3"))?
+            let step = metric_series(SeriesFilter { now_ms: ZERO + 90_000, ..five_minutes() })?[0].groups[0].points[0].clone()
+            assert step.stats.increase == .Some(360.0) && step.stats.rate == .Some(6.0)
+        }
+    }
+}
+
 test "integers above 2^53 keep their difference, and NaN and infinity are counted apart" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

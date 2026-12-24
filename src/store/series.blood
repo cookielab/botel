@@ -643,8 +643,8 @@ priv fn counted_since(point: Stream, is_first: bool, series: SeriesRow, window: 
     if is_first && series.first_period == period_of(point.time_ms) && app.export_before(point.time_ms) is .Some(export) {
         return .Some(std.num.max(start ?? export, export))
     }
-    // It isn't known when something was counted that began before the window.
-    if start is .Some(ms) && ms >= window.start_ms { start } else { .None }
+    // Earlier points would have been read. Before that, it isn't known when something was counted.
+    if start is .Some(ms) && ms >= (period_of(window.start_ms) - 1) * PERIOD_MS { start } else { .None }
 }
 
 /// All that the point has, as counted since `from_ms`, with nothing more until `until_ms`.
