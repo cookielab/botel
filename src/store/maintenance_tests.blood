@@ -745,3 +745,36 @@ test "histograms with many buckets push out no logs, although SQLite gives each 
         }
     }
 }
+
+test "a wrong count of what metrics take is corrected, and what is stored meanwhile counts once" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } { set_up()? }
+            for wrong in ["UPDATE maintenance SET value = value + 5000000", "UPDATE maintenance SET value = -7", "DELETE FROM maintenance WHERE key = 'metric_bytes'"] {
+                provide { sqlite.Connection(.Writer) } {
+                    // In several periods.
+                    store_points("api", -7_200_000, 20)?
+                    store_points("api", -3_600_000, 20)?
+                    sql.exec_script(wrong)?
+                }
+                maintain_now(default_retention())?
+                provide { sqlite.Connection(.Writer) } { assert metric_bytes()?.0 == metric_bytes()?.1 }
+            }
+            // The error is that of one moment, so it stays right to add it later.
+            provide { sqlite.Connection(.Writer) } { sql.exec_script("UPDATE maintenance SET value = value + 1000")? }
+            let stop = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move stop)
+            let .Some(error) = provide { sqlite.Connection(.Reader) } { metrics_error(stop)? } else { fail sql.Error.NotFound }
+            assert error.bytes == -1000
+            provide { sqlite.Connection(.Writer) } {
+                store_points("later", 0, 5)?
+                correct_metrics(error)?
+                // Another server that found the same.
+                correct_metrics(error)?
+                assert metric_bytes()?.0 == metric_bytes()?.1
+            }
+        }
+    }
+}

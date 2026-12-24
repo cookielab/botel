@@ -308,7 +308,8 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
         let version = check_existing(path)?
         let is_old = version > 0 && version < botel.store.SCHEMA_VERSION
         if is_old { say("upgrading $path from schema version $version. A large database takes minutes") }
-        provide { sqlite.File.Open(path, readers: readers) } {
+        // One more, for maintenance.
+        provide { sqlite.File.Open(path, readers: readers + 1) } {
             // An upgrade of a large database takes longer than a request may.
             provide { sqlite.Connection(.Upkeep) } { botel.store.set_up()? }
             if is_old { say("the upgrade is done") }

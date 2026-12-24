@@ -80,7 +80,7 @@ pub fn metrics_bytes(resources: [ResourceMetrics]) -> u64 {
 }
 
 // About what the rows take in the database with their part of the indexes, measured. The spec has the ratios. `maintenance` has
-// the sum, which `recount_metrics` corrects.
+// the sum, which is counted again after each start.
 
 /// The same for a row with texts of `length` bytes. Those that don't share a page with another row take all of it.
 priv fn with_texts(size: u64, length: str) -> str { "$size + CASE WHEN $length < 1300 THEN $length WHEN $length < 2000 THEN 2048 WHEN $length < 4000 THEN 4096 ELSE $length * 6 / 5 END" }
