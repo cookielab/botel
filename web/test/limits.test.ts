@@ -130,10 +130,10 @@ test("a body in chunks counts with what marks them while it waits", async () => 
 	lock.close()
 }, 15_000)
 
-/** Opens connections that send only `text`. */
-const connectAll = (url: string, count: number, text: string) =>
+/** Opens connections that send only `text`. With `stays`, they stay open after the server has ended its side. */
+const connectAll = (url: string, count: number, text: string, stays = false) =>
 	Promise.all(Array.from({ length: count }, async () => {
-		const socket = connect(Number(new URL(url).port), "127.0.0.1").on("error", () => {})
+		const socket = connect({ port: Number(new URL(url).port), host: "127.0.0.1", allowHalfOpen: stays }).on("error", () => {})
 		onTestFinished(() => void socket.destroy())
 		await once(socket, "connect")
 		if (text !== "") socket.write(text)
@@ -147,6 +147,16 @@ test("connections that send nothing take no room from others", async () => {
 	const statuses = await Promise.all(Array.from({ length: 50 }, () => fetch(`${url}/api/health`).then(({ status }) => status, String)))
 	expect(new Set(statuses)).toEqual(new Set([200]))
 	expect(silent.filter(({ closed }) => closed).length).toBe(0)
+})
+
+test("connections that were refused take no room from others, although their clients stay and go on sending", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const head = "POST /v1/traces HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\nContent-Length: 30000000\r\n\r\n"
+	// In two parts, because the first 200 have to be refused before the others come.
+	const sockets = [...await connectAll(url, 190, head, true), ...await connectAll(url, 190, head, true)]
+	await expect.poll(() => sockets.filter(({ readableEnded }) => readableEnded).length, { timeout: 10_000, interval: 20 }).toBe(380)
+	for (const socket of sockets) socket.write("more")
+	expect((await fetch(`${url}/api/health`)).status).toBe(200)
 })
 
 test("more connections than the limit are closed at once, and work again when others leave", async () => {

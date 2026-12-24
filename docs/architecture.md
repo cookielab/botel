@@ -149,7 +149,7 @@ Since [1.15b](specs/1.15b-memory-limits.md). In one measurement the server staye
 | Spans and logs for one answer | 100 MB as JSON, which take 300 MB while the answer is made | 422 |
 | What one statement returns, such as names | 128 MB as JSON. Over 20 MB one at a time, and spans and logs over 16 MB | 422, or 503 after 2 s |
 | What SQLite sorts and groups for a reader | About 2 MB. The rest goes to files | |
-| Answers that clients haven't read | 128 MB together, and what the system holds for each of 200 connections that have sent something | 503 for queries. More connections are closed |
+| Answers that clients haven't read | 128 MB together, and what the system holds for each of 200 connections from their first byte to their last answer | 503 for queries. More connections are closed |
 | Points of a metric | 20,000 or 20 MB at a time, the steps of one group, and 100,000 series | 422 |
 | Values built from stored JSON | 250,000 for each text | It stays a text |
 

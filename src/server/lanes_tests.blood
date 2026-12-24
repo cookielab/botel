@@ -105,4 +105,8 @@ test "only connections that have sent something count towards their limit" {
     held.close(99)
     // One that counts goes on.
     assert held.receive(1, 1) && held.receive(1, 1) && !held.receive(2, 1)
+    held.close(2)
+    // One that is over makes room, although its client is still there and sending.
+    held.end(120)
+    assert held.receive(3, 1) && held.receive(120, 1) && !held.receive(4, 1)
 }
