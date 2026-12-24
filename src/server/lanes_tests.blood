@@ -60,6 +60,19 @@ test "the room of a body is given back whatever becomes of its request" {
     }
 }
 
+test "a compressed body counts what it is unpacked to until its worker is done" {
+    let held = connected(5)
+    for i in 0..3 { assert held.expect(i, .Some(LARGE)) }
+    held.submit(3, 1000, 0)
+    held.submit(4, 1000, 0)
+    assert !held.unpack(3, LARGE)
+    held.finish(3)
+    // A small one has room of its own.
+    assert held.unpack(4, SMALL_BODY)
+    held.finish(4)
+    assert held.expect(4, .Some(LARGE))
+}
+
 test "a request that waits too long for its worker is late" {
     let held = connected(1)
     held.submit(0, LARGE, 1000)

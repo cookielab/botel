@@ -12,7 +12,7 @@ Default local server:
 - Base URL: `http://127.0.0.1:27686`
 - OTLP traces: `POST /v1/traces`
 - OTLP logs: `POST /v1/logs`
-- Encodings: JSON (`Content-Type: application/json`) and protobuf (`application/x-protobuf`), without compression
+- Encodings: JSON (`Content-Type: application/json`) and protobuf (`application/x-protobuf`), also compressed with gzip
 - Query API: `GET /api/*`
 - OpenAPI: `GET /openapi.json`
 - Auth: none

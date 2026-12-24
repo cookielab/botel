@@ -23,8 +23,6 @@ const TelemetryLive = Layer.mergeAll(
 ).pipe(Layer.provide(OtlpSerialization.layerJson), Layer.provide(FetchHttpClient.layer))
 ```
 
-Leave `compression` at its default. Botel doesn't accept compressed requests yet.
-
 ## Instrumentation
 
 - Name the spans of a workflow with `Effect.fn("...")`.

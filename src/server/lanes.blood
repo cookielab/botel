@@ -112,6 +112,12 @@ pub fn Held.submit(mut held: Held, conn: u64, bytes: u64, now_ms: u64) {
     held.jobs.push(Job { conn, body: bytes, since_ms: now_ms })
 }
 
+/// The worker unpacks the body of `conn`, to at most `bytes`. Says whether there is room for that too.
+pub fn Held.unpack(mut held: Held, conn: u64, bytes: u64) -> bool {
+    for job in mut held.jobs { if job.conn == conn { job.body += bytes } }
+    held.has_room(bytes)
+}
+
 /// Nobody holds the body any more.
 pub fn Held.finish(mut held: Held, conn: u64) { held.jobs.retain { job => job.conn != conn } }
 
@@ -187,7 +193,13 @@ pub fn Pools.release(move pools: Pools) {
 
 priv fn is_telemetry(meta: http.RequestMeta) -> bool { meta.route_id == TRACES_ROUTE || meta.route_id == LOGS_ROUTE }
 
-priv fn is_large(req: http.Request) -> bool { req.body_bytes().len > SMALL_BODY }
+/// What the end of a gzip body says about its size without compression. It can be wrong, so unpacking has a limit of its own.
+priv fn claimed_size(body: [u8]) -> u64 { if body.len < 4 { 0 } else { std.bytes.load_u32_le(body, body.len - 4).to_u64() } }
+
+priv fn is_large(req: http.Request) -> bool {
+    let body = req.body_bytes()
+    body.len > SMALL_BODY || encoding(req) == "gzip" && claimed_size(body) > SMALL_BODY
+}
 
 /// Milliseconds on a clock that nobody sets.
 priv fn ticks() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }

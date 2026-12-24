@@ -11,7 +11,7 @@ pub fn instructions(config: Config) -> str {
     OTLP ingest:
     - Traces: POST $url/v1/traces
     - Logs: POST $url/v1/logs
-    - Content-Type: application/json or application/x-protobuf, without compression
+    - Content-Type: application/json or application/x-protobuf, also with Content-Encoding: gzip
     - No auth required
 
     Query endpoints:

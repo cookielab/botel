@@ -26,7 +26,7 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:27686
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 ```
 
-gRPC, compression and metrics are not supported yet. [The skill for agents](skills/botel-debug/SKILL.md) has examples, also for calls of the AI SDK.
+Bodies may be compressed with gzip. gRPC and metrics are not supported yet. [The skill for agents](skills/botel-debug/SKILL.md) has examples, also for calls of the AI SDK.
 
 ### In the browser
 

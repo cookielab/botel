@@ -92,6 +92,8 @@ priv fn hashed_asset(assets: Assets, name: str) -> http.Response {
         .with_header("Cache-Control", "public, max-age=31536000, immutable")
 }
 
+priv fn no_room() -> http.Response { failure(503, "the server is receiving too much at once").with_header("Retry-After", "1") }
+
 /// Registers every route, and answers those that need no database, and unknown paths, on the reactor thread.
 pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -113,7 +115,7 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): ht
         let most = if is_telemetry(meta) { MAX_OTLP_BYTES } else { MAX_BODY_BYTES }
         let bytes: Option<u64> = if req.head.chunked { .None } else { .Some(std.num.min(req.head.content_length, most)) }
         if held.with({ mut held => held.expect(meta.conn_id.raw(), bytes) }) { return .Proceed }
-        .Reply(failure(503, "the server is receiving too much at once").with_header("Retry-After", "1"))
+        .Reply(no_room())
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -176,8 +178,8 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: 
         defer held.with { mut held => held.finish(conn) }
         .Reply(match meta.route_id {
             TRACES_ROUTE | LOGS_ROUTE if is_late => failure(503, "the database is busy"),
-            TRACES_ROUTE => post_otlp(.Traces, req),
-            LOGS_ROUTE => post_otlp(.Logs, req),
+            TRACES_ROUTE => receive_otlp(.Traces, req, conn, held),
+            LOGS_ROUTE => receive_otlp(.Logs, req, conn, held),
             _ if is_full => failure(503, "clients have not read the last answers yet"),
             _ => {
                 let small = query(trace_lookback_minutes, SMALL_READ, mut req)
