@@ -1,0 +1,198 @@
+namespace botel.tui
+
+@derive(Copy, std.Eq)
+pub enum Section { Tags, Warnings, Events, Logs, Span }
+
+pub fn Section.title(section: Section) -> str {
+    match section { .Tags => "TAGS", .Warnings => "WARNINGS", .Events => "EVENTS", .Logs => "LOGS", .Span => "SPAN" }
+}
+
+/// One thing that is known about a span. The texts are as they were sent.
+@derive(std.Eq)
+pub struct Entry {
+    pub section: Section,
+    pub key: str = "",
+    pub value: str = "",
+    /// When an event or a log happened.
+    pub at_ms: Option<i64> = .None,
+    /// The severity of a log.
+    pub severity: str = "",
+    /// The attributes of an event or a log.
+    pub attributes: Vec<(str, str)> = [],
+}
+
+/// What `y` copies.
+pub fn Entry.text(entry: Entry) -> str {
+    if !entry.value.is_empty() || entry.attributes.is_empty() { return entry.value.clone() }
+    std.text.join(["$key: $value" for (key, value) in entry.attributes], "\n")
+}
+
+priv fn read_attributes(json: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let found: Vec<(str, str)> = []
+    let fields = std.json.Cursor.new(json)
+    while fields.next_field()? is .Some(field) { found.push((field.key_str()?, field.value.as_str()?)) }
+    found
+}
+
+/// The attributes in a JSON object of the store, in its order. The store writes only texts as values.
+pub fn attributes_of(json: str) -> Vec<(str, str)> { read_attributes(json) ?? [] }
+
+/// The attributes of a log that say something about it, and not about the process that sent it.
+priv fn own_attributes(log: botel.Log) -> Vec<(str, str)> {
+    let found = attributes_of(log.attributes)
+    found.retain { pair =>
+        !(pair.0 is "deployment.environment.name" | "service.instance.id" | "service.name" | "telemetry.sdk.name" | "telemetry.sdk.language" | "fiberId" | "spanId" | "traceId")
+    }
+    found
+}
+
+/// All that is known about `span`, with those of `logs` that belong to it.
+pub fn entries_of(span: botel.Span, logs: [botel.Log]) -> Vec<Entry> {
+    let entries: Vec<Entry> = [Entry { section: .Tags, key: key.clone(), value: value.clone() } for (key, value) in attributes_of(span.tags)]
+    for warning in span.warnings { entries.push(Entry { section: .Warnings, value: warning.clone() }) }
+    for event in span.events {
+        entries.push(Entry { section: .Events, key: event.name.clone(), at_ms: .Some(parse_ms(event.timestamp)), attributes: attributes_of(event.attributes) })
+    }
+    for log in logs {
+        if log.span_id != .Some(span.span_id.clone()) { continue }
+        entries.push(Entry {
+            section: .Logs,
+            key: (log.scope_name ?? log.service_name).clone(),
+            value: log.body.clone(),
+            at_ms: .Some(parse_ms(log.timestamp)),
+            severity: log.severity_text.clone(),
+            attributes: own_attributes(log),
+        })
+    }
+    entries.push(Entry { section: .Span, key: "span id", value: span.span_id.clone() })
+    if span.parent_span_id is .Some(parent) { entries.push(Entry { section: .Span, key: "parent", value: parent.clone() }) }
+    if span.kind is .Some(kind) { entries.push(Entry { section: .Span, key: "kind", value: kind.clone() }) }
+    if span.scope_name is .Some(scope) { entries.push(Entry { section: .Span, key: "scope", value: scope.clone() }) }
+    entries.push(Entry { section: .Span, key: "started", value: span.start_time.clone() })
+    entries
+}
+
+/// What a line of the span is, which gives its color.
+@derive(Copy, std.Eq)
+pub enum LineKind { Empty, Title, Key, Value, Attribute }
+
+/// A line of the span. What belongs to an entry has its index.
+pub struct SpanLine {
+    pub kind: LineKind,
+    pub entry: Option<u64> = .None,
+    pub text: str = "",
+}
+
+/// The selection in all that is known about a span, and the lines of it that the screen shows.
+pub struct SpanContent {
+    pub entries: Vec<Entry> = [],
+    /// Index of the selected entry.
+    pub selected: u64 = 0,
+    pub lines: Vec<SpanLine> = [],
+    /// How many of `lines` are above the screen.
+    pub offset: u64 = 0,
+    /// The width that `lines` are for. With 0 they are to be made.
+    priv width: u64 = 0,
+}
+
+/// What stands before the text of an event or a log: the time, and the severity.
+pub fn Entry.heading(entry: Entry, zone: i64) -> str {
+    let .Some(at) = entry.at_ms else { return entry.key.clone() }
+    let severity = if entry.severity.is_empty() { "" } else { "${std.text.lower(entry.severity)}$DOT" }
+    "${format_time(at, zone)}$DOT$severity${entry.key}"
+}
+
+/// Takes the entries of the span after it was loaded again. The selected one stays, if it is still there.
+pub fn SpanContent.update(mut content: SpanContent, move entries: Vec<Entry>) {
+    if entries == content.entries { return }
+    let selected = content.selected
+    if content.entries.get_view(selected) is .Some(old) {
+        for i in 0..entries.len() {
+            if entries[i].section == old.section && entries[i].key == old.key && entries[i].value == old.value {
+                selected = i
+                // Equal ones stay where they are.
+                if i >= content.selected { break }
+            }
+        }
+    }
+    content.selected = std.num.min(selected, entries.len().saturating_sub(1))
+    content.entries = entries
+    content.width = 0
+}
+
+/// Makes the lines for a pane of `cells` and `page` lines, unless they are there.
+pub fn SpanContent.lay_out(mut content: SpanContent, cells: u64, page: u64, zone: i64) {
+    let width = std.num.max(cells, 8)
+    if content.width != width {
+        let lines: Vec<SpanLine> = []
+        let section: Option<Section> = .None
+        for i in 0..content.entries.len() {
+            let entry = content.entries[i]
+            if section != .Some(entry.section) {
+                section = .Some(entry.section)
+                if i > 0 { lines.push(SpanLine { kind: .Empty }) }
+                let count: u64 = 1
+                while content.entries.get_view(i + count) is .Some(next) && next.section == entry.section { count += 1 }
+                lines.push(SpanLine { kind: .Title, text: if entry.section == .Span { entry.section.title() } else { "${entry.section.title()} ($count)" } })
+            }
+            let heading = entry.heading(zone)
+            // A warning is only its text.
+            if !heading.is_empty() { for text in wrap(one_line(heading), width - 2, 4) { lines.push(SpanLine { kind: .Key, entry: .Some(i), text: text.clone() }) } }
+            if !entry.value.is_empty() || entry.section == .Tags {
+                for text in wrap(if entry.value.is_empty() { "(empty)" } else { entry.value }, width - 2, MAX_VALUE_LINES) { lines.push(SpanLine { kind: .Value, entry: .Some(i), text: text.clone() }) }
+            }
+            for (key, value) in entry.attributes {
+                for text in wrap("${one_line(key)}: $value", width - 4, MAX_VALUE_LINES) { lines.push(SpanLine { kind: .Attribute, entry: .Some(i), text: text.clone() }) }
+            }
+        }
+        content.lines = lines
+        content.width = width
+        if !content.is_selection_visible(page) { content.reveal(page) }
+    }
+    content.offset = std.num.min(content.offset, content.lines.len().saturating_sub(page))
+}
+
+/// The first line of the selected entry and the one after its last.
+priv fn SpanContent.selected_lines(content: SpanContent) -> (u64, u64) {
+    let (from, to): (u64, u64) = (0, 0)
+    for i in 0..content.lines.len() {
+        if content.lines[i].entry != .Some(content.selected) { continue }
+        if to == 0 { from = i }
+        to = i + 1
+    }
+    (from, to)
+}
+
+/// Whether a line of the selected entry is on the screen.
+priv fn SpanContent.is_selection_visible(content: SpanContent, page: u64) -> bool {
+    let (from, to) = content.selected_lines()
+    from < content.offset + page && to > content.offset
+}
+
+/// Brings the selected entry to the screen, or its start if it is longer.
+priv fn SpanContent.reveal(mut content: SpanContent, page: u64) {
+    let (from, to) = content.selected_lines()
+    // The title above the first one belongs to it.
+    let top = if content.selected == 0 { 0 } else { from }
+    if to > content.offset + page { content.offset = to.saturating_sub(page) }
+    if top < content.offset || to - from > page { content.offset = top }
+}
+
+/// Selects the entry `by` places further.
+pub fn SpanContent.move_by(mut content: SpanContent, by: i64, page: u64) {
+    if content.entries.is_empty() { return }
+    content.selected = std.num.clamp(content.selected.to_i64().saturating_add(by), 0, content.entries.len().to_i64() - 1).to_u64()
+    content.reveal(page)
+}
+
+/// Moves the lines, and selects the nearest entry that is on the screen then.
+pub fn SpanContent.scroll_by(mut content: SpanContent, by: i64, page: u64) {
+    let most = content.lines.len().saturating_sub(page)
+    content.offset = std.num.clamp(content.offset.to_i64() + by, 0, most.to_i64()).to_u64()
+    if content.is_selection_visible(page) { return }
+    let nearest: Option<u64> = .None
+    for i in content.offset..std.num.min(content.offset + page, content.lines.len()) {
+        if content.lines[i].entry is .Some(entry) && (nearest is .None || by < 0) { nearest = .Some(entry) }
+    }
+    content.selected = nearest ?? content.selected
+}

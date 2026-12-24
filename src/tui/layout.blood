@@ -1,0 +1,84 @@
+namespace botel.tui
+
+/// What fills the screen between the header and the footer.
+@derive(Copy, std.Eq)
+pub enum Place { Traces, Waterfall, Span, Logs }
+
+/// A part of the screen in cells.
+@derive(Copy, std.Eq)
+pub struct Pane {
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+/// The lines above the content of the pane of a trace or a span: title, name, details and a divider, or only one of them if
+/// there are few.
+pub fn Pane.head(pane: Pane) -> u64 { if pane.height < 10 { 1 } else { 4 } }
+
+/// The cells for text, without the empty ones at the edges.
+pub fn Pane.inner(pane: Pane) -> u64 { pane.width.saturating_sub(2) }
+
+pub fn Pane.contains(pane: Pane, x: u64, y: u64) -> bool {
+    x >= pane.x && x < pane.x + pane.width && y >= pane.y && y < pane.y + pane.height
+}
+
+/// The panes that are on the screen.
+pub struct Layout {
+    pub list: Option<Pane> = .None,
+    pub trace: Option<Pane> = .None,
+    pub span: Option<Pane> = .None,
+    pub logs: Option<Pane> = .None,
+    /// The column between two panes that are beside each other.
+    pub split: Option<u64> = .None,
+}
+
+/// From this width on, two panes are beside each other.
+priv const WIDE: u64 = 100
+/// The header and its divider. The footer takes as many.
+priv const EDGE: u64 = 2
+/// The rows that a list and a trace below it need.
+priv const STACKED: u64 = 14
+
+pub fn layout_of(place: Place, columns: u64, lines: u64) -> Layout {
+    let whole = Pane { x: 0, y: EDGE, width: columns, height: std.num.max(lines.saturating_sub(2 * EDGE), 1) }
+    if place == .Span { return Layout { span: .Some(whole) } }
+    if place == .Logs { return Layout { logs: .Some(whole) } }
+    if columns >= WIDE {
+        // The waterfall is wider than what is beside it.
+        let split = std.num.max((columns - 1) * if place == .Traces { 2 } else { 3 } / 5, 40)
+        let left = Pane { width: split, ..whole }
+        let right = Pane { x: split + 1, width: columns - split - 1, ..whole }
+        return if place == .Traces {
+            Layout { list: .Some(left), trace: .Some(right), split: .Some(split) }
+        } else {
+            Layout { trace: .Some(left), span: .Some(right), split: .Some(split) }
+        }
+    }
+    if place == .Waterfall { return Layout { trace: .Some(whole) } }
+    if whole.height < STACKED { return Layout { list: .Some(whole) } }
+    let height = std.num.min((whole.height - 1) * 2 / 5, 10)
+    Layout {
+        list: .Some(Pane { height, ..whole }),
+        // A divider is between them.
+        trace: .Some(Pane { y: whole.y + height + 1, height: whole.height - height - 1, ..whole }),
+    }
+}
+
+/// How the lines of the logs are used, below their title.
+@derive(Copy)
+pub struct LogLayout {
+    /// For the text of the selected log. A divider follows, if there are any.
+    pub detail: u64,
+    /// Whether the columns have names.
+    pub has_names: bool,
+    pub rows: u64,
+}
+
+pub fn log_layout(height: u64) -> LogLayout {
+    if height < 8 { return LogLayout { detail: 0, has_names: false, rows: std.num.max(height.saturating_sub(1), 1) } }
+    if height < 14 { return LogLayout { detail: 3, has_names: false, rows: height - 5 } }
+    let detail = height * 2 / 5
+    LogLayout { detail, has_names: true, rows: height - detail - 3 }
+}

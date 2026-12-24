@@ -1,0 +1,202 @@
+namespace botel.tui
+
+/// A trace with all its spans, as a task read it.
+pub struct LoadedTrace {
+    pub trace: botel.Trace,
+    pub nodes: Vec<Node>,
+    /// Whether the spans have texts for or from a language model.
+    pub is_ai: Vec<bool>,
+    /// What `/` looks through for each span.
+    pub search: Vec<str>,
+}
+
+pub fn LoadedTrace.new(move trace: botel.Trace) -> LoadedTrace {
+    let nodes = tree_of(trace.spans, parse_ms(trace.started_at))
+    let is_ai: Vec<bool> = Vec.with_capacity(trace.spans.len())
+    let search: Vec<str> = Vec.with_capacity(trace.spans.len())
+    for span in trace.spans {
+        let (keys, values): (Vec<str>, Vec<str>) = ([], [])
+        for (key, value) in move attributes_of(span.tags) {
+            keys.push(key)
+            values.push(value)
+        }
+        is_ai.push(botel.is_ai_span(keys))
+        search.push(search_text(span.operation_name, values))
+    }
+    LoadedTrace { trace, nodes, is_ai, search }
+}
+
+/// The trace that the list has selected, or that is open in the waterfall. It doesn't need the list, so it stays when the
+/// list loses it.
+pub struct OpenTrace {
+    /// What the list says about it, or said last.
+    pub row: Option<Row> = .None,
+    pub loaded: Option<LoadedTrace> = .None,
+    /// The newest logs, the oldest first.
+    pub logs: Vec<botel.Log> = [],
+    /// Why there is nothing to show.
+    pub error: Option<str> = .None,
+    /// The database no longer has it.
+    pub is_gone: bool = false,
+    /// Whether the waterfall or a span is open, so that a span is selected.
+    pub is_entered: bool = false,
+    /// Indexes of the spans that no collapsed one hides.
+    pub rows: Vec<u64> = [],
+    /// Index of the selected span.
+    pub selected: u64 = 0,
+    pub collapsed: Set<str> = Set.new(),
+    pub scroll: Scroll = Scroll {},
+    pub filter_text: str = "",
+    /// For each span whether it has `filter_text`, or empty without one.
+    pub matches: Vec<bool> = [],
+    pub match_count: u64 = 0,
+    pub content: SpanContent = SpanContent {},
+    /// `row` when `loaded` was asked for.
+    priv loaded_for: Option<Row> = .None,
+}
+
+pub fn OpenTrace.id(open: OpenTrace) -> Option<str> { match open.row { .Some(row) => .Some(row.trace_id.clone()), .None => .None } }
+
+pub fn OpenTrace.selected_span(open: OpenTrace) -> Option<view botel.Span> {
+    match open.loaded { .Some(loaded) => loaded.trace.spans.get_view(open.selected), .None => .None }
+}
+
+/// The spans that must be loaded now, because there are none or the list says that the trace has changed.
+pub fn OpenTrace.is_old(open: OpenTrace) -> bool {
+    let .Some(row) = open.row else { return false }
+    let .Some(before) = open.loaded_for else { return true }
+    // The duration of one that runs is new each time.
+    row.is_running || row.span_count != before.span_count || row.error_count != before.error_count || row.duration_ms != before.duration_ms
+}
+
+/// Shows the trace of `row`. If that is another one, nothing of the last one stays but the filter.
+pub fn OpenTrace.open(mut open: OpenTrace, row: Option<Row>) {
+    let is_same = row is .Some(next) && open.row is .Some(last) && next.trace_id == last.trace_id
+    if is_same {
+        open.row = row.clone()
+    } else {
+        open = OpenTrace { row: row.clone(), is_entered: open.is_entered, filter_text: open.filter_text.clone() }
+    }
+}
+
+/// Opens the waterfall at its first span.
+pub fn OpenTrace.enter(mut open: OpenTrace) {
+    open.is_entered = true
+    open.selected = 0
+    open.content = SpanContent {}
+    open.describe()
+}
+
+pub fn OpenTrace.leave(mut open: OpenTrace) {
+    open.is_entered = false
+    open.set_filter("")
+}
+
+/// The ID of the selected span and its place in `rows`.
+priv fn OpenTrace.selection(open: OpenTrace) -> Option<(str, u64)> {
+    if !open.is_entered { return .None }
+    match open.selected_span() { .Some(span) => .Some((span.span_id.clone(), place_in(open.rows, open.selected))), .None => .None }
+}
+
+/// Keeps the selected row on its line after rows came or went.
+priv fn OpenTrace.place(mut open: OpenTrace, page: u64) {
+    let (selection, count) = (open.selection(), open.rows.len())
+    open.scroll.place(selection, count, page)
+}
+
+/// Brings the selected row back to the screen.
+pub fn OpenTrace.reveal(mut open: OpenTrace, page: u64) {
+    let (selection, count) = (open.selection(), open.rows.len())
+    open.scroll.reveal(selection, count, page)
+}
+
+/// Finds the rows again. If the selected span is below a collapsed one now, that one is selected.
+priv fn OpenTrace.arrange(mut open: OpenTrace) {
+    let rows: Vec<u64> = match open.loaded { .Some(loaded) => visible_rows(loaded.trace.spans, loaded.nodes, open.collapsed), .None => [] }
+    if !rows.is_empty() { open.selected = rows[place_in(rows, open.selected)] }
+    open.rows = rows
+}
+
+/// Reads what is known about the selected span.
+priv fn OpenTrace.describe(mut open: OpenTrace) {
+    let entries: Vec<Entry> = match open.selected_span() { .Some(span) => entries_of(span, open.logs), .None => [] }
+    open.content.update(entries)
+}
+
+/// Takes the spans, if they were loaded, and the logs. `asked` is the row that they were asked for with.
+pub fn OpenTrace.take(mut open: OpenTrace, move loaded: Option<LoadedTrace>, move logs: Vec<botel.Log>, asked: Row, page: u64) {
+    open.error = .None
+    open.is_gone = false
+    open.logs = logs
+    if loaded is .Some(_) {
+        let id = match open.selected_span() { .Some(span) => span.span_id.clone(), .None => "" }
+        open.loaded = loaded
+        open.loaded_for = .Some(asked.clone())
+        // One that is gone leaves its place to the next one.
+        let found: Option<u64> = .None
+        if open.loaded is .Some(now) {
+            for i in 0..now.trace.spans.len() { if now.trace.spans[i].span_id == id { found = .Some(i) } }
+        }
+        open.selected = found ?? open.selected
+        open.arrange()
+        let text = open.filter_text.clone()
+        open.set_filter(text)
+        open.place(page)
+    }
+    if open.is_entered { open.describe() }
+}
+
+/// Selects the span at `at`.
+pub fn OpenTrace.select(mut open: OpenTrace, at: u64, page: u64) {
+    if at != open.selected { open.content = SpanContent {} }
+    open.selected = at
+    open.describe()
+    open.reveal(page)
+}
+
+/// Selects the row that is `by` places further.
+pub fn OpenTrace.move_by(mut open: OpenTrace, by: i64, page: u64) {
+    if open.rows.is_empty() { return }
+    let last = open.rows.len().to_i64() - 1
+    let place = std.num.clamp(place_in(open.rows, open.selected).to_i64().saturating_add(by), 0, last).to_u64()
+    let at = open.rows[place]
+    open.select(at, page)
+}
+
+/// Does what `h` does, or `l` if `is_right`.
+pub fn OpenTrace.step(mut open: OpenTrace, is_right: bool, page: u64) {
+    let collapsed = std.mem.replace(mut open.collapsed, Set.new())
+    let at = match open.loaded { .Some(loaded) => collapse_step(loaded.trace.spans, loaded.nodes, mut collapsed, open.selected, is_right), .None => open.selected }
+    open.collapsed = collapsed
+    open.arrange()
+    open.select(at, page)
+}
+
+/// Marks the spans that have `text`.
+pub fn OpenTrace.set_filter(mut open: OpenTrace, text: str) {
+    let wanted = std.text.lower(text.trim())
+    let matches: Vec<bool> = []
+    if !wanted.is_empty() && open.loaded is .Some(loaded) { matches = [found.contains(wanted) for found in loaded.search] }
+    let count: u64 = 0
+    for is_match in matches { if is_match { count += 1 } }
+    open.filter_text = text.clone()
+    open.matches = matches
+    open.match_count = count
+}
+
+/// Selects the next match, or the one before it. Says whether there is one.
+pub fn OpenTrace.move_to_match(mut open: OpenTrace, is_forward: bool, page: u64) -> bool {
+    let .Some(place) = adjacent_match(open.rows, open.matches, place_in(open.rows, open.selected), is_forward) else { return false }
+    let at = open.rows[place]
+    open.select(at, page)
+    true
+}
+
+/// The database doesn't have the trace any more.
+pub fn OpenTrace.lose(mut open: OpenTrace) {
+    open.is_gone = true
+    if open.loaded is .None { open.error = .Some("The database no longer has this trace.") }
+}
+
+/// Lets the next refresh load the spans again, even if nothing seems to have changed.
+pub fn OpenTrace.expire(mut open: OpenTrace) { open.loaded_for = .None }

@@ -1,0 +1,52 @@
+namespace botel.tui
+
+/// The attributes of the traces of a service, or the values of the attribute `key`.
+@derive(std.Eq)
+pub struct FacetQuery {
+    pub service: str,
+    pub key: Option<str>,
+}
+
+/// What `f` opens: a list of attributes, and then of the values of one, to filter the traces by.
+pub struct Picker {
+    pub is_open: bool = false,
+    /// The chosen attribute, whose values are listed.
+    pub key: Option<str> = .None,
+    /// What somebody typed to narrow the list.
+    pub input: str = "",
+    /// Place of the selected one in `found`.
+    pub selected: u64 = 0,
+    /// Those that have `input`.
+    pub found: Vec<botel.Facet> = [],
+    /// All of them, once they are loaded.
+    pub facets: Option<Vec<botel.Facet>> = .None,
+    /// Why loading failed.
+    pub error: Option<str> = .None,
+}
+
+/// Lists the facets that have `input`.
+pub fn Picker.narrow(mut picker: Picker, input: str) {
+    let wanted = std.text.lower(input.trim())
+    let found: Vec<botel.Facet> = []
+    if picker.facets is .Some(facets) {
+        for facet in facets { if wanted.is_empty() || std.text.lower(facet.value).contains(wanted) { found.push(facet.clone()) } }
+    }
+    picker.input = input.clone()
+    picker.found = found
+    picker.selected = 0
+}
+
+/// Takes the facets. The selected one stays selected.
+pub fn Picker.show(mut picker: Picker, facets: Option<Vec<botel.Facet>>) {
+    let selected: Option<str> = match picker.found.get_view(picker.selected) { .Some(facet) => .Some(facet.value.clone()), .None => .None }
+    picker.facets = facets.clone()
+    picker.error = .None
+    let input = picker.input.clone()
+    picker.narrow(input)
+    if selected is .Some(value) && (picker.found.find_index { facet => facet.value == value }) is .Some(at) { picker.selected = at }
+}
+
+pub fn Picker.move_by(mut picker: Picker, by: i64) {
+    let last = picker.found.len().saturating_sub(1).to_i64()
+    picker.selected = std.num.clamp(picker.selected.to_i64().saturating_add(by), 0, last).to_u64()
+}

@@ -1,0 +1,186 @@
+namespace botel.tui
+
+/// A span's place in the tree and in the time of its trace.
+@derive(Copy)
+pub struct Node {
+    pub parent: Option<u64>,
+    /// The index after its last descendant.
+    pub end: u64,
+    /// No sibling follows.
+    pub is_last: bool,
+    /// When it starts, in milliseconds after the trace.
+    pub start_ms: i64,
+}
+
+/// The nodes of `spans`, which come depth first. Their depth says who belongs to whom, because parent IDs can be missing or
+/// form a circle.
+pub fn tree_of(spans: [botel.Span], trace_start_ms: i64) -> Vec<Node> {
+    let nodes: Vec<Node> = []
+    // The spans whose descendants may still follow.
+    let open: Vec<u64> = []
+    for i in 0..=spans.len() {
+        while !open.is_empty() && (i == spans.len() || spans[open[open.len() - 1]].depth >= spans[i].depth) {
+            let at = open[open.len() - 1]
+            nodes[at].end = i
+            nodes[at].is_last = i == spans.len() || spans[at].depth > spans[i].depth
+            open.truncate(open.len() - 1)
+        }
+        if i == spans.len() { break }
+        let parent: Option<u64> = if open.is_empty() { .None } else { .Some(open[open.len() - 1]) }
+        nodes.push(Node { parent, end: i, is_last: true, start_ms: parse_ms(spans[i].start_time).saturating_sub(trace_start_ms) })
+        open.push(i)
+    }
+    nodes
+}
+
+/// The index of the first child of the span at `at`.
+pub fn first_child(nodes: [Node], at: u64) -> Option<u64> {
+    if at < nodes.len() && nodes[at].end > at + 1 { .Some(at + 1) } else { .None }
+}
+
+/// The indexes of the spans that are not below a collapsed one.
+pub fn visible_rows(spans: [botel.Span], nodes: [Node], collapsed: Set<str>) -> Vec<u64> {
+    let rows: Vec<u64> = Vec.with_capacity(spans.len())
+    let at: u64 = 0
+    while at < spans.len() {
+        rows.push(at)
+        at = if !collapsed.is_empty() && collapsed.contains(spans[at].span_id) { nodes[at].end } else { at + 1 }
+    }
+    rows
+}
+
+/// The place of the span at `at` in `rows`, or of the collapsed one that it is below.
+pub fn place_in(rows: [u64], at: u64) -> u64 {
+    let (from, to): (u64, u64) = (0, rows.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if rows[middle] <= at { from = middle + 1 } else { to = middle }
+    }
+    from.saturating_sub(1)
+}
+
+/// What `h` does, and `l` if `is_right`, to the span at `at`: they collapse and expand it, or go to its parent and its first
+/// child. Returns the span that is selected then.
+pub fn collapse_step(spans: [botel.Span], nodes: [Node], mut collapsed: Set<str>, at: u64, is_right: bool) -> u64 {
+    if at >= spans.len() { return at }
+    let id = spans[at].span_id
+    let child = first_child(nodes, at)
+    if is_right { return if collapsed.remove(id) { at } else { child ?? at } }
+    if child is .Some(_) && !collapsed.contains(id) {
+        let _ = collapsed.insert(id.clone())
+        return at
+    }
+    nodes[at].parent ?? at
+}
+
+/// The lines from the parents of the span at `at` to it, for at most `most` levels, which are the nearest ones.
+pub fn tree_prefix(nodes: [Node], at: u64, most: u64) -> str {
+    let parts: Vec<str> = []
+    let next: Option<u64> = .Some(at)
+    // A root has no lines.
+    while next is .Some(i) && nodes[i].parent is .Some(parent) && parts.len() < most {
+        parts.push(if i == at { if nodes[i].is_last { "└─" } else { "├─" } } else if nodes[i].is_last { "  " } else { "│ " })
+        next = .Some(parent)
+    }
+    parts.reverse()
+    std.text.join(parts, "")
+}
+
+/// The widths of a row in cells. One empty cell is between the columns.
+@derive(Copy, std.Eq)
+pub struct Columns {
+    pub label: u64,
+    pub bar: u64,
+    pub duration: u64,
+}
+
+pub fn columns_of(width: u64, duration: u64) -> Columns {
+    let around = duration + 2
+    let label = std.num.clamp(std.num.max(width.saturating_sub(around), 4) / 2, 4, 32)
+    Columns { label, bar: std.num.max(width.saturating_sub(label + around), 1), duration }
+}
+
+/// The width of the longest duration.
+pub fn duration_width(durations: [i64]) -> u64 {
+    let most: u64 = 0
+    for ms in durations { most = std.num.max(most, format_duration(ms).len()) }
+    most
+}
+
+/// Where a bar is, in eighths of a cell.
+@derive(Copy, std.Eq)
+pub struct Bar {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// The bar of a span in `width` cells for the whole trace. It has at least one eighth.
+pub fn bar_of(start_ms: i64, duration_ms: i64, trace_ms: i64, width: u64) -> Bar {
+    let units = width * 8
+    if trace_ms <= 0 { return Bar { start: 0, end: std.num.min(units, 8) } }
+    let scale = units.to_f64() / trace_ms.to_f64()
+    let from = std.num.clamp(start_ms, 0, trace_ms)
+    let to = std.num.clamp(from.saturating_add(std.num.max(duration_ms, 0)), from, trace_ms)
+    let start = std.num.min((from.to_f64() * scale).floor().to_u64(), units - 1)
+    Bar { start, end: std.num.clamp((to.to_f64() * scale).ceil().to_u64(), start + 1, units) }
+}
+
+/// What `/` looks through: the name of a span and the values of its attributes, in lower case. Not the keys, or `ai` would
+/// find every call to a language model. A NUL is between them, which nobody can type.
+pub fn search_text(name: str, values: [str]) -> str {
+    let text = std.text.lower(name)
+    for value in values {
+        text.push("\0")
+        text.push(std.text.lower(value))
+    }
+    text
+}
+
+/// The place in `rows` of the next span in `matches` after `place`, or of the one before it. It goes on at the other end.
+pub fn adjacent_match(rows: [u64], matches: [bool], place: u64, is_forward: bool) -> Option<u64> {
+    let count = rows.len()
+    for step in 1..=count {
+        let next = (place + if is_forward { step } else { count - step }) % count
+        if rows[next] < matches.len() && matches[rows[next]] { return .Some(next) }
+    }
+    .None
+}
+
+/// How a part of a bar is drawn: with the color of the bar, of the lane before it, or of the row.
+@derive(Copy, std.Eq)
+pub enum Ink {
+    /// The lane as background.
+    Lane,
+    Bar,
+    /// The bar in front of the row.
+    BarEnd,
+    /// The lane in front of the bar.
+    BarStart,
+    Row,
+}
+
+/// Blocks that fill the left eighths of a cell.
+priv const EIGHTHS: [str; 9] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"]
+
+/// The cells of `bar` in `width`. The lane leads from the start of the trace to the bar. Without `is_exact` it has only
+/// whole cells, for terminals with too few colors to tell lane and bar apart.
+pub fn bar_parts(bar: Bar, width: u64, is_exact: bool) -> Vec<(Ink, str)> {
+    let first = bar.start / 8
+    let last = (bar.end - 1) / 8
+    let (into, over): (u64, u64) = if is_exact { (bar.start % 8, bar.end % 8) } else { (0, 0) }
+    let parts: Vec<(Ink, str)> = [(.Lane, " ".repeat(first))]
+    if first == last && is_exact {
+        // A cell has only two colors, so a short bar in the middle of one moves to an edge.
+        let size = bar.end - bar.start
+        if into > 0 && size > 4 { parts.push((.BarStart, EIGHTHS[into].clone())) } else { parts.push((.BarEnd, EIGHTHS[size].clone())) }
+    } else {
+        if into > 0 { parts.push((.BarStart, EIGHTHS[into].clone())) }
+        let from = if into > 0 { first + 1 } else { first }
+        let to = if over > 0 { last } else { last + 1 }
+        parts.push((.Bar, "█".repeat(to - from)))
+        if over > 0 { parts.push((.BarEnd, EIGHTHS[over].clone())) }
+    }
+    parts.push((.Row, " ".repeat(width.saturating_sub(last + 1))))
+    parts.retain { part => !part.1.is_empty() }
+    parts
+}

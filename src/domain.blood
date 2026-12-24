@@ -200,8 +200,8 @@ pub const AI_KEYS: [str; 19] = [
     "output.value",
 ]
 
-/// Whether a span with these attributes holds texts for or from a language model. For the AI transcript of the TUI in 1.14.
-priv fn is_ai_span(keys: [str]) -> bool {
+/// Whether a span with these attributes holds texts for or from a language model.
+pub fn is_ai_span(keys: [str]) -> bool {
     for key in keys {
         for known in AI_KEYS {
             if key == known { return true }

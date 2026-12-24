@@ -1,0 +1,42 @@
+namespace botel.tui
+
+/// The newest logs of a service and the selection in them.
+pub struct ServiceLogs {
+    /// The service that `logs` are of, once they are loaded.
+    pub service: Option<str> = .None,
+    /// Newest first.
+    pub logs: Vec<botel.Log> = [],
+    /// Why the last loading failed.
+    pub error: Option<str> = .None,
+    pub selected: u64 = 0,
+    pub scroll: Scroll = Scroll {},
+}
+
+pub fn ServiceLogs.selected_log(shown: ServiceLogs) -> Option<view botel.Log> { shown.logs.get_view(shown.selected) }
+
+priv fn ServiceLogs.selection(shown: ServiceLogs) -> Option<(str, u64)> {
+    match shown.selected_log() { .Some(log) => .Some((log.id.clone(), shown.selected)), .None => .None }
+}
+
+/// Takes the logs of `service`. The selected one stays, and its row on its line.
+pub fn ServiceLogs.show(mut shown: ServiceLogs, service: str, move logs: Vec<botel.Log>, page: u64) {
+    let id: Option<str> = if shown.service == .Some(service.clone()) && shown.selected_log() is .Some(log) { .Some(log.id.clone()) } else { .None }
+    if shown.service != .Some(service.clone()) { shown = ServiceLogs { service: .Some(service.clone()) } }
+    shown.logs = logs
+    shown.error = .None
+    shown.selected = std.num.min(shown.selected, shown.logs.len().saturating_sub(1))
+    if id is .Some(wanted) && (shown.logs.find_index { log => log.id == wanted }) is .Some(at) { shown.selected = at }
+    let (selection, count) = (shown.selection(), shown.logs.len())
+    shown.scroll.place(selection, count, page)
+}
+
+pub fn ServiceLogs.select(mut shown: ServiceLogs, at: u64, page: u64) {
+    shown.selected = std.num.min(at, shown.logs.len().saturating_sub(1))
+    let (selection, count) = (shown.selection(), shown.logs.len())
+    shown.scroll.reveal(selection, count, page)
+}
+
+pub fn ServiceLogs.move_by(mut shown: ServiceLogs, by: i64, page: u64) {
+    let at = std.num.max(shown.selected.to_i64().saturating_add(by), 0).to_u64()
+    shown.select(at, page)
+}
