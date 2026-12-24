@@ -240,7 +240,8 @@ priv struct Cell {
     quantile_owner: u64 = 0,
     /// The points of a gauge.
     values: u64 = 0,
-    average: f64 = 0.0,
+    /// In units of `SUM_UNIT`.
+    value_sum: f64 = 0.0,
     min: f64 = 0.0,
     max: f64 = 0.0,
     /// The last values of the series.
@@ -248,13 +249,15 @@ priv struct Cell {
     last_count: u64 = 0,
 }
 
+/// 2^64. The sum of the values of a gauge can be too large for a number, but not in this unit. A power of two changes no digit.
+priv const SUM_UNIT: f64 = 18446744073709551616.0
+
 priv fn Cell.add_value(mut cell: Cell, value: f64) {
     cell.is_known = true
     cell.min = if cell.values == 0 { value } else { std.num.min(cell.min, value) }
     cell.max = if cell.values == 0 { value } else { std.num.max(cell.max, value) }
     cell.values += 1
-    // The sum of all values can be too large for a number, but their average never is.
-    cell.average += value / cell.values.to_f64() - cell.average / cell.values.to_f64()
+    cell.value_sum += value / SUM_UNIT
 }
 
 priv fn Cell.add_last(mut cell: Cell, value: f64) {
@@ -317,7 +320,7 @@ priv fn Cell.stats(cell: Cell, reading: Reading, bounds: [Bounds]) -> botel.Metr
         stats.last = shown(if reading.type is .Gauge { cell.last_sum / cell.last_count.to_f64() } else { cell.last_sum })
     }
     if cell.values > 0 {
-        stats.average = shown(cell.average)
+        stats.average = shown(cell.value_sum / cell.values.to_f64() * SUM_UNIT)
         stats.min = shown(cell.min)
         stats.max = shown(cell.max)
     }

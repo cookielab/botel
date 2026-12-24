@@ -488,6 +488,18 @@ test "a gauge keeps its average if the sum of its values is too large for a numb
     }
 }
 
+test "a gauge whose values cancel each other out has an average of exactly 0" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("gauge", "\"x\":0", counter(UNKNOWN, [(1, 6), (2, 1), (3, 8), (4, -9), (5, 1), (6, -7)]))?
+            assert metric_series(five_minutes())?[0].groups[0].total.average == .Some(0.0)
+        }
+    }
+}
+
 test "integers above 2^53 keep their difference, and NaN and infinity are counted apart" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
