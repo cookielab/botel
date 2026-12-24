@@ -106,8 +106,8 @@ test("values have a unit that fits their size", () => {
 	expect([
 		formatValue(0.0123, "s", false), formatValue(90_000, "ms", false), formatValue(0, "ms", false), formatValue(1536, "By", false), formatValue(2, "MiBy", false),
 		formatValue(2_500_000, "By", true), formatValue(12.345, "1", true), formatValue(3, "{request}", false), formatValue(1234, null, false), formatValue(1_234_567, null, false),
-		formatValue(45.678, "%", false), formatValue(21.5, "Cel", false), formatValue(-0.5, "s", false),
-	]).toEqual(["12.3 ms", "1.5 min", "0 s", "1.54 kB", "2.1 MB", "2.5 MB/s", "12.3/s", "3", "1,234", "1.23M", "45.7%", "21.5 Cel", "-500 ms"])
+		formatValue(45.678, "%", false), formatValue(21.5, "Cel", false), formatValue(2, "furlongs per fortnight", false), formatValue(-0.5, "s", false),
+	]).toEqual(["12.3 ms", "1.5 min", "0 s", "1.54 kB", "2.1 MB", "2.5 MB/s", "12.3/s", "3", "1,234", "1.23M", "45.7%", "21.5 Cel", "2 furlongs per fo…", "-500 ms"])
 	expect(axisOf(0, 0.42, 1e-3).ticks.map(({ label }) => label)).toEqual(["0", "100", "200", "300", "400", "500"])
 })
 

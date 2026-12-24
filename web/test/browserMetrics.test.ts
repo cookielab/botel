@@ -63,12 +63,12 @@ const HOSTILE = `<img src=x onerror="window.pwned=1">`
 const MINUTE = 60_000
 
 /** A counter with a series for each route, which counts once a minute for an hour. */
-const sendRoutes = async (url: string, name: string, routes: ReadonlyArray<string>) => {
+const sendRoutes = async (url: string, name: string, routes: ReadonlyArray<string>, { key = "route", unit = "" } = {}) => {
 	const now = Date.now()
 	const start = now - 61 * MINUTE
 	const dataPoints = routes.flatMap((route, series) =>
-		Array.from({ length: 61 }, (_, minute) => ({ startTimeUnixNano: `${start}000000`, timeUnixNano: `${start + (minute + 1) * MINUTE}000000`, asInt: `${(minute + 1) * 60 * (series + 1)}`, attributes: [attribute("route", route)] })))
-	const metric = { name, description: name, sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints } }
+		Array.from({ length: 61 }, (_, minute) => ({ startTimeUnixNano: `${start}000000`, timeUnixNano: `${start + (minute + 1) * MINUTE}000000`, asInt: `${(minute + 1) * 60 * (series + 1)}`, attributes: [attribute(key, route)] })))
+	const metric = { name, unit, description: name, sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints } }
 	const response = await fetch(`${url}/v1/metrics`, { method: "POST", body: JSON.stringify({ resourceMetrics: [{ resource: { attributes: [attribute("service.name", "shop")] }, scopeMetrics: [{ metrics: [metric] }] }] }) })
 	expect(response.status).toBe(200)
 }
@@ -168,6 +168,12 @@ test.for(["light", "dark"] as const)("the pages have nothing that axe finds in %
 	expect(await violations(page)).toEqual([])
 
 	await page.setViewportSize({ width: 320, height: 700 })
+	await sendRoutes(url, "responses", ["200", "404"], { key: "http.response.status_code", unit: "furlongs-per-fortnight-and-square-metre" })
+	for (const range of ["5m", "1h", "7d"]) {
+		await page.goto(search({ name: "responses", by: "http.response.status_code", range }))
+		await page.getByRole("slider").waitFor()
+		expect(await fits()).toBe(true)
+	}
 	for (const address of [`${url}/metrics`, search({ service: "shop", name: HOSTILE, by: "route" }), search({ name: HOSTILE, attr: `route=${long}` })]) {
 		await page.goto(address)
 		await page.getByRole(address.includes("name") ? "slider" : "table").waitFor()

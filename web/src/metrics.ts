@@ -219,8 +219,8 @@ export const scaleOf = (unit: string | null, isRate: boolean, magnitude: number)
 		return { size: size / known.size, suffix: `${suffix}${perSecond}` }
 	}
 	const { size, suffix } = (magnitude < 10_000 ? undefined : NUMBERS.findLast(({ size }) => magnitude >= size)) ?? NUMBERS[0]!
-	// What stands in braces only says what is counted.
-	const name = unit === null || unit === "1" || unit.startsWith("{") ? "" : unit === "%" ? "%" : ` ${unit}`
+	// What stands in braces only says what is counted. A long one is written out above the chart.
+	const name = unit === null || unit === "1" || unit.startsWith("{") ? "" : unit === "%" ? "%" : ` ${unit.length <= 16 ? unit : `${unit.slice(0, 15)}…`}`
 	return { size, suffix: `${suffix}${name}${perSecond}` }
 }
 

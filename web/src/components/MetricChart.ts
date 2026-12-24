@@ -257,7 +257,7 @@ export const MetricChart = Html.component({
 			return h.table.class("mt-1 w-full max-w-2xl border-separate border-spacing-0").children(
 				h.caption.class("sr-only").children("The lines of the chart with their values at one time"),
 				h.thead(h.tr(
-					h.th.attr("scope", "col").class(head, "w-full pl-0 text-left").children(by === undefined ? "Line" : h.span.class("block max-w-40 truncate sm:max-w-80").children(clip(by))),
+					h.th.attr("scope", "col").class(head, "w-full max-w-0 truncate pl-0 text-left align-bottom").attr("title", clip(by ?? "")).children(clip(by ?? "Line")),
 					h.th.attr("scope", "col").class(head, "text-right align-bottom", model.at !== null && "text-ink").children(timeOf(drawing, step), step >= pending && h.span.class("block text-xs").children("can still change")),
 					hasTotal && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children("Whole time"),
 					hasGaps && h.th.attr("scope", "col").class(head, "text-right align-bottom max-sm:hidden").children("In gaps"),
