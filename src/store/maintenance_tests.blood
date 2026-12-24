@@ -235,6 +235,31 @@ test "data that is dated ahead goes first if the database is too large, and by i
     }
 }
 
+test "data from a clock that is off by its time zone stays like any other new data" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for hours in [2i64, 14] {
+            let path = dir.join("$hours.sqlite")?
+            let ahead: i64 = hours * 3_600_000
+            provide { sqlite.File.Open(path, .{}) } {
+                provide { sqlite.Connection(.Writer) } {
+                    set_up()?
+                    let _ = ingest("old", [ span_json("old$i", "s", "", "op", -3_600_000, -3_500_000, with_attributes([("a", "x".repeat(250_000))])) for i in 0..12 ])?
+                    for (service, time) in [("ahead", ahead - 1000), ("right", 0)] {
+                        let _ = ingest(service, [ span_json("$service$i", "s", "", "op", time, time + 1, "") for i in 0..20 ])?
+                        let _ = store_logs(service, [ log(NOW + time, "new", .None, .None)? for _ in 0..20 ])?
+                    }
+                }
+                maintain_now(Retention { max_size_mb: 2, ..default_retention() })?
+                assert number(sql"SELECT count(*) FROM spans WHERE service_name = 'old'")? < 12
+                assert number(sql"SELECT count(*) FROM spans WHERE service_name != 'old'")? == 40
+                assert number(sql"SELECT count(*) FROM logs")? == 40
+            }
+        }
+    }
+}
+
 test "replaced data leaves nothing behind, and live rows survive the size limit" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

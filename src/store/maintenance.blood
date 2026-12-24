@@ -161,8 +161,9 @@ priv fn expire_logs(retention: Retention, cutoff_ms: i64) -> bool needs { sql.Db
 // more than a batch ahead of the other, so that many logs don't cost a few recent traces. If the other has no more than
 // a batch, its oldest row counts, so one of the two can always go on.
 
-/// The most that data may be dated ahead before it goes first.
-priv const MAX_AHEAD_MS: i64 = 3_600_000
+/// The most that data may be dated ahead before it goes first. It is the largest offset of a time zone, because an
+/// application that sends local time as UTC would otherwise lose all its new data.
+priv const MAX_AHEAD_MS: i64 = 14 * 3_600_000
 
 /// While the database is too large, what a wrong clock dated ahead goes before all else. It would count as the newest
 /// until that time comes, and push out everything that arrives before.
