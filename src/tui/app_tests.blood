@@ -90,16 +90,16 @@ test "a pasted text goes to the filter as one line" {
     assert screen.app.filter_text == "one t"
 }
 
-test "a trace is copied and opened by its ID, which cannot become another address" {
+test "a trace is copied and opened by its ID, which cannot become another address or type into a shell" {
     let screen = open_screen(80, 12)
-    answer(mut screen, query("shop"), list_of([row("../x?y", "odd")]))
+    answer(mut screen, query("shop"), list_of([row("../x?y\nid\r\x1b[201~\u{9b}\u{202e}z", "odd")]))
     screen.app.effects.clear()
     send(mut screen, "yo")
     let texts: Vec<str> = []
     for effect in screen.app.effects {
         match effect { .Copy { text, .. } => texts.push(text.clone()), .Open { url, .. } => texts.push(url.clone()), _ => () }
     }
-    assert texts == ["traceId=../x?y", "http://127.0.0.1:1/trace/..%2Fx%3Fy"]
+    assert texts == ["traceId=../x?y idz", "http://127.0.0.1:1/trace/..%2Fx%3Fy%0Aid%0D%1B%5B201~%C2%9B%E2%80%AEz"]
     // Not while the filter hides it.
     screen.app.effects.clear()
     send(mut screen, "/else\ryo")

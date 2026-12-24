@@ -526,7 +526,8 @@ priv fn App.on_list_key(mut app: App, code: u32, mods: u8, now: u64) {
             return
         }
         if code == 'y' {
-            app.effects.push(.Copy { text: "traceId=${row.trace_id}", done: "Copied trace id" })
+            // An ID is whatever somebody sent, and a shell runs what is pasted before a line break.
+            app.effects.push(.Copy { text: "traceId=${one_line(row.trace_id)}", done: "Copied trace id" })
         } else {
             let url = "${app.url}/trace/"
             std.url.encode_component(mut url, row.trace_id)
