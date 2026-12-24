@@ -29,7 +29,20 @@ pub fn Found.check(found: Found, limit: u64, what: str, advice: str) fails { Too
     fail TooLarge { message: "$what ${megabytes(bytes)}, and at most ${megabytes(limit)} are read at once. ${advice.replace("<n>", "$count")}" }
 }
 
+/// The rows of `result`. SQLite stops before all are read if they have far more bytes in JSON than `found` says, for example
+/// because of many quotes.
+pub fn Found.take<T>(found: Found, move result: Result<T, sql.Error>, limit: u64, what: str, advice: str) -> T fails { sql.Error, TooLarge } {
+    if result is .Err(.Usage) {
+        // Quotes take twice their bytes.
+        (Found { rows: found.rows, bytes: std.num.max(2 * found.bytes, limit + 1) }).check(limit, what, advice)?
+    }
+    result?
+}
+
 priv fn megabytes(bytes: u64) -> str { "${(bytes + 500_000) / 1_000_000} MB" }
+
+/// For lists whose names alone are too much. Spans and logs are measured before they are read.
+pub const LONG_NAMES: str = "The names in the answer are too long to read at once. A smaller limit or more filters can help."
 
 priv const FEWER: str = "Use a smaller limit or more filters."
 

@@ -105,3 +105,21 @@ test "the advice has a limit that fits" {
     let message = try { found.check(100_000_000, "They have", "limit=<n>")?; "" } catch { TooLarge { message } => message }
     assert message == "They have 125 MB, and at most 100 MB are read at once. limit=2"
 }
+
+test "texts that only JSON makes too large are refused like large ones, not like names" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        let quotes = "\"".repeat(6000)
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = ingest("svc", [span_json("t", "a", "", "ai.streamText", 0, 1, with_attributes([("ai.prompt", "$quotes?")]))])?
+            let _ = store_logs("svc", [log(NOW, quotes, .None, .None)?])?
+        }
+        // Each statement stops before its rows are read.
+        provide { sqlite.File.Open(path, read_only: true, max_result: 10_000), sqlite.Connection(.Reader) } {
+            for message in refusals(20_000)? { assert message.contains(" are read at once. ") }
+        }
+    }
+}

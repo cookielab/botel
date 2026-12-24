@@ -297,14 +297,14 @@ priv struct Picked {
     pub bytes: u64,
 }
 
-/// The IDs of `picked` as a JSON list for `json_each`, if they have at most `max_bytes`. SQLite sorts whole rows in memory, so
-/// they must not be read before.
-priv fn ids_within(picked: [Picked], max_bytes: u64, what: str, advice: str) -> str fails { TooLarge } {
+priv fn measure_picked(picked: [Picked]) -> Found {
     let found = Found { rows: picked.len(), bytes: 0 }
     for row in picked { found.bytes += row.bytes }
-    found.check(max_bytes, "The ${found.rows} $what have", advice)?
-    std.json.encode([row.id for row in picked])
+    found
 }
+
+/// The IDs of `picked` as a JSON list for `json_each`.
+priv fn ids_of(picked: [Picked]) -> str { std.json.encode([row.id for row in picked]) }
 
 priv const FEWER_SPANS: str = "Use more filters, or a smaller limit as in /api/spans/search?limit=<n>."
 
@@ -314,11 +314,15 @@ priv fn query_spans(wanted: [sql.Query], limit: u64, max_bytes: u64) -> Vec<Span
         SELECT rowid AS id, ${sql.frag(SPAN_BYTES_READ)} AS bytes FROM spans
         WHERE rowid IN (SELECT rowid FROM spans ${sql.where_all(wanted)} ORDER BY start_time_ms DESC, rowid LIMIT $limit)
     ".query_as<Picked>()?
-    let ids = ids_within(picked, max_bytes, "spans", FEWER_SPANS)?
-    let rows = sql"
-        SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE rowid IN (SELECT value FROM json_each($ids)) ORDER BY start_time_ms DESC, rowid
-    ".query_as<SpanRow>()?
-    measure_rows(rows).check(max_bytes, "The ${rows.len()} spans have", FEWER_SPANS)?
+    let found = measure_picked(picked)
+    let what = "The ${found.rows} spans have"
+    // SQLite sorts whole rows in memory, so they must not be read before.
+    found.check(max_bytes, what, FEWER_SPANS)?
+    let read = sql"
+        SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE rowid IN (SELECT value FROM json_each(${ids_of(picked)})) ORDER BY start_time_ms DESC, rowid
+    "
+    let rows = found.take(try read.query_as<SpanRow>(), max_bytes, what, FEWER_SPANS)?
+    measure_rows(rows).check(max_bytes, what, FEWER_SPANS)?
     rows
 }
 

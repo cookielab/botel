@@ -112,6 +112,7 @@ pub fn load(wanted: Wanted, config: botel.Config) -> Msg needs { sqlite.Sys, std
         sqlite.OpenFailed { message } => failed(wanted, "cannot open $path: $message"),
         sql.Error.Busy => failed(wanted, "$path is locked by another program"),
         sql.Error.Timeout => failed(wanted, "the query took longer than ${DEADLINE.ns / 1_000_000_000} s"),
+        sql.Error.Usage => failed(wanted, botel.store.LONG_NAMES),
         error => failed(wanted, "cannot read $path: $error"),
     }
 }

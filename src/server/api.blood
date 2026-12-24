@@ -98,8 +98,7 @@ priv fn database_failure(error: sql.Error) -> http.Response {
     match error {
         .Busy => failure(503, "the database is busy"),
         .Timeout => failure(503, "the database took too long"),
-        // Spans and logs are measured before they are read, so these are names.
-        .Usage => failure(TOO_LARGE, "The names in the answer are too long to read at once. A smaller limit or more filters can help."),
+        .Usage => failure(TOO_LARGE, botel.store.LONG_NAMES.clone()),
         _ => failure(500, "database error: $error"),
     }
 }

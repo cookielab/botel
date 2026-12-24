@@ -172,6 +172,7 @@ priv fn read_database(command: Command, config: Config) -> str needs { sqlite.Sy
         store.TooLarge { message } => fail QueryFailed { message },
         sql.Error.Busy => fail QueryFailed { message: "$path is locked by another program" },
         sql.Error.Timeout => fail QueryFailed { message: "the query took longer than 60 s" },
+        sql.Error.Usage => fail QueryFailed { message: store.LONG_NAMES },
         error => fail QueryFailed { message: "cannot read $path: $error" },
     }
 }

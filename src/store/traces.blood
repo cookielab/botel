@@ -271,7 +271,8 @@ priv fn find_trace_in_tx(trace_id: str, now_ms: i64, max_bytes: u64) -> Option<b
     let found = measure_trace(trace_id)?
     let what = "The ${found.rows} spans of the trace have"
     found.check(max_bytes, what, fewer_of(trace_id))?
-    let rows = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE trace_id = $trace_id ORDER BY start_time_ms".query_as<SpanRow>()?
+    let read = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE trace_id = $trace_id ORDER BY start_time_ms"
+    let rows = found.take(try read.query_as<SpanRow>(), max_bytes, what, fewer_of(trace_id))?
     measure_rows(rows).check(max_bytes, what, fewer_of(trace_id))?
     if rows.is_empty() { .None } else { .Some(build_trace(rows, now_ms)?) }
 }
@@ -306,7 +307,8 @@ priv fn find_span_in_tx(span_id: str, now_ms: i64, max_bytes: u64) -> Option<bot
     let found = sql"SELECT count(*) AS rows, coalesce(sum(${sql.frag(SPAN_BYTES_READ)}), 0) AS bytes FROM (SELECT * FROM spans WHERE span_id = $span_id LIMIT 1)".query_one<Found>()?
     let (what, advice) = ("The span has", "Its attributes and events can't be read in parts.")
     found.check(max_bytes, what, advice)?
-    let .Some(row) = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE span_id = $span_id LIMIT 1".query_opt<SpanRow>()? else { return .None }
+    let read = sql"SELECT ${sql.frag(SPAN_COLUMNS)} FROM spans WHERE span_id = $span_id LIMIT 1"
+    let .Some(row) = found.take(try read.query_opt<SpanRow>(), max_bytes, what, advice)? else { return .None }
     (Found { rows: 1, bytes: json_size(row) }).check(max_bytes, what, advice)?
     let trace_id = row.trace_id.clone()
     let parent_operation_name = sql"SELECT operation_name FROM spans WHERE trace_id = $trace_id AND span_id = ${row.parent_span_id}".scalar_opt<str>()?

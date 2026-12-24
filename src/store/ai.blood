@@ -367,7 +367,7 @@ priv fn find_ai_call_in_tx(span_id: str, max_bytes: u64) -> Option<botel.AiCallD
     let (what, advice) = ("The texts of the call have", "The attributes of its span have them too, and /api/ai/calls has how they begin.")
     let stored = sql"SELECT 1 AS rows, coalesce(sum(octet_length(value)), 0) AS bytes FROM span_attributes WHERE trace_id = ${call.trace_id} AND span_id = $span_id".query_one<Found>()?
     stored.check(max_bytes, what, advice)?
-    let content = sql"
+    let read_content = sql"
         SELECT
             coalesce(${attribute("ai.prompt.messages")}, ${attribute("ai.prompt")}, ${attribute("gen_ai.input.messages")}) AS prompt,
             ${attribute("gen_ai.system_instructions")} AS instructions,
@@ -379,7 +379,8 @@ priv fn find_ai_call_in_tx(span_id: str, max_bytes: u64) -> Option<botel.AiCallD
             ${attribute("ai.response.msToFinish")} AS ms_to_finish,
             ${attribute("ai.response.avgOutputTokensPerSecond")} AS tokens_per_second
         FROM spans ${sql.frag(WITH_OPERATION)} WHERE $this
-    ".query_one<AiContentRow>()?
+    "
+    let content = stored.take(try read_content.query_one<AiContentRow>(), max_bytes, what, advice)?
     let read = Found { rows: 1, bytes: 0 }
     for text in [content.prompt.clone(), content.instructions.clone(), content.response.clone(), content.answer.clone(), content.tools.clone(), content.provider_metadata.clone()] {
         read.bytes += json_bytes(text)
