@@ -20,8 +20,9 @@ priv struct Endpoints {
     database_path: str,
 }
 
-priv fn endpoints(config: Config) -> str {
-    let url = address(config.host, config.port)
+/// Those of the server that runs with this database, or else those in the settings.
+priv fn endpoints(config: Config) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let url = if daemon.find_entry(config)? is .Some(entry) { entry.url.clone() } else { address(config.host, config.port) }
     std.json.encode(Endpoints {
         base_url: url.clone(),
         exporter_url: "$url/v1/traces",

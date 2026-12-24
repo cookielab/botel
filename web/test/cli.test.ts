@@ -69,6 +69,8 @@ test("every query command answers from the file, with a server and without one",
 	await check()
 	expect((await query("span", "s3")).data).toMatchObject({ parentOperationName: "POST /order" })
 	expect(await query("span", "none")).toEqual({ error: "Span not found" })
+	// Without the setting, it finds the server that runs with this database.
+	expect(JSON.parse((await runBotel(["endpoints"], database)).stdout)).toMatchObject({ baseUrl: server.url, metricsExporterUrl: `${server.url}/v1/metrics` })
 	await server.stop()
 	const content = readFileSync(database)
 	await check()

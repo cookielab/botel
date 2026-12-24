@@ -132,7 +132,7 @@ priv fn run(args: Vec<str>) -> u8
             .Mcp => mcp.serve(config)?,
             .Span { span_id } => print_json(span(span_id, config)?)?,
             .Instructions => std.sys.Stdio.write_out("${instructions(config)}\n")?,
-            .Endpoints => print_json(endpoints(config))?,
+            .Endpoints => print_json(endpoints(config)?)?,
             query => print_json(read_database(query, config)?)?,
         }
         0
