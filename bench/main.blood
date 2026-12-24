@@ -68,8 +68,30 @@ priv fn traces(round: u64, count: u64, now_ms: i64) -> [botel.store.ResourceSpan
     [botel.store.ResourceSpans { service_name: "bench-api", attributes: resource()?, spans }]
 }
 
+priv const POINTS: u64 = 8000
+priv const SERIES: u64 = 1000
+
+/// `count` points of `SERIES` series, ten seconds apart.
+priv fn metrics(count: u64, now_ms: i64) -> [botel.store.ResourceMetrics; 1] {
+    let points: Vec<botel.store.PointRecord> = []
+    for i in 0..count {
+        points.push(botel.store.PointRecord {
+            attributes: "{\"route\":\"/items/${i % SERIES}\",\"tenant\":\"tenant-${i % 10}\"}",
+            start_ms: .Some(now_ms),
+            time_ms: now_ms + (i / SERIES).to_i64() * 10_000,
+            value: .Real(i.to_f64() * 1.37),
+        })
+    }
+    let metric = botel.store.MetricRecord { name: "requests", type: .Sum, unit: .None, description: .None, temporality: .Some("cumulative"), is_monotonic: .Some(true), points }
+    let scope = botel.store.ScopeMetrics { name: .Some("bench"), version: .None, attributes: "{}", metrics: [metric] }
+    [botel.store.ResourceMetrics { service_name: "bench-api", attributes: "{\"service.name\":\"bench-api\"}", scopes: [scope] }]
+}
+
+@derive(Copy)
+priv enum Signal { Logs, Traces, Metrics }
+
 /// Prints the median of the runs after the first, each on a new database, the way Motel's script does.
-priv fn bench_ingest(name: str, is_logs: bool) needs { sqlite.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+priv fn bench_ingest(name: str, signal: Signal) needs { sqlite.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase }
 {
     let times: Vec<u64> = []
@@ -80,10 +102,15 @@ priv fn bench_ingest(name: str, is_logs: bool) needs { sqlite.Sys, std.sys.Clock
         let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
         let new_logs = logs(run, LOGS, now_ms)?
         let new_traces = traces(run, TRACES, now_ms)?
+        let new_metrics = metrics(POINTS, now_ms)
         provide { sqlite.File.Open(path, readers: 1), sqlite.Connection(.Writer) } {
             botel.store.set_up()?
             let started = std.sys.Clock.now()
-            let _ = if is_logs { botel.store.ingest_logs(new_logs)? } else { botel.store.ingest_spans(new_traces)? }
+            let _ = match signal {
+                .Logs => botel.store.ingest_logs(new_logs)?,
+                .Traces => botel.store.ingest_spans(new_traces)?,
+                .Metrics => botel.store.ingest_metrics(new_metrics)?,
+            }
             if run > 0 { times.push((std.sys.Clock.now() - started) / 1000) }
         }
     }
@@ -222,8 +249,9 @@ priv fn bench_retention() needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.TestC
 
 pub fn main() fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, botel.store.TooLarge, Broken } {
     provide { std.sys.Host, sqlite.Sys } {
-        bench_ingest("ingest_logs", true)?
-        bench_ingest("ingest_traces", false)?
+        bench_ingest("ingest_logs", .Logs)?
+        bench_ingest("ingest_traces", .Traces)?
+        bench_ingest("ingest_metrics", .Metrics)?
         bench_search()?
         // Its days pass at once.
         provide { std.sys.Clock.Test } { bench_retention()? }
