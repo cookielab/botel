@@ -29,6 +29,15 @@ pub struct DaemonFailed {
     pub message: str,
 }
 
+/// Takes what the commands say while they wait. Only one task has it.
+pub service Report {
+    fn say(text: str);
+}
+
+pub layer Report.Stderr: Report needs { std.sys.Stdio } {
+    fn say(text: str) { std.sys.Stdio.eprintln("botel: $text") }
+}
+
 priv const SIGTERM: i32 = 15
 priv const SIGKILL: i32 = 9
 priv const POLL: std.time.Duration = std.time.millis(25)
@@ -269,9 +278,9 @@ priv fn wait_gone(entry: Entry, wait: std.time.Duration) -> bool needs { std.sys
 }
 
 /// Ends the server that wrote `entry`, by force after the grace period. Needs the lock.
-priv fn stop_server(state_dir: str, entry: Entry) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { DaemonFailed } {
+priv fn stop_server(state_dir: str, entry: Entry) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Report } fails { DaemonFailed } {
     if signal_server(state_dir, entry, SIGTERM)? && !wait_gone(entry, GRACE) {
-        std.sys.Stdio.eprintln("botel: pid ${entry.pid} still runs after ${GRACE.ns / 1_000_000_000} s, so it is killed")
+        Report.say("pid ${entry.pid} still runs after ${GRACE.ns / 1_000_000_000} s, so it is killed")
         if signal_server(state_dir, entry, SIGKILL)? && !wait_gone(entry, FORCE_WAIT) {
             fail DaemonFailed { message: "pid ${entry.pid} still runs after SIGKILL" }
         }
@@ -308,7 +317,7 @@ priv fn check_replaceable(config: botel.Config, entry: Entry)
 
 /// Stops the daemon of the database, whatever its address. For a restart, only if a new one could take its place.
 priv fn stop_daemon(config: botel.Config, is_restart: bool)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Report }
     fails { std.sys.IoError, DaemonFailed }
 {
     let lock = take_lock(config)?
@@ -328,7 +337,7 @@ priv fn stop_daemon(config: botel.Config, is_restart: bool)
 }
 
 pub fn stop(config: botel.Config) -> Status
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Report }
     fails { std.sys.IoError, DaemonFailed }
 {
     stop_daemon(config, false)?
@@ -434,7 +443,7 @@ priv fn launch(config: botel.Config) -> Entry
 
 /// The registered server of the database, started if there is none.
 priv fn find_or_launch(config: botel.Config) -> Entry
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.ProcSys, std.os.Libc }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Report, std.sys.ProcSys, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, DaemonFailed }
 {
     let lock = take_lock(config)?
@@ -450,7 +459,7 @@ priv fn find_or_launch(config: botel.Config) -> Entry
         }
         if view.is_managed() { return entry.clone() }
         if view.listener is .Nothing || view.listener is .Silent {
-            std.sys.Stdio.eprintln("botel: the daemon with pid ${entry.pid} doesn't answer, so it is replaced")
+            Report.say("the daemon with pid ${entry.pid} doesn't answer, so it is replaced")
             stop_server(config.state_dir, entry)?
             return launch(config)?
         }
@@ -492,7 +501,7 @@ priv fn store_nothing(url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll
 
 /// Waits until the server stores requests, and says every 10 s what it waits for.
 priv fn wait_for_ingest(config: botel.Config, entry: Entry)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Report, std.tasks.Tasks }
     fails { DaemonFailed }
 {
     let done = std.sync.WaitFlag.new()
@@ -507,7 +516,7 @@ priv fn wait_for_ingest(config: botel.Config, entry: Entry)
             let seconds = (std.sys.Clock.now() - started) / 1_000_000_000
             let lines = log_since(config, 0).lines()
             let last = if lines.is_empty() { "" } else { " Its log says: ${lines[lines.len() - 1]}" }
-            std.sys.Stdio.eprintln("botel: pid ${entry.pid} runs but isn't ready after $seconds s.$last")
+            Report.say("pid ${entry.pid} runs but isn't ready after $seconds s.$last")
         }
         storing.join() catch {
             StoreFailed { message, is_lost } => {
@@ -521,7 +530,7 @@ priv fn wait_for_ingest(config: botel.Config, entry: Entry)
 
 /// Makes sure that the daemon runs and stores what it gets.
 pub fn start(config: botel.Config) -> Status
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Report, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, DaemonFailed }
 {
     let entry = find_or_launch(config)?
@@ -532,11 +541,19 @@ pub fn start(config: botel.Config) -> Status
     describe(config, view)
 }
 
-/// Replaces the daemon by a new one, which takes its address from the settings.
-pub fn restart(config: botel.Config) -> Status
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
-    fails { std.sys.IoError, std.os.Errno, DaemonFailed }
+/// Stops the daemon if a new one, which `start` launches, could take its place.
+pub fn stop_for_restart(config: botel.Config)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Report }
+    fails { std.sys.IoError, DaemonFailed }
 {
     stop_daemon(config, true)?
+}
+
+/// Replaces the daemon by a new one, which takes its address from the settings.
+pub fn restart(config: botel.Config) -> Status
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Report, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno, DaemonFailed }
+{
+    stop_for_restart(config)?
     start(config)?
 }
