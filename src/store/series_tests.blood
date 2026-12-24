@@ -186,6 +186,29 @@ test "a delta series counts each point since its start" {
     }
 }
 
+/// An application whose metric `m` counts 5 errors in its first minute, and `requests` every minute in which it runs.
+priv fn send_quiet_errors(minutes: [i64]) needs { sql.Db, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError } {
+    let fields = "$DELTA,\"isMonotonic\":true"
+    let requests = std.text.join([ counter(minute * 60, [(minute * 60 + 60, 60)]) for minute in minutes ], ",")
+    let _ = store_metrics(label("service.name", "api"), "", "{\"name\":\"requests\",\"sum\":{$fields,\"dataPoints\":[$requests]}}")?
+    send_points("sum", fields, counter(0, [(60, 5)]))?
+}
+
+test "the silence of a delta metric lasts until the last export of its application" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let minutes: Vec<i64> = [ i.to_i64() for i in 0..37 ]
+            send_quiet_errors(minutes)?
+            let found = metric_series(SeriesFilter { now_ms: ZERO + 2_250_000, step_ms: 300_000, ..five_minutes() })?[0].groups[0].clone()
+            assert found.points[0].stats.rate == .Some(0.0166666666667) && found.total.rate == .Some(0.00225225225225)
+            assert found.complete_until == botel.iso_timestamp(ZERO + 2_220_000)
+        }
+    }
+}
+
 test "a sum that is not monotonic has its value, and can decrease" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
