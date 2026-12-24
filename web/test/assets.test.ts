@@ -17,7 +17,7 @@ test("the pages of the app are served without caching, and their assets with", a
 	const { url } = await startBotel(temporaryDatabase())
 	const index = await get(url, "/")
 	expect(index).toMatchObject({ status: 200, type: "text/html; charset=utf-8", cache: "no-cache" })
-	for (const path of ["/traces?service=a", "/trace/0123?span=1", "/logs?severity=WARN", "/ai", "/ai/0123", "/docs"]) expect(await get(url, path)).toEqual(index)
+	for (const path of ["/traces?service=a", "/trace/0123?span=1", "/logs?severity=WARN", "/metrics?name=requests", "/ai", "/ai/0123", "/docs"]) expect(await get(url, path)).toEqual(index)
 
 	const assets = [...index.body.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((match) => match[1]!)
 	const types = new Set<string>()

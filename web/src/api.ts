@@ -105,6 +105,8 @@ const BodyParam = Schema.optionalKey(Schema.String).pipe(
 const ServiceParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter by service name" }),
 )
+/** `attr.<key>=<value>`, any number of them. `openapi.json` can't name them, so the descriptions do. */
+const attributeFilters = [Schema.Record(Schema.TemplateLiteral(["attr.", Schema.String]), Schema.String)] as const
 const MetricNameParam = Schema.String.pipe(Schema.annotateKey({ description: "Name of the metric, as in /api/metrics" }))
 /** What the list and the statistics of AI calls share. */
 const aiFilters = {
@@ -377,7 +379,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					.annotate(OpenApi.Description, "Returns which metrics exist, by service and name, with type, unit, description, temporality, the number of series and the time of the last point. The same name with another type or unit is another entry."),
 
 				HttpApiEndpoint.get("metricAttributes", "/api/metrics/attributes", {
-					query: {
+					query: Schema.StructWithRest(Schema.Struct({
 						name: MetricNameParam,
 						service: ServiceParam,
 						key: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Only this attribute" })),
@@ -385,7 +387,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 							Schema.annotateKey({ description: "Only series with a point in this time. Examples: 30m, 1h, 6h, 7d. Default: 1d" }),
 						),
 						limit: Schema.optionalKey(Schema.Number).pipe(Schema.annotateKey({ description: "Maximum number of values for each attribute. Default: 20, maximum: 500" })),
-					},
+					}), attributeFilters),
 					success: MetricAttributeList,
 					error: [BadRequest, TooLarge],
 				})
@@ -393,7 +395,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					.annotate(OpenApi.Description, "Returns up to 100 keys to filter and group the metric by, with their most frequent values. Keys with several values come first. Attributes of the resource are included. attr.<key>=<value> in the query string leaves the series that match."),
 
 				HttpApiEndpoint.get("metricSeries", "/api/metrics/series", {
-					query: {
+					query: Schema.StructWithRest(Schema.Struct({
 						name: MetricNameParam,
 						service: ServiceParam,
 						groupBy: Schema.optionalKey(Schema.String).pipe(
@@ -406,7 +408,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						limit: Schema.optionalKey(Schema.Number).pipe(
 							Schema.annotateKey({ description: "Maximum number of groups. Default: 20, maximum: 500, and fewer if they had over 10,000 points together" }),
 						),
-					},
+					}), attributeFilters),
 					success: MetricSeriesList,
 					error: [BadRequest, TooLarge],
 				})

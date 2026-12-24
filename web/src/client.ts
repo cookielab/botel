@@ -5,6 +5,7 @@ import { AsyncResult } from "effect/reactivity"
 import { Query, UiHttpApi } from "effect/ui"
 import { BotelHttpApi } from "./api.ts"
 import type { AiCallDetail } from "./domain.ts"
+import { DEFAULT_RANGE, parseFilters, RANGE_NAMES, RANGES } from "./metrics.ts"
 import { OpenApiDocument } from "./openapiDocument.ts"
 
 /** The server has four readers for everyone, so a third request waits here and not there. */
@@ -37,6 +38,9 @@ const markRefresh = (request: HttpClientRequest.HttpClientRequest) =>
 		Effect.map((span) => (REFRESHES.includes(span.attributes.get("trigger")) ? HttpClientRequest.setHeader(request, "x-botel-refresh", "1") : request)),
 		Effect.orElseSucceed(() => request),
 	)
+
+/** Whether the server says why it won't answer, such as that there is too much to read. Asking again changes nothing. */
+export const isRefusal = (error: unknown): error is { readonly error: string } => typeof error === "object" && error !== null && !("_tag" in error) && "error" in error
 
 /** Waits for its turn, and tries again if the server is busy. */
 const patient = (client: HttpClient.HttpClient) =>
@@ -144,6 +148,70 @@ export class GetAiCall extends UiHttpApi.QueryService<GetAiCall>()("GetAiCall", 
 	request: ({ spanId }) => ({ params: { spanId } }),
 	refetchInterval: (result) => (Option.exists(AsyncResult.value(result), ({ data }) => mayRun(data)) ? "5 seconds" : undefined),
 }) {}
+
+export class ListMetrics extends UiHttpApi.QueryService<ListMetrics>()("ListMetrics", {
+	...telemetry,
+	endpoint: "metrics",
+	args: { service: Schema.optional(Schema.String) },
+	request: (filters) => ({ query: { ...defined(filters), limit: 500, lookback: "1d" } }),
+	refetchInterval: "5 seconds",
+}) {}
+
+/** Which series of a metric are wanted, as the address has it. */
+const seriesArgs = {
+	name: Schema.String,
+	service: Schema.optional(Schema.String),
+	attr: Schema.optional(Schema.Array(Schema.String)),
+	range: Schema.optional(Schema.Literals(RANGE_NAMES)),
+}
+const seriesQuery = ({ name, service, attr = [], range = DEFAULT_RANGE }: Schema.Struct<typeof seriesArgs>["Type"]) => ({
+	...(Object.fromEntries(parseFilters(attr).map(({ key, value }) => [`attr.${key}`, value])) as Readonly<Record<`attr.${string}`, string>>),
+	name,
+	...(service === undefined ? {} : { service }),
+	lookback: range,
+})
+
+/** The attributes of the series that match, or all values of the one with this `key`. */
+export class ListMetricAttributes extends UiHttpApi.QueryService<ListMetricAttributes>()("ListMetricAttributes", {
+	...telemetry,
+	endpoint: "metricAttributes",
+	args: { ...seriesArgs, key: Schema.optional(Schema.String) },
+	request: ({ key, ...series }) => ({ query: { ...seriesQuery(series), ...(key === undefined ? { limit: 1 } : { key, limit: 500 }) } }),
+	staleTime: "1 minute",
+}) {}
+
+const MetricSeries = UiHttpApi.schemas({ api: BotelHttpApi, group: "telemetry", endpoint: "metricSeries" })
+const SIGNALS: ReadonlyArray<unknown> = ["visibility", "connectivity"] satisfies ReadonlyArray<Query.Trigger>
+
+/** A metric over time. */
+export class GetMetricSeries extends Query.Service<GetMetricSeries>()("GetMetricSeries", {
+	args: { ...seriesArgs, by: Schema.optional(Schema.String) },
+	success: MetricSeries.success,
+	error: MetricSeries.error,
+	staleTime: "2 seconds",
+	// What was refused after 8 seconds would be refused again, and what took the database too long would do so again.
+	refetchInterval: (result, { range = DEFAULT_RANGE }) =>
+		Option.match(AsyncResult.error(result), {
+			onNone: () => RANGES[range].refresh,
+			onSome: (error) => (isRefusal(error) ? undefined : error.status === 503 ? "1 minute" : RANGES[range].refresh),
+		}),
+}) {
+	static readonly layer = this.toLayer(
+		Effect.map(BotelClient, ({ telemetry }) => {
+			let refused: { readonly query: string; readonly error: { readonly error: string } } | undefined
+			return ({ by, ...series }) => {
+				const query = { ...seriesQuery(series), ...(by === undefined ? {} : { groupBy: `attr.${by}` }), step: RANGES[series.range ?? DEFAULT_RANGE].step, limit: 20 }
+				const text = JSON.stringify(query)
+				const ask = HttpApiClientError.wrap(telemetry.metricSeries({ query })).pipe(
+					Effect.tapError((error) => Effect.sync(() => (refused = isRefusal(error) ? { query: text, error } : undefined))),
+				)
+				// A tab that is seen again asks for all that failed, which would take one of the server's readers for 8 seconds.
+				return Effect.flatMap(Effect.option(Effect.currentSpan), (span) =>
+					refused?.query === text && Option.exists(span, ({ attributes }) => SIGNALS.includes(attributes.get("trigger"))) ? Effect.fail(refused.error) : ask)
+			}
+		}),
+	)
+}
 
 export class GetOpenApi extends Query.Service<GetOpenApi>()("GetOpenApi", {
 	success: OpenApiDocument,

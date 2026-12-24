@@ -18,6 +18,10 @@ const time = new Intl.DateTimeFormat("en-US", {
 })
 export const formatTimestamp = (date: Date): string => time.format(date)
 
+const clock = new Intl.DateTimeFormat("en-US", { hourCycle: "h23", hour: "2-digit", minute: "2-digit" })
+/** The time without seconds. */
+export const formatClock = (date: Date): string => clock.format(date)
+
 const day = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" })
 export const formatDay = (date: Date): string => day.format(date)
 

@@ -29,7 +29,7 @@
 
 /* Static, because the code puts their names together. */
 @theme static {
-	/* The bars of services, in the order in which they start in a trace. Checked for color blindness side by side. */
+	/* The bars of services, in the order in which they start in a trace, and the lines of a chart. Checked for color blindness side by side. */
 	--color-service-0: light-dark(#257de0, #338ced);
 	--color-service-1: light-dark(#a87400, #c08400);
 	--color-service-2: light-dark(#00917a, #00a888);
@@ -81,6 +81,22 @@
 	/* The bars are their background, which a forced palette would drop. */
 	[data-bar] {
 		forced-color-adjust: none;
+	}
+	/* A chart of a metric: its scale and its lines. */
+	.metric-chart {
+		display: grid;
+		grid-template-columns: 3.25rem minmax(0, 1fr);
+		grid-template-rows: 15rem 1.75rem;
+	}
+	/* Ruled like the time axis of the waterfall, with ten marks from one number to the next. */
+	.gauge {
+		background: repeating-linear-gradient(to bottom, var(--color-ink-3) 0 1px, transparent 1px calc(100% / var(--marks))) right / 4px calc(100% + 1px) no-repeat;
+	}
+	.metric-line {
+		fill: none;
+		stroke-linejoin: round;
+		stroke-linecap: round;
+		vector-effect: non-scaling-stroke;
 	}
 	/* One hairline per level. */
 	.levels {

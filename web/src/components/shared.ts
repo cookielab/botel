@@ -4,7 +4,7 @@ import type { AsyncResult } from "effect/reactivity"
 import { AsyncResult as Result } from "effect/reactivity"
 import { Command, type View } from "effect/ui"
 import type { Html } from "effect/ui/html"
-import { GetAiCall, GetOpenApi, GetTrace, ListAiCalls, ListAiGroups, ListLogs, ListServices, ListTraceLogs, ListTraces } from "../client.ts"
+import { GetAiCall, GetMetricSeries, GetOpenApi, GetTrace, ListAiCalls, ListAiGroups, ListLogs, ListMetricAttributes, ListMetrics, ListServices, ListTraceLogs, ListTraces } from "../client.ts"
 import type { LogItem } from "../domain.ts"
 import { formatTimestamp } from "../format.ts"
 
@@ -15,7 +15,7 @@ export class RefreshLogs extends Command.Service<RefreshLogs>()("RefreshLogs", {
 
 /** Asks again for everything that is on the page. */
 export class Refresh extends Command.Service<Refresh>()("Refresh", {
-	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, ListLogs, ListAiCalls, ListAiGroups, GetAiCall, GetOpenApi],
+	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, ListLogs, ListAiCalls, ListAiGroups, GetAiCall, ListMetrics, ListMetricAttributes, GetMetricSeries, GetOpenApi],
 }) {
 	static readonly layer = this.toLayer(() => Effect.void)
 }
