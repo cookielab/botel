@@ -1,0 +1,80 @@
+namespace botel.server
+
+// Which requests may reach a route. A browser lets every page send requests to this machine, and a page can make the name of its
+// own server point here (DNS rebinding). The spec of 4.1 has the reasons.
+
+/// The name of a host as in `Host` and `Origin`, without its port.
+priv fn host_name(authority: str) -> str {
+    let end: u64 = if authority.starts_with("[") {
+        ((try authority.find("]")).ok() ?? authority.len() - 1) + 1
+    } else {
+        (try authority.find(":")).ok() ?? authority.len()
+    }
+    std.text.ascii_lower_str(authority[..end].clone())
+}
+
+/// What follows `http://` in an origin. One that isn't an address, such as `null`, stays as it is.
+priv fn origin_authority(origin: str) -> str {
+    let start: u64 = if (try origin.find("://")).ok() is .Some(at) { at + 3 } else { 0 }
+    origin[start..].clone()
+}
+
+priv fn is_local_name(name: str) -> bool { name == "localhost" || name.ends_with(".localhost") }
+
+/// Whether no other server can have this address: the ranges for this machine and for private networks.
+priv fn is_private(ip: std.sys.Ipv4Addr) -> bool {
+    let octets = ip.octets()
+    match octets[0] {
+        10 | 127 => true,
+        169 => octets[1] == 254,
+        172 => octets[1] >= 16 && octets[1] < 32,
+        192 => octets[1] == 168,
+        _ => false,
+    }
+}
+
+/// Whether this server may be asked under the name in `Host`. Nobody can rebind an address, only a name.
+priv fn is_known_host(req: http.Request, trusted: Vec<str>) -> bool {
+    let name = host_name(req.header("host") ?? "")
+    name.starts_with("[") || is_local_name(name) || trusted.contains(name) || (try std.sys.Ipv4Addr.parse(name)).is_ok()
+}
+
+/// Whether the page of `origin` may send errors.
+priv fn may_report(origin: str, trusted: Vec<str>) -> bool {
+    let name = host_name(origin_authority(origin))
+    if is_local_name(name) || name == "[::1]" || trusted.contains(name) { return true }
+    match try std.sys.Ipv4Addr.parse(name) {
+        .Ok(ip) => is_private(ip),
+        .Err(_) => false,
+    }
+}
+
+/// Whether the page of another origin has sent the request, as far as the browser says so. No page can change these headers.
+priv fn is_foreign(req: http.Request) -> bool {
+    match req.header("sec-fetch-site") {
+        .Some("same-origin") | .Some("none") => false,
+        .Some(_) => true,
+        .None => match req.header("origin") {
+            .Some(origin) => std.text.ascii_lower_str(origin_authority(origin)) != std.text.ascii_lower_str(req.header("host") ?? ""),
+            .None => false,
+        },
+    }
+}
+
+/// Why the request may not reach its route, or `.None` if it may.
+priv fn refusal(meta: http.RequestMeta, req: http.Request, trusted: Vec<str>) -> Option<str> {
+    let origin = req.header("origin")
+    if is_envelope(meta) {
+        // Every browser sends the origin with a `POST`, and programs don't.
+        return match origin {
+            .Some(page) if !may_report(page, trusted) => .Some("pages of this host may not send errors. If it is yours, add its name to BOTEL_TRUSTED_HOSTS"),
+            _ => .None,
+        }
+    }
+    // A link may open a page of the web app. It has no data in it.
+    let is_link = meta.route_id >= PAGE_ROUTES && meta.route_id != http.NO_ROUTE && req.header("sec-fetch-mode") == .Some("navigate")
+    if is_foreign(req) && !is_link { return .Some("pages of other origins may only send errors") }
+    // Containers use names of their own to send telemetry, but no browser does.
+    if is_telemetry(meta) && origin is .None { return .None }
+    if is_known_host(req, trusted) { .None } else { .Some("Botel is not known under this host. If it is yours, add its name to BOTEL_TRUSTED_HOSTS") }
+}

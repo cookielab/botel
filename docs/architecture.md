@@ -91,11 +91,11 @@ Metrics, since [3.1](specs/3.1-metrics-store.md):
 - Queries read the points of one group of series after the other, in chunks, and keep only the steps of the answer. They end after 8 s in all. The spec of [3.1b](specs/3.1b-metric-queries.md) says what an increase, a rate and a percentile are.
 - A point that is sent again is stored once. Others of the same series and millisecond get a `variant` of their own, made from what they hold. So equal increments in one millisecond, which Sentry can send, would be one point. 4.2 has to add them up or tell them apart.
 
-Errors, in 4.1:
+Errors, since [4.1](specs/4.1-sentry-errors.md):
 
-- `error_events(event_id PRIMARY KEY, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, payload_json)`, indexed by fingerprint and time, by time, by service and time, and by trace and span.
-- Groups are a `GROUP BY fingerprint`. The fingerprint is the SDK's own if set, otherwise exception type and top in-app frame, otherwise the message.
-- Sentry transactions, spans, logs and metrics become rows in the shared tables.
+- `error_events(event_id PRIMARY KEY, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, payload_json)`, indexed by fingerprint and time, by time, by service and time, and by trace and span. `payload_json` is the event as it was sent, and `bytes` an estimate of what the row takes.
+- Groups are a `GROUP BY fingerprint`. The fingerprint is a hash of the service and of the application's own if set, otherwise of the exception types and the path through the code of the application, otherwise of the message. The spec of [4.1](specs/4.1-sentry-errors.md#groups) says what follows from it. With only the top frame, all errors that one helper throws would be one group.
+- Sentry transactions, spans, logs and metrics become rows in the shared tables, in 4.2.
 
 Rules for all tables:
 
@@ -114,7 +114,7 @@ Which traces go, since [1.15](specs/1.15-store-limits.md):
 - Logs go by their own time, never with their trace, because a trace that looks finished may still be running.
 - Over the size limit, what is dated more than 14 hours ahead, the largest offset of a time zone, goes before all else.
 
-Points of metrics go by the same rules, in periods of ten minutes. Over the size limit, metrics that have more than half of it lose their oldest points before other live data, because an application that sends a thousand series fills that half in a day.
+Points of metrics go by the same rules, in periods of ten minutes. Over the size limit, metrics that have more than half of it lose their oldest points before other live data, because an application that sends a thousand series fills that half in a day. Errors go by their own time, and those beyond a quarter of the limit go first too, because a page can send them without a pause.
 
 Each step chooses, counts and deletes in one write transaction, because two servers may use the same file.
 
@@ -123,14 +123,14 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 ## 5. HTTP surface
 
 - The routes that read the database are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
-- The three OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take over a hundred times their size in memory. What it would store, with the attributes of the resource for every span, log and metric, may count 320 MB. That keeps it from holding the writer for much more than 5 s. More gets 413.
-- They accept gzip. The limits count the unpacked body, which needs room before it is unpacked.
+- The three OTLP routes and the one for envelopes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take over a hundred times their size in memory. What it would store, with the attributes of the resource for every span, log and metric, may count 320 MB. That keeps it from holding the writer for much more than 5 s. More gets 413.
+- They accept gzip, and envelopes deflate, zstd and brotli too. The limits count the unpacked body, which needs room before it is unpacked.
 - JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
 - What a request for metrics has that cannot be stored, such as exponential histograms, is left out and reported through `partialSuccess`.
 - A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON, except those that the HTTP server makes by itself, such as the 413 for a body that is too long and the 400 for a URL with a broken escape.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
 - A substring has at most 200 characters and is searched in the first 300,000 of a value, because no deadline ends its comparison with one value. Words for the full-text index have no limit. Words in scripts without spaces, such as Japanese, are substrings.
-- CORS is enabled on the Sentry envelope route only.
+- CORS is enabled on the Sentry envelope route only, and only for pages on this machine, in private networks, or on hosts in `BOTEL_TRUSTED_HOSTS`. Every request is checked at its head: pages of other origins reach no other route, and neither does a name that isn't known, because DNS rebinding could make it point here. See [4.1](specs/4.1-sentry-errors.md#what-a-web-page-may-do).
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
 - The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive that `mise run archive` packs, see [2.2](specs/2.2-blood-apps.md).
 

@@ -1,0 +1,84 @@
+namespace botel.server
+
+// Envelopes of Sentry's SDKs.
+
+/// What was in an envelope. Everything but errors is only counted until 4.2.
+@derive(Copy)
+priv struct EnvelopeCounts {
+    stored_errors: u64 = 0,
+    refused_errors: u64 = 0,
+    traces: u64 = 0,
+    logs: u64 = 0,
+    metrics: u64 = 0,
+    other: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ReceivedEnvelope {
+    /// Of its event, as SDKs expect it.
+    @std.Json(omit_empty: true) id: Option<str>,
+}
+
+/// The key of the DSN from the address or the header, which are `sentry_key=<key>` in a list.
+priv fn sent_key(req: http.Request) -> Option<str> {
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let pairs = http.parse_query_pairs(query) ?? []
+    for (name, value) in pairs { if name == "sentry_key" && !value.is_empty() { return .Some(value.clone()) } }
+    let header = (req.header("x-sentry-auth") ?? "").replace("Sentry ", "")
+    for part in header.split(",") {
+        let pair = part.trim()
+        if pair.starts_with("sentry_key=") && pair.len() > "sentry_key=".len() { return .Some(pair["sentry_key=".len()..].clone()) }
+    }
+    .None
+}
+
+/// Stores the error in an envelope and counts everything else. What it refuses by itself doesn't fail the envelope, because SDKs
+/// drop all of it then.
+priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held>, mut counts: EnvelopeCounts) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Stdio } {
+    try {
+        match unpack(req, conn, held, ["gzip", "deflate", "zstd", "br"])? {
+            .Some(body) => post_envelope(req, body, mut counts)?,
+            .None => post_envelope(req, req.body_bytes(), mut counts)?,
+        }
+    } catch {
+        Refused { response } => response,
+        botel.sentry.Malformed { at, expected } => failure(400, "invalid envelope at byte $at: expected $expected"),
+        error => database_failure(error),
+    }
+}
+
+priv fn post_envelope(req: http.Request, body: [u8], mut counts: EnvelopeCounts) -> http.Response
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Stdio }
+    fails { botel.sentry.Malformed, sql.Error }
+{
+    if body.len > LARGE_BODY { let _ = std.mem.trim_heap() }
+    let envelope = botel.sentry.Envelope.parse(body)?
+    let service_name = botel.sentry.service_of(sent_key(req) ?? envelope.key.clone() ?? "")
+    if service_name.is_empty() { return failure(403, "the key is missing. A DSN is like http://<service>@127.0.0.1:27686/1") }
+    for item in envelope.items {
+        match item.type {
+            .Event => {
+                // Until it is stored.
+                counts.refused_errors += 1
+                if counts.refused_errors + counts.stored_errors > 1 {
+                    std.sys.Stdio.eprintln("botel: refused an error: its envelope has another one")
+                    continue
+                }
+                let record = botel.sentry.error_record(item.payload(body), envelope.event_id, service_name, now_ms()) catch {
+                    botel.sentry.Unusable { reason } => {
+                        std.sys.Stdio.eprintln("botel: refused an error: $reason")
+                        continue
+                    },
+                }
+                let _ = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_error(record)? }
+                counts.refused_errors -= 1
+                counts.stored_errors += 1
+            },
+            .Transaction | .Span => counts.traces += 1,
+            .Log => counts.logs += 1,
+            .TraceMetric => counts.metrics += 1,
+            .Other => counts.other += 1,
+        }
+    }
+    http.Response.json(200, ReceivedEnvelope { id: envelope.event_id.clone() })
+}

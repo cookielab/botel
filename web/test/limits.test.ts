@@ -44,7 +44,7 @@ const readOnly = async (url: string, path: string, bytes: number) => {
 	const socket = connect(Number(new URL(url).port), "127.0.0.1").pause()
 	onTestFinished(() => void socket.destroy())
 	await once(socket, "connect")
-	socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`)
+	socket.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`)
 	for (let read = 0; read < bytes; await once(socket, "readable")) read += (socket.read() as Buffer | null)?.length ?? 0
 	return socket
 }

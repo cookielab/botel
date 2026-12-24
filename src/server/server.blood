@@ -35,6 +35,9 @@ priv const DOCS_ROUTE: u32 = 1005
 priv const DOC_ROUTE: u32 = 1006
 priv const ASSET_ROUTE: u32 = 1007
 priv const METRICS_ROUTE: u32 = 1008
+priv const ENVELOPE_ROUTE: u32 = 1009
+/// Asks whether a page may send an envelope with headers of its own.
+priv const PREFLIGHT_ROUTE: u32 = 1010
 /// The first of `PAGES`. The others follow it.
 priv const PAGE_ROUTES: u32 = 1100
 
@@ -98,8 +101,10 @@ priv fn hashed_asset(assets: Assets, name: str) -> http.Response {
 
 priv fn no_room() -> http.Response { failure(503, "the server is receiving too much at once").with_header("Retry-After", "1") }
 
+priv fn is_envelope(meta: http.RequestMeta) -> bool { meta.route_id is ENVELOPE_ROUTE | PREFLIGHT_ROUTE }
+
 /// Registers every route, and answers those that need no database, and unknown paths, on the reactor thread.
-pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, outbox: botel.telemetry.Outbox): http.Exchange {
+pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, outbox: botel.telemetry.Outbox, trusted_hosts: Vec<str>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = Api.Routes.register(mut b, 0)?
         b.add_with_plan(.Get, "/api/health", HEALTH_ROUTE, .Discard)?
@@ -113,15 +118,26 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, out
         b.add(.Post, "/v1/traces", TRACES_ROUTE, otlp)?
         b.add(.Post, "/v1/logs", LOGS_ROUTE, otlp)?
         b.add(.Post, "/v1/metrics", METRICS_ROUTE, otlp)?
+        b.add(.Post, "/api/{project_id}/envelope/", ENVELOPE_ROUTE, otlp)?
+        b.add_with_plan(.Options, "/api/{project_id}/envelope/", PREFLIGHT_ROUTE, .Discard)?
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if refusal(meta, req, trusted_hosts) is .Some(reason) { return .Reply(failure(403, reason)) }
         // One that says more than this is refused.
         let most = if is_telemetry(meta) { MAX_OTLP_BYTES } else { MAX_BODY_BYTES }
         let bytes: Option<u64> = if req.head.chunked { .None } else { .Some(std.num.min(req.head.content_length, most)) }
         if held.with({ mut held => held.expect(meta.conn_id.raw(), bytes) }) { return .Proceed }
         if outbox.observes(req) { outbox.count_request(req, 503, 0) }
         .Reply(no_room())
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if !is_envelope(meta) { return }
+        // Pages that are open would take all connections otherwise, up to six for each site.
+        for (name, value) in [("Connection", "close"), ("Access-Control-Allow-Origin", "*"), ("Access-Control-Expose-Headers", "Retry-After")] {
+            head.headers.set(name, value) ?? ()
+        }
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -135,6 +151,10 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, out
             OPENAPI_ROUTE => asset(assets.openapi, "openapi.json", "application/json"),
             id if id >= PAGE_ROUTES => web_page(assets),
             ASSET_ROUTE => hashed_asset(assets, req.param(0) ?? ""),
+            PREFLIGHT_ROUTE => http.Response.no_content()
+                .with_header("Access-Control-Allow-Methods", "POST")
+                .with_header("Access-Control-Allow-Headers", "*")
+                .with_header("Access-Control-Max-Age", "7200"),
             DOCS_ROUTE => http.Response.json(200, DocIndex {
                 docs: [
                     Doc { name: "debug", title: "Botel Debug Workflow", path: "/api/docs/debug" },
@@ -236,16 +256,21 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: 
         defer held.with { mut held => held.finish(conn) }
         let is_observed = outbox.observes(req)
         if is_observed { outbox.count_wait(if !is_telemetry(meta) { "queries" } else if is_large(req) { "large_telemetry" } else { "small_telemetry" }, waited_ns) }
-        let items = Items {}
+        let (items, counts) = (Items {}, EnvelopeCounts {})
         let response = match meta.route_id {
             TRACES_ROUTE | LOGS_ROUTE | METRICS_ROUTE if is_late => failure(503, "the database is busy"),
             TRACES_ROUTE => receive_otlp(.Traces, req, conn, held, mut items),
             LOGS_ROUTE => receive_otlp(.Logs, req, conn, held, mut items),
             METRICS_ROUTE => receive_otlp(.Metrics, req, conn, held, mut items),
+            ENVELOPE_ROUTE => receive_envelope(req, conn, held, mut counts),
             _ => observed_answer(outbox, meta, trace_lookback_minutes, is_full, turn, mut req),
         }
         if is_observed {
             outbox.count_request(req, response.status, waited_ns + std.sys.Clock.now().saturating_sub(started_ns))
+            if meta.route_id == ENVELOPE_ROUTE {
+                outbox.count_items("errors", counts.stored_errors, 0, counts.refused_errors)
+                for (signal, dropped) in [("traces", counts.traces), ("logs", counts.logs), ("metrics", counts.metrics), ("other", counts.other)] { outbox.count_items(signal, 0, dropped, 0) }
+            }
             let left = items.sent.saturating_sub(items.stored)
             if items.sent > 0 { outbox.count_items(signal_name(meta), items.stored, if response.status == 200 { left } else { 0 }, if response.status == 200 { 0 } else { left }) }
         }
@@ -374,12 +399,12 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
 }
 
 /// Serves HTTP until a signal or `ServerHandle.shutdown`, then closes `pools`.
-priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pools: Pools, held: std.sync.Mutex<Held>, health: Health, assets: Assets, outbox: botel.telemetry.Outbox)
+priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pools: Pools, held: std.sync.Mutex<Held>, health: Health, assets: Assets, outbox: botel.telemetry.Outbox, trusted_hosts: Vec<str>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { ServerFailed }
 {
     defer pools.close()
-    provide { CountedNet(held), CountedPoll(held), Routes(health, assets, held, outbox), http.Ticker.None, http.SseHub.None, Lanes(pools, held, outbox), http.PipeLane.None } {
+    provide { CountedNet(held), CountedPoll(held), Routes(health, assets, held, outbox, trusted_hosts), http.Ticker.None, http.SseHub.None, Lanes(pools, held, outbox), http.PipeLane.None } {
         server.run_on_signals(signals) catch {
             std.sys.IoError { kind, .. } => fail ServerFailed { message: kind.message() },
             conflict => fail ServerFailed { message: "$conflict" },
@@ -398,7 +423,7 @@ priv fn run_server(move server: http.BoundServer, signals: std.sys.SignalWatcher
     say("listening on ${config.host.text()}:${handle.port()}")
     scope {
         let database = fork { run_database(config, workers, pools, held, turn, outbox, handle)? }
-        let served = try run_reactor(move server, signals, pools, held, health, assets, outbox)
+        let served = try run_reactor(move server, signals, pools, held, health, assets, outbox, config.trusted_hosts)
         database.join()?
         served?
     }

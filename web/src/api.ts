@@ -58,6 +58,7 @@ const MetricSeriesList = Schema.Struct({
 const ErrorGroupList = Schema.Struct({ data: Schema.Array(ErrorGroupItem), meta: Meta })
 const ErrorEventList = Schema.Struct({ data: Schema.Array(ErrorEventItem), meta: Meta })
 const ErrorResponseItem = Schema.Struct({ data: ErrorDetail })
+const ReceivedEnvelope = Schema.Struct({ id: Schema.optionalKey(Schema.String) })
 const AiCallList = Schema.Struct({ data: Schema.Array(AiCallSummary), meta: Meta })
 const AiCallDetailResponse = Schema.Struct({ data: AiCallDetail })
 const DocIndex = Schema.Struct({
@@ -165,6 +166,17 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				})
 					.annotate(OpenApi.Summary, "Ingest OTLP metrics")
 					.annotate(OpenApi.Description, "Accepts OTLP HTTP metric export requests and stores gauges, sums, histograms with explicit buckets, and summaries. Exponential histograms are left out, and the answer says how many. A protobuf request gets a protobuf answer."),
+
+				HttpApiEndpoint.post("ingestEnvelope", "/api/:projectId/envelope/", {
+					params: {
+						projectId: Schema.String.pipe(Schema.annotateKey({ description: "Any number. SDKs want one in the DSN, and Botel ignores it" })),
+					},
+					payload: Schema.Unknown,
+					success: ReceivedEnvelope,
+					error: BadRequest,
+				})
+					.annotate(OpenApi.Summary, "Ingest errors from Sentry SDKs")
+					.annotate(OpenApi.Description, "Accepts envelopes of Sentry SDKs with the DSN http://<service>@<host>/1 and stores their errors. Other items are counted and discarded. An error that cannot be stored doesn't fail its envelope. This is the only route that web pages of other origins may use."),
 
 				HttpApiEndpoint.get("services", "/api/services", { success: ServiceList })
 					.annotate(OpenApi.Summary, "List active services")

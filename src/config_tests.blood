@@ -122,3 +122,12 @@ test "Botel observes itself only if it is told to, and tells no secrets about th
         }
     }
 }
+
+test "trusted hosts are a list of names in any case" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert Config.load("/work")?.trusted_hosts.is_empty()
+        std.sys.Env.Test.set("BOTEL_TRUSTED_HOSTS", " Shop.test,, null ,devbox ")
+        assert Config.load("/work")?.trusted_hosts == ["shop.test", "null", "devbox"]
+    }
+}

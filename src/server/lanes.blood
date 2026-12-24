@@ -191,14 +191,15 @@ pub fn Pools.release(move pools: Pools) {
     pools.queries.release()
 }
 
-priv fn is_telemetry(meta: http.RequestMeta) -> bool { meta.route_id is TRACES_ROUTE | LOGS_ROUTE | METRICS_ROUTE }
+priv fn is_telemetry(meta: http.RequestMeta) -> bool { meta.route_id is TRACES_ROUTE | LOGS_ROUTE | METRICS_ROUTE | ENVELOPE_ROUTE }
 
 /// What the end of a gzip body says about its size without compression. It can be wrong, so unpacking has a limit of its own.
 priv fn claimed_size(body: [u8]) -> u64 { if body.len < 4 { 0 } else { std.bytes.load_u32_le(body, body.len - 4).to_u64() } }
 
 priv fn is_large(req: http.Request) -> bool {
     let body = req.body_bytes()
-    body.len > SMALL_BODY || encoding(req) == "gzip" && claimed_size(body) > SMALL_BODY
+    // The other encodings don't say how much they unpack to.
+    body.len > SMALL_BODY || (match encoding(req) { "" => false, "gzip" => claimed_size(body) > SMALL_BODY, _ => true })
 }
 
 /// Gives each request to the workers of its kind.

@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP, shows traces, logs and the calls to language models in the browser and in the terminal, and answers queries over HTTP, on the command line and through MCP. It does what Motel does. Charts of metrics and Sentry come next, as the [plan](docs/plan.md) says.
+A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP, shows traces, logs and the calls to language models in the browser and in the terminal, and answers queries over HTTP, on the command line and through MCP. It does what Motel does, and also stores the errors that Sentry's SDKs report. Showing those in the browser comes next, as the [plan](docs/plan.md) says.
 
 ## Build and run
 
@@ -28,6 +28,20 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 
 Bodies may be compressed with gzip. gRPC and exponential histograms are not supported. [The guide for Blood apps](docs/blood-apps.md) has a complete one in Blood, and [the skill for agents](skills/botel-debug/SKILL.md) has examples for others, also for calls of the AI SDK.
 
+### Send errors with a Sentry SDK
+
+Use this DSN. The name before the `@` becomes the name of the service. SDKs allow letters, digits and `_` in it, and any number at the end:
+
+```js
+Sentry.init({ dsn: "http://shop@127.0.0.1:27686/1" })
+```
+
+Botel stores errors and messages and groups them. It takes everything else, such as transactions and sessions, and discards it for now. If the application also sends OTLP under a name like `web-shop`, set the tag `service.name` to it: `initialScope: { tags: { "service.name": "web-shop" } }`.
+
+Pages on `localhost` and on private addresses may send errors. For a page on another host, such as `https://shop.test`, set `BOTEL_TRUSTED_HOSTS=shop.test`. No page can read anything from Botel, except its own.
+
+**Botel stores errors as they are sent, with personal data**: cookies, IP addresses, users and local variables, if the SDK is set to send them. All of it stays in the database on your machine until it expires.
+
 ### In the browser
 
 Open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Logs** searches the logs of all services, **Metrics** draws counters, gauges, histograms and summaries over time, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
@@ -52,6 +66,9 @@ curl 'http://127.0.0.1:27686/api/traces/stats?groupBy=operation&agg=p95_duration
 curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
 curl http://127.0.0.1:27686/api/metrics
 curl 'http://127.0.0.1:27686/api/metrics/series?name=http.server.request.duration&groupBy=attr.http.route'
+curl http://127.0.0.1:27686/api/errors
+curl 'http://127.0.0.1:27686/api/errors/events?groupId=<group-id>'
+curl http://127.0.0.1:27686/api/errors/events/<event-id>
 ```
 
 `/docs` describes every route, `/openapi.json` does the same for programs, and `/api/docs` lists the documents for agents. The server reads all of them and the pages from the directory `web` beside its executable, so keep the two together.
@@ -109,13 +126,14 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 | `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui`. The service that query commands ask about if they get none, and that the terminal interface opens with instead of the last one |
 | `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints and the terminal interface lists |
 | `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints, and most logs of a service in the terminal interface |
-| `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs, traces and points of metrics are deleted. The age of a trace counts from its last span, and points go up to ten minutes later |
-| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs, traces and points of metrics are deleted, and metrics that have more than half of it go first. The write-ahead log beside the database is not part of it |
+| `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs, traces, errors and points of metrics are deleted. The age of a trace counts from its last span, and points go up to ten minutes later |
+| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs, traces, errors and points of metrics are deleted. Metrics that have more than half of it and errors that have more than a quarter go first. The write-ahead log beside the database is not part of it |
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |
 | `BOTEL_OTEL_ENABLED` | Off. `1` makes the server record its own requests, logs and metrics |
 | `BOTEL_OTEL_EXPORTER_ENDPOINT` | This server. Another OTLP server for them, such as `http://127.0.0.1:4318`, with an IPv4 address or `localhost` |
+| `BOTEL_TRUSTED_HOSTS` | None. Host names with commas between them, such as `shop.test,devbox`. Their pages may send errors, and Botel can be opened and queried under these names. Without it, Botel answers queries only under an IP address or `localhost`. `null` stands for pages without a host, such as files. Name only hosts that you control |
 | `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel`. Another one, with another port, gives a second, separate daemon |
 | `BOTEL_URL` | The server that `botel mcp` asks. By default it finds one that runs |
 

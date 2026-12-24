@@ -8,7 +8,7 @@ priv fn describe(method: str, path: str, move params: Vec<str>) -> str {
 
 priv fn count_routes(held: std.sync.Mutex<Held>, outbox: botel.telemetry.Outbox) -> u64 fails { http.RouteConflict } {
     let b = http.RouterBuilder.new()
-    provide { Routes(Health { ok: true, service: "", database_path: "", pid: 0, url: "", workdir: "", started_at: "", version: "", telemetry_url: .None, instance_id: .None }, Assets {}, held, outbox) } { http.Exchange.routes(mut b)? }
+    provide { Routes(Health { ok: true, service: "", database_path: "", pid: 0, url: "", workdir: "", started_at: "", version: "", telemetry_url: .None, instance_id: .None }, Assets {}, held, outbox, []) } { http.Exchange.routes(mut b)? }
     b.len()
 }
 
@@ -37,6 +37,7 @@ test "openapi.json has the server's routes and their parameters" {
             describe("POST", "/v1/traces", []),
             describe("POST", "/v1/logs", []),
             describe("POST", "/v1/metrics", []),
+            describe("POST", "/api/{projectId}/envelope/", ["projectId"]),
         ]
         for endpoint in Api.contract().endpoints {
             // Parameters in a path go by the names that `Api` has for them.
@@ -51,8 +52,8 @@ test "openapi.json has the server's routes and their parameters" {
         defer { let _ = std.sync.Mutex.into_inner(move held) }
         let outbox = botel.telemetry.Outbox.new(false, "")?
         defer outbox.close()
-        // The contract leaves out `/openapi.json`, the files of the web app and its pages.
-        assert count_routes(held, outbox)? == served.len() + 2 + PAGES.len
+        // The contract leaves out `/openapi.json`, the files of the web app and its pages, and the preflight for envelopes.
+        assert count_routes(held, outbox)? == served.len() + 3 + PAGES.len
     }
 }
 

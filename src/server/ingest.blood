@@ -136,23 +136,43 @@ priv fn encoding(req: http.Request) -> str {
     if name == "identity" { "" } else { name }
 }
 
-/// Stores an OTLP request, whose body may be compressed with gzip. The unpacked one counts in `held` before it exists.
+/// The request gets this answer.
+priv struct Refused {
+    response: http.Response,
+}
+
+/// The body of `req` without its compression, or `.None` if it has none. It counts in `held` before it exists. `encodings` are
+/// those that the route takes.
+priv fn unpack(req: http.Request, conn: u64, held: std.sync.Mutex<Held>, encodings: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { Refused } {
+    let name = encoding(req)
+    if name.is_empty() { return .None }
+    if !encodings.contains(name) {
+        let supported = std.text.join(encodings, ", ")
+        fail Refused { response: refuse("the body is compressed with $name, and only $supported is supported", 415).with_header("Accept-Encoding", supported) }
+    }
+    // The worker for small requests must not get a large one.
+    let most = if is_large(req) { MAX_OTLP_BYTES } else { SMALL_BODY }
+    if !held.with({ mut held => held.unpack(conn, most) }) { fail Refused { response: no_room() } }
+    if name == "br" {
+        return .Some(brotli.decompress(req.body_bytes(), most) catch {
+            brotli.Error.OutputTooLarge => fail Refused { response: refuse("the br body unpacks to over 32 MB") },
+            error => fail Refused { response: failure(400, "invalid br body: $error") },
+        })
+    }
+    .Some(http.decode_content(name, req.body_bytes(), most) catch {
+        http.ResponseError.BodyTooLarge { .. } if most == SMALL_BODY => fail Refused { response: refuse("the $name body unpacks to over 1 MB, but its last four bytes say less") },
+        http.ResponseError.BodyTooLarge { .. } => fail Refused { response: refuse("the $name body unpacks to over 32 MB") },
+        http.ResponseError.Decode { detail } => fail Refused { response: failure(400, "invalid $name body: $detail") },
+        error => fail Refused { response: failure(400, "invalid $name body: $error") },
+    })
+}
+
+/// Stores an OTLP request.
 priv fn receive_otlp(signal: Signal, req: http.Request, conn: u64, held: std.sync.Mutex<Held>, mut items: Items) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    match encoding(req) {
-        "" => post_otlp(signal, req, req.body_bytes(), mut items),
-        "gzip" => {
-            // The worker for small requests must not get a large one.
-            let most = if is_large(req) { MAX_OTLP_BYTES } else { SMALL_BODY }
-            if !held.with({ mut held => held.unpack(conn, most) }) { return no_room() }
-            let body = http.decode_content("gzip", req.body_bytes(), most) catch {
-                http.ResponseError.BodyTooLarge { .. } if most == SMALL_BODY => return refuse("the gzip body unpacks to over 1 MB, but its last four bytes say less"),
-                http.ResponseError.BodyTooLarge { .. } => return refuse("the gzip body unpacks to over 32 MB"),
-                http.ResponseError.Decode { detail } => return failure(400, "invalid gzip body: $detail"),
-                error => return failure(400, "invalid gzip body: $error"),
-            }
-            post_otlp(signal, req, body, mut items)
-        },
-        other => refuse("the body is compressed with $other, and only gzip is supported", 415).with_header("Accept-Encoding", "gzip"),
+    let unpacked = unpack(req, conn, held, ["gzip"]) catch { Refused { response } => return response }
+    match unpacked {
+        .Some(body) => post_otlp(signal, req, body, mut items),
+        .None => post_otlp(signal, req, req.body_bytes(), mut items),
     }
 }
 

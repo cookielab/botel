@@ -45,6 +45,8 @@ pub fn Meters.new(start_ns: u64) -> Meters {
     for signal in ["traces", "logs", "metrics"] {
         for outcome in ["stored", "dropped", "refused"] { items.push(Items { signal: signal.clone(), outcome: outcome.clone() }) }
     }
+    // From Sentry's SDKs. `other` is what Botel has no use for.
+    for (signal, outcome) in [("errors", "stored"), ("errors", "refused"), ("other", "dropped")] { items.push(Items { signal: signal.clone(), outcome: outcome.clone() }) }
     Meters { start_ns, items }
 }
 
@@ -69,7 +71,7 @@ pub fn Outbox.observes(outbox: Outbox, req: http.Request) -> bool {
     outbox.is_on && req.header(SELF_HEADER) is .None && req.header(REFRESH_HEADER) is .None
 }
 
-/// Counts the spans, logs or points of a request.
+/// Counts the spans, logs, points or errors of a request.
 pub fn Outbox.count_items(outbox: Outbox, signal: str, stored: u64, dropped: u64, refused: u64) {
     outbox.meters.with { mut meters =>
         for items in mut meters.items {
@@ -183,7 +185,7 @@ priv fn encode(meters: Meters, resource: [otel.Attribute], memory_bytes: Option<
     scope.string(1, "botel")
     export.metrics.message(1, scope.finish())
     let items = [ export.number(one.count, [otel.Attribute.str("botel.signal", one.signal), otel.Attribute.str("botel.outcome", one.outcome)]) for one in meters.items ]
-    export.add("botel.ingest.items", "Spans, logs and points of the requests that were read. Requests refused unread, for example because the server was busy, are only in http.server.request.duration", "{item}", 7, true, items)
+    export.add("botel.ingest.items", "Spans, logs, points and errors of the requests that were read. Requests refused unread, for example because the server was busy, are only in http.server.request.duration", "{item}", 7, true, items)
     if !meters.waits.is_empty() {
         export.add("botel.worker.wait_time", "How long requests waited for their worker", "s", 9, false, [ export.timing(one) for one in meters.waits ])
     }
