@@ -391,3 +391,12 @@ test "an open trace that newer ones pushed off the list still grows, and is load
         assert take_loads(mut screen) == "logs open"
     }
 }
+
+test "when the list cannot be loaded the open trace still is, and the footer says why" {
+    let screen = step("", "a", "")
+    let _ = take_loads(mut screen)
+    screen.app.on_message(.Loaded { query: shop_query(), result: .Err("no such table: traces") }, screen.now)
+    paint(mut screen)
+    assert take_loads(mut screen) == "logs t" && screen.terminal_app.row(39).contains("no such table: traces")
+    assert screen.app.place == .Waterfall && selected_id(screen) == "a"
+}
