@@ -187,7 +187,8 @@ describe("terminal interface", () => {
 		await run("start")
 		const url = settings.BOTEL_OTEL_BASE_URL
 		const attributes = (values: Record<string, string>) => Object.entries(values).map(([key, stringValue]) => ({ key, value: { stringValue } }))
-		const at = (ms: number) => `${BigInt(Date.now() - 5_000 + ms) * 1_000_000n}`
+		const start = Date.now() - 5_000
+		const at = (ms: number) => `${BigInt(start + ms) * 1_000_000n}`
 		const post = async (path: string, body: object) =>
 			expect((await fetch(url + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).status).toBe(200)
 		const resource = { attributes: attributes({ "service.name": "shop" }) }
