@@ -112,9 +112,10 @@ describe("terminal interface", () => {
 		press("q")
 		await shows("ended with 0")
 		isRestored()
-		const [before, , after] = lines()
+		const [before] = lines()
 		expect(before).toMatch(/^[\da-f:]+$/)
-		expect(after).toBe(before)
+		// The shell writes it after the status.
+		await expect.poll(() => lines()[2]).toBe(before)
 		// The daemon goes on.
 		expect(JSON.parse((await run("status")).stdout)).toMatchObject({ running: true, managed: true })
 	}, 60_000)
