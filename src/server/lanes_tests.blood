@@ -73,8 +73,13 @@ test "an answer counts until its client has read it or has left" {
     // The reactor registers a connection again when it wants to write.
     held.open(0, 0)
     assert held.unread() == 110
+    // Half of it was read, but its memory isn't free.
+    held.send(0, 50)
     held.send(1, 0)
     assert held.unread() == 100
+    held.send(1, 5)
+    assert held.unread() == 105
     held.close(0)
+    held.close(1)
     assert held.unread() == 0
 }

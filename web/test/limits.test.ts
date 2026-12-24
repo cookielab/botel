@@ -39,12 +39,13 @@ test("a trace that is too large to open says how large it is, and its spans can 
 	expect(await runBotel(["trace", traceId], database)).toEqual({ code: 1, stdout: "", stderr: expect.stringContaining(message) })
 }, 30_000)
 
-/** Reads nothing of the answer. */
-const askWithoutReading = async (url: string, path: string) => {
+/** Asks for an answer, and reads at most `bytes` of it. */
+const readOnly = async (url: string, path: string, bytes: number) => {
 	const socket = connect(Number(new URL(url).port), "127.0.0.1").pause()
 	onTestFinished(() => void socket.destroy())
 	await once(socket, "connect")
-	socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n`)
+	socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`)
+	for (let read = 0; read < bytes; await once(socket, "readable")) read += (socket.read() as Buffer | null)?.length ?? 0
 	return socket
 }
 
@@ -109,6 +110,29 @@ test("requests that find the queue full give their room back", async () => {
 	expect(await hasAllRoom(url)).toBe(true)
 }, 30_000)
 
+test("a body in chunks counts with what marks them while it waits", async () => {
+	const database = temporaryDatabase()
+	const { url } = await startBotel(database)
+	expect((await send(url, "/v1/logs", log)).status).toBe(200)
+	const lock = new DatabaseSync(database)
+	lock.exec("BEGIN IMMEDIATE")
+	// 25 MB for a body of 1 MB.
+	const body = `POST /v1/logs HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n${`${"1".padStart(16, "0")}\r\n \r\n`.repeat(1_200_000)}2\r\n{}\r\n0\r\n\r\n`
+	for (let i = 0; i < 4; i++) {
+		const socket = connect(Number(new URL(url).port), "127.0.0.1")
+		onTestFinished(() => void socket.destroy())
+		await once(socket, "connect")
+		await new Promise((sent) => socket.write(body, sent))
+	}
+	// They have about 100 of 128 MB, so there is room for one more of 32 MB at most.
+	await expect.poll(async () => {
+		await begin(url, "/v1/traces", `${32 * 1024 * 1024}`)
+		return (await send(url, "/v1/traces", `${" ".repeat(5_000_000)}{}`)).status
+	}, { timeout: 4000 }).toBe(503)
+	lock.exec("ROLLBACK")
+	lock.close()
+}, 30_000)
+
 test("queries wait until clients have read their large answers or have left", async () => {
 	const botel = await startBotel(temporaryDatabase())
 	const traceId = "ab".repeat(16)
@@ -118,12 +142,14 @@ test("queries wait until clients have read their large answers or have left", as
 		expect((await botel.post(JSON.stringify({ resourceSpans: [{ scopeSpans: [{ spans: [span] }] }] }))).status).toBe(200)
 	}
 	const services = () => fetch(`${botel.url}/api/services`).then(({ status }) => status)
-	const sockets = [await askWithoutReading(botel.url, `/api/traces/${traceId}`), await askWithoutReading(botel.url, `/api/traces/${traceId}`)]
+	const path = `/api/traces/${traceId}`
+	// What was read of an answer stays in memory until all of it is.
+	const sockets = [await readOnly(botel.url, path, 80_000_000), await readOnly(botel.url, path, 0)]
 	await expect.poll(services, { timeout: 10_000 }).toBe(503)
 	sockets[0]!.destroy()
 	await expect.poll(services, { timeout: 2000 }).toBe(200)
 	// The other one reads now, and then counts no more.
-	const other = askWithoutReading(botel.url, `/api/traces/${traceId}`)
+	const other = readOnly(botel.url, path, 0)
 	await expect.poll(services, { timeout: 10_000 }).toBe(503)
 	sockets[1]!.resume()
 	await expect.poll(services, { timeout: 5000 }).toBe(200)

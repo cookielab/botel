@@ -40,7 +40,7 @@ priv struct Client {
     /// The body that is arriving: all of it if its head says how much that is, otherwise what is there.
     body: u64,
     is_chunked: bool,
-    /// What the client hasn't read of its answers.
+    /// The answers that the client hasn't read to their end.
     unread: u64,
 }
 
@@ -105,7 +105,7 @@ pub fn Held.receive(mut held: Held, fd: i32, count: u64) -> bool {
     match size { .Some(bytes) => held.has_room(bytes), .None => true }
 }
 
-/// The body of `conn` is complete and has `bytes`. From now on it counts as a job, until `finish`.
+/// The request of `conn` is complete, and its worker gets a buffer of `bytes`. It counts as a job from now on, until `finish`.
 pub fn Held.submit(mut held: Held, conn: u64, bytes: u64, now_ms: u64) {
     held.set_body(conn, 0, false)
     held.jobs.push(Job { conn, body: bytes, since_ms: now_ms })
@@ -120,9 +120,9 @@ pub fn Held.is_late(held: Held, conn: u64, now_ms: u64) -> bool {
     false
 }
 
-/// The reactor still has `bytes` of answers for the connection.
+/// The reactor still has `bytes` of answers for the connection. What was sent of them stays in memory until all is.
 pub fn Held.send(mut held: Held, fd: i32, bytes: u64) {
-    for client in mut held.clients { if client.fd == fd { client.unread = bytes } }
+    for client in mut held.clients { if client.fd == fd { client.unread = if bytes == 0 { 0 } else { std.num.max(client.unread, bytes) } } }
 }
 
 pub fn Held.unread(held: Held) -> u64 {
@@ -209,7 +209,8 @@ pub layer Lanes(pools: Pools, held: std.sync.Mutex<Held>): http.WorkerLane needs
         provide { http.WorkerLane.FromPool(pools.queries) } { http.WorkerLane.release_reactor(reactor_id) }
     }
     fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
-        let (now_ms, bytes) = (ticks(), req.body_bytes().len)
+        // The buffer also has the head and what marks the chunks, which can be longer than the body.
+        let (now_ms, bytes) = (ticks(), req.rx.len())
         // Before a worker can finish it.
         held.with { mut held => held.submit(conn.raw(), bytes, now_ms) }
         let result = if is_telemetry(meta) && is_large(req) {
