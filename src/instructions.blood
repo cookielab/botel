@@ -70,7 +70,7 @@ pub fn instructions(config: Config) -> str {
     - Do not remove instrumentation before verification succeeds.
     - Do not log secrets, tokens, passwords, or PII.
     - Revert code from rejected hypotheses. Do not let unproven changes accumulate.
-    - Use attr.<key>=<value> for an exact attribute match, attrContains.<key>=<substring> for a case-insensitive substring of at most 200 characters.
+    - Use attr.<key>=<value> for an exact attribute match, attrContains.<key>=<substring> for a case-insensitive substring of at most 200 characters in the first 300,000 of the value.
     - /api/logs supports severity=ERROR|WARN|INFO|DEBUG|TRACE and a case-insensitive search for words in the body.
     - /api/spans/search supports traceId to scope to one trace.
     - Lists look back one hour by default. lookback=1d is the most, except for the logs of one trace or span, which may be of any age.

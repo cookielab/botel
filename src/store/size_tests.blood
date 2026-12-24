@@ -50,3 +50,23 @@ test "logs count as JSON has them, where a control character takes six bytes" {
         }
     }
 }
+
+test "a substring is found only in the first 300,000 characters, and long values are grouped by their beginning" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let long = "é".repeat(MAX_SEARCHED - 1)
+            let _ = ingest("svc", [span_json("t1", "a", "", "op", 0, 1, with_attributes([("k", "$long+-")])), span_json("t2", "b", "", "op", 0, 1, with_attributes([("k", "$long+")]))])?
+            let _ = store_logs("svc", [log(NOW, "$long+-", .None, .None)?])?
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([], [("k", "é+")]) })?.len() == 2
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([], [("k", "+-")]) })? == []
+            assert bodies(LogFilter { since_ms: 0, body: .Some("é+") }, 10)?.len() == 1 && bodies(LogFilter { since_ms: 0, body: .Some("+-") }, 10)? == []
+            // The filter for the whole value still sees all of it.
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([("k", "$long+")], []) })? == ["b"]
+            assert stats("attr.k", .Count, TraceFilter { since_ms: 0 })? == ["${"é".repeat(500)} 2.0 2"]
+        }
+    }
+}

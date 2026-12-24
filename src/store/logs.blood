@@ -152,7 +152,7 @@ pub fn log_stats(filter: LogFilter, group_by: str, limit: u64) -> Vec<botel.Stat
         "severity" => sql"upper(severity_text)",
         "scope" => sql"coalesce(scope_name, 'unknown')",
         _ if group_by.starts_with("attr.") => {
-            sql"coalesce((SELECT value FROM log_attributes WHERE log_id = logs.id AND key = ${group_by["attr.".len()..]}), 'unknown')"
+            sql"coalesce((SELECT ${sql.frag(GROUP_NAME)} FROM log_attributes WHERE log_id = logs.id AND key = ${group_by["attr.".len()..]}), 'unknown')"
         },
         _ => sql"'unknown'",
     }

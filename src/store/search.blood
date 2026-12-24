@@ -39,10 +39,14 @@ pub struct SpanFilter {
 /// `text` for a pattern of `LIKE` with `ESCAPE '\\'`, in which it matches only itself.
 priv fn escape_like(text: str) -> str { text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") }
 
-/// Whether `column` contains `part`. ASCII letters match in either case.
+/// How many characters of a value `contains` looks at. SQLite looks at the deadline only between two values, and one of 30 MB
+/// can take it 19 s.
+pub const MAX_SEARCHED: u64 = 300_000
+
+/// Whether the beginning of `column` contains `part`. ASCII letters match in either case.
 priv fn contains(column: str, part: str) -> sql.Query {
     let pattern = "%${escape_like(part)}%"
-    sql"${sql.frag(column)} LIKE $pattern ESCAPE '\\'"
+    sql"substr(${sql.frag(column)}, 1, $MAX_SEARCHED) LIKE $pattern ESCAPE '\\'"
 }
 
 /// A full-text query for names in which each word of `text` begins a word, or `.None` if `text` has no word of two or
@@ -348,6 +352,10 @@ priv fn search_spans_in_tx(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<b
     place_spans(rows, now_ms)?
 }
 
+/// The start of the value of an attribute, by which it is grouped. SQLite keeps the names of all groups in memory, and a prompt
+/// can have megabytes.
+priv const GROUP_NAME: str = "substr(value, 1, 500)"
+
 /// What becomes of the amounts of a group.
 @derive(Copy, Eq)
 priv enum Reduction { Sum, Average, P95 }
@@ -389,7 +397,7 @@ pub fn trace_stats(filter: TraceFilter, group_by: str, aggregate: TraceAggregate
         "status" => sql"CASE WHEN error_count > 0 THEN 'error' ELSE 'ok' END",
         _ if group_by.starts_with("attr.") => {
             // The `+` keeps SQLite from reading every span with this key for each trace.
-            sql"coalesce((SELECT value FROM span_attributes a WHERE a.trace_id = trace_summaries.trace_id AND +a.key = ${group_by["attr.".len()..]} LIMIT 1), 'unknown')"
+            sql"coalesce((SELECT ${sql.frag(GROUP_NAME)} FROM span_attributes a WHERE a.trace_id = trace_summaries.trace_id AND +a.key = ${group_by["attr.".len()..]} LIMIT 1), 'unknown')"
         },
         _ => sql"'unknown'",
     }

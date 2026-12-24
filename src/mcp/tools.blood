@@ -57,7 +57,7 @@ priv fn attributes() -> Param {
 priv fn attribute_contains() -> Param {
     Param {
         name: "attributeContains",
-        about: "Case-insensitive substring attribute filters. Key is the attribute name WITHOUT the 'attrContains.' prefix (it is added for you). Values must be strings of at most 200 characters.",
+        about: "Case-insensitive substring attribute filters. Key is the attribute name WITHOUT the 'attrContains.' prefix (it is added for you). Values must be strings of at most 200 characters. Only the first 300,000 characters of an attribute are searched.",
         kind: .Texts { prefix: "attrContains" },
     }
 }

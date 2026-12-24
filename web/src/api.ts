@@ -62,7 +62,7 @@ const CursorParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Opaque pagination cursor from a previous response" }),
 )
 const OperationParam = Schema.optionalKey(Schema.String).pipe(
-	Schema.annotateKey({ description: "Words that begin words in the operation name, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters" }),
+	Schema.annotateKey({ description: "Words that begin words in the operation name, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters in the first 300,000" }),
 )
 const MinDurationParam = Schema.optionalKey(Schema.Number).pipe(
 	Schema.annotateKey({ description: "Only traces that took at least this long (milliseconds). A running trace counts with its time so far" }),
@@ -80,7 +80,7 @@ const LogSpanParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter logs by span ID" }),
 )
 const BodyParam = Schema.optionalKey(Schema.String).pipe(
-	Schema.annotateKey({ description: "Words that begin words in the log body, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters" }),
+	Schema.annotateKey({ description: "Words that begin words in the log body, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters in the first 300,000" }),
 )
 const ServiceParam = Schema.optionalKey(Schema.String).pipe(
 	Schema.annotateKey({ description: "Filter by service name" }),
@@ -160,11 +160,11 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Search traces with filters")
-					.annotate(OpenApi.Description, "Search compact trace summaries with filters. Use /api/traces/{traceId} for full details. Supports cursor pagination, and attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive) in the query string. One span of the trace has to match all attribute filters. aiText searches what was said to language models and what they answered."),
+					.annotate(OpenApi.Description, "Search compact trace summaries with filters. Use /api/traces/{traceId} for full details. Supports cursor pagination, and attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive, in the first 300,000 characters of the value) in the query string. One span of the trace has to match all attribute filters. aiText searches what was said to language models and what they answered."),
 
 				HttpApiEndpoint.get("traceStats", "/api/traces/stats", {
 					query: {
-						groupBy: Schema.String.pipe(Schema.annotateKey({ description: "Grouping field: service, operation, status, or attr.<key>" })),
+						groupBy: Schema.String.pipe(Schema.annotateKey({ description: "Grouping field: service, operation, status, or attr.<key>, which groups values by their first 500 characters" })),
 						agg: Schema.Literals(["count", "avg_duration", "p95_duration", "error_rate"]),
 						service: ServiceParam,
 						operation: OperationParam,
@@ -247,7 +247,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 						),
 						operation: OperationParam,
 						parentOperation: Schema.optionalKey(Schema.String).pipe(
-							Schema.annotateKey({ description: "Substring of the parent's operation name (case-insensitive), at most 200 characters" }),
+							Schema.annotateKey({ description: "Substring of the parent's operation name (case-insensitive), at most 200 characters. Only the first 300,000 of the name are searched" }),
 						),
 						status: Schema.optionalKey(TraceSpanStatus),
 						lookback: LookbackParam,
@@ -257,7 +257,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Search spans directly")
-					.annotate(OpenApi.Description, "Search spans directly instead of root traces. Supports service, traceId, operation, parentOperation, status, lookback, limit, attr.<key>=<value> (exact match), and attrContains.<key>=<substring> (case-insensitive substring search inside attribute values) in the query string."),
+					.annotate(OpenApi.Description, "Search spans directly instead of root traces. Supports service, traceId, operation, parentOperation, status, lookback, limit, attr.<key>=<value> (exact match), and attrContains.<key>=<substring> (case-insensitive substring search inside the first 300,000 characters of attribute values) in the query string."),
 
 				HttpApiEndpoint.get("logs", "/api/logs", {
 					query: {
@@ -274,7 +274,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					error: [BadRequest, TooLarge],
 				})
 					.annotate(OpenApi.Summary, "Search logs")
-					.annotate(OpenApi.Description, "Search log records by service, severity, trace/span correlation, or body text (case-insensitive). Supports attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive substring) in the query string. Cursor pagination and bounded lookback/limit defaults. Ordered by timestamp descending."),
+					.annotate(OpenApi.Description, "Search log records by service, severity, trace/span correlation, or body text (case-insensitive). Supports attr.<key>=<value> (exact match) and attrContains.<key>=<substring> (case-insensitive substring, in the first 300,000 characters of the value) in the query string. Cursor pagination and bounded lookback/limit defaults. Ordered by timestamp descending."),
 
 				HttpApiEndpoint.get("searchLogs", "/api/logs/search", {
 					query: {
@@ -295,7 +295,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 
 				HttpApiEndpoint.get("logStats", "/api/logs/stats", {
 					query: {
-						groupBy: Schema.String.pipe(Schema.annotateKey({ description: "Grouping field: service, severity, scope, or attr.<key>" })),
+						groupBy: Schema.String.pipe(Schema.annotateKey({ description: "Grouping field: service, severity, scope, or attr.<key>, which groups values by their first 500 characters" })),
 						agg: Schema.Literals(["count"]),
 						service: ServiceParam,
 						traceId: LogTraceParam,
@@ -351,7 +351,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					query: {
 						...aiFilters,
 						text: Schema.optionalKey(Schema.String).pipe(
-							Schema.annotateKey({ description: "Words that begin words in one prompt, response or tool text of the call, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters" }),
+							Schema.annotateKey({ description: "Words that begin words in one prompt, response or tool text of the call, in any order and case. Without a word of two or more ASCII letters, digits or _, a substring of at most 200 characters in the first 300,000" }),
 						),
 						lookback: LookbackParam,
 						limit: LimitParam,

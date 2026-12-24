@@ -148,7 +148,7 @@ Two prefixes filter by attribute:
 | Prefix | Match | Example |
 |--------|-----------|---------|
 | `attr.<key>=<value>` | The whole value | `attr.debug.hypothesis=cache-miss` |
-| `attrContains.<key>=<text>` | A part of the value, in any case, of at most 200 characters | `attrContains.debug.label=before write` |
+| `attrContains.<key>=<text>` | A part of the first 300,000 characters of the value, in any case, of at most 200 characters | `attrContains.debug.label=before write` |
 
 `operation`, `body`, `text` and `aiText` search for words. Each word must be the start of a word in the text, in any order and case. Encode spaces and special characters: `curl -G --data-urlencode "body=rate limit" <url>`.
 
