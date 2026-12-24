@@ -692,3 +692,16 @@ test "what another server stores or deletes right before a step counts" {
         assert std.text.join(wrong, ", ") == ""
     }
 }
+
+test "deleting points reads no others, however many are left" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let (first, last) = (ChosenPoint { period: 1, series_id: 1, time_ms: 1, variant: 0, bytes: 0 }, ChosenPoint { period: 2, series_id: 1, time_ms: 1, variant: 0, bytes: 0 })
+            let plan = sql"EXPLAIN QUERY PLAN DELETE FROM metric_points WHERE ${points_between(first, last)}".query_as<PlanStep>()?
+            assert plan[0].detail == "SEARCH metric_points USING PRIMARY KEY ((period,series_id,time_ms,variant)>(?,?,?,?) AND (period,series_id,time_ms,variant)<(?,?,?,?))"
+        }
+    }
+}

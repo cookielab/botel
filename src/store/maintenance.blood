@@ -153,8 +153,9 @@ priv fn delete_logs(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool needs
     true
 }
 
+/// The key of a point, and what all points up to it take.
 @derive(sql.Row, Copy)
-priv struct ChosenPoints {
+priv struct ChosenPoint {
     pub period: i64,
     pub series_id: i64,
     pub time_ms: i64,
@@ -162,10 +163,22 @@ priv struct ChosenPoints {
     pub bytes: i64,
 }
 
+/// The points from `first` to `last`. With both ends of the key SQLite reads no others, however many there are.
+priv fn points_between(first: ChosenPoint, last: ChosenPoint) -> sql.Query {
+    sql"
+        (period, series_id, time_ms, variant) >= (${first.period}, ${first.series_id}, ${first.time_ms}, ${first.variant})
+        AND (period, series_id, time_ms, variant) <= (${last.period}, ${last.series_id}, ${last.time_ms}, ${last.variant})
+    "
+}
+
 /// The same for the first points of the periods that match `doomed`. A series goes with its last point and can take far more
 /// than the point, so it counts for each point of its last period.
 priv fn delete_points(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    // The last of them. All before it go too, and in the order of the key they are next to each other.
+    let first = sql"
+        SELECT period, series_id, time_ms, variant, 0 AS bytes FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT 1
+    ".query_opt<ChosenPoint>()?
+    let .Some(first) = first else { return false }
+    // In the order of the key, all that go are next to each other.
     let last = sql"
         SELECT period, series_id, time_ms, variant, bytes FROM (
             SELECT *, sum(size) OVER (ROWS UNBOUNDED PRECEDING) AS bytes, sum(size + coalesce(series_size, 0)) OVER (ROWS UNBOUNDED PRECEDING) AS total FROM (
@@ -174,14 +187,10 @@ priv fn delete_points(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db 
                 FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT $POINT_BATCH
             )
         ) WHERE total <= $max_bytes OR bytes = size ORDER BY bytes DESC LIMIT 1
-    ".query_opt<ChosenPoints>()?
-    let .Some(end) = last else { return false }
+    ".query_one<ChosenPoint>()?
     sql.tx_write { mut tx =>
-        let _ = tx.exec(sql"
-            DELETE FROM metric_points
-            WHERE $doomed AND (period, series_id, time_ms, variant) <= (${end.period}, ${end.series_id}, ${end.time_ms}, ${end.variant})
-        ")?
-        count_metrics(tx, -end.bytes)?
+        let _ = tx.exec(sql"DELETE FROM metric_points WHERE ${points_between(first, last)}")?
+        count_metrics(tx, -last.bytes)?
     }?
     true
 }
