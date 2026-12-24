@@ -74,7 +74,7 @@ botel metric-series http.server.request.duration <service> groupBy=attr.http.rou
 
 ### MCP
 
-`botel mcp` gives coding agents 19 tools for traces, logs and calls to language models. Register it once, with the full path if `botel` isn't in your `PATH`:
+`botel mcp` gives coding agents 22 tools for traces, logs, metrics and calls to language models. Register it once, with the full path if `botel` isn't in your `PATH`:
 
 ```sh
 claude mcp add --scope user botel -- botel mcp

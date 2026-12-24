@@ -29,9 +29,11 @@ const seed = async (url: string) => {
 	await send("/v1/traces", { resourceSpans: [{ resource: { attributes }, scopeSpans: [{ spans: [span] }] }] })
 	const logRecords = ["one", "naïve"].map((stringValue) => ({ traceId: "t1", spanId: "s1", severityText: "WARN", timeUnixNano: time, body: { stringValue } }))
 	await send("/v1/logs", { resourceLogs: [{ resource: { attributes }, scopeLogs: [{ logRecords }] }] })
+	const dataPoints = [{ timeUnixNano: time, asInt: 7, attributes: [{ key: "queue", value: { stringValue: "mail" } }] }]
+	await send("/v1/metrics", { resourceMetrics: [{ resource: { attributes }, scopeMetrics: [{ metrics: [{ name: "waiting", gauge: { dataPoints } }] }] }] })
 }
 
-test("the official client lists 19 tools and gets an answer from each", async () => {
+test("the official client lists 22 tools and gets an answer from each", async () => {
 	const database = temporaryDatabase()
 	const { url } = await startBotel(database)
 	await seed(url)
@@ -56,13 +58,16 @@ test("the official client lists 19 tools and gets an answer from each", async ()
 		ai_stats: [{ groupBy: "model", agg: "count" }, group("gpt", 1)],
 		traces_stats: [{ groupBy: "service", agg: "p95_duration", ...odd }, group("shop", 1)],
 		logs_stats: [{ groupBy: "severity" }, group("WARN", 2)],
+		metrics: [{ service: "shop" }, expect.objectContaining({ data: [expect.objectContaining({ name: "waiting" })] })],
+		metric_attributes: [{ name: "waiting", key: "queue" }, expect.objectContaining({ data: [{ key: "queue", valueCount: 1, values: [{ value: "mail", count: 1 }] }] })],
+		metric_series: [{ name: "waiting", groupBy: "attr.queue", ...odd, step: "1h", limit: 5 }, expect.objectContaining({ data: [expect.objectContaining({ groups: [expect.objectContaining({ group: "mail" })] })] })],
 		docs_index: [{}, { docs: [expect.objectContaining({ name: "debug" }), expect.objectContaining({ name: "effect" }), expect.objectContaining({ name: "blood" })] }],
 		get_doc: [{ name: "debug" }, { data: expect.stringContaining("# Botel debug") }],
 		openapi: [{}, expect.objectContaining({ openapi: "3.1.0" })],
 	}
 	const { tools } = await client.listTools()
 	expect(tools.map((tool) => tool.name)).toEqual(Object.keys(calls).map((name) => `botel_${name}`))
-	expect(tools).toHaveLength(19)
+	expect(tools).toHaveLength(22)
 	for (const [name, [args, answer]] of Object.entries(calls)) expect({ name, ...(await call(name, args)) }).toEqual({ name, answer, isError: false })
 }, 20_000)
 

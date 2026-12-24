@@ -75,7 +75,7 @@ priv const STATUS: str = "botel_status"
 /// The one whose route answers with a text instead of JSON.
 priv const GET_DOC: str = "botel_get_doc"
 
-/// Motel's tools, in its order.
+/// Motel's tools, in its order, and those for metrics before the ones for documents.
 priv fn tools() -> Vec<Tool> {
     [
         Tool {
@@ -255,6 +255,38 @@ priv fn tools() -> Vec<Tool> {
             ],
         },
         Tool {
+            name: "botel_metrics",
+            about: "List the OTel metrics that exist, with service, type (gauge, sum, histogram or summary), unit, description and number of series. Use this to find out what is measured, such as request durations or counts, then compare it with botel_metric_series.",
+            path: "/api/metrics",
+            params: [service(), text("lookback", "Only metrics with a point in this time, e.g. '15m', '1h', '7d'. Default 24h."), limit()],
+        },
+        Tool {
+            name: "botel_metric_attributes",
+            about: "List the attributes of a metric with their most frequent values, such as http.route or http.response.status_code. Those with several values come first. The count of a value is its number of series, not of requests. Use this to choose groupBy and attributes for botel_metric_series.",
+            path: "/api/metrics/attributes",
+            params: [
+                required("name", "Name of the metric from botel_metrics."),
+                service(),
+                text("key", "Return only this attribute, with more of its values if you raise limit."),
+                text("lookback", "Time window to look back, e.g. '15m', '1h', '7d'. Default 24h."),
+                number("limit", "Max values for each attribute. Default 20, max 500."),
+            ],
+        },
+        Tool {
+            name: "botel_metric_series",
+            about: "Read a metric over time, with a total for the whole time and one point for each step. Pass groupBy='attr.http.route' to compare routes, and look at how the points of each group change to see what got slower, busier or larger, and since when. Gauges have last, average, min and max. Sums have increase, and rate per second. Histograms have count, average, p50, p95 and p99, which are estimates from their buckets: one named in atLeast can be higher. Summaries have the quantiles of the application. Values are in the unit of the metric. leftOut says how many groups are missing: the ones with the lowest totals. skippedPoints had NaN or infinity as their value. A step without data has no point, and the last one is still incomplete.",
+            path: "/api/metrics/series",
+            params: [
+                required("name", "Name of the metric from botel_metrics."),
+                service(),
+                text("groupBy", "'attr.<key>' with a key from botel_metric_attributes, e.g. 'attr.http.route'. Without it, all series are added up."),
+                attributes(),
+                text("lookback", "Time window to look back, e.g. '15m', '1h', '7d'. No maximum. Default 60m. For an application that has just run for some minutes, pass less, or all of it is in one or two points."),
+                text("step", "Time between two points, e.g. '10s', '5m', '1h'. By default there are 12 to 24 for the lookback. One shorter than the time between two exports shows nothing more, because what was counted is spread evenly between them."),
+                number("limit", "Max groups. Default 20, max 500."),
+            ],
+        },
+        Tool {
             name: "botel_docs_index",
             about: "List the documentation pages bundled with Botel, such as the debug workflow and Effect guide. Use this before botel_get_doc if you are unsure which docs are available.",
             path: "/api/docs",
@@ -280,6 +312,7 @@ priv fn advice(tool: Tool) -> str {
         "botel_get_ai_call" => "botel_search_ai_calls has the start of the prompt and of the response.",
         "botel_get_span" => "It is a single span, so no tool returns less of it.",
         "botel_search_spans" => "Use a smaller limit or more filters.",
+        "botel_metric_series" => "Use a longer step or a smaller limit.",
         "botel_search_traces" | "botel_search_logs" | "botel_get_trace_logs" | "botel_get_span_logs" => "Use a smaller limit, and cursor for the rest.",
         _ => "Use a smaller limit.",
     }
