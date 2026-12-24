@@ -171,10 +171,21 @@ priv struct Stream {
     value: Amount,
     sum: Amount,
     buckets: Option<Buckets>,
-    /// The time between the last two points.
-    interval_ms: Option<i64>,
+    /// The time between the last two points, and between the two before, without gaps. They are 0 at first.
+    interval_ms: i64 = 0,
+    earlier_ms: i64 = 0,
+    is_after_gap: bool = false,
     /// A point without a value came after it.
-    is_cut: bool,
+    is_cut: bool = false,
+}
+
+/// Points that are closer together say nothing about the pace, because an application can send more often for a moment.
+priv const LEAST_PACE_MS: i64 = 30_000
+
+/// Whether so much time after the point is longer than the pace of the stream lets expect, if that is known.
+priv fn Stream.is_overdue(point: Stream, interval_ms: i64) -> bool {
+    let pace = std.num.max(point.interval_ms, point.earlier_ms)
+    pace > 0 && interval_ms > 3 * std.num.max(pace, LEAST_PACE_MS)
 }
 
 /// What was counted between two moments.
@@ -526,8 +537,6 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
         value: row.value,
         sum: row.sum,
         buckets: if reading.type is .Histogram && row.distribution is .Some(text) { .Some(read_buckets(text, mut group.bounds)) } else { .None },
-        interval_ms: .None,
-        is_cut: false,
     }
     if reading.type is .Summary && step >= 0 && row.distribution is .Some(text) { group.cells[step.to_u64()].set_quantiles(text, place) }
     if reading.type is .Gauge && step >= 0 && row.value.finite() is .Some(value) {
@@ -554,11 +563,16 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
     let interval_ms = new.time_ms - streams[at].time_ms
     // Of two points in one millisecond, the higher one is the later.
     if reading.has_resets && interval_ms == 0 && new.value.minus(streams[at].value) < 0.0 { return }
-    let is_gap = streams[at].is_cut || streams[at].interval_ms is .Some(before) && interval_ms > 3 * before
+    // Two long pauses in a row are a slower pace.
+    let is_pause = streams[at].is_overdue(interval_ms) && !streams[at].is_after_gap
+    let is_gap = streams[at].is_cut || is_pause
     if reading.is_level { group.hold(window, streams[at], .Some(step), is_gap, reading.type is .Gauge) }
     if !reading.is_delta && !(reading.type is .Gauge) { group.add(window, streams[at].flow_to(new, reading.has_resets, is_gap), mut budget)? }
     new.first_ms = streams[at].first_ms
-    new.interval_ms = if interval_ms > 0 { .Some(interval_ms) } else { streams[at].interval_ms }
+    let is_pace = !is_gap && interval_ms > 0
+    new.interval_ms = if is_pace { interval_ms } else { streams[at].interval_ms }
+    new.earlier_ms = if is_pace { streams[at].interval_ms } else { streams[at].earlier_ms }
+    new.is_after_gap = is_pause
     // The last one is the latest, and the first one goes if there are too many.
     let _ = streams.try_remove(at)
     streams.push(new)

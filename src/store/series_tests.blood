@@ -111,6 +111,25 @@ test "the increase between two points is spread over the steps between them, and
     }
 }
 
+test "an early flush makes no gap of the usual pause behind it, and neither does a slower pace" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("sum", MONOTONIC, counter(UNKNOWN, [(1, 2), (2, 4), (62, 124), (122, 244), (182, 364), (242, 484)], label("app", "flush")))?
+            // Every 30 s, and from then on every 100 s, after a first long pause.
+            send_points("sum", MONOTONIC, counter(UNKNOWN, [(-250, 0), (-220, 30), (-100, 150), (0, 250), (100, 350), (200, 450)], label("app", "slow")))?
+            for group in metric_series(SeriesFilter { group_by: .Some("app"), step_ms: 15_000, ..five_minutes() })?[0].groups {
+                let sum: f64 = 0.0
+                for point in group.points { sum += point.stats.increase ?? 0.0 }
+                assert (sum - (group.total.increase ?? 0.0)).abs() < 0.001
+                assert group.points.len() == if group.group == .Some("flush") { 17 } else { 14 }
+            }
+        }
+    }
+}
+
 test "a delta series counts each point since its start" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
