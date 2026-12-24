@@ -99,3 +99,9 @@ test "names that a list repeats for each span count each time" {
         }
     }
 }
+
+test "the advice has a limit that fits" {
+    let found = Found { rows: 5, bytes: 125_000_000 }
+    let message = try { found.check(100_000_000, "They have", "limit=<n>")?; "" } catch { TooLarge { message } => message }
+    assert message == "They have 125 MB, and at most 100 MB are read at once. limit=2"
+}

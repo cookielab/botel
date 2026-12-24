@@ -255,7 +255,7 @@ pub fn Names.add(mut names: Names, item: botel.SpanItem, max_bytes: u64, advice:
     (Found { rows: names.count, bytes: names.bytes }).check(max_bytes, "The names of the spans have", advice)?
 }
 
-priv fn fewer_of(trace_id: str) -> str { "Read a few of them with /api/spans/search?traceId=$trace_id&lookback=1d&limit=10, or one with botel span <span ID>." }
+priv fn fewer_of(trace_id: str) -> str { "Read a few of them with /api/spans/search?traceId=$trace_id&lookback=1d&limit=<n>, or one with botel span <span ID>." }
 
 priv fn measure_trace(trace_id: str) -> Found needs { sql.Db } fails { sql.Error } {
     sql"SELECT count(*) AS rows, coalesce(sum(${sql.frag(SPAN_BYTES_READ)}), 0) AS bytes FROM spans WHERE trace_id = $trace_id".query_one<Found>()?

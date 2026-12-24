@@ -306,7 +306,7 @@ priv fn ids_within(picked: [Picked], max_bytes: u64, what: str, advice: str) -> 
     std.json.encode([row.id for row in picked])
 }
 
-priv const FEWER_SPANS: str = "Use more filters, or a smaller limit as in /api/spans/search?limit=10."
+priv const FEWER_SPANS: str = "Use more filters, or a smaller limit as in /api/spans/search?limit=<n>."
 
 priv fn query_spans(wanted: [sql.Query], limit: u64, max_bytes: u64) -> Vec<SpanRow> needs { sql.Db } fails { sql.Error, TooLarge } {
     // Picks the rows before it reads them whole, because sorting all matches with their attributes takes twice as long.

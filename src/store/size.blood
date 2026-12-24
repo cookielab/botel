@@ -20,10 +20,13 @@ pub struct Found {
     pub bytes: u64,
 }
 
-/// Fails if `found` has over `limit` bytes. `what` it is and `advice` how to get less are for the message.
+/// Fails if `found` has over `limit` bytes. `what` it is and `advice` how to get less are for the message. `<n>` in the advice
+/// becomes how many rows of this size may be read. A page reads one more, to see whether it is the last.
 pub fn Found.check(found: Found, limit: u64, what: str, advice: str) fails { TooLarge } {
     let bytes = found.bytes + found.rows * READ_ROW_BYTES
-    if bytes > limit { fail TooLarge { message: "$what ${megabytes(bytes)}, and at most ${megabytes(limit)} are read at once. $advice" } }
+    if bytes <= limit { return }
+    let count = std.num.max((limit / (bytes / std.num.max(found.rows, 1))).saturating_sub(1), 1)
+    fail TooLarge { message: "$what ${megabytes(bytes)}, and at most ${megabytes(limit)} are read at once. ${advice.replace("<n>", "$count")}" }
 }
 
 priv fn megabytes(bytes: u64) -> str { "${(bytes + 500_000) / 1_000_000} MB" }

@@ -90,9 +90,9 @@ priv const LOG_BYTES_READ: str = "octet_length(body) + octet_length(attributes_j
 /// How to read fewer logs than `filter` finds. Pages and commands have no limit to change, so it names an address.
 priv fn fewer_logs(filter: LogFilter) -> str {
     let path = match (filter.span_id, filter.trace_id) {
-        (.Some(id), _) => "/api/spans/$id/logs?lookback=365d&limit=10",
-        (_, .Some(id)) => "/api/traces/$id/logs?lookback=365d&limit=10",
-        _ => return "Use more filters, or a smaller limit as in /api/logs?limit=10.",
+        (.Some(id), _) => "/api/spans/$id/logs?lookback=365d&limit=<n>",
+        (_, .Some(id)) => "/api/traces/$id/logs?lookback=365d&limit=<n>",
+        _ => return "Use more filters, or a smaller limit as in /api/logs?limit=<n>.",
     }
     "Read a few of them with $path"
 }
