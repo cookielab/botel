@@ -203,6 +203,28 @@ test "a sum that is not monotonic has its value, and can decrease" {
     }
 }
 
+test "the last value of a series holds to the newest step, unless its next point is overdue" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Only the first process has reported in the newest minute. The fourth one has ended.
+            let processes: Vec<(i64, [i64; 3])> = [(100, [170, 230, 290]), (200, [110, 170, 230]), (300, [115, 175, 235]), (900, [10, 40, 70])]
+            for i in 0..processes.len() {
+                let (value, times) = processes[i]
+                let name = label("process.pid", "$i")
+                let connections: Vec<(i64, i64)> = [ (time, 10) for time in times ]
+                let values: Vec<(i64, i64)> = [ (time, value) for time in times ]
+                send_points("sum", CUMULATIVE, counter(UNKNOWN, connections, name))?
+                send_points("gauge", "\"x\":0", counter(UNKNOWN, values, name))?
+            }
+            let found = [ "${metric.metric.type} ${metric.groups[0].total.last ?? 0.0}: ${std.text.join([ "${point.stats.last ?? 0.0}" for point in metric.groups[0].points ], " ")}" for metric in metric_series(five_minutes())? ]
+            expect_lines(found, ["gauge 200.0: 900.0 466.666666667 200.0 200.0 200.0", "sum 30.0: 10.0 30.0 30.0 30.0 30.0"])
+        }
+    }
+}
+
 test "an up-down counter with a single point has its value, also if that is its start" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

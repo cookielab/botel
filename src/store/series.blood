@@ -81,6 +81,7 @@ priv struct Window {
     steps: i64,
     /// The last point of the whole metric.
     last_ms: i64,
+    now_ms: i64,
 }
 
 /// The step with this time. It is negative before the window.
@@ -356,7 +357,7 @@ priv fn Group.add(mut group: Group, window: Window, flow: Flow, mut budget: Budg
     if group.counts > MAX_COUNTS || group.bounds.len() > MAX_BOUNDS { fail TooLarge { message: "The histograms have too many buckets for so many steps. Ask for a longer step, or for fewer series with a filter." } }
 }
 
-/// Ends the point of a gauge or level, before one in the step `next` or for good. Its value holds until then, but not over a gap.
+/// Ends the point of a gauge or level, before one in the step `next` or for good. Its value holds until then, but not over a gap. The step after the window stands for a point that is still to come.
 priv fn Group.hold(mut group: Group, window: Window, point: Stream, next: Option<i64>, is_gap: bool, is_gauge: bool) {
     let step = window.step(point.time_ms)
     let .Some(value) = point.value.finite() else { return }
@@ -370,18 +371,23 @@ priv fn Group.hold(mut group: Group, window: Window, point: Stream, next: Option
     }
 }
 
-/// Whether another process has taken over from the one of `old` in the same step, so that only its value is the last one there.
-priv fn is_replaced(old: Stream, streams: [Stream], window: Window) -> bool {
-    for new in streams { if new.start_ms is .Some(start) && start >= old.time_ms && new.first_ms > old.time_ms && window.step(new.first_ms) == window.step(old.time_ms) { return true } }
-    false
+/// The first point of a process that has taken over from the one of `old`.
+priv fn successor(old: Stream, streams: [Stream]) -> Option<i64> {
+    for new in streams { if new.start_ms is .Some(start) && start >= old.time_ms && new.first_ms > old.time_ms { return .Some(new.first_ms) } }
+    .None
 }
 
 /// Ends the series whose streams these are.
 priv fn Group.end_series(mut group: Group, window: Window, mut streams: Vec<Stream>, reading: Reading) {
     let is_present = false
     for stream in streams {
-        is_present = is_present || stream.time_ms >= window.start_ms
-        if reading.is_level && !is_replaced(stream, streams, window) { group.hold(window, stream, .None, false, reading.type is .Gauge) }
+        let next = successor(stream, streams)
+        // Its next point is still to come.
+        let is_awaited = next is .None && !stream.is_cut && stream.interval_ms > 0 && !stream.is_overdue(window.now_ms - stream.time_ms)
+        is_present = is_present || is_awaited || stream.time_ms >= window.start_ms
+        if !reading.is_level { continue }
+        let until: Option<i64> = if next is .Some(first_ms) { .Some(window.step(first_ms)) } else if is_awaited { .Some(window.steps) } else { .None }
+        group.hold(window, stream, until, !is_awaited, reading.type is .Gauge)
     }
     if is_present { group.series_count += 1 }
     streams.clear()
@@ -710,7 +716,7 @@ pub fn metric_series(filter: SeriesFilter) -> Vec<botel.MetricSeries> needs { sq
 priv fn metric_series_in_tx(filter: SeriesFilter) -> Vec<botel.MetricSeries> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
     let budget = Budget { end_ns: std.sys.Clock.now() + filter.max_ms * 1_000_000, max_ms: filter.max_ms }
     let start_ms = filter.start_ms()
-    let window = Window { start_ms, step_ms: filter.step_ms, steps: (filter.now_ms - start_ms) / filter.step_ms + 1, last_ms: filter.now_ms }
+    let window = Window { start_ms, step_ms: filter.step_ms, steps: (filter.now_ms - start_ms) / filter.step_ms + 1, last_ms: filter.now_ms, now_ms: filter.now_ms }
     let metrics = list_metrics(start_ms, filter.service, .Some(filter.name.clone()), MAX_NAMESAKES + 1)?
     // One period more, for the points right before the window.
     let periods = list_periods(period_of(start_ms) - 1, period_of(filter.now_ms))?
