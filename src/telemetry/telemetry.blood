@@ -152,6 +152,17 @@ pub fn log_context(context: otel.SpanContext) -> std.log.SpanContext {
     }
 }
 
+/// How long the other server may take to accept a connection. The end of a task waits for that.
+priv const CONNECT_S: i64 = 1
+
+/// Gives up connecting after `CONNECT_S`. `log.otlp` allows 5 s and has no setting for it.
+pub layer QuickConnect: std.sys.Net needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: CONNECT_S, nsec: 0 }))?
+    }
+    ..
+}
+
 /// Sends what waits to the OTLP server at `endpoint` once a second until `stop` is set, and then a last time if `sends_last`.
 /// Nothing is sent twice, because a log that is stored twice stays twice. What fails goes to stderr, because a log would have
 /// to be sent too.

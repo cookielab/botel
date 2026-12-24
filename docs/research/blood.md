@@ -24,7 +24,7 @@ Researched 2026-12-22 against Blood 0.0.19 (`anomalyco/blood` at `dd1c870d`, rel
 - Probed on 0.0.21: a forked task cannot use `std.sys.Env` or another service that isn't `shareable`, also through a function that it calls. Read the environment before.
 - Probed on 0.0.21: a layer for a `shareable` service can own a channel, as `File.Open` in `sqlite/pool.blood` does, but it cannot borrow one through a parameter. The layer of a service that isn't `shareable` can, and one task can use it.
 - Probed on 0.0.21: `match` on a borrowed enum copies its payload. In a layer around `sql.Db`, that copied all rows of each statement. `match move` doesn't.
-- Probed on 0.0.21: cancelling a task ends a request of `http.ClientFetch` that waits for its socket, but not `std.sys.Dns`, which is `getaddrinfo` and can take 10 s.
+- Probed on 0.0.21: cancelling a task ends a request of `http.ClientFetch` that waits for an answer, but not `std.sys.Net.connect`, which goes on until its timeout, and not `std.sys.Dns`, which is `getaddrinfo` and can take 10 s. `log.otlp` allows 5 s for connecting and has no setting for it, but a layer around `std.sys.Net` can shorten that.
 - No way to embed files in a binary was found, so web assets ship beside it.
 - A package can compile and link C sources through its `ffi` field. (`docs/guide/ffi.md`)
 - `Map` is not safe against hostile keys. Use `std.SecureMap` for keys that come from telemetry.

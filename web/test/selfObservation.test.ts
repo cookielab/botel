@@ -1,7 +1,9 @@
+import { once } from "node:events"
 import { createServer as createHttpServer } from "node:http"
-import { type AddressInfo, createServer, type Server } from "node:net"
+import { type AddressInfo, connect, createServer, type Server } from "node:net"
 import { DatabaseSync } from "node:sqlite"
 import { setTimeout as sleep } from "node:timers/promises"
+import { Worker } from "node:worker_threads"
 import { Effect } from "effect"
 import { expect, onTestFinished, test } from "vitest"
 import { startBotel, temporaryDatabase } from "./botel.ts"
@@ -124,4 +126,35 @@ test("a server that never answers slows neither requests nor the stop", async ()
 	expect(await botel.stop()).toBe(0)
 	expect(performance.now() - stoppedAt).toBeLessThan(2500)
 	expect(botel.output.stderr.match(/cannot send its own telemetry/g)).toHaveLength(1)
+}, 30_000)
+
+/** Listens, but lets nobody in: its thread sleeps and the few places for connections that wait are taken. */
+const startFullServer = async () => {
+	const worker = new Worker(`
+		const server = require("node:net").createServer().listen({ port: 0, host: "127.0.0.1", backlog: 1 }, () => {
+			require("node:worker_threads").parentPort.postMessage(server.address().port)
+			setImmediate(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0))
+		})`, { eval: true })
+	onTestFinished(() => void worker.terminate())
+	const port = await new Promise<number>((listening) => worker.once("message", listening))
+	const isLetIn = () => {
+		const socket = connect(port, "127.0.0.1").on("error", () => {})
+		onTestFinished(() => void socket.destroy())
+		return Promise.race([once(socket, "connect").then(() => true), sleep(500, false)])
+	}
+	await expect.poll(isLetIn, { timeout: 10_000 }).toBe(false)
+	return `http://127.0.0.1:${port}`
+}
+
+test("a server that lets nobody connect does not delay the stop", async () => {
+	const target = await startFullServer()
+	const times = await Promise.all([1100, 1400, 1700].map(async (wait) => {
+		const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: target })
+		await fetch(`${botel.url}/api/services`)
+		await sleep(wait)
+		const stoppedAt = performance.now()
+		expect(await botel.stop()).toBe(0)
+		return performance.now() - stoppedAt
+	}))
+	expect(Math.max(...times)).toBeLessThan(2500)
 }, 30_000)
