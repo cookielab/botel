@@ -158,7 +158,7 @@ test "what is copied cannot control a terminal, and values keep their newlines" 
     let ids = "traceId=tone  two spanId=sone  two"
     let url = "http://127.0.0.1:1/trace/tone%0A%1B%5B2J%1B%5B201~%1B%5D0%3Bt%07%09two%E2%80%AE%C2%9B%0D?span=sone%0A%1B%5B2J%1B%5B201~%1B%5D0%3Bt%07%09two%E2%80%AE%C2%9B%0D"
     // A tab becomes a space, so that words stay apart. The long value is whole.
-    assert take_texts(mut screen) == ["traceId=tone  two", ids.clone(), url, "long ".repeat(3000), "one\n two", "one\n two", "one\n two"]
+    assert take_texts(mut screen) == ["traceId=tone  two", ids.clone(), url, "long ".repeat(3000), "one\n two", "one  two", "one\n two"]
 
     send(mut screen, "\t")
     answer_logs(mut screen, logs)
@@ -399,4 +399,14 @@ test "when the list cannot be loaded the open trace still is, and the footer say
     paint(mut screen)
     assert take_loads(mut screen) == "logs t" && screen.terminal_app.row(39).contains("no such table: traces")
     assert screen.app.place == .Waterfall && selected_id(screen) == "a"
+}
+
+test "an ID stays on one line when it is copied from a span, also in a warning" {
+    let id = "ABC\nrm -rf x\nDEF"
+    let span = botel.Span { parent_span_id: .Some(id.clone()), warnings: ["missing span $id (1 child)"], ..span_of(id, 0) }
+    let screen = show_trace([span])
+    send(mut screen, "\r\r")
+    let _ = take_texts(mut screen)
+    send(mut screen, "yjyjy")
+    assert take_texts(mut screen) == ["missing span ABC rm -rf x DEF (1 child)", "ABC rm -rf x DEF", "ABC rm -rf x DEF"]
 }

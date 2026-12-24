@@ -953,7 +953,7 @@ priv fn App.target(app: App) -> Result<(str, Option<str>), str> {
 priv fn App.copy_selected(mut app: App, now: u64) {
     if app.place == .Span {
         let .Some(entry) = app.trace.content.entries.get_cloned(app.trace.content.selected) else { return }
-        let text = copied(entry.text())
+        let text = entry.text()
         let shown = ui.tokens.fit(one_line(text), 40, .Right)
         app.effects.push(.Copy { text, done: if entry.key.is_empty() { "Copied $shown" } else { "Copied ${entry.key}: $shown" } })
         return

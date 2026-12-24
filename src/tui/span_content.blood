@@ -21,10 +21,11 @@ pub struct Entry {
     pub attributes: Vec<(str, str)> = [],
 }
 
-/// What `y` copies.
+/// What `y` copies. IDs are one line, because a shell runs what is pasted before a line break. Warnings are about IDs.
 pub fn Entry.text(entry: Entry) -> str {
-    if !entry.value.is_empty() || entry.attributes.is_empty() { return entry.value.clone() }
-    std.text.join(["$key: $value" for (key, value) in entry.attributes], "\n")
+    if entry.section is .Span | .Warnings { return one_line(entry.value) }
+    if !entry.value.is_empty() || entry.attributes.is_empty() { return copied(entry.value) }
+    copied(std.text.join(["$key: $value" for (key, value) in entry.attributes], "\n"))
 }
 
 priv fn read_attributes(json: str) -> Vec<(str, str)> fails { std.json.Bad } {
