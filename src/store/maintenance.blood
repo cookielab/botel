@@ -584,9 +584,12 @@ priv const LOOKS_PER_SECOND: u64 = 4
 
 /// Waits `seconds` for the next pass and keeps the write-ahead log short meanwhile. Returns true if `stop` came first.
 pub fn rest(seconds: u64, mut progress: Progress, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
-    for _ in 0..seconds * LOOKS_PER_SECOND {
+    let end = std.sys.Clock.now() + seconds * 1_000_000_000
+    while std.sys.Clock.now() < end {
         if stop.wait_timeout(1_000_000_000 / LOOKS_PER_SECOND) { return true }
-        provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? }
+        let look = try { provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? } }
+        // A large request can hold the writer for longer than this waits. The next look comes soon.
+        if !(look is .Err(sql.Error.Busy)) { look? }
     }
     false
 }

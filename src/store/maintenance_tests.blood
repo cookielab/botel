@@ -495,6 +495,46 @@ test "the write-ahead log starts over between two passes" {
     }
 }
 
+/// Has the writer until some time after `taken` is set.
+priv fn hold_writer(taken: std.sync.WaitFlag) needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    provide { sqlite.Connection(.Writer) } {
+        taken.notify_all()
+        std.sys.Clock.sleep(std.time.millis(600))
+    }
+}
+
+test "a look at the log that doesn't get the writer is skipped, and any other failure is not" {
+    provide { std.sys.Host, sqlite.Sys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let taken = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move taken)
+        let progress = Progress { long_log: 100 }
+        provide { sqlite.File.Open(path, writer_wait: std.time.millis(50)) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = store_logs("api", [ log(NOW, "filler ".repeat(100), .None, .None)? for _ in 0..1000 ])?
+            }
+            scope {
+                let holder = fork { hold_writer(taken)? }
+                let _ = taken.wait_timeout(5_000_000_000)
+                assert (try rest(1, mut progress, stop)) == .Ok(false)
+                holder.join()?
+            }
+            // A later look got it. The next write goes to the start of the log.
+            provide { sqlite.Connection(.Writer) } {
+                let _ = store_logs("api", [log(NOW, "next", .None, .None)?])?
+                assert sql"PRAGMA wal_checkpoint(NOOP)".query_one<Checkpoint>()?.log < 100
+            }
+        }
+        // This one has no writer.
+        provide { sqlite.File.Open(path, read_only: true) } { assert (try rest(1, mut progress, stop)) == .Err(sql.Error.Usage) }
+    }
+}
+
 test "compacting ends while requests add as much as three clients do" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
