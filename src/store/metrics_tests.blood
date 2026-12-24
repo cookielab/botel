@@ -79,6 +79,9 @@ test "a point that is sent again is stored once, and another of the same millise
             assert stored_points()? == ["0 NULL 'NaN' NULL NULL NULL NULL NULL", "0 NULL 1 NULL NULL NULL NULL NULL", "0 NULL 2.5 NULL NULL NULL NULL NULL"]
             let (counted, there) = metric_bytes()?
             assert counted == there
+            // Two of these have the same 32 bits in their hash.
+            for value in ["0", "67860", "29425"] { let _ = store_metrics("", "", gauge("m", 1, value, ""))? }
+            assert sql"SELECT count(*) FROM metric_points WHERE time_ms = ${NOW + 1}".scalar<i64>()? == 3
         }
     }
 }

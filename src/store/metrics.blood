@@ -215,7 +215,7 @@ priv fn write_point(tx: sql.Tx, series_id: i64, point: PointRecord) -> i64 needs
     if same is .Some(_) { return 0 }
     // From its content, so the same one gets the same variant. Looking through all points of the millisecond could take hours.
     let content = "${point.start_ms ?? 0} ${point.value} ${point.count} ${point.sum} ${point.min} ${point.max} ${point.distribution ?? ""}"
-    let variant = std.hash.xxh64(content, 0) % 0xffff_ffff + 1
+    let variant = std.hash.xxh64(content, 0) % std.i64.MAX.to_u64() + 1
     insert_point(tx, series_id, point, variant.to_i64())? ?? 0
 }
 
