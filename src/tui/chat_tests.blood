@@ -225,3 +225,18 @@ test "an answer of a tool that is empty says so, and is not taken for its call" 
     send(mut screen, "y")
     assert take_texts(mut screen).is_empty() && screen.terminal_app.contains("nothing was copied")
 }
+
+test "n and N in an open conversation load the next one that the filter finds" {
+    let spans = call_spans()
+    spans.push(botel.Span { operation_name: "ai.streamText", ..span_of("second", 1, .Some("root")) })
+    let screen = show_trace(spans, 100, 30)
+    send(mut screen, "\r/stream\rn\r")
+    answer_call(mut screen, fixture("short"))
+    let first = selected_id(screen)
+    for keys in ["n", "N"] {
+        let _ = take_loads(mut screen)
+        send(mut screen, keys)
+        assert take_loads(mut screen) == "call ${selected_id(screen)}" && screen.terminal_app.contains("Loading conversation...")
+    }
+    assert selected_id(screen) == first
+}

@@ -996,6 +996,7 @@ priv fn App.on_trace_key(mut app: App, code: u32, now: u64) {
     } else if code == 'n' || code == 'N' {
         let page = app.span_page()
         if !app.trace.filter_text.is_empty() && !app.trace.move_to_match(code == 'n', page) { app.say("No matches", now) }
+        app.load_call()
     } else if app.place == .Waterfall {
         let page = app.span_page()
         if code == 'h' || code == terminal.KEY_LEFT { app.trace.step(false, page) }
