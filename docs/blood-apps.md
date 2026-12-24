@@ -13,12 +13,13 @@ You need the archive `botel-<version>-linux-<arch>.tar.gz` for your machine, fro
 
 Both need glibc 2.34 or newer, as in Debian 12, Ubuntu 22.04 or RHEL 9. Alpine doesn't work, because it has another C library, and its package `gcompat` doesn't help.
 
-In the directory with the archive:
+In the directory with the archive, with its name in the first line:
 
 ```sh
+name=botel-0.1.0-linux-arm64
 mkdir -p ~/.local/share ~/.local/bin
-tar -xzf botel-*-linux-*.tar.gz -C ~/.local/share
-ln -sfn ~/.local/share/botel-*-linux-*/botel ~/.local/bin/botel
+tar -xzf "$name.tar.gz" -C ~/.local/share
+ln -sfn ~/.local/share/"$name"/botel ~/.local/bin/botel
 export PATH="$HOME/.local/bin:$PATH"
 botel start
 ```
@@ -27,7 +28,7 @@ botel start
 
 `botel start` runs one server in the background for all your projects, and returns once it stores telemetry. The `url` in its output is `http://127.0.0.1:27686`. `botel status` says what runs, and `botel stop` stops it.
 
-To update, remove the old directory, install the new archive the same way and run `botel restart`. Your data is in `~/.local/state/botel` and stays.
+To update, install the new archive the same way and run `botel restart`. Then you can delete the old directory in `~/.local/share`. Your data is in `~/.local/state/botel` and stays.
 
 ## Send traces and logs
 
