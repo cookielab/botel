@@ -222,6 +222,28 @@ test "what the first point counts depends on what is known about the time before
     }
 }
 
+test "a start that is not known goes on with the points before, also over ten minutes and with a reset" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // The second time, the Collector restarts where a period begins.
+        let shifts: [i64; 2] = [0, 570]
+        for shift in shifts {
+            provide { sqlite.File.Open(dir.join("$shift.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+                set_up()?
+                let sent: Vec<(str, i64, i64)> = [("a", 1020, 1030), ("b", 50, 60)]
+                for (target, first, second) in sent {
+                    let name = label("target", target)
+                    let before = counter(shift + 10, [(shift + 10, 1000), (shift + 20, 1010)], name)
+                    send_points("sum", MONOTONIC, "$before,${counter(shift + 30, [(shift + 30, first), (shift + 40, second)], name)}")?
+                }
+                let window = SeriesFilter { group_by: .Some("target"), since_ms: ZERO + shift * 1000, now_ms: ZERO + (shift + 299) * 1000, ..five_minutes() }
+                assert totals(window)? == ["b 1 70.0", "a 1 30.0"]
+            }
+        }
+    }
+}
+
 test "a new series counts since the export before, whatever its attributes are called" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

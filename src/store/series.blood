@@ -481,16 +481,19 @@ priv fn more_buckets(new: Option<Buckets>, old: Option<Buckets>) -> Option<Bucke
     .Some(Buckets { bounds: a.bounds, counts: [ a.counts[i] - b.counts[i] for i in 0..a.counts.len() ] })
 }
 
-/// What was counted until the first point of a stream, if that is known.
-priv fn first_flow(point: Stream, series: SeriesRow, window: Window, mut exports: std.Map<(i64, i64), Option<i64>>) -> Option<Flow> needs { sql.Db } fails { sql.Error } {
-    // From before the window, only the export right before the point says when it was counted.
-    let from_ms: Option<i64> = .None
-    if point.start_ms is .Some(start) && start >= window.start_ms && start < point.time_ms { from_ms = .Some(start) }
-    if series.first_period == period_of(point.time_ms) {
-        if export_before(series.metric_id, point.time_ms, mut exports)? is .Some(export) { from_ms = .Some(std.num.max(from_ms ?? export, export)) }
+/// Since when the value of the first point of a stream was counted, if that is known.
+priv fn counted_since(point: Stream, is_first: bool, series: SeriesRow, window: Window, mut exports: std.Map<(i64, i64), Option<i64>>) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let start: Option<i64> = if point.start_ms is .Some(ms) && ms < point.time_ms { .Some(ms) } else { .None }
+    if is_first && series.first_period == period_of(point.time_ms) && export_before(series.metric_id, point.time_ms, mut exports)? is .Some(export) {
+        return .Some(std.num.max(start ?? export, export))
     }
-    let .Some(from) = from_ms else { return .None }
-    .Some(Flow { from_ms: from, to_ms: point.time_ms, amount: point.value.finite() ?? 0.0, sum: point.sum.finite(), buckets: point.buckets.clone(), is_first: true, is_delta: false, is_gap: false })
+    // It isn't known when something was counted that began before the window.
+    if start is .Some(ms) && ms >= window.start_ms { start } else { .None }
+}
+
+/// All that the point has, as counted since `from_ms`.
+priv fn Stream.flow_since(point: Stream, from_ms: i64, is_delta: bool) -> Flow {
+    Flow { from_ms, to_ms: point.time_ms, amount: point.value.finite() ?? 0.0, sum: point.sum.finite(), buckets: point.buckets.clone(), is_first: true, is_delta, is_gap: false }
 }
 
 /// What was counted between two points of a stream.
@@ -534,11 +537,14 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
     if reading.is_delta {
         let before = if streams.is_empty() { row.time_ms } else { streams[0].time_ms }
         let from_ms = std.num.min(row.start_time_ms ?? before, row.time_ms)
-        group.add(window, Flow { from_ms, to_ms: row.time_ms, amount: new.value.finite() ?? 0.0, sum: new.sum.finite(), buckets: new.buckets.clone(), is_first: true, is_delta: true, is_gap: false }, mut budget)?
+        group.add(window, new.flow_since(from_ms, true), mut budget)?
     }
-    let .Some(at) = streams.find_index({ stream => stream.start_ms == new.start_ms }) else {
+    let found = streams.find_index { stream => stream.start_ms == new.start_ms }
+    // A start that isn't before the point isn't known. Such a stream goes on with the last one of the series.
+    if found is .None && !streams.is_empty() && (new.start_ms ?? new.time_ms) >= new.time_ms { found = .Some(streams.len() - 1) }
+    let .Some(at) = found else {
         if !reading.is_delta && !(reading.type is .Gauge) && row.time_ms > window.start_ms {
-            if first_flow(new, series, window, mut exports)? is .Some(flow) { group.add(window, flow, mut budget)? }
+            if counted_since(new, streams.is_empty(), series, window, mut exports)? is .Some(from_ms) { group.add(window, new.flow_since(from_ms, false), mut budget)? }
         }
         let size = if new.buckets is .Some(buckets) { buckets.counts.len() } else { 0 }
         if streams.len() >= std.num.clamp(MAX_COUNTS / std.num.max(size, 1), 1, MAX_STREAMS) { let _ = streams.try_remove(0) }
@@ -553,7 +559,9 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
     if !reading.is_delta && !(reading.type is .Gauge) { group.add(window, streams[at].flow_to(new, reading.has_resets, is_gap), mut budget)? }
     new.first_ms = streams[at].first_ms
     new.interval_ms = if interval_ms > 0 { .Some(interval_ms) } else { streams[at].interval_ms }
-    streams[at] = new
+    // The last one is the latest, and the first one goes if there are too many.
+    let _ = streams.try_remove(at)
+    streams.push(new)
 }
 
 /// The value of the attribute `key` of the series `s`, or else of its resource, which `m` has in the column `of_resource`.
