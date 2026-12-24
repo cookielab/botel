@@ -172,7 +172,7 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: 
         let is_full = held.with({ mut held => held.unread() }) > MAX_UNREAD
         let now_ms = ticks()
         let conn = meta.conn_id.raw()
-        let is_late = held.with { mut held => held.is_late(conn, now_ms) }
+        let is_late = is_large(req) && held.with({ mut held => held.is_late(conn, now_ms) })
         defer held.with { mut held => held.finish(conn) }
         .Reply(match meta.route_id {
             TRACES_ROUTE | LOGS_ROUTE if is_late => failure(503, "the database is busy"),

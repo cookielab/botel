@@ -192,6 +192,35 @@ test "borrowing waits its time and then fails with Busy" {
     }
 }
 
+priv fn hold_writer(taken: std.sync.WaitFlag) needs { File, Sys, std.sys.Clock } fails { sql.Error } {
+    provide { Connection(.Writer) } {
+        taken.notify_all()
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+test "a patient writer waits as long as somebody else has the connection" {
+    provide { std.sys.Host, Sys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, writer_wait: std.time.millis(50)) } {
+            provide { Connection(.Writer) } { sql.exec_script("CREATE TABLE t(x)")? }
+            let taken = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move taken)
+            scope {
+                let holder = fork { hold_writer(taken)? }
+                let _ = taken.wait_timeout(5_000_000_000)
+                assert (try insert_as_writer(1)) is .Err(sql.Error.Busy)
+                let stored = try { provide { Connection(.PatientWriter) } { insert(2)? } }
+                holder.join()?
+                stored?
+            }
+            assert count_as_reader()? == 1
+        }
+    }
+}
+
 test "a statement that fails gives its connection back" {
     provide { std.sys.Host, Sys } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?

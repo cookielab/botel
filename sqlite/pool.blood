@@ -22,7 +22,8 @@ pub enum Access {
     /// A reader for one of several answers that are made at once.
     SmallReader,
     Writer,
-    /// The writer for work that is short, but worth waiting twice as long.
+    /// The writer for work that is lost if it doesn't get it. It waits as long as others have the writer, but no longer for the
+    /// lock of another process.
     PatientWriter,
     /// The writer without a deadline, for work that isn't a request. It still waits no longer for locks.
     Upkeep,
@@ -139,17 +140,20 @@ priv fn close_pool(move pool: Pool) needs { Sys } {
 }
 
 priv fn take_from(pool: Pool, access: Access) -> Conn fails { sql.Error } {
+    // Whoever has the writer gives it back in any case.
+    let conn = if access is .PatientWriter { pool.writer.recv() catch { std.sync.ChannelClosed { .. } => fail .Usage } } else { take_in_time(pool, access)? }
+    conn.deadline = if access is .Upkeep { NO_DEADLINE } else { pool.deadline }
+    conn.max_result = if access is .SmallReader { pool.small_result } else { pool.max_result }
+    move conn
+}
+
+priv fn take_in_time(pool: Pool, access: Access) -> Conn fails { sql.Error } {
     let received = match access {
         .Reader | .SmallReader => pool.readers.recv_timeout(pool.reader_wait.ns.to_u64()),
-        .Writer | .Upkeep => pool.writer.recv_timeout(pool.writer_wait.ns.to_u64()),
-        .PatientWriter => pool.writer.recv_timeout(2 * pool.writer_wait.ns.to_u64()),
+        .Writer | .PatientWriter | .Upkeep => pool.writer.recv_timeout(pool.writer_wait.ns.to_u64()),
     }
     match move received {
-        .Ok(conn) => {
-            conn.deadline = if access is .Upkeep { NO_DEADLINE } else { pool.deadline }
-            conn.max_result = if access is .SmallReader { pool.small_result } else { pool.max_result }
-            move conn
-        },
+        .Ok(conn) => move conn,
         .Err(.Timeout) => fail .Busy,
         .Err(.Closed) => fail .Usage,
     }

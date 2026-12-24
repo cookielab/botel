@@ -30,7 +30,7 @@ priv struct IngestedLogs {
     inserted_logs: u64,
 }
 
-/// Small requests can wait longer. They are stored at once when it is their turn, and a full batch before them can take over 5 s.
+/// Small requests wait until it is their turn, because a full batch before them can take longer than exporters try again.
 priv fn writer(body: [u8]) -> sqlite.Access { if body.len <= SMALL_BODY { .PatientWriter } else { .Writer } }
 
 priv fn ingest_traces(body: [u8], is_protobuf: bool) -> u64

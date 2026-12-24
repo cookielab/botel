@@ -15,10 +15,10 @@ priv const MAX_BODIES: u64 = 128 * 1024 * 1024
 priv const SMALL_BODIES: u64 = 32 * 1024 * 1024
 priv const SMALL_BODY: u64 = 1024 * 1024
 
-/// How long a request may wait for the worker of telemetry before it gets 503. Exporters give up after 10 s, and what is stored
-/// later comes twice. A large one takes up to 5 s itself.
+/// How long a large request may wait for its worker before it gets 503. Storing it takes several seconds more, and exporters
+/// give up after 10 s. Small ones wait as long as it takes: after a refusal they would only wait again, until their exporter
+/// gives up and the telemetry is lost.
 priv const MAX_WAIT_MS: u64 = 5000
-priv const MAX_SMALL_WAIT_MS: u64 = 9000
 
 /// The most bytes of answers that clients haven't read yet. Queries get 503 then.
 priv const MAX_UNREAD: u64 = 128 * 1024 * 1024
@@ -116,11 +116,11 @@ pub fn Held.finish(mut held: Held, conn: u64) { held.jobs.retain { job => job.co
 
 /// Whether the request has waited too long for its worker.
 pub fn Held.is_late(held: Held, conn: u64, now_ms: u64) -> bool {
-    for job in held.jobs { if job.conn == conn { return job.since_ms + (if job.body > SMALL_BODY { MAX_WAIT_MS } else { MAX_SMALL_WAIT_MS }) < now_ms } }
+    for job in held.jobs { if job.conn == conn { return job.since_ms + MAX_WAIT_MS < now_ms } }
     false
 }
 
-/// The reactor still holds `bytes` of answers for the connection.
+/// The reactor still has `bytes` of answers for the connection.
 pub fn Held.send(mut held: Held, fd: i32, bytes: u64) {
     for client in mut held.clients { if client.fd == fd { client.unread = bytes } }
 }
@@ -152,7 +152,6 @@ pub layer CountedNet(held: std.sync.Mutex<Held>): std.sys.Net needs { std.sys.Ne
     }
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         let sent = try std.sys.Net.send_from(fd, tx, from)
-        // `tx` stays as it is until the client has read all of it.
         let rest = if sent is .Ok(count) && from + count >= tx.len() { 0 } else { tx.len() }
         let raw = fd.borrow().raw_fd()
         held.with { mut held => held.send(raw, rest) }
@@ -187,6 +186,8 @@ pub fn Pools.release(move pools: Pools) {
 
 priv fn is_telemetry(meta: http.RequestMeta) -> bool { meta.route_id == TRACES_ROUTE || meta.route_id == LOGS_ROUTE }
 
+priv fn is_large(req: http.Request) -> bool { req.body_bytes().len > SMALL_BODY }
+
 /// Milliseconds on a clock that nobody sets.
 priv fn ticks() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
@@ -211,7 +212,7 @@ pub layer Lanes(pools: Pools, held: std.sync.Mutex<Held>): http.WorkerLane needs
         let (now_ms, bytes) = (ticks(), req.body_bytes().len)
         // Before a worker can finish it.
         held.with { mut held => held.submit(conn.raw(), bytes, now_ms) }
-        let result = if is_telemetry(meta) && bytes > SMALL_BODY {
+        let result = if is_telemetry(meta) && is_large(req) {
             provide { http.WorkerLane.FromPool(pools.batches) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
         } else if is_telemetry(meta) {
             provide { http.WorkerLane.FromPool(pools.telemetry) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
