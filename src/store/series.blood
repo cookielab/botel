@@ -79,6 +79,8 @@ priv struct Window {
     start_ms: i64,
     step_ms: i64,
     steps: i64,
+    /// The last point of the whole metric.
+    last_ms: i64,
 }
 
 /// The step with this time. It is negative before the window.
@@ -184,6 +186,8 @@ priv struct Flow {
     buckets: Option<Buckets>,
     /// Nothing was counted before `from_ms`.
     is_first: bool,
+    /// Nothing was counted after `to_ms` either, until another point says so.
+    is_delta: bool,
     is_gap: bool,
 }
 
@@ -330,11 +334,12 @@ priv fn Group.add(mut group: Group, window: Window, flow: Flow, mut budget: Budg
     let last = window.step(if length > 0 { flow.to_ms - 1 } else { flow.to_ms })
     budget.spend((last - first + 1).to_u64() * (1 + if flow.buckets is .Some(buckets) { buckets.counts.len() } else { 0 }))?
     let from_ms = std.num.max(flow.from_ms, window.start_ms)
-    group.counts += group.whole.add(flow, flow.share(from_ms, flow.to_ms), if flow.is_first { window.start_ms } else { from_ms }, flow.to_ms)
+    let end_ms = if flow.is_delta { std.num.max(window.last_ms, flow.to_ms) } else { flow.to_ms }
+    group.counts += group.whole.add(flow, flow.share(from_ms, flow.to_ms), if flow.is_first { window.start_ms } else { from_ms }, end_ms)
     for i in first..=last {
         let step_ms = window.start_ms + i * window.step_ms
         let (from_ms, to_ms) = (std.num.max(flow.from_ms, step_ms), std.num.min(flow.to_ms, step_ms + window.step_ms))
-        group.counts += group.cells[i.to_u64()].add(flow, flow.share(from_ms, to_ms), if flow.is_first { step_ms } else { from_ms }, to_ms)
+        group.counts += group.cells[i.to_u64()].add(flow, flow.share(from_ms, to_ms), if flow.is_first { step_ms } else { from_ms }, std.num.min(end_ms, step_ms + window.step_ms))
         if !flow.is_gap || i == window.step(flow.from_ms) || i == window.step(flow.to_ms) { group.cells[i.to_u64()].is_known = true }
     }
     if group.counts > MAX_COUNTS || group.bounds.len() > MAX_BOUNDS { fail TooLarge { message: "The histograms have too many buckets for so many steps. Ask for a longer step, or for fewer series with a filter." } }
@@ -496,7 +501,7 @@ priv fn first_flow(point: Stream, series: SeriesRow, mut exports: Exports) -> Op
         if exports.before(series.metric_id, point.time_ms)? is .Some(export) { from_ms = .Some(std.num.max(from_ms ?? export, export)) }
     }
     let .Some(from) = from_ms else { return .None }
-    .Some(Flow { from_ms: from, to_ms: point.time_ms, amount: point.value.finite() ?? 0.0, sum: point.sum.finite(), buckets: point.buckets.clone(), is_first: true, is_gap: false })
+    .Some(Flow { from_ms: from, to_ms: point.time_ms, amount: point.value.finite() ?? 0.0, sum: point.sum.finite(), buckets: point.buckets.clone(), is_first: true, is_delta: false, is_gap: false })
 }
 
 /// What was counted between two points of a stream.
@@ -510,6 +515,7 @@ priv fn Stream.flow_to(old: Stream, new: Stream, has_resets: bool, is_gap: bool)
         sum: if is_reset { new.sum.finite() } else { sum },
         buckets: if is_reset { new.buckets.clone() } else { more_buckets(new.buckets, old.buckets) },
         is_first: false,
+        is_delta: false,
         is_gap,
     }
 }
@@ -539,7 +545,7 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
     if reading.is_delta {
         let before = if streams.is_empty() { row.time_ms } else { streams[0].time_ms }
         let from_ms = std.num.min(row.start_time_ms ?? before, row.time_ms)
-        group.add(window, Flow { from_ms, to_ms: row.time_ms, amount: new.value.finite() ?? 0.0, sum: new.sum.finite(), buckets: new.buckets.clone(), is_first: true, is_gap: false }, mut budget)?
+        group.add(window, Flow { from_ms, to_ms: row.time_ms, amount: new.value.finite() ?? 0.0, sum: new.sum.finite(), buckets: new.buckets.clone(), is_first: true, is_delta: true, is_gap: false }, mut budget)?
     }
     let .Some(at) = streams.find_index({ stream => stream.start_ms == new.start_ms }) else {
         if !reading.is_delta && !(reading.type is .Gauge) && row.time_ms > window.start_ms {
@@ -630,11 +636,13 @@ priv fn keep_largest(mut groups: Vec<botel.MetricGroup>, move group: botel.Metri
 /// What the groups of an answer are sorted by.
 priv fn botel.MetricGroup.size(group: botel.MetricGroup) -> f64 { group.total.last ?? group.total.increase ?? group.total.count ?? 0.0 }
 
-priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, window: Window, periods: Vec<i64>, mut budget: Budget) -> botel.MetricSeries
+priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, move window: Window, periods: Vec<i64>, mut budget: Budget) -> botel.MetricSeries
     needs { sql.Db, std.sys.Clock }
     fails { sql.Error, TooLarge }
 {
     let reading = Reading.of(metric)
+    let last_ms = if (try std.time.parse_rfc3339(metric.last_point_at)).ok() is .Some(time) { time.ns / botel.NS_PER_MS } else { filter.now_ms }
+    window.last_ms = std.num.min(last_ms, filter.now_ms)
     let first_period = if periods.is_empty() { std.i64.MAX } else { periods[0] }
     let reader = Reader {
         series: list_series(metric, filter, first_period)?,
@@ -687,7 +695,7 @@ pub fn metric_series(filter: SeriesFilter) -> Vec<botel.MetricSeries> needs { sq
 priv fn metric_series_in_tx(filter: SeriesFilter) -> Vec<botel.MetricSeries> needs { sql.Db, std.sys.Clock } fails { sql.Error, TooLarge } {
     let budget = Budget { end_ns: std.sys.Clock.now() + filter.max_ms * 1_000_000, max_ms: filter.max_ms }
     let start_ms = filter.start_ms()
-    let window = Window { start_ms, step_ms: filter.step_ms, steps: (filter.now_ms - start_ms) / filter.step_ms + 1 }
+    let window = Window { start_ms, step_ms: filter.step_ms, steps: (filter.now_ms - start_ms) / filter.step_ms + 1, last_ms: filter.now_ms }
     let metrics = list_metrics(start_ms, filter.service, .Some(filter.name.clone()), MAX_NAMESAKES + 1)?
     // One period more, for the points right before the window.
     let periods = list_periods(period_of(start_ms) - 1, period_of(filter.now_ms))?

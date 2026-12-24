@@ -124,9 +124,21 @@ test "a delta series counts each point since its start" {
             expect_lines(series_text(five_minutes())?, [
                 "- 2 {increase:50,rate:0.185185185185}",
                 "0 {increase:30,rate:0.5}",
-                "1 {increase:3,rate:0.1}",
-                "3 {increase:5,rate:0.166666666667}",
+                "1 {increase:3,rate:0.05}",
+                "3 {increase:5,rate:0.0833333333333}",
+                // The metric has its last point at 270 s.
                 "4 {increase:12,rate:0.4}",
+            ])
+        }
+        provide { sqlite.File.Open(dir.join("idle.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // 5 errors in the first 10 s, beside one request a second.
+            send_points("sum", "$DELTA,\"isMonotonic\":true", "${counter(0, [(10, 5)], label("status", "error"))},${counter(0, [(290, 290)], label("status", "ok"))}")?
+            expect_lines(series_text(SeriesFilter { group_by: .Some("status"), step_ms: 300_000, ..five_minutes() })?, [
+                "ok 1 {increase:290,rate:1}",
+                "0 {increase:290,rate:1}",
+                "error 1 {increase:5,rate:0.0172413793103}",
+                "0 {increase:5,rate:0.0172413793103}",
             ])
         }
     }
