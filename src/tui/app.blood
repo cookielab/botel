@@ -490,7 +490,8 @@ priv fn App.on_list_key(mut app: App, code: u32, mods: u8, now: u64) {
     else if code == 'k' || code == terminal.KEY_UP { app.move_by(-1) }
     else if code == terminal.KEY_PAGE_DOWN { app.move_by(step) }
     else if code == terminal.KEY_PAGE_UP { app.move_by(-step) }
-    else if code == 'G' || code == terminal.KEY_END { app.move_by(all) }
+    // Not a move, which starts at the first one if the filter hides the selected one.
+    else if code == 'G' || code == terminal.KEY_END { if !app.shown.is_empty() { app.select(app.shown[app.shown.len() - 1]) } }
     else if code == terminal.KEY_HOME || code == 'g' && is_second_g { app.move_by(-all) }
     else if code == 'g' { app.first_g_at = .Some(now) }
     else if code == '[' { app.move_service(false) }

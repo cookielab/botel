@@ -142,3 +142,12 @@ test "a click selects a row, the wheel moves only the rows, and a click closes t
         assert !screen.app.is_help_open && screen.app.selected == 1
     }
 }
+
+test "the last trace is selected at once, also if the filter hides the selected one" {
+    for keys in ["G", "\x1b[F"] {
+        let screen = open_screen(80, 12)
+        answer(mut screen, query("shop"), list_of([row("0", "zero"), row("a", "hit a"), row("b", "hit b"), row("c", "hit c")]))
+        send(mut screen, "/hit\r$keys")
+        assert selected_line(screen).starts_with(" · hit c")
+    }
+}
