@@ -5,8 +5,8 @@ set -euo pipefail
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-# Relative relocations need glibc 2.36.
-BLOOD_NO_RELR=1 blood build botel.main -o "$stage/botel"
+# Relative relocations need glibc 2.36. A cached result can be of older code, see docs/toolchain.md.
+BLOOD_NO_RELR=1 BLOOD_QUERY_V2_COLD=1 blood build botel.main -o "$stage/botel"
 
 # A newer system links the binary against functions that older ones don't have. The guide names this version.
 glibc="$(readelf -V "$stage/botel" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
