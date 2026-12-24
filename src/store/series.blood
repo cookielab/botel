@@ -389,35 +389,23 @@ priv fn Group.finish(move group: Group, name: Option<str>, window: Window, readi
     .Some(botel.MetricGroup { group: name.clone(), series_count: group.series_count, is_estimate: if total.p50 is .Some(_) { .Some(true) } else { .None }, total, points })
 }
 
-/// When applications sent something, as far as it was asked for.
-priv struct Exports {
-    /// The series that tells for each metric.
-    witnesses: std.Map<i64, Option<i64>>,
-    /// The export before a time, for a metric. New series often begin together.
-    known: std.Map<(i64, i64), Option<i64>>,
-}
-
 /// When the application that sends `metric_id` sent something before `time_ms`, in the last ten to twenty minutes. Applications
-/// send all they have at once, so what was not there then had counted nothing.
-priv fn Exports.before(mut exports: Exports, metric_id: i64, time_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    if exports.known.lookup((metric_id, time_ms)) is .Some(export) { return export }
-    if !exports.witnesses.contains(metric_id) {
-        // The series that has been there for the longest time.
-        let found = sql"
-            SELECT s.id FROM metrics m
-            CROSS JOIN metrics other ON other.service_name = m.service_name AND other.resource_json = m.resource_json
-            CROSS JOIN metric_series s ON s.metric_id = other.id
-            WHERE m.id = $metric_id ORDER BY s.first_period, s.last_period DESC LIMIT 1
-        ".scalar_opt<i64>()?
-        exports.witnesses.insert(metric_id, found)
-    }
-    let witness = exports.witnesses.lookup(metric_id) ?? .None
+/// send all they have at once, so what was not there then had counted nothing. `exports` keeps the answers, because new series
+/// often begin together.
+priv fn export_before(metric_id: i64, time_ms: i64, mut exports: std.Map<(i64, i64), Option<i64>>) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if exports.lookup((metric_id, time_ms)) is .Some(known) { return known }
     let period = period_of(time_ms)
     // The metrics of one export can differ by some milliseconds.
     let export = sql"
-        SELECT max(time_ms) FROM metric_points WHERE period IN (${period - 1}, $period) AND series_id = $witness AND time_ms <= ${time_ms - 500}
+        SELECT max(time_ms) FROM (
+            SELECT (SELECT max(time_ms) FROM metric_points WHERE period IN (${period - 1}, $period) AND series_id = s.id AND time_ms <= ${time_ms - 500}) AS time_ms
+            FROM metrics m
+            CROSS JOIN metrics other ON other.service_name = m.service_name AND other.resource_json = m.resource_json
+            CROSS JOIN metric_series s ON s.metric_id = other.id AND s.first_period <= $period AND s.last_period >= ${period - 1}
+            WHERE m.id = $metric_id AND time_ms IS NOT NULL LIMIT 100
+        )
     ".scalar<Option<i64>>()?
-    exports.known.insert((metric_id, time_ms), export)
+    exports.insert((metric_id, time_ms), export)
     export
 }
 
@@ -494,12 +482,12 @@ priv fn more_buckets(new: Option<Buckets>, old: Option<Buckets>) -> Option<Bucke
 }
 
 /// What was counted until the first point of a stream, if that is known.
-priv fn first_flow(point: Stream, series: SeriesRow, window: Window, mut exports: Exports) -> Option<Flow> needs { sql.Db } fails { sql.Error } {
+priv fn first_flow(point: Stream, series: SeriesRow, window: Window, mut exports: std.Map<(i64, i64), Option<i64>>) -> Option<Flow> needs { sql.Db } fails { sql.Error } {
     // From before the window, only the export right before the point says when it was counted.
     let from_ms: Option<i64> = .None
     if point.start_ms is .Some(start) && start >= window.start_ms && start < point.time_ms { from_ms = .Some(start) }
     if series.first_period == period_of(point.time_ms) {
-        if exports.before(series.metric_id, point.time_ms)? is .Some(export) { from_ms = .Some(std.num.max(from_ms ?? export, export)) }
+        if export_before(series.metric_id, point.time_ms, mut exports)? is .Some(export) { from_ms = .Some(std.num.max(from_ms ?? export, export)) }
     }
     let .Some(from) = from_ms else { return .None }
     .Some(Flow { from_ms: from, to_ms: point.time_ms, amount: point.value.finite() ?? 0.0, sum: point.sum.finite(), buckets: point.buckets.clone(), is_first: true, is_delta: false, is_gap: false })
@@ -522,7 +510,7 @@ priv fn Stream.flow_to(old: Stream, new: Stream, has_resets: bool, is_gap: bool)
 }
 
 /// Adds what the next point of a series says. `streams` has the ones before it.
-priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: SeriesRow, place: u64, move row: PointRow, mut streams: Vec<Stream>, mut exports: Exports, mut budget: Budget)
+priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: SeriesRow, place: u64, move row: PointRow, mut streams: Vec<Stream>, mut exports: std.Map<(i64, i64), Option<i64>>, mut budget: Budget)
     needs { sql.Db, std.sys.Clock }
     fails { sql.Error, TooLarge }
 {
@@ -653,7 +641,7 @@ priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, move window
     let limit = std.num.max(std.num.min(filter.limit, MAX_ANSWER_POINTS / window.steps.to_u64()), 1)
     let (groups, found, skipped): (Vec<botel.MetricGroup>, u64, u64) = ([], 0, 0)
     let (group, streams): (Group, Vec<Stream>) = (Group.new(window), [])
-    let exports = Exports { witnesses: std.Map.new(), known: std.Map.new() }
+    let exports: std.Map<(i64, i64), Option<i64>> = std.Map.new()
     let place: u64 = 0
     loop {
         let points = reader.read(reading, filter.now_ms, mut budget)?
