@@ -7,9 +7,9 @@ import { openPage } from "./browser.ts"
 import { askFrom, bundle, dsn, envelope, errorOf, errorsOf, groupsOf, newId, startSite } from "./sentry.ts"
 
 /** Throws the same error twice from one place and once from another, and one that nobody catches. */
-const program = (url: string, service: string) => `
+const program = (url: string, release: string) => `
 import * as Sentry from "sentry"
-Sentry.init({ dsn: ${JSON.stringify(dsn(url, service))}, beforeSend: (event) => event.message === "refused" ? { ...event, event_id: "odd" } : event })
+Sentry.init({ dsn: ${JSON.stringify(dsn(url))}, release: ${JSON.stringify(release)}, beforeSend: (event) => event.message === "refused" ? { ...event, event_id: "odd" } : event })
 const users = new Map()
 function load(id) { if (!users.has(id)) throw new TypeError("no user " + id); return users.get(id) }
 function open(id) { try { document.title = load(id) } catch (error) { Sentry.captureException(error) } }
@@ -23,28 +23,30 @@ setTimeout(() => { throw new RangeError("nobody caught it") }, 50)
 test("pages of another origin report their errors with both versions of the SDK, minified or not", async () => {
 	const botel = await startBotel(temporaryDatabase())
 	const builds = [["v11", "@sentry/browser", false], ["v11min", "@sentry/browser", true], ["v10", "@sentry/browser-10", false], ["v10min", "@sentry/browser-10", true]] as const
-	const messages: Record<string, ReadonlyArray<unknown>> = {}
-	await Promise.all(builds.map(async ([service, sdk, minify]) => {
-		const site = await startSite(await bundle(program(botel.url, service), sdk, minify))
+	/** The errors of a build, newest first. */
+	const errorsOfBuild = async (build: string) => (await errorsOf(botel)).filter(({ release }) => release === build)
+	await Promise.all(builds.map(async ([build, sdk, minify]) => {
+		const site = await startSite(await bundle(program(botel.url, build), sdk, minify))
 		const { page, errors } = await openPage()
 		const statuses: Array<number> = []
 		page.on("response", (response) => response.url().includes("/envelope/") && statuses.push(response.status()))
 		await page.goto(site)
-		await expect.poll(async () => (await groupsOf(botel, service)).length).toBe(3)
+		await expect.poll(async () => (await errorsOfBuild(build)).length).toBe(4)
 		// The page can read every answer, also that for the refused one.
 		expect(new Set(statuses)).toEqual(new Set([200]))
 		await expect.poll(() => errors).toEqual(["nobody caught it"])
-		messages[service] = (await groupsOf(botel, service)).map(({ type, value, count, unhandledCount }) => [type, value, count, unhandledCount])
-		const { event, handled } = await errorOf(botel, (await groupsOf(botel, service))[0]!.lastEventId)
+		const [uncaught, saved, opened, openedBefore] = await errorsOfBuild(build)
+		expect([uncaught, saved, opened, openedBefore].map((error) => error!.value)).toEqual(["nobody caught it", "no user 3", "no user 2", "no user 1"])
+		// The same function throws the last three. Two calls are two groups, also where the names are gone.
+		expect(opened!.groupId).toBe(openedBefore!.groupId)
+		expect(new Set([uncaught, saved, opened].map((error) => error!.groupId)).size).toBe(3)
+		const { event, handled } = await errorOf(botel, uncaught!.eventId)
 		expect(handled).toBe(false)
 		expect(event).toMatchObject({ request: { url: `${site}/` }, exception: { values: [{ stacktrace: { frames: expect.arrayContaining([expect.objectContaining({ in_app: true, lineno: expect.any(Number) })]) } }] } })
 		await page.close()
 	}))
-	// The same function throws all three. Two calls are two groups, also where the names are gone.
-	const expected = [["RangeError", "nobody caught it", 1, 1], ["TypeError", "no user 3", 1, 0], ["TypeError", "no user 2", 2, 0]]
-	expect(messages).toEqual({ v11: expected, v11min: expected, v10: expected, v10min: expected })
 	expect(botel.output.stderr.match(/refused an error: it has no ID/g)?.length).toBe(4)
-	// Names, files and lines differ between the builds, so nothing is in a group of another one.
+	// All builds are one service. Their names and lines differ, so nothing is in a group of another one.
 	expect((await groupsOf(botel)).length).toBe(12)
 })
 
@@ -95,6 +97,16 @@ test("a page that somebody opens by accident reads nothing and stores nothing, a
 		expect([kind, await askFrom(page, `${target}${envelopes}`, { method: "POST", body: error() })]).toEqual([kind, status])
 		if (kind !== "rebound") expect([kind, await askFrom(page, `${target}${envelopes}`, { method: "POST", body: error(), headers: { "x-custom": "1", "content-type": "application/x-sentry-envelope" } })]).toEqual([kind, kind === "local" ? 200 : "failed"])
 	}
+
+	// Each frame could hold a connection, and every name of this machine has its own.
+	await page.goto(site.replace("127.0.0.1", "evil.example"))
+	const port = new URL(botel.url).port
+	const answers: Array<number> = []
+	page.on("response", (response) => response.url().endsWith("/logs") && answers.push(response.status()))
+	await page.evaluate((port) => {
+		for (let i = 0; i < 40; i++) document.body.append(Object.assign(document.createElement("iframe"), { src: `http://h${i}.localhost:${port}/logs` }))
+	}, port)
+	await expect.poll(() => answers).toEqual(Array(40).fill(403))
 
 	// A form and a new window need no permission either.
 	for (const act of [`document.body.innerHTML = '<form method="post" enctype="text/plain" action="${botel.url}/v1/traces"><input name="a"></form>'; document.forms[0].submit()`, `location = "${botel.url}/api/errors"`]) {
