@@ -28,8 +28,6 @@ ar rcs sqlite/lib/libbotel_sqlite3.a sqlite3.o
 blood test sqlite --asan
 ```
 
-`std.tasks.PoolTasks` in Blood 0.0.20 is reported as a leak, also in a test without SQLite. For the tests that use it, set `ASAN_OPTIONS=detect_leaks=0`.
-
 ## Upgrade
 
 Change the version in `mise.toml`, then run:

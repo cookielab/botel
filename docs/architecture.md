@@ -66,7 +66,7 @@ web/        pnpm package: API contract, app, end-to-end tests
 - `sqlite` is its own package because the `ffi` grant covers a whole package. `web` is its own because it uses another toolchain, and `bench` because a Blood package has one program. Nothing else earns a boundary.
 - Directories appear when their first chunk needs them.
 
-Blood limits: outside `main` and tests, only a package with an `ffi` field can provide layers that reach C, so `botel` has an empty one. Layer steps must call plain functions, layer arguments must be variables, and `if` cannot choose between two linear values.
+Blood limits: outside `main` and tests, only a package with an `ffi` field can provide layers that reach C, so `botel` has an empty one. Layer steps must call plain functions.
 
 ## 4. Data model
 

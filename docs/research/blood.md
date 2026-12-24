@@ -19,11 +19,10 @@ Researched 2026-12-22 against Blood 0.0.19 (`anomalyco/blood` at `dd1c870d`, rel
 - Services and layers are built in: `needs { S }`, `fails { E }`, `provide { L } { .. }`. This replaces Effect's `Context`/`Layer`, so Motel's services map across directly.
 - Packages get no host access unless granted: `caps` on each `Dep`, `grants` for transitive ones.
 - Closures are second-class: they cannot be stored in locals or fields.
-- Probed on 0.0.20: `if x is .Some(y) { y.push(..) }` compiles, but changes a copy, so the change is lost. The next version refuses it. Change a clone and assign that: `let z = y.clone()`, change `z`, then `x = .Some(z)`.
-- Probed on 0.0.20: a function that returns a part of its `str` argument as `str` cannot always take `x ?? ""` directly. A local that is not used again is accepted. Name the value with `let` first. To return that part from the caller, cut it inside each branch of a `match`.
+- Probed on 0.0.21: `if x is .Some(y) { y.push(..) }` is refused, because `y` is a copy. Change a clone and assign that: `let z = y.clone()`, change `z`, then `x = .Some(z)`.
 - Probed: a C pointer declared as a handle struct stops the program with `assertion_failed` when C returns null, also through an out-parameter. Declare it as `Option` where null is possible.
-- Probed on 0.0.20: a forked task cannot use `std.sys.Env` or another service that isn't `shareable`, also through a function that it calls. Read the environment before.
-- Probed on 0.0.20: a layer for a `shareable` service cannot hold a channel. A service of our own that isn't `shareable` can, and one task can use it.
+- Probed on 0.0.21: a forked task cannot use `std.sys.Env` or another service that isn't `shareable`, also through a function that it calls. Read the environment before.
+- Probed on 0.0.21: a layer for a `shareable` service cannot hold a channel. A service of our own that isn't `shareable` can, and one task can use it.
 - No way to embed files in a binary was found, so web assets ship beside it.
 - A package can compile and link C sources through its `ffi` field. (`docs/guide/ffi.md`)
 - `Map` is not safe against hostile keys. Use `std.SecureMap` for keys that come from telemetry.
