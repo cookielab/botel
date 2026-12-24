@@ -113,9 +113,13 @@ pub fn Chunk.title(chunk: Chunk) -> str {
     }
 }
 
+/// Whether nothing was said. The line of an empty answer still names its call.
+pub fn Chunk.is_empty(chunk: Chunk) -> bool { chunk.kind is .ToolResult | .Empty && chunk.body.is_empty() }
+
 /// All of a chunk, for the dialog and the clipboard.
 pub fn Chunk.whole(chunk: Chunk) -> str {
     if !chunk.body.is_empty() { return chunk.body.clone() }
+    if chunk.is_empty() { return "Empty" }
     let (name, summary, _) = chunk.row(true)
     if summary.is_empty() { name } else { summary }
 }

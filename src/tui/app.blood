@@ -1026,6 +1026,10 @@ priv fn App.target(app: App) -> Result<(str, Option<str>), str> {
 priv fn App.copy_selected(mut app: App, now: u64) {
     if app.place == .Span && app.trace.content.is_chat() {
         let .Some(chunk) = app.trace.content.selected_chunk() else { return }
+        if chunk.is_empty() {
+            app.say("It is empty, so nothing was copied", now)
+            return
+        }
         let text = copied(chunk.whole())
         app.effects.push(.Copy { text, done: "Copied ${std.text.lower(one_line(chunk.title()))} (${format_size(text)})" })
         return

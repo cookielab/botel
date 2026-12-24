@@ -216,3 +216,12 @@ test "conversations cannot control the terminal" {
         }
     }
 }
+
+test "an answer of a tool that is empty says so, and is not taken for its call" {
+    let screen = show_call(detail_of(r#"[{"role":"assistant","content":[{"type":"tool-call","toolCallId":"1","toolName":"bash","input":{"command":"git add -A"}}]},{"role":"tool","content":[{"type":"tool-result","toolCallId":"1","toolName":"bash","output":{"type":"text","value":""}}]}]"#), 80, 24)
+    let _ = take_texts(mut screen)
+    send(mut screen, "G\r")
+    assert screen.terminal_app.contains("TOOL RESULT · bash") && screen.app.trace.content.chat.text == ["Empty"]
+    send(mut screen, "y")
+    assert take_texts(mut screen).is_empty() && screen.terminal_app.contains("nothing was copied")
+}
