@@ -206,6 +206,11 @@ test "children whose parent is missing hang below a stand-in" {
     }
 }
 
+/// Entries of the full-text index for a word in the names of spans.
+priv fn found_operations(word: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM span_operation_fts WHERE span_operation_fts MATCH $word".scalar<i64>()?
+}
+
 test "a running span grows until its end arrives" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
@@ -225,6 +230,13 @@ test "a running span grows until its end arrives" {
             assert summary.span_count == 1 && summary.error_count == 1 && summary.root_operation_name == "final"
             assert trace_of("t")?.spans[0].tags == "{\"service.name\":\"api\",\"env\":\"local\"}"
             assert sql"SELECT count(*) FROM span_attributes WHERE key = 'old'".scalar<i64>()? == 0
+
+            // A small request can overtake a large one, so the version without an end can come last. It changes nothing.
+            let _ = ingest("api", [span_json("t", "a", "", "draft", -500, 0, with_attributes([("late", "x")])), span_json("t", "b", "a", "child", -400, -300, "")])?
+            let last = trace_of("t")?
+            assert !last.is_running && outline(last) == "0 a, 1 b" && last.spans[0].operation_name == "final"
+            assert sql"SELECT count(*) FROM span_attributes WHERE key = 'late'".scalar<i64>()? == 0
+            assert found_operations("draft")? == 0 && found_operations("final")? == 1
         }
     }
 }

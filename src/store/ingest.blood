@@ -106,8 +106,8 @@ priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resour
     let status = if span.failed { "error" } else { "ok" }
     let attributes_json = std.json.encode_secure_map(span.attributes)
     let events_json = std.json.encode(span.events)
-    let _ = tx.exec(sql"
-        INSERT INTO spans (
+    let count = tx.exec(sql"
+        INSERT OR IGNORE INTO spans (
             trace_id, span_id, parent_span_id, service_name, scope_name, operation_name, kind,
             start_time_ms, end_time_ms, duration_ms, status, attributes_json, resource_json, events_json
         ) VALUES (
@@ -115,6 +115,7 @@ priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resour
             ${span.start_ms}, ${span.end_ms}, $duration_ms, $status, $attributes_json, $resource_json, $events_json
         )
     ")?
+    if count == 0 { return }
     write_attributes(tx, span, span.attributes)?
     write_attributes(tx, span, resource.attributes)?
 }
@@ -152,9 +153,10 @@ priv const INDEX_BODIES: str = "INSERT INTO log_body_fts(rowid, body) SELECT id,
 /// A span's IDs as one text. The length keeps two spans from having the same.
 priv fn span_key(trace_id: str, span_id: str) -> str { "${trace_id.len()} $trace_id$span_id" }
 
-/// Removes the span if it is stored already, for a newer version.
+/// Removes the span if it is stored already, for a newer version. One without an end is older than one that has ended, also if
+/// it arrives later.
 priv fn delete_span(tx: sql.Tx, span: SpanRecord) needs { sql.Db } fails { sql.Error } {
-    if tx.exec(sql"DELETE FROM spans WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id}")? == 0 { return }
+    if tx.exec(sql"DELETE FROM spans WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id} AND (end_time_ms <= 0 OR ${span.end_ms} > 0)")? == 0 { return }
     let _ = tx.exec(sql"DELETE FROM span_attributes WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id}")?
 }
 
