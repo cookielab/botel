@@ -51,8 +51,10 @@ priv enum Job {
     Run { program: Program, done: str },
 }
 
-/// Enough that none waits for another kind: the list, two traces, the logs, and two for the attributes, which are the slowest.
-priv const QUERY_WORKERS: u64 = 6
+/// Enough that none waits for another kind: the list, the logs, and two for the attributes, which are the slowest.
+priv const QUERY_WORKERS: u64 = 4
+/// As many as `App` loads at once. Not more, because each keeps the memory that its largest trace took.
+priv const TRACE_WORKERS: u64 = MAX_TRACE_LOADS
 /// A program that opens a browser can stay for two seconds.
 priv const PROGRAM_WORKERS: u64 = 2
 
@@ -97,7 +99,7 @@ priv struct Session {
 }
 
 /// Does what `app` wants after a change, and says how the screen goes on.
-priv fn act(mut session: Session, jobs: std.sync.Channel<Job>, programs: std.sync.Channel<Job>, alarms: std.sync.Channel<Option<u64>>, config: botel.Config) -> tui.Action
+priv fn act(mut session: Session, jobs: std.sync.Channel<Job>, traces: std.sync.Channel<Job>, programs: std.sync.Channel<Job>, alarms: std.sync.Channel<Option<u64>>, config: botel.Config) -> tui.Action
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
     for effect in std.mem.take(mut session.app.effects) {
@@ -125,6 +127,7 @@ priv fn act(mut session: Session, jobs: std.sync.Channel<Job>, programs: std.syn
         }
         match job {
             .Ok(ready) if ready is .Run { .. } => { let _ = programs.send(ready.clone()) },
+            .Ok(ready) if ready is .Load(.Trace { .. }) => { let _ = traces.send(ready.clone()) },
             .Ok(ready) => { let _ = jobs.send(ready.clone()) },
             .Err(message) => session.app.on_message(.Notice(message.clone()), std.sys.Clock.now()),
         }
@@ -153,6 +156,7 @@ pub fn run(config: botel.Config)
     let runtime: tui.Runtime<Msg> = tui.Runtime.new(80, 24, .Dark, terminal.caps_from_env(), options)
     let session = Session { app: App.new(botel.address(config.host, config.port), first_service(config), first_theme(config), is_service_named(config)) }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let traces: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     // Apart from the queries, so that slow ones don't hold up a copy.
     let programs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     let messages: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
@@ -162,9 +166,10 @@ pub fn run(config: botel.Config)
     scope {
         let workers = Vec.new_linear()
         for _ in 0..QUERY_WORKERS { workers.push_linear(fork { work(jobs, messages, waker, config) }) }
+        for _ in 0..TRACE_WORKERS { workers.push_linear(fork { work(traces, messages, waker, config) }) }
         for _ in 0..PROGRAM_WORKERS { workers.push_linear(fork { work(programs, messages, waker, config) }) }
         let clock = fork { ring(alarms, messages, waker) }
-        let _ = act(mut session, jobs, programs, alarms, config)
+        let _ = act(mut session, jobs, traces, programs, alarms, config)
         let status = tui.run(
             mut runtime,
             mut session,
@@ -178,23 +183,25 @@ pub fn run(config: botel.Config)
             { mut session, move msg =>
                 if msg is .Due { session.alarm = .None }
                 session.app.on_message(move msg, std.sys.Clock.now())
-                act(mut session, jobs, programs, alarms, config)
+                act(mut session, jobs, traces, programs, alarms, config)
             },
             { mut session, event, input =>
                 if !session.app.on_event(event, input, std.sys.Clock.now()) { return .None }
-                act(mut session, jobs, programs, alarms, config)
+                act(mut session, jobs, traces, programs, alarms, config)
             },
         )
         if status != 0 { std.sys.Stdio.eprintln("botel: the terminal is gone: ${(std.os.Errno { code: status }).message()}") }
         std.sys.Process.exit(if status == 0 { 0 } else { 1 })
         // Not reached.
         jobs.close()
+        traces.close()
         programs.close()
         alarms.close()
         workers.drain_with { move worker => worker.join_ok() }
         clock.join_ok()
     }
     jobs.release()
+    traces.release()
     programs.release()
     messages.release()
     alarms.release()
