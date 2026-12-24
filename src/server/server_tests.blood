@@ -6,6 +6,12 @@ priv fn describe(method: str, path: str, move params: Vec<str>) -> str {
     "$method $path?${std.text.join(params, ",")}"
 }
 
+priv fn count_routes(held: std.sync.Mutex<Held>) -> u64 needs { std.sys.Clock } fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    provide { Routes(Health { ok: true, service: "", database_path: "", pid: 0, url: "", workdir: "", started_at: "", version: "", instance_id: .None }, Assets {}, held) } { http.Exchange.routes(mut b)? }
+    b.len()
+}
+
 test "openapi.json has the server's routes and their parameters" {
     provide { std.sys.Host } {
         // The tests run in the root of the repository.
@@ -40,10 +46,10 @@ test "openapi.json has the server's routes and their parameters" {
         served.sort()
         assert documented == served
 
-        let b = http.RouterBuilder.new()
-        provide { Routes(Health { ok: true, service: "", database_path: "", pid: 0, url: "", workdir: "", started_at: "", version: "", instance_id: .None }, Assets {}) } { http.Exchange.routes(mut b)? }
+        let held = std.sync.Mutex.new(Held {})
+        defer { let _ = std.sync.Mutex.into_inner(move held) }
         // The contract leaves out `/openapi.json`, the files of the web app and its pages.
-        assert b.len() == served.len() + 2 + PAGES.len
+        assert count_routes(held)? == served.len() + 2 + PAGES.len
     }
 }
 

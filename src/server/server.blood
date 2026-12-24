@@ -18,6 +18,9 @@ pub struct Health {
     @std.Json(omit_empty: true) pub instance_id: Option<str>,
 }
 
+/// The largest body for the routes without telemetry, which is what `http` allows by default.
+priv const MAX_BODY_BYTES: u64 = 1024 * 1024
+
 /// Answers over this many bytes become an error. A trace of 50,000 spans without attributes is 12 MB.
 pub const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024
 
@@ -90,7 +93,7 @@ priv fn hashed_asset(assets: Assets, name: str) -> http.Response {
 }
 
 /// Registers every route, and answers those that need no database, and unknown paths, on the reactor thread.
-pub layer Routes(health: Health, assets: Assets): http.Exchange {
+pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = Api.Routes.register(mut b, 0)?
         b.add_with_plan(.Get, "/api/health", HEALTH_ROUTE, .Discard)?
@@ -104,6 +107,17 @@ pub layer Routes(health: Health, assets: Assets): http.Exchange {
         b.add(.Post, "/v1/traces", TRACES_ROUTE, otlp)?
         b.add(.Post, "/v1/logs", LOGS_ROUTE, otlp)?
     }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let most = if is_telemetry(meta) { MAX_OTLP_BYTES } else { MAX_BODY_BYTES }
+        // A body in chunks doesn't say its size, and one that says more than `most` is refused.
+        let bytes = if req.head.chunked { most } else { std.num.min(req.head.content_length, most) }
+        let now_ms = ticks()
+        if held.with({ mut held => held.admit(meta.conn_id, bytes, now_ms) }) { return .Proceed }
+        .Reply(failure(503, "the server is receiving too much at once").with_header("Retry-After", "1"))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { held.with { mut held => held.close(meta.conn_id) } }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(match meta.route_id {
@@ -143,13 +157,21 @@ priv fn reshape(move response: http.Response) -> http.Response {
 }
 
 /// Runs the database routes on a worker thread.
-pub layer Worker(trace_lookback_minutes: u64): http.WorkerHandler needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>): http.WorkerHandler needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        http.Outcome.Reply(match meta.route_id {
+        let is_full = held.with({ mut held => held.unread() }) > MAX_UNREAD
+        let now_ms = ticks()
+        let is_late = held.with { mut held => held.is_late(meta.conn_id, now_ms) }
+        let answer = match meta.route_id {
+            TRACES_ROUTE | LOGS_ROUTE if is_late => failure(503, "the database is busy"),
             TRACES_ROUTE => post_otlp(.Traces, req),
             LOGS_ROUTE => post_otlp(.Logs, req),
+            _ if is_full => failure(503, "clients have not read the last answers yet"),
             _ => provide { Api.Live(trace_lookback_minutes), Api.App } { reshape(http.App.handle(mut req)) },
-        })
+        }
+        let bytes = answer.body.len()
+        held.with { mut held => held.finish(meta.conn_id, bytes) }
+        .Reply(if bytes < LARGE_ANSWER { answer } else { answer.with_header("Connection", "close") })
     }
 }
 
@@ -202,18 +224,19 @@ priv fn run_maintenance(retention: botel.store.Retention, interval_seconds: u64,
         try { botel.store.maintain(retention, mut progress, stop)? } catch {
             error => std.sys.Stdio.eprintln("botel: maintenance failed and will be tried again: $error"),
         }
+        let _ = std.mem.trim_heap()
         if stop.wait_timeout(interval_seconds * 1_000_000_000) { return }
     }
 }
 
-/// Opens the database and serves its routes until `pool` closes. Stops the server if that fails.
-priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, handle: http.ServerHandle)
+/// Opens the database and serves its routes until `pools` close. Stops the server if that fails.
+priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std.sync.Mutex<Held>, handle: http.ServerHandle)
     needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { ServerFailed }
 {
     errdefer {
         // First drop the waiting requests, which nothing will answer. The shutdown would wait for them.
-        pool.close()
+        pools.close()
         handle.shutdown()
     }
     let path = config.database_path
@@ -222,8 +245,6 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
         let version = check_existing(path)?
         let is_old = version > 0 && version < botel.store.SCHEMA_VERSION
         if is_old { std.sys.Stdio.eprintln("botel: upgrading $path from schema version $version. A large database takes minutes") }
-        // One fewer than the workers, so slow reads cannot take them all.
-        let readers = std.num.max(workers - 1, 1)
         provide { sqlite.File.Open(path, readers: readers) } {
             // An upgrade of a large database takes longer than a request may.
             provide { sqlite.Connection(.Upkeep) } { botel.store.set_up()? }
@@ -232,7 +253,11 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
             defer std.sync.WaitFlag.close(move stop)
             scope {
                 let maintenance = fork { run_maintenance(config.retention, config.retention_interval_seconds, stop) }
-                provide { Worker(config.trace_lookback_minutes), http.SseHub.None } { pool.run() }
+                provide { Worker(config.trace_lookback_minutes, held), http.SseHub.None } {
+                    let telemetry = fork { pools.telemetry.run() }
+                    pools.queries.run()
+                    telemetry.join_ok()
+                }
                 stop.notify_all()
                 maintenance.join_ok()
             }
@@ -248,13 +273,13 @@ priv fn run_database(config: botel.Config, workers: u64, pool: http.WorkerPool, 
     }
 }
 
-/// Serves HTTP until a signal or `ServerHandle.shutdown`, then closes `pool`.
-priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pool: http.WorkerPool, health: Health, assets: Assets)
+/// Serves HTTP until a signal or `ServerHandle.shutdown`, then closes `pools`.
+priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pools: Pools, held: std.sync.Mutex<Held>, health: Health, assets: Assets)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { ServerFailed }
 {
-    defer pool.close()
-    provide { Routes(health, assets), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+    defer pools.close()
+    provide { Routes(health, assets, held), http.Ticker.None, http.SseHub.None, Lanes(pools, held), http.PipeLane.None } {
         server.run_on_signals(signals) catch {
             std.sys.IoError { kind, .. } => fail ServerFailed { message: kind.message() },
             conflict => fail ServerFailed { message: "$conflict" },
@@ -273,10 +298,17 @@ pub fn serve(move config: botel.Config)
     let .Some(process) = botel.daemon.identify(std.sys.Process.pid()) else {
         fail ServerFailed { message: "cannot read the start time of this process" }
     }
-    let workers = std.num.min(5, http.WorkerPool.max_workers())
-    let pool = http.WorkerPool.new(http.WorkerConfig { workers, max_response_bytes: MAX_RESPONSE_BYTES })?
-    defer pool.release()
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port: config.port }) catch {
+    // As many as the readers of the database.
+    let workers = std.num.min(4, http.WorkerPool.max_workers())
+    let pools = Pools {
+        telemetry: http.WorkerPool.new(http.WorkerConfig { workers: 1 })?,
+        queries: http.WorkerPool.new(http.WorkerConfig { workers, max_response_bytes: MAX_RESPONSE_BYTES })?,
+    }
+    defer pools.release()
+    let held = std.sync.Mutex.new(Held {})
+    defer { let _ = std.sync.Mutex.into_inner(move held) }
+    let limits = http.Config { max_body: MAX_BODY_BYTES, idle_ms: BODY_MS, read_progress_ms: BODY_PAUSE_MS }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: config.host.bits(), port: config.port, config: limits, max_conns: MAX_CONNECTIONS }) catch {
         std.sys.IoError { kind, .. } => fail std.sys.io(kind, "${config.host.text()}:${config.port}"),
     }
     defer handle.release()
@@ -321,8 +353,8 @@ pub fn serve(move config: botel.Config)
     std.sys.Process.ignore_sigpipe()
     std.sys.Stdio.eprintln("botel: listening on ${config.host.text()}:${handle.port()}")
     scope {
-        let database = fork { run_database(config, workers, pool, handle)? }
-        let served = try run_reactor(move server, signals, pool, health, assets)
+        let database = fork { run_database(config, workers, pools, held, handle)? }
+        let served = try run_reactor(move server, signals, pools, held, health, assets)
         database.join()?
         served?
     }

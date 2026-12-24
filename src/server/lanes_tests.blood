@@ -1,0 +1,49 @@
+namespace botel.server
+
+priv const LARGE: u64 = 32 * 1024 * 1024
+
+priv fn conn(slot: u32, gen: u32) -> http.ConnId { http.ConnId { slot, gen } }
+
+test "bodies share a limit, and small ones have room beside the large" {
+    let held = Held {}
+    for slot in 0..4 { assert held.admit(conn(slot.to_u32(), 1), LARGE, 0) }
+    assert !held.admit(conn(4, 1), LARGE, 0) && !held.admit(conn(4, 1), SMALL_BODY + 1, 0)
+    for slot in 4..36 { assert held.admit(conn(slot.to_u32(), 1), SMALL_BODY, 0) }
+    assert !held.admit(conn(36, 1), 1, 0)
+    // A request without a body needs no room.
+    assert held.admit(conn(36, 1), 0, 0)
+}
+
+test "a body that breaks off makes room once its slot is used again or its time is over" {
+    let held = Held {}
+    for slot in 0..4 { assert held.admit(conn(slot.to_u32(), 1), LARGE, 0) }
+    assert held.admit(conn(2, 2), LARGE, 10)
+    assert !held.admit(conn(4, 1), LARGE, BODY_MS - 1)
+    assert held.admit(conn(4, 1), LARGE, BODY_MS)
+}
+
+test "a body that waits for its worker counts until the worker is done, also if the client leaves" {
+    let held = Held {}
+    for slot in 0..4 {
+        assert held.admit(conn(slot.to_u32(), 1), LARGE, 0)
+        held.submit(conn(slot.to_u32(), 1), 1000)
+        held.close(conn(slot.to_u32(), 1))
+    }
+    assert !held.admit(conn(0, 2), LARGE, 10 * BODY_MS)
+    assert !held.is_late(conn(0, 1), 1000 + MAX_WAIT_MS) && held.is_late(conn(0, 1), 1001 + MAX_WAIT_MS)
+    held.finish(conn(0, 1), 10)
+    assert held.admit(conn(0, 2), LARGE, 10 * BODY_MS)
+    // Nobody is there to read the answer.
+    assert held.unread() == 0
+}
+
+test "an answer counts until its client has read it" {
+    let held = Held {}
+    held.submit(conn(0, 1), 0)
+    held.submit(conn(1, 1), 0)
+    held.finish(conn(0, 1), 100)
+    held.finish(conn(1, 1), 10)
+    assert held.unread() == 110
+    held.close(conn(0, 1))
+    assert held.unread() == 10
+}

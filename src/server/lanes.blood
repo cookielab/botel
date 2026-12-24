@@ -1,0 +1,152 @@
+namespace botel.server
+
+// What the server holds for its connections, and which worker answers them. Requests with telemetry have a worker of their
+// own. So only one is decoded at a time, and queries never wait for telemetry.
+
+/// The most bytes of bodies that arrive or wait for their worker. A new one gets 503 then, which exporters try again. Four of the
+/// largest fit, or one of 12 MB from each of ten applications.
+priv const MAX_BODIES: u64 = 128 * 1024 * 1024
+
+/// Room that only bodies of up to `SMALL_BODY` may use, so that a few large ones don't stop everybody else.
+priv const SMALL_BODIES: u64 = 32 * 1024 * 1024
+priv const SMALL_BODY: u64 = 1024 * 1024
+
+/// How long a request may wait for the worker of telemetry before it gets 503. Exporters give up after 10 s, and what is stored
+/// later comes twice.
+priv const MAX_WAIT_MS: u64 = 5000
+
+/// The most bytes of answers that clients haven't read yet. Queries get 503 then.
+priv const MAX_UNREAD: u64 = 128 * 1024 * 1024
+
+/// After an answer of this size the connection closes, because `http` says only of those when the client has read them.
+priv const LARGE_ANSWER: u64 = 64 * 1024
+
+/// How long a body may take to arrive, and how long it may pause. `http` closes the connection then.
+priv const BODY_MS: u64 = 60_000
+priv const BODY_PAUSE_MS: u64 = 10_000
+
+/// Each may hold a head of 8 KB and an answer of `LARGE_ANSWER`. A browser has six for all its pages, a command and an agent one
+/// each while they ask, and an application one for each signal. So two browsers and ten applications have about 40.
+priv const MAX_CONNECTIONS: u64 = 2000
+
+@derive(Copy)
+priv struct HeldBody {
+    conn: http.ConnId,
+    bytes: u64,
+    /// When it began to arrive, or when it was complete.
+    since_ms: u64,
+    is_complete: bool,
+}
+
+@derive(Copy)
+priv struct HeldAnswer {
+    conn: http.ConnId,
+    /// 0 while a worker is at it.
+    bytes: u64,
+}
+
+/// What the server holds for its connections.
+pub struct Held {
+    priv bodies: Vec<HeldBody> = [],
+    priv answers: Vec<HeldAnswer> = [],
+}
+
+/// Counts a body of `bytes` that begins to arrive, or says that there is no room for it.
+pub fn Held.admit(mut held: Held, conn: http.ConnId, bytes: u64, now_ms: u64) -> bool {
+    // `http` doesn't say when a connection breaks inside a body. But it closes each in time, and gives its slot to another one.
+    held.bodies.retain { body => body.is_complete || body.since_ms + BODY_MS > now_ms && body.conn.slot != conn.slot }
+    if bytes == 0 { return true }
+    let total = bytes
+    for body in held.bodies { total += body.bytes }
+    if total > (if bytes > SMALL_BODY { MAX_BODIES } else { MAX_BODIES + SMALL_BODIES }) { return false }
+    held.bodies.push(HeldBody { conn, bytes, since_ms: now_ms, is_complete: false })
+    true
+}
+
+/// The request is complete and goes to a worker, which holds its body also if the client leaves.
+pub fn Held.submit(mut held: Held, conn: http.ConnId, now_ms: u64) {
+    for body in mut held.bodies {
+        if body.conn == conn {
+            body.since_ms = now_ms
+            body.is_complete = true
+        }
+    }
+    held.answers.push(HeldAnswer { conn, bytes: 0 })
+}
+
+/// Whether the request has waited too long for its worker.
+pub fn Held.is_late(held: Held, conn: http.ConnId, now_ms: u64) -> bool {
+    for body in held.bodies { if body.conn == conn { return body.since_ms + MAX_WAIT_MS < now_ms } }
+    false
+}
+
+/// The worker is done with the body and has an answer of `bytes`. Nobody holds that if the client has left.
+pub fn Held.finish(mut held: Held, conn: http.ConnId, bytes: u64) {
+    held.bodies.retain { body => body.conn != conn }
+    for answer in mut held.answers { if answer.conn == conn { answer.bytes = bytes } }
+}
+
+/// The client has the answer or has left.
+pub fn Held.close(mut held: Held, conn: http.ConnId) {
+    held.bodies.retain { body => body.conn != conn || body.is_complete }
+    held.answers.retain { answer => answer.conn != conn }
+}
+
+pub fn Held.unread(held: Held) -> u64 {
+    let total: u64 = 0
+    for answer in held.answers { total += answer.bytes }
+    total
+}
+
+/// The workers for telemetry and those for queries.
+pub struct Pools {
+    priv telemetry: http.WorkerPool,
+    priv queries: http.WorkerPool,
+}
+
+pub fn Pools.close(pools: Pools) {
+    pools.telemetry.close()
+    pools.queries.close()
+}
+
+pub fn Pools.release(move pools: Pools) {
+    pools.telemetry.release()
+    pools.queries.release()
+}
+
+priv fn is_telemetry(meta: http.RequestMeta) -> bool { meta.route_id == TRACES_ROUTE || meta.route_id == LOGS_ROUTE }
+
+/// Milliseconds on a clock that nobody sets.
+priv fn ticks() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Gives each request to the workers of its kind.
+pub layer Lanes(pools: Pools, held: std.sync.Mutex<Held>): http.WorkerLane needs { http.SseHub, std.sys.Clock } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { provide { http.WorkerLane.FromPool(pools.queries) } { http.WorkerLane.is_closed() } }
+    fn max_response_bytes() -> u64 { MAX_RESPONSE_BYTES }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let other = wake.share()
+        let first = provide { http.WorkerLane.FromPool(pools.telemetry) } { http.WorkerLane.claim_reactor(reactor_id, move other) }
+        let second = provide { http.WorkerLane.FromPool(pools.queries) } { http.WorkerLane.claim_reactor(reactor_id, move wake) }
+        first && second
+    }
+    fn release_reactor(reactor_id: u64) {
+        provide { http.WorkerLane.FromPool(pools.telemetry) } { http.WorkerLane.release_reactor(reactor_id) }
+        provide { http.WorkerLane.FromPool(pools.queries) } { http.WorkerLane.release_reactor(reactor_id) }
+    }
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        // Before the worker can have an answer.
+        let now_ms = ticks()
+        held.with { mut held => held.submit(conn, now_ms) }
+        if is_telemetry(meta) {
+            provide { http.WorkerLane.FromPool(pools.telemetry) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+        } else {
+            provide { http.WorkerLane.FromPool(pools.queries) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+        }
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let count = provide { http.WorkerLane.FromPool(pools.telemetry) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        count + provide { http.WorkerLane.FromPool(pools.queries) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+    }
+    fn in_flight() -> u64 { pools.telemetry.in_flight() + pools.queries.in_flight() }
+}
