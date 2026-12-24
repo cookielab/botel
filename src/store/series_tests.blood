@@ -475,6 +475,19 @@ test "a process that started right before the window counts in full" {
     }
 }
 
+test "a gauge keeps its average if the sum of its values is too large for a number" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            send_points("gauge", "\"x\":0", "${point(UNKNOWN, 10, "\"asDouble\":1.5e308")},${point(UNKNOWN, 20, "\"asDouble\":1.7e308")}")?
+            let average = metric_series(five_minutes())?[0].groups[0].total.average ?? 0.0
+            assert average > 1.59e308 && average < 1.61e308
+        }
+    }
+}
+
 test "integers above 2^53 keep their difference, and NaN and infinity are counted apart" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
