@@ -64,7 +64,7 @@ priv fn draw_chat_line(content: SpanContent, shown: SpanLine, width: u64, theme:
     v.row(width: .Fill, height: .fixed(1), selected: is_selected && is_row, background: if is_selected && is_row { theme.selected_row } else { theme.screen }) { v =>
         v.text(if is_selected { "▎ " } else { "  " }, foreground: role_color(chunk.role, theme))
         if is_row {
-            draw_chunk_row(chunk, chunk.is_open(content.chat.toggled), is_selected, width, theme, mut v)
+            draw_chunk_row(chunk, chunk.is_open(content.chat.chosen), is_selected, width, theme, mut v)
         } else {
             let color = if is_selected { theme.selected_text } else if chunk.kind is .Reasoning | .ToolCall | .ToolResult | .Other { theme.muted } else { theme.text }
             v.text(if shown.kind == .Attribute { "  ${shown.text}" } else { shown.text }, width: .Fill, height: .fixed(1), foreground: color)

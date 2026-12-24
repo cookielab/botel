@@ -11,7 +11,7 @@ priv const HI_HELLO: str = r#"[{"role":"user","content":"hi"},{"role":"assistant
 
 /// The lines of `kind` in a conversation of 80 columns that nobody has touched.
 priv fn lines_of(chunks: [Chunk], kind: LineKind) -> Vec<SpanLine> {
-    let lines = chat_lines(chunks, Set.new(), 80)
+    let lines = chat_lines(chunks, Map.new(), 80)
     lines.retain { line => line.kind == kind }
     lines
 }
@@ -32,7 +32,7 @@ test "accepts a bare message array" {
 
 test "marks system prompts collapsible + default-collapsed" {
     let chunks = one("system", "\"you are helpful\"")
-    assert chunks[0].is_foldable() && !chunks[0].is_open(Set.new())
+    assert chunks[0].is_foldable() && !chunks[0].is_open(Map.new())
 }
 
 test "builds a tool-call chunk with inline summary in the header" {
@@ -62,11 +62,11 @@ priv fn result(value: str) -> Vec<Chunk> { one("tool", "[{\"type\":\"tool-result
 
 test "collapses long tool results by default" {
     let chunks = result(numbered(50, "line #"))
-    assert chunks[0].kind == .ToolResult && chunks[0].is_foldable() && !chunks[0].is_open(Set.new())
+    assert chunks[0].kind == .ToolResult && chunks[0].is_foldable() && !chunks[0].is_open(Map.new())
 }
 
 test "keeps short tool results expanded by default" {
-    assert result("ok")[0].is_open(Set.new())
+    assert result("ok")[0].is_open(Map.new())
 }
 
 test "appends a response chunk when responseText is set" {
@@ -85,25 +85,26 @@ test "gives each chunk a stable id keyed by message + part index" {
     assert [chunk.id.clone() for chunk in chunks] == ["m0p0", "m1p0", "m1p1"]
 }
 
-priv fn toggled(ids: [str]) -> Set<str> {
-    let set: Set<str> = Set.new()
-    for id in ids { let _ = set.insert(id.clone()) }
-    set
+/// Somebody opened or folded the chunk `x`.
+priv fn chosen(is_open: bool) -> Map<str, bool> {
+    let map: Map<str, bool> = Map.new()
+    map.insert("x", is_open)
+    map
 }
 
 test "non-collapsible chunks are always expanded" {
     let chunk = Chunk { id: "x", kind: .Text, body: "short" }
-    assert !chunk.is_foldable() && chunk.is_open(toggled([])) && chunk.is_open(toggled(["x"]))
+    assert !chunk.is_foldable() && chunk.is_open(Map.new()) && chunk.is_open(chosen(false))
 }
 
 test "default-collapsed chunks need a positive override to expand" {
     let chunk = Chunk { id: "x", kind: .Reasoning, body: "thinking" }
-    assert !chunk.is_open(toggled([])) && chunk.is_open(toggled(["x"]))
+    assert !chunk.is_open(Map.new()) && chunk.is_open(chosen(true))
 }
 
 test "default-open chunks need a negative override to collapse" {
     let chunk = Chunk { id: "x", kind: .ToolResult, body: "ok" }
-    assert chunk.is_open(toggled([])) && !chunk.is_open(toggled(["x"]))
+    assert chunk.is_open(Map.new()) && !chunk.is_open(chosen(false))
 }
 
 test "toggleChunkExpansion flips visibility per chunk" {
@@ -111,7 +112,7 @@ test "toggleChunkExpansion flips visibility per chunk" {
     content.take_call(Call { chunks: [Chunk { id: "x", kind: .Reasoning, body: "thinking" }, Chunk { id: "y", kind: .Reasoning, body: "more" }] })
     for is_open in [true, false, false, true] {
         content.fold(is_open)
-        assert content.chat.call.chunks[0].is_open(content.chat.toggled) == is_open && !content.chat.call.chunks[1].is_open(content.chat.toggled)
+        assert content.chat.call.chunks[0].is_open(content.chat.chosen) == is_open && !content.chat.call.chunks[1].is_open(content.chat.chosen)
     }
 }
 

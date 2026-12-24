@@ -122,7 +122,7 @@ pub fn SpanContent.take_call(mut content: SpanContent, move call: Call) {
     let was_chat = content.is_chat()
     content.chat.call = call
     content.chat.status = .Loaded
-    content.chat.text_width = 0
+    content.chat.is_outdated = true
     // The selection is in the attributes, and stays there.
     if !was_chat && !content.is_chat() { return }
     content.width = 0
@@ -146,9 +146,9 @@ pub fn SpanContent.switch(mut content: SpanContent) {
 /// Folds the selected chunk, or unfolds it.
 pub fn SpanContent.fold(mut content: SpanContent, is_open: bool) {
     let .Some(chunk) = content.selected_chunk() else { return }
-    if !chunk.is_foldable() || chunk.is_open(content.chat.toggled) == is_open { return }
+    if !chunk.is_foldable() || chunk.is_open(content.chat.chosen) == is_open { return }
     let id = chunk.id.clone()
-    if !content.chat.toggled.remove(id) { let _ = content.chat.toggled.insert(id) }
+    content.chat.chosen.insert(id, is_open)
     content.width = 0
     content.is_unsettled = true
 }
@@ -221,7 +221,7 @@ priv fn entry_lines(entries: [Entry], width: u64, zone: i64) -> Vec<SpanLine> {
 pub fn SpanContent.lay_out(mut content: SpanContent, cells: u64, page: u64, zone: i64) {
     let width = std.num.max(cells, 8)
     if content.width != width {
-        content.lines = if content.is_chat() { chat_lines(content.chat.call.chunks, content.chat.toggled, width) } else { entry_lines(content.entries, width, zone) }
+        content.lines = if content.is_chat() { chat_lines(content.chat.call.chunks, content.chat.chosen, width) } else { entry_lines(content.entries, width, zone) }
         content.width = width
         if content.is_unsettled || !content.is_selection_visible(page) { content.reveal(page) }
         content.is_unsettled = false

@@ -240,3 +240,43 @@ test "n and N in an open conversation load the next one that the filter finds" {
     }
     assert selected_id(screen) == first
 }
+
+/// A prompt with one answer of so many lines.
+priv fn answer_of(lines: u64) -> str { "{\"role\":\"tool\",\"content\":[{\"type\":\"tool-result\",\"toolName\":\"read\",\"output\":\"${numbered(lines, "line #")}\"}]}" }
+
+test "the response stays selected when the call is loaded again with one more message" {
+    let screen = show_call(detail_of("[${answer_of(1)}]", .Some("the response")), 80, 24)
+    send(mut screen, "G")
+    answer_call(mut screen, detail_of("[${answer_of(1)},${answer_of(2)}]", .Some("the response")))
+    let _ = take_texts(mut screen)
+    send(mut screen, "y")
+    assert take_texts(mut screen) == ["the response"]
+}
+
+test "the dialog stays at its line when its text grows, and at about its words when the terminal gets narrower" {
+    let screen = show_call(detail_of("[${answer_of(100)}]"), 80, 24)
+    send(mut screen, "\r")
+    send(mut screen, "\x04j")
+    let offset = screen.app.trace.content.chat.scroll.offset
+    answer_call(mut screen, detail_of("[${answer_of(200)}]"))
+    assert offset == 16 && screen.app.trace.content.chat.scroll.offset == offset && screen.app.trace.content.chat.text.len() == 200
+
+    let wide = show_call(detail_of(std.json.encode({ "word ".repeat(4000) })), 100, 24)
+    send(mut wide, "\r")
+    send(mut wide, "\x04\x04")
+    let (before, lines) = (wide.app.trace.content.chat.scroll.offset, wide.app.trace.content.chat.text.len())
+    wide.terminal_app.resize(50, 24)
+    paint(mut wide)
+    let chat = wide.app.trace.content.chat
+    assert before > 0 && chat.text.len() > lines && chat.scroll.offset == before * chat.text.len() / lines
+}
+
+test "an answer that somebody folded stays folded when it grows, and one that was unfolded stays open when it shrinks" {
+    for (keys, from, to) in [("h", 2u64, 50u64), ("l", 50, 2)] {
+        let screen = show_call(detail_of("[${answer_of(from)}]"), 80, 24)
+        send(mut screen, keys)
+        answer_call(mut screen, detail_of("[${answer_of(to)}]"))
+        // The row has the first line, the second one is only in the text.
+        assert screen.terminal_app.contains("line 1") == (keys == "l")
+    }
+}

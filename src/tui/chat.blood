@@ -57,9 +57,9 @@ priv fn Chunk.starts_folded(chunk: Chunk) -> bool {
     }
 }
 
-/// `toggled` has the IDs of the chunks that are not as they were at first.
-pub fn Chunk.is_open(chunk: Chunk, toggled: Set<str>) -> bool {
-    !chunk.is_foldable() || chunk.starts_folded() == toggled.contains(chunk.id)
+/// `chosen` says for the ID of each chunk that somebody folded or unfolded whether it is open.
+pub fn Chunk.is_open(chunk: Chunk, chosen: Map<str, bool>) -> bool {
+    !chunk.is_foldable() || (chosen.lookup(chunk.id) ?? !chunk.starts_folded())
 }
 
 /// A number of characters such as `240 chars` or `1.5k chars`.
@@ -129,6 +129,8 @@ pub fn chunks_of(prompt: std.json.Value, response: Option<str>) -> Vec<Chunk> {
     let reader = read_prompt(prompt)
     if response is .Some(text) && !text.is_empty() { add_message(mut reader, "response", [Chunk { kind: .Response, body: without_files(text) }]) }
     let chunks = reader.chunks
+    // Not that of the next message, which can still come.
+    if chunks.len() > 0 && chunks[chunks.len() - 1].kind == .Response { chunks[chunks.len() - 1].id = "response" }
     // The last call with each ID, because a model can use one again. The IDs are whatever somebody sent, so no hash.
     let calls: std.BTreeMap<str, u64> = std.BTreeMap.new()
     for i in 0..chunks.len() {
@@ -150,7 +152,7 @@ pub fn chunks_of(prompt: std.json.Value, response: Option<str>) -> Vec<Chunk> {
 priv const MAX_OPEN_LINES: u64 = 40
 
 /// The conversation in lines of `width` cells.
-pub fn chat_lines(chunks: [Chunk], toggled: Set<str>, width: u64) -> Vec<SpanLine> {
+pub fn chat_lines(chunks: [Chunk], chosen: Map<str, bool>, width: u64) -> Vec<SpanLine> {
     let lines: Vec<SpanLine> = []
     for i in 0..chunks.len() {
         let chunk = chunks[i]
@@ -158,7 +160,7 @@ pub fn chat_lines(chunks: [Chunk], toggled: Set<str>, width: u64) -> Vec<SpanLin
             if i > 0 { lines.push(SpanLine { kind: .Empty }) }
             lines.push(SpanLine { kind: .Title, text: std.text.upper(one_line(chunk.role)) })
         }
-        let is_open = chunk.is_open(toggled)
+        let is_open = chunk.is_open(chosen)
         if !chunk.is_plain() || !is_open { lines.push(SpanLine { kind: .Row, entry: .Some(i) }) }
         if !is_open || chunk.body.is_empty() { continue }
         let kind: LineKind = if chunk.is_plain() { .Value } else { .Attribute }
@@ -227,8 +229,8 @@ pub struct Chat {
     /// Why loading failed.
     pub error: str = "",
     pub call: Call = Call {},
-    /// The IDs of the chunks that somebody folded or unfolded.
-    pub toggled: Set<str> = Set.new(),
+    /// Whether each chunk that somebody folded or unfolded is open, by its ID.
+    pub chosen: Map<str, bool> = Map.new(),
     /// Somebody wants to see the attributes instead.
     pub is_hidden: bool = false,
     /// Whether the dialog with the selected chunk is open.
@@ -236,8 +238,10 @@ pub struct Chat {
     /// The lines of the dialog.
     pub text: Vec<str> = [],
     pub scroll: Scroll = Scroll {},
-    /// The width that `text` is for. With 0 it is to be made.
+    /// The width that `text` is for.
     pub text_width: u64 = 0,
+    /// The chunk was loaded again since `text` was made.
+    pub is_outdated: bool = false,
     /// How many lines of `text` the dialog has room for.
     pub page: u64 = 1,
 }
@@ -247,12 +251,13 @@ priv const MAX_TEXT_LINES: u64 = 20_000
 
 /// Makes the lines of the chunk at `at` for a dialog with `page` lines of `width` cells, unless they are there.
 pub fn Chat.lay_out(mut chat: Chat, at: u64, width: u64, page: u64) {
-    if chat.text_width != width {
+    if chat.text_width != width || chat.is_outdated {
         let before = chat.text.len()
         chat.text = wrap(chat.call.chunks[at].whole(), width, MAX_TEXT_LINES)
-        chat.text_width = width
         // About the same words stay at the top.
-        if before > 0 { chat.scroll.offset = chat.scroll.offset * chat.text.len() / before }
+        if before > 0 && chat.text_width != width { chat.scroll.offset = chat.scroll.offset * chat.text.len() / before }
+        chat.text_width = width
+        chat.is_outdated = false
     }
     chat.page = page
     chat.scroll.move_by(0, chat.text.len(), page)
