@@ -7,6 +7,34 @@ pub struct Sender {
     /// The page in a browser that sent it, as the browser says.
     pub origin: Option<str>,
     pub sdk: (Option<str>, Option<str>),
+    /// What the next item may still store, as `spans_bytes` and the like count it.
+    pub max_bytes: u64 = std.u64.MAX,
+}
+
+/// How much an item may still store. It counts what is copied before it is, because a small item can name a million copies of a
+/// long text.
+@derive(Copy)
+pub struct Room {
+    priv left: u64,
+}
+
+pub fn Room.take(mut room: Room, bytes: u64) fails { Unusable } {
+    if bytes > room.left { fail Unusable { reason: "the envelope would store too much", is_too_much: true } }
+    room.left -= bytes
+}
+
+/// How many spans, logs or calls an item has, also those that can't be stored.
+pub fn count_in(payload: [u8]) -> u64 {
+    let Result.Ok(object) = try object_in(payload) else { return 1 }
+    let (count, list): (u64, Option<std.json.Cursor>) = (0, field(object, "items"))
+    if list is .None {
+        // A transaction is a span too.
+        count = 1
+        list = field(object, "spans")
+    }
+    let .Some(rest) = list else { return count }
+    while next(mut rest) is .Some(_) { count += 1 }
+    count
 }
 
 /// What an item becomes, and how many of its spans, logs or points can't be stored.
@@ -85,12 +113,16 @@ priv fn next_field(mut object: std.json.Cursor) -> Option<std.json.Field> from {
 }
 
 /// Adds the fields of an object as attributes. A value can be in an object with its type.
-priv fn add_attributes(mut attributes: std.SecureMap<str, str>, object: Option<std.json.Cursor>, prefix: str = "") {
+priv fn add_attributes(mut attributes: std.SecureMap<str, str>, object: Option<std.json.Cursor>, mut room: Room, prefix: str = "") fails { Unusable } {
     let .Some(fields) = object else { return }
     while next_field(mut fields) is .Some(pair) {
+        room.take(botel.store.ATTRIBUTE_BYTES + 2 * (prefix.len() + pair.key_raw.len))?
         let key = "$prefix${pair.key_str() ?? ""}"
         if is_skipped(key) { continue }
-        if value_text(field(pair.value, "value") ?? pair.value) is .Some(value) { attributes.insert(key, value) }
+        if value_text(field(pair.value, "value") ?? pair.value) is .Some(value) {
+            room.take(2 * value.len())?
+            attributes.insert(key, value)
+        }
     }
 }
 

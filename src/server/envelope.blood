@@ -78,35 +78,49 @@ priv fn Outcome.report(outcome: Outcome, what: str) needs { std.sys.Stdio } {
     if outcome.refused > 0 { std.sys.Stdio.eprintln("botel: refused ${outcome.refused} $what of an envelope: ${outcome.reason}") }
 }
 
-/// Whether it has more objects than are read. An item that is too much counts as empty.
-priv fn Size.is_too_much(size: Size) -> bool { size.objects > botel.otlp.MAX_MESSAGES }
+priv const MAX_STORED: u64 = MAX_STORED_MB * 1024 * 1024
+priv const TOO_MUCH: str = "the envelope would store over $MAX_STORED_MB MB"
+
+/// Refuses an item that isn't even read.
+priv fn EnvelopeCounts.refuse(mut counts: EnvelopeCounts, type: botel.sentry.ItemType, reason: str) {
+    match type {
+        .Transaction | .Span => counts.traces.refuse(1, reason),
+        .Log => counts.logs.refuse(1, reason),
+        .TraceMetric => counts.metrics.refuse(1, reason),
+        .Event | .Other => (),
+    }
+}
 
 /// Adds what was made of an item to `records`, and notes what of it can't be stored. `measure` says what the records would write.
-priv fn take<T>(mut records: Vec<T>, mut outcome: Outcome, mut size: Size, move decoded: Result<botel.sentry.Decoded<T>, botel.sentry.Unusable>, measure: |Vec<T>| -> u64) {
+priv fn take<T>(mut records: Vec<T>, mut outcome: Outcome, mut size: Size, payload: [u8], move decoded: Result<botel.sentry.Decoded<T>, botel.sentry.Unusable>, measure: |Vec<T>| -> u64) {
     match move decoded {
         .Ok(found) => {
             let bytes = measure(found.records)
-            if size.bytes + bytes > MAX_STORED_MB * 1024 * 1024 {
-                outcome.refuse(found.count + found.left_out, "the envelope would store over $MAX_STORED_MB MB")
+            if size.bytes + bytes > MAX_STORED {
+                outcome.refuse(found.count + found.left_out, TOO_MUCH)
                 return
             }
             size.bytes += bytes
             outcome.refuse(found.left_out, found.reason)
             for one in move found.records { records.push(one) }
         },
-        .Err(botel.sentry.Unusable { reason }) => outcome.refuse(1, if size.is_too_much() { "the envelope holds over ${botel.otlp.MAX_MESSAGES} objects" } else { reason.clone() }),
+        .Err(error) => if error.is_too_much { outcome.refuse(botel.sentry.count_in(payload), TOO_MUCH) } else { outcome.refuse(1, error.reason) },
     }
 }
 
 /// Adds an item that isn't an error.
 priv fn Telemetry.add(mut telemetry: Telemetry, type: botel.sentry.ItemType, payload: [u8], sender: botel.sentry.Sender, mut counts: EnvelopeCounts) needs { std.sys.Random } {
-    telemetry.size.objects += std.bytes.count_byte(payload, '{')
-    let source: [u8] = if telemetry.size.is_too_much() { [] } else { payload }
+    let objects = std.bytes.count_byte(payload, '{')
+    if telemetry.size.objects + objects > botel.otlp.MAX_MESSAGES {
+        counts.refuse(type, "the envelope holds over ${botel.otlp.MAX_MESSAGES} objects")
+        return
+    }
+    telemetry.size.objects += objects
     match type {
-        .Transaction => take(mut telemetry.spans, mut counts.traces, mut telemetry.size, try botel.sentry.transaction(source, sender)) { found => botel.store.spans_bytes(found) },
-        .Span => take(mut telemetry.spans, mut counts.traces, mut telemetry.size, try botel.sentry.spans(source, sender)) { found => botel.store.spans_bytes(found) },
-        .Log => take(mut telemetry.logs, mut counts.logs, mut telemetry.size, try botel.sentry.logs(source, sender)) { found => botel.store.logs_bytes(found) },
-        .TraceMetric => take(mut telemetry.metrics, mut counts.metrics, mut telemetry.size, try botel.sentry.metrics(source, sender)) { found => botel.store.metrics_bytes(found) },
+        .Transaction => take(mut telemetry.spans, mut counts.traces, mut telemetry.size, payload, try botel.sentry.transaction(payload, sender)) { found => botel.store.spans_bytes(found) },
+        .Span => take(mut telemetry.spans, mut counts.traces, mut telemetry.size, payload, try botel.sentry.spans(payload, sender)) { found => botel.store.spans_bytes(found) },
+        .Log => take(mut telemetry.logs, mut counts.logs, mut telemetry.size, payload, try botel.sentry.logs(payload, sender)) { found => botel.store.logs_bytes(found) },
+        .TraceMetric => take(mut telemetry.metrics, mut counts.metrics, mut telemetry.size, payload, try botel.sentry.metrics(payload, sender)) { found => botel.store.metrics_bytes(found) },
         .Event | .Other => (),
     }
 }
@@ -143,22 +157,25 @@ priv fn post_envelope(req: http.Request, body: [u8], retention: botel.store.Rete
                         continue
                     },
                 }
+                record.is_from_page = sender.origin is .Some(_)
                 let _ = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_error(record)? }
                 counts.errors.refused -= 1
                 counts.errors.stored += 1
             },
             .Other => counts.other += 1,
-            _ => telemetry.add(item.type, item.payload(body), sender, mut counts),
+            _ => {
+                sender.max_bytes = MAX_STORED - telemetry.size.bytes
+                telemetry.add(item.type, item.payload(body), sender, mut counts)
+            },
         }
     }
     counts.traces.report("spans")
     counts.logs.report("logs")
     counts.metrics.report("metrics")
     telemetry.store(mut counts)?
-    http.Response.json(200, ReceivedEnvelope { id: envelope.event_id.clone() })
-}
-                record.is_from_page = sender.origin is .Some(_)
     // It is stored, whatever comes of this. Maintenance does the same later.
     if sender.origin is .Some(_) {
         botel.store.make_room(retention, telemetry.size.bytes + body.len) catch { error => std.sys.Stdio.eprintln("botel: a page could not make room: $error") }
     }
+    http.Response.json(200, ReceivedEnvelope { id: envelope.event_id.clone() })
+}

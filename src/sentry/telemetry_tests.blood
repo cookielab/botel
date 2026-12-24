@@ -51,6 +51,27 @@ test "a transaction has its children, and what describes the event is on its own
     }
 }
 
+test "what an item copies counts before it is copied" {
+    provide { std.sys.Host } {
+        // A long name for many fields, as a tenth of a megabyte that would become a gigabyte.
+        let fields = std.text.join([ "\"$i\":1" for i in 0..10_000 ], ",")
+        let ids = "\"trace_id\":\"$TRACE\",\"span_id\":\"00000000000000b1\""
+        let long = "{\"start_timestamp\":1,\"contexts\":{\"trace\":{$ids},\"${"x".repeat(100_000)}\":{$fields}}}"
+        let small = Sender { max_bytes: 10_000_000, ..sender() }
+        match try transaction(long, small) {
+            .Err(error) => assert error.is_too_much,
+            .Ok(_) => assert false,
+        }
+        assert count_in("{\"spans\":[1,2,3]}") == 4 && count_in("{\"items\":[1,2]}") == 2 && count_in("{}") == 1
+        let odd: [str; 3] = ["{\"items\":[{$ids,\"start_timestamp\":1,\"attributes\":{$fields}}]}", "{\"items\":[{\"timestamp\":1,\"attributes\":{$fields}}]}", "{\"items\":[${metric("gauge", "1", ",\"attributes\":{$fields}")}]}"]
+        let tiny = Sender { max_bytes: 1_000_000, ..sender() }
+        assert (try spans(odd[0], tiny)).is_err() && (try logs(odd[1], tiny)).is_err() && (try metrics(odd[2], tiny)).is_err()
+        assert (try spans(odd[0], small)).is_ok() && (try logs(odd[1], small)).is_ok() && (try metrics(odd[2], small)).is_ok()
+        // The key of the DSN is the name of the service in every record.
+        assert service_of("\u{20ac}".repeat(1000)).len() <= 400
+    }
+}
+
 test "what a browser measures has a name that says what it is, in both versions" {
     provide { std.sys.Host } {
         let cases: Vec<(str, str, str)> = [
@@ -65,6 +86,10 @@ test "what a browser measures has a name that says what it is, in both versions"
             let url = if op is "pageload" | "http.client" { ",${typed("url.path", "\"/cart\"")},${typed("url.domain", "\"api.test\"")}" } else { "" }
             let found = spans("{\"items\":[${streamed(sent, "${typed("sentry.op", "\"$op\"")}$url")}]}", sender())?
             assert found.records[0].spans[0].operation_name == shown
+        }
+        for key in ["sentry.segment.name.source", "sentry.source"] {
+            let found = spans("{\"items\":[${streamed("CartPage", "${typed("sentry.op", "\"pageload\"")},${typed("url.path", "\"/cart\"")},${typed(key, "\"custom\"")}")}]}", sender())?
+            assert found.records[0].spans[0].operation_name == "CartPage"
         }
         // Version 2 calls every file by its host.
         for (more, shown) in [("", "resource.css http://a.test/b.css"), (",${typed("http.request.same_origin", "true")}", "resource.css /b.css")] {
@@ -87,10 +112,6 @@ test "a page cannot hide where it is from, and what can't be stored is left out 
         let log = found.records[0].logs[0]
         assert log.severity == "WARN" && log.body == "low" && log.time_ms == 1798148249145
         assert log.trace_id == .Some(TRACE) && log.span_id == .Some("00000000000000b1")
-        for key in ["sentry.segment.name.source", "sentry.source"] {
-            let found = spans("{\"items\":[${streamed("CartPage", "${typed("sentry.op", "\"pageload\"")},${typed("url.path", "\"/cart\"")},${typed(key, "\"custom\"")}")}]}", sender())?
-            assert found.records[0].spans[0].operation_name == "CartPage"
-        }
         for payload in ["", "7", "[]", "{\"items\":", "{}{}"] {
             assert (try spans(payload, sender())).is_err() && (try transaction(payload, sender())).is_err() && (try logs(payload, sender())).is_err() && (try metrics(payload, sender())).is_err()
         }

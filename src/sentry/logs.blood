@@ -3,6 +3,7 @@ namespace botel.sentry
 /// The logs in a payload of type `log`.
 pub fn logs(payload: [u8], sender: Sender) -> Decoded<botel.store.ResourceLogs> needs { std.sys.Random } fails { Unusable } {
     let decoded: Decoded<botel.store.ResourceLogs> = Decoded { places: new_map()? }
+    let room = Room { left: sender.max_bytes }
     let .Some(list) = field(object_in(payload)?, "items") else { fail Unusable { reason: "it has no items" } }
     while next(mut list) is .Some(item) {
         let .Some(time_ms) = time_ms(item, "timestamp") else {
@@ -11,7 +12,8 @@ pub fn logs(payload: [u8], sender: Sender) -> Decoded<botel.store.ResourceLogs> 
         }
         let sent = field(item, "attributes")
         let attributes = new_map()?
-        add_attributes(mut attributes, sent)
+        room.take(botel.store.LOG_ROW_BYTES)?
+        add_attributes(mut attributes, sent, mut room)?
         let log = botel.store.LogRecord {
             trace_id: hex_text(item, "trace_id", 32),
             span_id: hex_id(.Some(text(item, "span_id") ?? attribute(sent, "sentry.trace.parent_span_id") ?? ""), 16),

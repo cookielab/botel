@@ -3,6 +3,8 @@ namespace botel.sentry
 /// The event cannot be stored.
 pub struct Unusable {
     pub reason: str,
+    /// The item would store more than its envelope may, so nothing of it is stored.
+    pub is_too_much: bool = false,
 }
 
 /// The latest time that Botel can write, in the year 2262. Nanoseconds end there.
@@ -17,20 +19,20 @@ priv fn hex_id(id: Option<str>, size: u64) -> Option<str> {
 /// Microseconds from seconds since 1970, or from a time as in RFC 3339.
 priv fn time_us(object: std.json.Cursor, key: str) -> Option<i64> {
     let sent = field(object, key)?
-    let ms = if (try sent.as_f64()).ok() is .Some(seconds) {
+    let us = if (try sent.as_f64()).ok() is .Some(seconds) {
         // Seconds with three decimals can be a hair below their millisecond.
-        seconds * 1000.0 + 0.0005
+        seconds * 1e6 + 0.5
     } else {
         let written = (try sent.as_str()).ok()?
-        ((try std.time.parse_rfc3339(written)).ok()?.ns / botel.NS_PER_MS).to_f64()
+        ((try std.time.parse_rfc3339(written)).ok()?.ns / 1000).to_f64()
     }
-    if ms > 0.0 && ms < MAX_MS.to_f64() { .Some(ms.to_i64()) } else { .None }
+    if us >= 1000.0 && us < MAX_MS.to_f64() * 1000.0 { .Some(us.to_i64()) } else { .None }
 }
+
+priv fn time_ms(object: std.json.Cursor, key: str) -> Option<i64> { if time_us(object, key) is .Some(us) { .Some(us / 1000) } else { .None } }
 
 /// The value at `key` of an object, unless it is `null`.
 priv fn field(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { object } {
-priv fn time_ms(object: std.json.Cursor, key: str) -> Option<i64> { if time_us(object, key) is .Some(us) { .Some(us / 1000) } else { .None } }
-
     match try object.opt_field(key) {
         .Ok(found) => found,
         .Err(_) => .None,
@@ -194,10 +196,17 @@ priv fn place(exception: std.json.Cursor) -> Option<str> {
     .None
 }
 
+/// The most bytes in the name of a service. Every record has it, so a long one could fill the memory.
+priv const MAX_SERVICE_NAME: u64 = 400
+
 /// `text` as the name of a service. It can be copied from lists, so it has no control characters.
 pub fn service_of(text: str) -> str {
     let name = ""
-    for c in text.chars() { if c >= 32 && (c < 127 || c >= 160) { std.text.push_char(mut name, c) } }
+    for c in text.chars() {
+        // A character has up to 4 bytes.
+        if name.len() + 4 > MAX_SERVICE_NAME { break }
+        if c >= 32 && (c < 127 || c >= 160) { std.text.push_char(mut name, c) }
+    }
     name.trim()
 }
 

@@ -43,7 +43,6 @@ priv fn unit_of(unit: str) -> str {
         "hour" => "h",
         "day" => "d",
         "week" => "wk",
-        "bit" => "bit",
         "byte" => "By",
         "kilobyte" => "kBy",
         "kibibyte" => "KiBy",
@@ -145,13 +144,13 @@ priv fn Tallies.record(move metric: Tallies) -> botel.store.MetricRecord {
 /// The points in a payload of type `trace_metric`.
 pub fn metrics(payload: [u8], sender: Sender) -> Decoded<botel.store.ResourceMetrics> needs { std.sys.Random } fails { Unusable } {
     let decoded: Decoded<botel.store.ResourceMetrics> = Decoded { places: new_map()? }
-    let (room, position): (Room, u64) = (Room { left: sender.max_bytes }, 0)
     let .Some(list) = field(object_in(payload)?, "items") else { fail Unusable { reason: "it has no items" } }
+    let (room, position): (Room, u64) = (Room { left: sender.max_bytes }, 0)
     let metrics: Vec<Tallies> = []
     // Where a metric is in the list, and a series in its metric.
     let (known, series): (std.SecureMap<str, u64>, std.SecureMap<str, u64>) = (new_map()?, new_map()?)
-        position += 1
     while next(mut list) is .Some(item) {
+        position += 1
         let (type, value) = (text(item, "type") ?? "", (try item.opt_f64("value")).ok() ?? .None)
         let problem = if text(item, "name") is .None {
             "it has no name"
@@ -171,12 +170,15 @@ pub fn metrics(payload: [u8], sender: Sender) -> Decoded<botel.store.ResourceMet
         let (name, time_ms, value) = (text(item, "name") ?? "", time_ms(item, "timestamp") ?? 0, value ?? 0.0)
         let sent = field(item, "attributes")
         let attributes = new_map()?
-        add_attributes(mut attributes, sent)
+        // They are only kept for a new series, which counts below.
+        let own = room
+        add_attributes(mut attributes, sent, mut own)?
         let service_name = sender.service(attribute(sent, "service.name") ?? "")
         let unit: Option<str> = if text(item, "unit") is .Some(found) { .Some(unit_of(found)) } else { .None }
         let key = "${service_name.len()} $service_name${name.len()} $name$type ${unit ?? ""}"
         let at = known.get_cloned(key) ?? metrics.len()
         if at == metrics.len() {
+            room.take(botel.store.METRIC_ROW_BYTES + key.len())?
             known.insert(key, at)
             metrics.push(Tallies { service_name, name, type: type.clone(), unit })
         }
@@ -185,7 +187,8 @@ pub fn metrics(payload: [u8], sender: Sender) -> Decoded<botel.store.ResourceMet
         // Values of a gauge don't add up.
         let index = if type == "gauge" { metrics[at].series.len() } else { series.get_cloned(place) ?? metrics[at].series.len() }
         if index == metrics[at].series.len() {
-            series.insert(place, index)
+            room.take(botel.store.POINT_ROW_BYTES + place.len())?
+            if type != "gauge" { series.insert(place, index) }
             metrics[at].series.push(tally)
         }
         metrics[at].series[index].add(value, time_ms, type == "distribution", item.raw() ?? [])

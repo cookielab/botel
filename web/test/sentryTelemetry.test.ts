@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
 import { once } from "node:events"
+import { readFileSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
 import { Effect } from "effect"
 import { expect, onTestFinished, test } from "vitest"
@@ -155,15 +156,15 @@ test("metrics have the values that were counted, also equal ones of one millisec
 	await send(...Array.from({ length: 100 }, (_, i) => metric("distribution", i + 1, i)))
 	await send(metric("gauge", 4, 0), metric("gauge", 4, 1), metric("gauge", 10, 2))
 
-	const series = async (name: string) => (await Effect.runPromise(botel.api.metricSeries({ query: { name, ...(name === "counter" && { groupBy: "attr.route" }) } }))).data[0]!
 	// The last value is that of the last call, also within one millisecond. An SDK numbers from 0 again if its own rounding begins another one.
 	const levels = [[0.0001, 7, 3], [0.0002, 0, 5], [0.0002, 1, 2], [0.0002, 2, 8], [0.0002, 3, 1]] as const
 	await send(...levels.toReversed().map(([more, sequence, value]) => ({ ...metric("gauge", value, sequence), name: "level", timestamp: at + more })))
 
+	const series = async (name: string) => (await Effect.runPromise(botel.api.metricSeries({ query: { name, ...(name === "counter" && { groupBy: "attr.route" }) } }))).data[0]!
 	expect((await series("counter")).groups.map(({ group, total }) => [group, total.increase])).toEqual([["/b", 5], ["/a", 4]])
 	expect((await series("gauge")).groups[0]!.total).toMatchObject({ average: 6, min: 4, max: 10 })
-	const { unit, groups: [distribution] } = await series("distribution")
 	expect((await series("level")).groups[0]!.total).toMatchObject({ last: 1, max: 8 })
+	const { unit, groups: [distribution] } = await series("distribution")
 	expect(unit).toBe("ms")
 	const { count, average, p50, p95, p99 } = distribution!.total
 	expect([count, average]).toEqual([100, 50.5])
@@ -179,13 +180,28 @@ test("what an envelope may store is limited, and what is too much is refused by 
 	const spans = Array.from({ length: 400 }, (_, i) => ({ ...child(`${i + 1}`, "a", "", 0), timestamp: now + 1 }))
 	const transaction = { transaction: "large", release: "x".repeat(1_000_000), start_timestamp: now, timestamp: now + 1, contexts: { trace: { trace_id: traceId, span_id: "a".padStart(16, "0") } }, spans }
 	const many = `{"items":[${Array(1_000_001).fill("{}").join()}]}`
-	const body = envelope({ event_id: id }, [{ type: "transaction" }, transaction], [{ type: "event" }, { message: "kept" }], container({ ...child("b", undefined, "kept", 0), end_timestamp: now + 1 }), [{ type: "log" }, many])
+	const body = envelope({ event_id: id }, [{ type: "transaction" }, transaction], [{ type: "event" }, { message: "kept" }], container({ ...child("b", undefined, "kept", 0), end_timestamp: now + 1 }), [{ type: "log" }, many], [{ type: "log" }, { items: [{ timestamp: now, body: "after it" }] }])
 	expect(await sendEnvelope(botel.url, body)).toEqual([200, { id }])
 	expect((await errorsOf(botel)).map(({ value }) => value)).toEqual(["kept"])
 	expect((await spansOf(botel)).flat().map(({ span }) => span.operationName)).toEqual(["kept"])
 	expect(botel.output.stderr).toContain("refused 401 spans of an envelope: the envelope would store over 320 MB")
 	expect(botel.output.stderr).toContain("refused 1 logs of an envelope: the envelope holds over 1000000 objects")
 	const probe = new DatabaseSync(database, { readOnly: true })
-	expect(probe.prepare("SELECT count(*) AS count FROM logs").get()).toEqual({ count: 0 })
+	expect(probe.prepare("SELECT count(*) AS count FROM logs").get()).toEqual({ count: 1 })
 	probe.close()
+}, 30_000)
+
+test("a small envelope that names a million copies of a long text needs no memory", async () => {
+	const botel = await startBotel(temporaryDatabase())
+	const { pid } = await (await fetch(`${botel.url}/api/health`)).json() as { pid: number }
+	const fields = Object.fromEntries(Array.from({ length: 4000 }, (_, i) => [`f${i}`, i]))
+	const transaction = { start_timestamp: now, timestamp: now, contexts: { trace: { trace_id: traceId, span_id: "a".padStart(16, "0") }, ["c".repeat(300_000)]: fields } }
+	expect((await sendEnvelope(botel.url, envelope({}, [{ type: "transaction" }, transaction])))[0]).toBe(200)
+	// A name of the service that all spans share.
+	const items = Array.from({ length: 20_000 }, (_, i) => ({ ...child(`${i + 1}`, undefined, "", 0), end_timestamp: now }))
+	const body = envelope({ dsn: `http://${"s".repeat(1_000_000)}@localhost/1` }, container(...items))
+	expect((await fetch(`${botel.url}/api/1/envelope/`, { method: "POST", body })).status).toBe(200)
+	expect(botel.output.stderr).toContain("refused 1 spans of an envelope: the envelope would store over 320 MB")
+	const peak = Number(/VmHWM:\s+(\d+)/.exec(readFileSync(`/proc/${pid}/status`, "utf8"))![1]) / 1024
+	expect(peak).toBeLessThan(600)
 }, 30_000)
