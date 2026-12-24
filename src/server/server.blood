@@ -99,7 +99,7 @@ priv fn hashed_asset(assets: Assets, name: str) -> http.Response {
 priv fn no_room() -> http.Response { failure(503, "the server is receiving too much at once").with_header("Retry-After", "1") }
 
 /// Registers every route, and answers those that need no database, and unknown paths, on the reactor thread.
-pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): http.Exchange {
+pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, outbox: botel.telemetry.Outbox): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = Api.Routes.register(mut b, 0)?
         b.add_with_plan(.Get, "/api/health", HEALTH_ROUTE, .Discard)?
@@ -120,6 +120,7 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): ht
         let most = if is_telemetry(meta) { MAX_OTLP_BYTES } else { MAX_BODY_BYTES }
         let bytes: Option<u64> = if req.head.chunked { .None } else { .Some(std.num.min(req.head.content_length, most)) }
         if held.with({ mut held => held.expect(meta.conn_id.raw(), bytes) }) { return .Proceed }
+        if outbox.observes(req) { outbox.count_request(req, 503, 0) }
         .Reply(no_room())
     }
 
@@ -213,23 +214,42 @@ priv fn observed_answer(outbox: botel.telemetry.Outbox, meta: http.RequestMeta, 
     response
 }
 
-/// Runs the database routes on a worker thread. Requests with telemetry are never observed, because Botel sends some itself.
+/// What a route for telemetry takes.
+priv fn signal_name(meta: http.RequestMeta) -> str {
+    match meta.route_id {
+        TRACES_ROUTE => "traces",
+        LOGS_ROUTE => "logs",
+        _ => "metrics",
+    }
+}
+
+/// Runs the database routes on a worker thread. Requests with telemetry get no span.
 pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, outbox: botel.telemetry.Outbox): http.WorkerHandler
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let is_full = held.with({ mut held => held.unread() }) > MAX_UNREAD
-        let now_ms = ticks()
         let conn = meta.conn_id.raw()
-        let is_late = is_large(req) && held.with({ mut held => held.is_late(conn, now_ms) })
+        let started_ns = std.sys.Clock.now()
+        let waited_ns = held.with { mut held => held.waited(conn, started_ns) }
+        let is_late = is_large(req) && waited_ns > MAX_WAIT_NS
         defer held.with { mut held => held.finish(conn) }
-        .Reply(match meta.route_id {
+        let is_observed = outbox.observes(req)
+        if is_observed { outbox.count_wait(if !is_telemetry(meta) { "queries" } else if is_large(req) { "large_telemetry" } else { "small_telemetry" }, waited_ns) }
+        let items = Items {}
+        let response = match meta.route_id {
             TRACES_ROUTE | LOGS_ROUTE | METRICS_ROUTE if is_late => failure(503, "the database is busy"),
-            TRACES_ROUTE => receive_otlp(.Traces, req, conn, held),
-            LOGS_ROUTE => receive_otlp(.Logs, req, conn, held),
-            METRICS_ROUTE => receive_otlp(.Metrics, req, conn, held),
+            TRACES_ROUTE => receive_otlp(.Traces, req, conn, held, mut items),
+            LOGS_ROUTE => receive_otlp(.Logs, req, conn, held, mut items),
+            METRICS_ROUTE => receive_otlp(.Metrics, req, conn, held, mut items),
             _ => observed_answer(outbox, meta, trace_lookback_minutes, is_full, turn, mut req),
-        })
+        }
+        if is_observed {
+            outbox.count_request(req, response.status, waited_ns + std.sys.Clock.now().saturating_sub(started_ns))
+            let left = items.sent.saturating_sub(items.stored)
+            if items.sent > 0 { outbox.count_items(signal_name(meta), items.stored, if response.status == 200 { left } else { 0 }, if response.status == 200 { 0 } else { left }) }
+        }
+        .Reply(response)
     }
 }
 
@@ -287,6 +307,17 @@ priv fn run_maintenance(retention: botel.store.Retention, interval_seconds: u64,
     }
 }
 
+/// Reads how large the database is every few seconds until `stop` is set, if Botel observes itself. The file doesn't say it,
+/// because new data is in the write-ahead log first, and a pass of maintenance can take long.
+priv fn watch_size(outbox: botel.telemetry.Outbox, stop: std.sync.WaitFlag) needs { sqlite.File, sqlite.Sys, std.sys.Clock } {
+    if !outbox.is_on { return }
+    loop {
+        // If it cannot be read, the last size stays.
+        if (try { provide { sqlite.Connection(.Reader) } { botel.store.used_bytes()? } }) is .Ok(bytes) { outbox.set_database_size(bytes) }
+        if stop.wait_timeout(5_000_000_000) { return }
+    }
+}
+
 /// Says it on stderr, and in Botel's own logs if it observes itself.
 priv fn say(text: str) needs { std.sys.Stdio, std.Log } {
     std.sys.Stdio.eprintln("botel: $text")
@@ -318,6 +349,7 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
             defer std.sync.WaitFlag.close(move stop)
             scope {
                 let maintenance = fork { run_maintenance(config.retention, config.retention_interval_seconds, stop) }
+                let size = fork { watch_size(outbox, stop) }
                 provide { Worker(config.trace_lookback_minutes, held, turn, outbox), http.SseHub.None } {
                     let batches = fork { pools.batches.run() }
                     let telemetry = fork { pools.telemetry.run() }
@@ -327,6 +359,7 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
                 }
                 stop.notify_all()
                 maintenance.join_ok()
+                size.join_ok()
             }
         }
     } catch {
@@ -341,12 +374,12 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
 }
 
 /// Serves HTTP until a signal or `ServerHandle.shutdown`, then closes `pools`.
-priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pools: Pools, held: std.sync.Mutex<Held>, health: Health, assets: Assets)
+priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pools: Pools, held: std.sync.Mutex<Held>, health: Health, assets: Assets, outbox: botel.telemetry.Outbox)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { ServerFailed }
 {
     defer pools.close()
-    provide { CountedNet(held), CountedPoll(held), Routes(health, assets, held), http.Ticker.None, http.SseHub.None, Lanes(pools, held), http.PipeLane.None } {
+    provide { CountedNet(held), CountedPoll(held), Routes(health, assets, held, outbox), http.Ticker.None, http.SseHub.None, Lanes(pools, held, outbox), http.PipeLane.None } {
         server.run_on_signals(signals) catch {
             std.sys.IoError { kind, .. } => fail ServerFailed { message: kind.message() },
             conflict => fail ServerFailed { message: "$conflict" },
@@ -354,7 +387,7 @@ priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatche
     }
 }
 
-/// How long the end of the server waits for its last spans and logs to be sent.
+/// How long the end of the server waits for its last telemetry to be sent.
 priv const LAST_SEND_NS: u64 = 1_000_000_000
 
 /// Runs the reactor and the database until the server stops.
@@ -365,7 +398,7 @@ priv fn run_server(move server: http.BoundServer, signals: std.sys.SignalWatcher
     say("listening on ${config.host.text()}:${handle.port()}")
     scope {
         let database = fork { run_database(config, workers, pools, held, turn, outbox, handle)? }
-        let served = try run_reactor(move server, signals, pools, held, health, assets)
+        let served = try run_reactor(move server, signals, pools, held, health, assets, outbox)
         database.join()?
         served?
     }

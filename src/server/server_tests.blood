@@ -6,9 +6,9 @@ priv fn describe(method: str, path: str, move params: Vec<str>) -> str {
     "$method $path?${std.text.join(params, ",")}"
 }
 
-priv fn count_routes(held: std.sync.Mutex<Held>) -> u64 fails { http.RouteConflict } {
+priv fn count_routes(held: std.sync.Mutex<Held>, outbox: botel.telemetry.Outbox) -> u64 fails { http.RouteConflict } {
     let b = http.RouterBuilder.new()
-    provide { Routes(Health { ok: true, service: "", database_path: "", pid: 0, url: "", workdir: "", started_at: "", version: "", telemetry_url: .None, instance_id: .None }, Assets {}, held) } { http.Exchange.routes(mut b)? }
+    provide { Routes(Health { ok: true, service: "", database_path: "", pid: 0, url: "", workdir: "", started_at: "", version: "", telemetry_url: .None, instance_id: .None }, Assets {}, held, outbox) } { http.Exchange.routes(mut b)? }
     b.len()
 }
 
@@ -49,8 +49,10 @@ test "openapi.json has the server's routes and their parameters" {
 
         let held = std.sync.Mutex.new(Held {})
         defer { let _ = std.sync.Mutex.into_inner(move held) }
+        let outbox = botel.telemetry.Outbox.new(false, "")?
+        defer outbox.close()
         // The contract leaves out `/openapi.json`, the files of the web app and its pages.
-        assert count_routes(held)? == served.len() + 2 + PAGES.len
+        assert count_routes(held, outbox)? == served.len() + 2 + PAGES.len
     }
 }
 

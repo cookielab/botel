@@ -25,7 +25,7 @@ const Health = Schema.Struct({
 	workdir: Schema.String.pipe(Schema.annotateKey({ description: "Working directory at the time the server started. Used by MCP discovery to match the current project via longest-prefix." })),
 	startedAt: Schema.String.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp of when the server bound its port." })),
 	version: Schema.String.pipe(Schema.annotateKey({ description: "Botel version string." })),
-	telemetryUrl: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "The OTLP server that gets the spans and logs of this Botel, if it observes itself." })),
+	telemetryUrl: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "The OTLP server that gets the spans, logs and metrics of this Botel, if it observes itself." })),
 	instanceId: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Managed-daemon instance nonce used for readiness and safe shutdown identity checks." })),
 })
 const IngestTraceResponse = Schema.Struct({ insertedSpans: Schema.Number })

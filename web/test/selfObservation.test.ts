@@ -113,6 +113,7 @@ test("nothing is recorded by default", async () => {
 	expect(await run(api.health())).not.toHaveProperty("telemetryUrl")
 	await fetch(`${url}/api/services`)
 	await sleep(1500)
+	// Services that send only metrics are in this list too.
 	expect((await fetch(`${url}/api/services`).then((response) => response.json()) as { data: unknown }).data).toEqual([])
 })
 
@@ -126,7 +127,7 @@ test("another server gets the telemetry, also that of the last second", async ()
 	const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: `${target}/` })
 	await fetch(`${botel.url}/api/services`)
 	expect(await botel.stop()).toBe(0)
-	expect(got.sort()).toEqual(["POST /v1/logs 1 application/x-protobuf", "POST /v1/traces 1 application/x-protobuf"])
+	expect(got.sort()).toEqual(["logs", "metrics", "traces"].map((signal) => `POST /v1/${signal} 1 application/x-protobuf`))
 })
 
 test("a server that never answers slows neither requests nor the stop", async () => {
@@ -176,12 +177,12 @@ test("a server that lets nobody connect does not delay the stop", async () => {
 	expect(Math.max(...times)).toBeLessThan(2500)
 }, 30_000)
 
-test("spans and logs that another server rejects are reported", async () => {
+test("spans, logs and points that another server rejects are reported", async () => {
 	// Field 1 is the partial success, whose field 1 is the number of rejected items.
 	const reject = (path: string) => listen(createHttpServer((request, response) => {
 		request.resume().on("end", () => response.setHeader("content-type", "application/x-protobuf").end(request.url === path ? Uint8Array.of(0x0a, 2, 0x08, 1) : undefined))
 	}))
-	for (const [path, message] of [["/v1/traces", "it rejected 1 spans"], ["/v1/logs", "OTLP partial rejection (1 rejected)"]] as const) {
+	for (const [path, message] of [["/v1/traces", "it rejected 1 spans"], ["/v1/logs", "OTLP partial rejection (1 rejected)"], ["/v1/metrics", "it rejected 1 points"]] as const) {
 		const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: await reject(path) })
 		await fetch(`${botel.url}/api/services`)
 		expect(await botel.stop()).toBe(0)

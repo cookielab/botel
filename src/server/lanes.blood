@@ -18,7 +18,7 @@ priv const SMALL_BODY: u64 = 1024 * 1024
 /// How long a large request may wait for its worker before it gets 503. Storing it takes several seconds more, and exporters
 /// give up after 10 s. Small ones wait as long as it takes: after a refusal they would only wait again, until their exporter
 /// gives up and the telemetry is lost.
-priv const MAX_WAIT_MS: u64 = 5000
+priv const MAX_WAIT_NS: u64 = 5_000_000_000
 
 /// The most bytes of answers that clients haven't read yet. Queries get 503 then.
 priv const MAX_UNREAD: u64 = 128 * 1024 * 1024
@@ -50,7 +50,7 @@ priv struct Client {
 priv struct Job {
     conn: u64,
     body: u64,
-    since_ms: u64,
+    since_ns: u64,
 }
 
 /// What the server holds for its connections. Only a `Job` outlives its connection.
@@ -107,9 +107,9 @@ pub fn Held.receive(mut held: Held, fd: i32, count: u64) -> bool {
 }
 
 /// The request of `conn` is complete, and its worker gets a buffer of `bytes`. It counts as a job from now on, until `finish`.
-pub fn Held.submit(mut held: Held, conn: u64, bytes: u64, now_ms: u64) {
+pub fn Held.submit(mut held: Held, conn: u64, bytes: u64, now_ns: u64) {
     held.set_body(conn, 0, false)
-    held.jobs.push(Job { conn, body: bytes, since_ms: now_ms })
+    held.jobs.push(Job { conn, body: bytes, since_ns: now_ns })
 }
 
 /// The worker unpacks the body of `conn`, to at most `bytes`. Says whether there is room for that too.
@@ -121,10 +121,10 @@ pub fn Held.unpack(mut held: Held, conn: u64, bytes: u64) -> bool {
 /// Nobody holds the body any more.
 pub fn Held.finish(mut held: Held, conn: u64) { held.jobs.retain { job => job.conn != conn } }
 
-/// Whether the request has waited too long for its worker.
-pub fn Held.is_late(held: Held, conn: u64, now_ms: u64) -> bool {
-    for job in held.jobs { if job.conn == conn { return job.since_ms + MAX_WAIT_MS < now_ms } }
-    false
+/// How long the request has waited for its worker.
+pub fn Held.waited(held: Held, conn: u64, now_ns: u64) -> u64 {
+    for job in held.jobs { if job.conn == conn { return now_ns.saturating_sub(job.since_ns) } }
+    0
 }
 
 /// The reactor still has `bytes` of answers for the connection. What was sent of them stays in memory until all is.
@@ -201,11 +201,8 @@ priv fn is_large(req: http.Request) -> bool {
     body.len > SMALL_BODY || encoding(req) == "gzip" && claimed_size(body) > SMALL_BODY
 }
 
-/// Milliseconds on a clock that nobody sets.
-priv fn ticks() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
-
 /// Gives each request to the workers of its kind.
-pub layer Lanes(pools: Pools, held: std.sync.Mutex<Held>): http.WorkerLane needs { http.SseHub, std.sys.Clock } {
+pub layer Lanes(pools: Pools, held: std.sync.Mutex<Held>, outbox: botel.telemetry.Outbox): http.WorkerLane needs { http.SseHub, std.sys.Clock } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool { provide { http.WorkerLane.FromPool(pools.queries) } { http.WorkerLane.is_closed() } }
     fn max_response_bytes() -> u64 { MAX_RESPONSE_BYTES }
@@ -223,9 +220,9 @@ pub layer Lanes(pools: Pools, held: std.sync.Mutex<Held>): http.WorkerLane needs
     }
     fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
         // The buffer also has the head and what marks the chunks, which can be longer than the body.
-        let (now_ms, bytes) = (ticks(), req.rx.len())
+        let (now_ns, bytes) = (std.sys.Clock.now(), req.rx.len())
         // Before a worker can finish it.
-        held.with { mut held => held.submit(conn.raw(), bytes, now_ms) }
+        held.with { mut held => held.submit(conn.raw(), bytes, now_ns) }
         let result = if is_telemetry(meta) && is_large(req) {
             provide { http.WorkerLane.FromPool(pools.batches) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
         } else if is_telemetry(meta) {
@@ -234,7 +231,10 @@ pub layer Lanes(pools: Pools, held: std.sync.Mutex<Held>): http.WorkerLane needs
             provide { http.WorkerLane.FromPool(pools.queries) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
         }
         // The queue is full, so no worker will finish it.
-        if result is .Err(_) { held.with { mut held => held.finish(conn.raw()) } }
+        if result is .Err((_, refused)) {
+            held.with { mut held => held.finish(conn.raw()) }
+            if outbox.observes(refused) { outbox.count_request(refused, 503, 0) }
+        }
         result
     }
     fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {

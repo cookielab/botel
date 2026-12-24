@@ -1,5 +1,5 @@
-/// Botel's own telemetry: a span for each request to the API, one for each statement that it runs, and logs. They wait in
-/// bounded queues until `send` takes them to an OTLP server, by default this one.
+/// Botel's own telemetry: a span for each request to the API, one for each statement that it runs, logs, and metrics. Spans and
+/// logs wait in bounded queues until `send` takes them to an OTLP server, by default this one.
 namespace botel.telemetry
 
 pub const SERVICE_NAME: str = "botel"
@@ -18,26 +18,34 @@ priv const TIMEOUT_MS: u64 = 5000
 /// What waits to be sent.
 pub struct Outbox {
     /// Botel observes itself. Nothing is recorded otherwise.
-    priv is_on: bool,
+    pub is_on: bool,
+    /// Who sends it, besides the logs, for which `log.otlp` takes only the name.
+    priv resource: Vec<(str, str)>,
     priv tracer: std.sync.Mutex<otel.Tracer>,
     priv spans: otel.SharedBatchProcessor,
     pub logs: log.otlp.Queue,
+    priv meters: std.sync.Mutex<Meters>,
 }
 
-pub fn Outbox.new(is_on: bool, version: str) -> Outbox needs { std.sys.Random } fails { std.os.Errno } {
+pub fn Outbox.new(is_on: bool, version: str) -> Outbox needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
     let limits = otel.SpanLimits { max_attribute_value_len: MAX_TEXT }
-    let resource = otel.Resource.new([otel.Attribute.str("service.name", SERVICE_NAME), otel.Attribute.str("service.version", version)])
+    // Two servers can send to one database, so each start has an ID of its own.
+    let resource: Vec<(str, str)> = [("service.name", SERVICE_NAME.clone()), ("service.version", version.clone()), ("service.instance.id", std.Uuid.v4()?.text())]
+    let sender = otel.Resource.new([ otel.Attribute.str(key, value) for (key, value) in resource ])
     Outbox {
         is_on,
+        resource,
         tracer: std.sync.Mutex.new(otel.Tracer.new(otel.TracerConfig { scope: otel.Scope.new("botel"), limits })?),
-        spans: otel.SharedBatchProcessor.new(resource, otel.BatchConfig { max_queue_size: MAX_SPANS, max_export_batch_size: BATCH }),
+        spans: otel.SharedBatchProcessor.new(sender, otel.BatchConfig { max_queue_size: MAX_SPANS, max_export_batch_size: BATCH }),
         logs: log.otlp.Queue.new(MAX_LOGS),
+        meters: std.sync.Mutex.new(Meters.new(wall_ns())),
     }
 }
 
 pub fn Outbox.close(move outbox: Outbox) {
-    let Outbox { tracer, spans, logs, .. } = move outbox
+    let Outbox { tracer, spans, logs, meters, .. } = move outbox
     let _ = std.sync.Mutex.into_inner(move tracer)
+    let _ = std.sync.Mutex.into_inner(move meters)
     spans.release()
     logs.close()
 }
@@ -48,9 +56,12 @@ priv fn wall_ns() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wal
 /// an hour.
 priv const REFRESH_HEADER: str = "x-botel-refresh"
 
+/// On every request with Botel's own telemetry.
+priv const SELF_HEADER: str = "x-botel-self"
+
 /// Starts the span of a request, which had to wait for its worker since it arrived. `http` knows that time to the millisecond.
 pub fn Outbox.start_request(outbox: Outbox, meta: http.RequestMeta, req: http.Request) -> otel.Span needs { std.sys.Clock } {
-    if !outbox.is_on || req.header(REFRESH_HEADER) is .Some(_) { return otel.Span.non_recording(otel.SpanContext.invalid()) }
+    if !outbox.observes(req) { return otel.Span.non_recording(otel.SpanContext.invalid()) }
     let waited = std.sys.Clock.now().saturating_sub(meta.start_ns + 1_000_000)
     let (method, route) = (http.method_name(req.head.method), req.pattern.clone())
     let span = outbox.tracer.with { mut tracer => tracer.start_span("$method $route", .Server, otel.SpanContext.invalid(), wall_ns().saturating_sub(waited)) }
@@ -164,18 +175,20 @@ pub layer QuickConnect: std.sys.Net needs { std.sys.Net } {
 }
 
 /// Sends what waits to the OTLP server at `endpoint` once a second until `stop` is set, and then a last time unless that is
-/// `own`, the server that observes itself. Nothing is sent twice, because a log that is stored twice stays twice. What fails goes
-/// to stderr, because a log would have to be sent too.
-pub fn Outbox.send(outbox: Outbox, endpoint: str, own: http.ServerHandle, is_own: bool, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
-    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint: log.otlp.traces_url(endpoint), headers: [("X-Botel-Self", "1")], timeout_ms: TIMEOUT_MS, max_retries: 0 })
+/// `own`, the server that observes itself. Nothing is sent twice, because a log that is stored twice stays twice. Metrics follow
+/// when it is time for them. What fails goes to stderr, because a log would have to be sent too.
+pub fn Outbox.send(outbox: Outbox, endpoint: str, own: http.ServerHandle, is_own: bool, stop: std.sync.WaitFlag)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint: log.otlp.traces_url(endpoint), headers: [(SELF_HEADER.clone(), "1")], timeout_ms: TIMEOUT_MS, max_retries: 0 })
     let logs = log.otlp.Config {
         endpoint: endpoint.clone(),
         service_name: SERVICE_NAME,
-        headers: [log.otlp.Header { name: "X-Botel-Self", value: std.Redacted.new("1") }],
+        headers: [log.otlp.Header { name: SELF_HEADER.clone(), value: std.Redacted.new("1") }],
         gzip: false,
         max_retries: 0,
     }
-    let is_failing = false
+    let (is_failing, are_metrics_failing) = (false, false)
     loop {
         let is_last = stop.wait_timeout(PAUSE_NS)
         if is_last && is_own { return }
@@ -195,6 +208,11 @@ pub fn Outbox.send(outbox: Outbox, endpoint: str, own: http.ServerHandle, is_own
         } else if count > 0 || after.exported > before.exported {
             is_failing = false
         }
+        // By themselves, because a server for traces may take no metrics.
+        let sent = outbox.send_metrics(endpoint, is_last)
+        if std.tasks.scope_cancelled() || is_own && own.is_stopping() { return }
+        if sent is .Some(.Err(message)) && !are_metrics_failing { std.sys.Stdio.eprintln("botel: cannot send its own metrics to $endpoint: $message") }
+        if sent is .Some(result) { are_metrics_failing = result.is_err() }
         if is_last { return }
     }
 }

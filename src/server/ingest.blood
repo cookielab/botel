@@ -18,6 +18,13 @@ priv fn check_stored(bytes: u64) fails { TooMuch } {
 @derive(Copy)
 priv enum Signal { Traces, Logs, Metrics }
 
+/// The spans, logs or points of a request, as far as it could be read.
+@derive(Copy)
+priv struct Items {
+    sent: u64 = 0,
+    stored: u64 = 0,
+}
+
 @derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct IngestedSpans {
@@ -71,35 +78,40 @@ priv fn metric_records(move export: botel.otlp.MetricExport) -> botel.otlp.Metri
     records
 }
 
-priv fn ingest_traces(body: [u8], is_protobuf: bool) -> u64
+priv fn ingest_traces(body: [u8], is_protobuf: bool, mut items: Items) -> u64
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
     fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error, TooMuch }
 {
     let export = if is_protobuf { botel.otlp.TraceExport.from_protobuf(body)? } else { std.json.decode_bytes<botel.otlp.TraceExport>(body)? }
+    items.sent = export.count()
     let resources = trace_records(export)?
-    provide { sqlite.Connection(writer(body)) } { botel.store.ingest_spans(resources)? }
+    items.stored = provide { sqlite.Connection(writer(body)) } { botel.store.ingest_spans(resources)? }
+    items.stored
 }
 
-priv fn ingest_logs(body: [u8], is_protobuf: bool) -> u64
+priv fn ingest_logs(body: [u8], is_protobuf: bool, mut items: Items) -> u64
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
     fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error, TooMuch }
 {
     let export = if is_protobuf { botel.otlp.LogExport.from_protobuf(body)? } else { std.json.decode_bytes<botel.otlp.LogExport>(body)? }
+    items.sent = export.count()
     let resources = log_records(export)?
-    provide { sqlite.Connection(writer(body)) } { botel.store.ingest_logs(resources)? }
+    items.stored = provide { sqlite.Connection(writer(body)) } { botel.store.ingest_logs(resources)? }
+    items.stored
 }
 
-priv fn ingest_metrics(body: [u8], is_protobuf: bool) -> http.Response
+priv fn ingest_metrics(body: [u8], is_protobuf: bool, mut items: Items) -> http.Response
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
     fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error, TooMuch }
 {
     let export = if is_protobuf { botel.otlp.MetricExport.from_protobuf(body)? } else { std.json.decode_bytes<botel.otlp.MetricExport>(body)? }
+    items.sent = export.count()
     let records = metric_records(export)?
-    let inserted_points = provide { sqlite.Connection(writer(body)) } { botel.store.ingest_metrics(records.resources)? }
+    items.stored = provide { sqlite.Connection(writer(body)) } { botel.store.ingest_metrics(records.resources)? }
     let (count, message) = (records.rejected.count(), records.rejected.message())
     if !is_protobuf {
         let partial_success: Option<PartialSuccess> = if count == 0 { .None } else { .Some(PartialSuccess { rejected_data_points: "$count", error_message: message }) }
-        return http.Response.json(200, IngestedPoints { inserted_points, partial_success })
+        return http.Response.json(200, IngestedPoints { inserted_points: items.stored, partial_success })
     }
     let (partial, answer) = (proto.Writer.new(), proto.Writer.new())
     if count > 0 {
@@ -125,9 +137,9 @@ priv fn encoding(req: http.Request) -> str {
 }
 
 /// Stores an OTLP request, whose body may be compressed with gzip. The unpacked one counts in `held` before it exists.
-priv fn receive_otlp(signal: Signal, req: http.Request, conn: u64, held: std.sync.Mutex<Held>) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn receive_otlp(signal: Signal, req: http.Request, conn: u64, held: std.sync.Mutex<Held>, mut items: Items) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     match encoding(req) {
-        "" => post_otlp(signal, req, req.body_bytes()),
+        "" => post_otlp(signal, req, req.body_bytes(), mut items),
         "gzip" => {
             // The worker for small requests must not get a large one.
             let most = if is_large(req) { MAX_OTLP_BYTES } else { SMALL_BODY }
@@ -138,7 +150,7 @@ priv fn receive_otlp(signal: Signal, req: http.Request, conn: u64, held: std.syn
                 http.ResponseError.Decode { detail } => return failure(400, "invalid gzip body: $detail"),
                 error => return failure(400, "invalid gzip body: $error"),
             }
-            post_otlp(signal, req, body)
+            post_otlp(signal, req, body, mut items)
         },
         other => refuse("the body is compressed with $other, and only gzip is supported", 415).with_header("Accept-Encoding", "gzip"),
     }
@@ -146,7 +158,7 @@ priv fn receive_otlp(signal: Signal, req: http.Request, conn: u64, held: std.syn
 
 /// Stores the telemetry in `body`. An empty one needs the writer too, because `botel start` sends it to see whether storing works.
 /// The content type tells protobuf from JSON.
-priv fn post_otlp(signal: Signal, req: http.Request, body: [u8]) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn post_otlp(signal: Signal, req: http.Request, body: [u8], mut items: Items) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let content_type = std.text.ascii_lower_str(req.header("content-type") ?? "")
     let is_protobuf = content_type.contains("application/x-protobuf") || content_type.contains("application/protobuf")
     // Each thread keeps what it has freed, so without this the largest requests and answers of all threads would add up.
@@ -154,9 +166,9 @@ priv fn post_otlp(signal: Signal, req: http.Request, body: [u8]) -> http.Respons
     if !is_protobuf && std.bytes.count_byte(body, '{') > botel.otlp.MAX_MESSAGES { return too_many_messages() }
     try {
         let answer = match signal {
-            .Traces => http.Response.json(200, IngestedSpans { inserted_spans: ingest_traces(body, is_protobuf)? }),
-            .Logs => http.Response.json(200, IngestedLogs { inserted_logs: ingest_logs(body, is_protobuf)? }),
-            .Metrics => ingest_metrics(body, is_protobuf)?,
+            .Traces => http.Response.json(200, IngestedSpans { inserted_spans: ingest_traces(body, is_protobuf, mut items)? }),
+            .Logs => http.Response.json(200, IngestedLogs { inserted_logs: ingest_logs(body, is_protobuf, mut items)? }),
+            .Metrics => ingest_metrics(body, is_protobuf, mut items)?,
         }
         if !is_protobuf { return answer }
         // An empty message says that everything was accepted. Some exporters fail on anything they cannot decode.

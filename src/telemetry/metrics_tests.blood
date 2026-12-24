@@ -1,0 +1,18 @@
+namespace botel.telemetry
+
+test "metrics are due at first, every minute, and after ten seconds if something was counted" {
+    let meters = Meters.new(0)
+    assert meters.is_due(5)
+    meters.exported_ns = .Some(5)
+    assert !meters.is_due(4 + IDLE_NS) && meters.is_due(5 + IDLE_NS)
+    meters.has_news = true
+    assert !meters.is_due(4 + BUSY_NS) && meters.is_due(5 + BUSY_NS)
+}
+
+test "a time is counted in the first bucket whose bound it doesn't exceed, by its attributes" {
+    let timings: Vec<Timing> = []
+    for ns in [0u64, 1_000_000, 1_000_001, 10_000_000_000, 10_000_000_001] { observe(mut timings, [("a", "1")], ns) }
+    observe(mut timings, [("a", "2")], 5)
+    assert timings.len() == 2
+    assert timings[0].counts == [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
+}

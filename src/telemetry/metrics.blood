@@ -1,0 +1,231 @@
+namespace botel.telemetry
+
+// Botel's own metrics. All are cumulative and go together, so a Botel that idles shows zeros and one that has stopped shows
+// nothing. The spec of 3.2b says why.
+
+/// How long to wait after an export if something was counted since, and if nothing was. A point that is missing for 90 s is a gap
+/// in a chart.
+priv const BUSY_NS: u64 = 10_000_000_000
+priv const IDLE_NS: u64 = 60_000_000_000
+
+/// The bounds of the buckets in seconds: those of OpenTelemetry for `http.server.request.duration`, and two more below, because
+/// most queries take about a millisecond.
+priv const BOUNDS: [f64; 16] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0]
+
+/// A series of `botel.ingest.items`.
+priv struct Items {
+    signal: str,
+    outcome: str,
+    count: i64 = 0,
+}
+
+/// A series of a histogram of seconds.
+priv struct Timing {
+    attributes: Vec<(str, str)>,
+    counts: Vec<u64>,
+    sum: f64 = 0.0,
+}
+
+/// What was counted since the start.
+pub struct Meters {
+    priv start_ns: u64,
+    priv items: Vec<Items>,
+    priv waits: Vec<Timing> = [],
+    priv requests: Vec<Timing> = [],
+    priv database_bytes: Option<i64> = .None,
+    /// Something was counted after the last export.
+    priv has_news: bool = false,
+    /// When that was, on the clock that nobody sets.
+    priv exported_ns: Option<u64> = .None,
+}
+
+pub fn Meters.new(start_ns: u64) -> Meters {
+    // From the start, so that a chart shows 0 before the first one.
+    let items: Vec<Items> = []
+    for signal in ["traces", "logs", "metrics"] {
+        for outcome in ["stored", "dropped", "refused"] { items.push(Items { signal: signal.clone(), outcome: outcome.clone() }) }
+    }
+    Meters { start_ns, items }
+}
+
+pub fn Meters.is_due(meters: Meters, now_ns: u64) -> bool {
+    let .Some(exported_ns) = meters.exported_ns else { return true }
+    now_ns.saturating_sub(exported_ns) >= if meters.has_news { BUSY_NS } else { IDLE_NS }
+}
+
+/// Adds `ns` to the series with these attributes. All their values are chosen by the program, so there are few.
+priv fn observe(mut timings: Vec<Timing>, move attributes: Vec<(str, str)>, ns: u64) {
+    let at = timings.find_index { timing => timing.attributes == attributes } ?? timings.len()
+    if at == timings.len() { timings.push(Timing { attributes, counts: [ 0 for _ in 0..=BOUNDS.len ] }) }
+    let seconds = ns.to_f64() / 1e9
+    let bucket: u64 = 0
+    while bucket < BOUNDS.len && seconds > BOUNDS[bucket] { bucket += 1 }
+    timings[at].counts[bucket] += 1
+    timings[at].sum += seconds
+}
+
+/// Whether a request counts and gets a span. Botel's own telemetry and what a page asks for again would never let it rest.
+pub fn Outbox.observes(outbox: Outbox, req: http.Request) -> bool {
+    outbox.is_on && req.header(SELF_HEADER) is .None && req.header(REFRESH_HEADER) is .None
+}
+
+/// Counts the spans, logs or points of a request.
+pub fn Outbox.count_items(outbox: Outbox, signal: str, stored: u64, dropped: u64, refused: u64) {
+    outbox.meters.with { mut meters =>
+        for items in mut meters.items {
+            if items.signal == signal { items.count += (match items.outcome { "stored" => stored, "dropped" => dropped, _ => refused }).to_i64() }
+        }
+        meters.has_news = true
+    }
+}
+
+/// Counts how long a request has waited for its worker.
+pub fn Outbox.count_wait(outbox: Outbox, worker: str, ns: u64) {
+    outbox.meters.with { mut meters =>
+        observe(mut meters.waits, [("botel.worker.name", worker.clone())], ns)
+        meters.has_news = true
+    }
+}
+
+/// Counts a request that was answered `ns` after it was complete.
+pub fn Outbox.count_request(outbox: Outbox, req: http.Request, status: u16, ns: u64) {
+    let attributes: Vec<(str, str)> = [("http.request.method", http.method_name(req.head.method)), ("http.route", req.pattern.clone()), ("http.response.status_code", "$status"), ("url.scheme", "http")]
+    if status >= 500 { attributes.push(("error.type", "$status")) }
+    outbox.meters.with { mut meters =>
+        observe(mut meters.requests, attributes, ns)
+        meters.has_news = true
+    }
+}
+
+/// Notes how much of the database is in use. That isn't news, because it changes with everything that is stored.
+pub fn Outbox.set_database_size(outbox: Outbox, bytes: i64) { outbox.meters.with { mut meters => meters.database_bytes = .Some(bytes) } }
+
+/// The resident memory in bytes, from the text of `/proc/self/status`.
+priv fn resident_bytes(status: str) -> Option<i64> {
+    for line in status.lines() {
+        if !line.starts_with("VmRSS:") { continue }
+        let kilobytes = line.replace("VmRSS:", "").replace("kB", "").trim()
+        return .Some((try std.num.parse_i64(kilobytes)).ok()?.saturating_mul(1024))
+    }
+    .None
+}
+
+// OTLP, field by field. The numbers are those of `metrics.proto`.
+
+priv fn write_attribute(mut to: proto.Writer, field: proto.FieldNumber, key: str, value: str) {
+    let (text, pair) = (proto.Writer.new(), proto.Writer.new())
+    text.present_string(1, value)
+    pair.string(1, key)
+    pair.message(2, text.finish())
+    to.message(field, pair.finish())
+}
+
+/// The metrics of one export, and since when and until when they count.
+priv struct Export {
+    metrics: proto.Writer,
+    start_ns: u64,
+    time_ns: u64,
+}
+
+/// Field 5 is a gauge, 7 a sum and 9 a histogram. Those two are cumulative.
+priv fn Export.add(mut export: Export, name: str, description: str, unit: str, field: proto.FieldNumber, is_monotonic: bool, points: Vec<Vec<u8>>) {
+    let (data, metric) = (proto.Writer.new(), proto.Writer.new())
+    for point in points { data.message(1, point) }
+    if field != 5 { data.int32(2, 2) }
+    data.bool(3, is_monotonic)
+    metric.string(1, name)
+    metric.string(2, description)
+    metric.string(3, unit)
+    metric.message(field, data.finish())
+    export.metrics.message(2, metric.finish())
+}
+
+priv fn Export.point(export: Export) -> proto.Writer {
+    let point = proto.Writer.new()
+    point.fixed64(2, export.start_ns)
+    point.fixed64(3, export.time_ns)
+    point
+}
+
+priv fn Export.number(export: Export, value: i64, attributes: [(str, str)]) -> Vec<u8> {
+    let point = export.point()
+    point.present_sfixed64(6, value)
+    for (key, text) in attributes { write_attribute(mut point, 7, key, text) }
+    point.finish()
+}
+
+priv fn Export.timing(export: Export, timing: Timing) -> Vec<u8> {
+    let point = export.point()
+    let count: u64 = 0
+    for n in timing.counts { count += n }
+    point.fixed64(4, count)
+    point.present_double(5, timing.sum)
+    point.packed_fixed64(6, timing.counts)
+    point.packed_double(7, BOUNDS)
+    for (key, text) in timing.attributes { write_attribute(mut point, 9, key, text) }
+    point.finish()
+}
+
+/// All metrics as a request for `/v1/metrics`. What isn't known is left out.
+priv fn encode(meters: Meters, resource: [(str, str)], memory_bytes: Option<i64>, time_ns: u64) -> Vec<u8> {
+    let export = Export { metrics: proto.Writer.new(), start_ns: meters.start_ns, time_ns }
+    let (scope, sender) = (proto.Writer.new(), proto.Writer.new())
+    scope.string(1, "botel")
+    export.metrics.message(1, scope.finish())
+    let items = [ export.number(one.count, [("botel.signal", one.signal.clone()), ("botel.outcome", one.outcome.clone())]) for one in meters.items ]
+    export.add("botel.ingest.items", "Spans, logs and points that were received", "{item}", 7, true, items)
+    if !meters.waits.is_empty() {
+        export.add("botel.worker.wait_time", "How long requests waited for their worker", "s", 9, false, [ export.timing(one) for one in meters.waits ])
+    }
+    if !meters.requests.is_empty() {
+        export.add("http.server.request.duration", "Duration of HTTP server requests, from the end of the body to the answer", "s", 9, false, [ export.timing(one) for one in meters.requests ])
+    }
+    if meters.database_bytes is .Some(bytes) { export.add("botel.database.size", "Size of the database without its free pages", "By", 5, false, [export.number(bytes, [])]) }
+    if memory_bytes is .Some(bytes) { export.add("process.memory.usage", "The amount of physical memory in use", "By", 7, false, [export.number(bytes, [])]) }
+    for (key, value) in resource { write_attribute(mut sender, 1, key, value) }
+    let (of_resource, request) = (proto.Writer.new(), proto.Writer.new())
+    of_resource.message(1, sender.finish())
+    of_resource.message(2, export.metrics.finish())
+    request.message(1, of_resource.finish())
+    request.finish()
+}
+
+priv fn metrics_request(endpoint: str, move body: Vec<u8>) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.post(log.otlp.logs_url(endpoint).replace("/v1/logs", "/v1/metrics"))
+        .with_header("Content-Type", "application/x-protobuf")?
+        .with_header(SELF_HEADER, "1")?
+        .with_bytes_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: TIMEOUT_MS, headers_ms: TIMEOUT_MS, total_ms: TIMEOUT_MS, idle_ms: TIMEOUT_MS })
+}
+
+/// Sends `body` to the OTLP server at `endpoint`. Returns why that failed.
+priv fn post_metrics(endpoint: str, move body: Vec<u8>) -> Option<str> needs { http.Client } {
+    let .Ok(request) = try metrics_request(endpoint, body) else { return .Some("a header is invalid") }
+    let response = http.Client.execute(request) catch {
+        http.ClientError.Request { kind, .. } => return .Some("$kind"),
+        http.ClientError.Response { kind, .. } => return .Some("$kind"),
+    }
+    if !response.is_ok() { return .Some("HTTP ${response.status}") }
+    // It has the same fields as the answer for spans.
+    let .Ok(answer) = try otel.decode_export_trace_response(response.bytes()) else { return .Some("its answer is not OTLP") }
+    if answer.partial_success is .Some(partial) && partial.rejected_spans > 0 { return .Some("it rejected ${partial.rejected_spans} points: ${partial.error_message}") }
+    .None
+}
+
+/// Sends the metrics if it is time for them, or in any case if they are the last ones. Returns why that failed, and `.None` if
+/// there was nothing to do.
+pub fn Outbox.send_metrics(outbox: Outbox, endpoint: str, is_last: bool) -> Option<Result<(), str>> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let now_ns = std.sys.Clock.now()
+    if !is_last && !outbox.meters.with({ mut meters => meters.is_due(now_ns) }) { return .None }
+    let memory_bytes: Option<i64> = if (try std.sys.Fs.read_text("/proc/self/status")).ok() is .Some(status) { resident_bytes(status) } else { .None }
+    let time_ns = wall_ns()
+    let body = outbox.meters.with { mut meters =>
+        meters.has_news = false
+        meters.exported_ns = .Some(now_ns)
+        encode(meters, outbox.resource, memory_bytes, time_ns)
+    }
+    let .Some(problem) = post_metrics(endpoint, body) else { return .Some(.Ok(())) }
+    // The next one has all that this one had, so it doesn't wait for a minute.
+    outbox.meters.with { mut meters => meters.has_news = true }
+    .Some(.Err(problem))
+}
