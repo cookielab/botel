@@ -137,6 +137,32 @@ test("a refresh brings new numbers, and each group keeps its color", () => {
 		}))
 })
 
+test("attributes that come later are offered, and those that can't be read are not asked for again", () => {
+	let state: "none" | "all" | "refused" = "none"
+	const paths = "/api/metrics/attributes"
+	const server = fakeServer({
+		[PATH]: () => answer([series([group(null, [1, 2, 3, 4])])]),
+		[paths]: () => (state === "none" ? Response.json(list([])) : state === "all" ? attributes() : Response.json({ error: "There are too many." }, { status: 422 })),
+	})
+	return open("/metrics?name=requests", server, (play) =>
+		Effect.gen(function* () {
+			state = "all"
+			yield* TestClock.adjust("10 seconds")
+			yield* play.change(select("Group by"), "route")
+			state = "refused"
+			yield* play.change(select("Filter by"), "route")
+			yield* play.expect(Locator.text("Can't read the attributes. There are too many.")).toExist()
+			const values = () => server.asked.filter(({ pathname, searchParams }) => pathname === paths && searchParams.has("key"))
+			expect(values()).toHaveLength(1)
+			yield* TestClock.adjust("5 minutes")
+			yield* TestHost.setVisible(false)
+			yield* TestClock.adjust("5 minutes")
+			yield* TestHost.setVisible(true)
+			yield* play.expect(Locator.text("Can't read the attributes. There are too many.")).toExist()
+			expect(values()).toHaveLength(1)
+		}))
+})
+
 test("a query that is refused is not repeated by itself, only on request", () => {
 	let isRefused = true
 	const server = fakeServer({
@@ -155,6 +181,13 @@ test("a query that is refused is not repeated by itself, only on request", () =>
 			isRefused = false
 			yield* play.click(HtmlLocator.role("button", text("Try again")))
 			yield* play.expect(slider).toExist()
+			// Nothing is left of the refusal.
+			yield* TestHost.setVisible(false)
+			yield* TestClock.adjust("1 minute")
+			yield* TestHost.setVisible(true)
+			yield* play.expect(slider).toExist()
+			expect(asked(server)).toHaveLength(3)
+			yield* play.expect(Locator.text("This is the last answer")).toBeAbsent()
 
 			// Refused later on, the chart stays and says that it is old.
 			isRefused = true
@@ -176,6 +209,7 @@ test("loading, failed and unknown metrics say so", () => {
 			isFirst = false
 			return Deferred.await(gate)
 		},
+		"/api/metrics/attributes": () => Response.json(list([])),
 	})
 	return open("/metrics?service=shop&name=nope&attr=a%3Db", server, (play) =>
 		Effect.gen(function* () {

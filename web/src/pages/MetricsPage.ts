@@ -5,7 +5,7 @@ import { Html } from "effect/ui/html"
 import { BotelClient, GetMetricSeries, isRefusal, ListMetricAttributes, ListMetrics, ListServices } from "../client.ts"
 import { MetricChart } from "../components/MetricChart.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
-import { clip, Loaded, Notice, Refresh, TextButton } from "../components/shared.ts"
+import { clip, explain, Loaded, Notice, Refresh, TextButton } from "../components/shared.ts"
 import type { MetricAttributeItem, MetricItem, MetricSeriesItem } from "../domain.ts"
 import { formatRelativeTime, formatTimestamp, plural } from "../format.ts"
 import { DEFAULT_RANGE, filterText, identityOf, parseFilters, RANGE_NAMES, RANGES, typeOf, viewOf, viewsOf } from "../metrics.ts"
@@ -163,6 +163,7 @@ export const MetricsPageNoDeps = Html.component({
 			const attributes = keysOf(h.queries.attributes)
 			const keys = attributes.map(({ key }) => key)
 			const values = keysOf(h.queries.values)[0]
+			const unread = [h.queries.attributes, h.queries.values].map((result) => (Option.isSome(AsyncResult.value(result)) ? undefined : Option.getOrUndefined(AsyncResult.error(result)))).find((error) => error !== undefined)
 			const series = AsyncResult.getOrElse(h.queries.series, () => undefined)
 
 			const select = (label: string, selected: string, options: ReadonlyArray<{ readonly id: string; readonly label: string }>, choose: (value: string) => typeof MetricsPageMessage.Type) =>
@@ -237,7 +238,7 @@ export const MetricsPageNoDeps = Html.component({
 					select("Group by", by ?? "", [{ id: "", label: "Nothing" }, ...named(by === undefined || keys.includes(by) ? keys : [by, ...keys])], (by) => MetricsPageMessage.SelectedGroup({ by })),
 					select("Filter by", key, [{ id: "", label: "Attribute" }, ...named(keys.filter((key) => !filters.some((filter) => filter.key === key)))], (key) => MetricsPageMessage.SelectedKey({ key })),
 					key !== "" && select("is", "", [
-						{ id: "", label: values === undefined ? "Loading…" : values.valueCount > values.values.length ? `One of the ${values.values.length} most frequent values` : "Value" },
+						{ id: "", label: AsyncResult.isFailure(h.queries.values) && values === undefined ? "Unknown" : values === undefined ? "Loading…" : values.valueCount > values.values.length ? `One of the ${values.values.length} most frequent values` : "Value" },
 						// The server cuts longer ones, and only a whole one matches. The sign tells an empty value from none.
 						...(values?.values ?? []).filter(({ value }) => value.length < 500).map(({ value }) => ({ id: `=${value}`, label: value === "" ? "empty" : value })),
 					], (value) => MetricsPageMessage.SelectedValue({ value })),
@@ -249,6 +250,7 @@ export const MetricsPageNoDeps = Html.component({
 							),
 						)
 					)),
+					unread !== undefined && h.p.attr("role", "status").class("w-full text-warning").children(`Can't read the attributes. ${explain(unread)}`),
 				),
 				isRefusal(error) && series === undefined
 					? h.div.attr("role", "alert").children(

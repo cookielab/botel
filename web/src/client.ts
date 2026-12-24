@@ -1,4 +1,4 @@
-import { Context, Effect, Fiber, Layer, Option, Schedule, Schema, Semaphore } from "effect"
+import { Context, Effect, Exit, Fiber, Layer, Option, Schedule, Schema, Semaphore } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { HttpApiClient, HttpApiClientError } from "effect/http-api"
 import { AsyncResult } from "effect/reactivity"
@@ -171,17 +171,58 @@ const seriesQuery = ({ name, service, attr = [], range = DEFAULT_RANGE }: Schema
 	lookback: range,
 })
 
+const SIGNALS: ReadonlyArray<unknown> = ["visibility", "connectivity"] satisfies ReadonlyArray<Query.Trigger>
+
+/**
+ * Remembers what the server refuses. A tab that is seen again asks for all that failed, which could take one of the
+ * server's readers for 8 seconds, so that gets the refusal from here.
+ */
+const rememberRefusals = () => {
+	const refusals = new Map<string, { readonly error: string }>()
+	return <A, E, R>(query: object, request: Effect.Effect<A, E, R>) => {
+		const text = JSON.stringify(query)
+		const ask = request.pipe(
+			Effect.onExit((exit) =>
+				Effect.sync(() => {
+					const error = Option.getOrUndefined(Exit.findErrorOption(exit))
+					if (isRefusal(error)) refusals.set(text, error)
+					else refusals.delete(text)
+				})
+			),
+		)
+		return Effect.flatMap(Effect.option(Effect.currentSpan), (span): Effect.Effect<A, E | { readonly error: string }, R> => {
+			const refusal = refusals.get(text)
+			return refusal !== undefined && Option.exists(span, ({ attributes }) => SIGNALS.includes(attributes.get("trigger"))) ? Effect.fail(refusal) : ask
+		})
+	}
+}
+
+const MetricAttributes = UiHttpApi.schemas({ api: BotelHttpApi, group: "telemetry", endpoint: "metricAttributes" })
+
 /** The attributes of the series that match, or all values of the one with this `key`. */
-export class ListMetricAttributes extends UiHttpApi.QueryService<ListMetricAttributes>()("ListMetricAttributes", {
-	...telemetry,
-	endpoint: "metricAttributes",
+export class ListMetricAttributes extends Query.Service<ListMetricAttributes>()("ListMetricAttributes", {
 	args: { ...seriesArgs, key: Schema.optional(Schema.String) },
-	request: ({ key, ...series }) => ({ query: { ...seriesQuery(series), ...(key === undefined ? { limit: 1 } : { key, limit: 500 }) } }),
+	success: MetricAttributes.success,
+	error: MetricAttributes.error,
 	staleTime: "1 minute",
-}) {}
+	refetchInterval: (result) =>
+		Option.exists(AsyncResult.error(result), isRefusal)
+			? undefined
+			// Nothing has come yet, and the chart will show the first points at once.
+			: Option.exists(AsyncResult.value(result), ({ data }) => data.length === 0) ? "10 seconds" : "1 minute",
+}) {
+	static readonly layer = this.toLayer(
+		Effect.map(BotelClient, ({ telemetry }) => {
+			const unlessRefused = rememberRefusals()
+			return ({ key, ...series }) => {
+				const query = { ...seriesQuery(series), ...(key === undefined ? { limit: 1 } : { key, limit: 500 }) }
+				return unlessRefused(query, HttpApiClientError.wrap(telemetry.metricAttributes({ query })))
+			}
+		}),
+	)
+}
 
 const MetricSeries = UiHttpApi.schemas({ api: BotelHttpApi, group: "telemetry", endpoint: "metricSeries" })
-const SIGNALS: ReadonlyArray<unknown> = ["visibility", "connectivity"] satisfies ReadonlyArray<Query.Trigger>
 
 /** A metric over time. */
 export class GetMetricSeries extends Query.Service<GetMetricSeries>()("GetMetricSeries", {
@@ -198,16 +239,10 @@ export class GetMetricSeries extends Query.Service<GetMetricSeries>()("GetMetric
 }) {
 	static readonly layer = this.toLayer(
 		Effect.map(BotelClient, ({ telemetry }) => {
-			let refused: { readonly query: string; readonly error: { readonly error: string } } | undefined
+			const unlessRefused = rememberRefusals()
 			return ({ by, ...series }) => {
 				const query = { ...seriesQuery(series), ...(by === undefined ? {} : { groupBy: `attr.${by}` }), step: RANGES[series.range ?? DEFAULT_RANGE].step, limit: 20 }
-				const text = JSON.stringify(query)
-				const ask = HttpApiClientError.wrap(telemetry.metricSeries({ query })).pipe(
-					Effect.tapError((error) => Effect.sync(() => (refused = isRefusal(error) ? { query: text, error } : undefined))),
-				)
-				// A tab that is seen again asks for all that failed, which would take one of the server's readers for 8 seconds.
-				return Effect.flatMap(Effect.option(Effect.currentSpan), (span) =>
-					refused?.query === text && Option.exists(span, ({ attributes }) => SIGNALS.includes(attributes.get("trigger"))) ? Effect.fail(refused.error) : ask)
+				return unlessRefused(query, HttpApiClientError.wrap(telemetry.metricSeries({ query })))
 			}
 		}),
 	)
