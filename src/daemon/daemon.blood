@@ -313,8 +313,9 @@ priv fn stop_daemon(config: botel.Config, is_restart: bool)
 {
     let lock = take_lock(config)?
     defer { std.sys.Fs.close(move lock) ?? () }
-    remove_stale(config.state_dir)?
     let view = look(config, QUICK_LOOK)?
+    // After the look, as in `find_or_launch`.
+    remove_stale(config.state_dir)?
     let found = launched(view)?
     if view.listener is .Server(health) && !view.is_managed() {
         let pid = match view.entry { .Some(entry) => entry.pid, .None => health.pid }
