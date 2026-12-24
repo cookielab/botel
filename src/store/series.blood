@@ -392,6 +392,16 @@ priv fn successor(old: Stream, streams: [Stream]) -> Option<i64> {
     .None
 }
 
+/// Gives each step in which the application sent something what a silent delta series has there, which is 0.
+priv fn Group.add_silence(mut group: Group, window: Window, app: App) {
+    for step in app.steps {
+        let from_ms = window.start_ms + step * window.step_ms
+        group.cells[step.to_u64()].is_known = true
+        group.cells[step.to_u64()].from_ms = from_ms
+        group.cells[step.to_u64()].to_ms = std.num.max(group.cells[step.to_u64()].to_ms, std.num.min(from_ms + window.step_ms, app.last_ms))
+    }
+}
+
 /// Ends the series whose streams these are.
 priv fn Group.end_series(mut group: Group, window: Window, mut streams: Vec<Stream>, reading: Reading, app: App) {
     let is_present = false
@@ -399,7 +409,7 @@ priv fn Group.end_series(mut group: Group, window: Window, mut streams: Vec<Stre
         let next = successor(stream, streams)
         // Its next point is still to come.
         let is_awaited = next is .None && !stream.is_cut && !stream.pace.is_overdue(window.now_ms - stream.time_ms)
-        is_present = is_present || is_awaited || stream.time_ms >= window.start_ms
+        is_present = is_present || is_awaited && !reading.is_delta || stream.time_ms >= window.start_ms
         // Several processes can share a resource. What isn't cumulative can be silent for other reasons.
         if is_awaited && !reading.is_delta && !(reading.type is .Gauge) { group.complete_ms = std.num.min(group.complete_ms, stream.time_ms) }
         if !reading.is_level { continue }
@@ -408,7 +418,10 @@ priv fn Group.end_series(mut group: Group, window: Window, mut streams: Vec<Stre
     }
     if is_present {
         group.series_count += 1
-        if group.apps.insert(app.id) && app.is_awaited { group.complete_ms = std.num.min(group.complete_ms, app.last_ms) }
+        if group.apps.insert(app.id) {
+            if app.is_awaited { group.complete_ms = std.num.min(group.complete_ms, app.last_ms) }
+            if reading.is_delta { group.add_silence(window, app) }
+        }
     }
     streams.clear()
 }
@@ -441,22 +454,29 @@ priv struct App {
     times: Vec<i64>,
     /// The last time.
     last_ms: i64,
+    /// The steps with such a time, without one that begins with the last.
+    steps: Vec<i64>,
     /// Its next export is still to come.
     is_awaited: bool,
 }
 
 /// The application that sent something at `times`, and last at `last_ms`.
-priv fn App.new(id: i64, move times: Vec<i64>, last_ms: i64, now_ms: i64) -> App {
+priv fn App.new(id: i64, move times: Vec<i64>, last_ms: i64, window: Window) -> App {
     // A point dated ahead is no export yet.
-    if last_ms <= now_ms && (times.is_empty() || times[times.len() - 1] < last_ms) { times.push(last_ms) }
-    if times.is_empty() { return App { id, times, last_ms: now_ms, is_awaited: false } }
+    if last_ms <= window.now_ms && (times.is_empty() || times[times.len() - 1] < last_ms) { times.push(last_ms) }
+    if times.is_empty() { return App { id, times, last_ms: window.now_ms, steps: [], is_awaited: false } }
     let pace = Pace {}
     for i in 1..times.len() {
         // The metrics of one export can differ by some milliseconds.
         if times[i] - times[i - 1] >= SAME_EXPORT_MS { let _ = pace.go_on(times[i] - times[i - 1]) }
     }
     let last_ms = times[times.len() - 1]
-    App { id, times, last_ms, is_awaited: !pace.is_overdue(now_ms - last_ms) }
+    let steps: Vec<i64> = []
+    for time_ms in times {
+        let step = window.step(time_ms)
+        if step >= 0 && (steps.is_empty() || steps[steps.len() - 1] < step) && window.start_ms + step * window.step_ms < last_ms { steps.push(step) }
+    }
+    App { id, times, last_ms, steps, is_awaited: !pace.is_overdue(window.now_ms - last_ms) }
 }
 
 /// The applications that send a metric.
@@ -508,7 +528,7 @@ priv const MAX_TIMES: i64 = 200_000
 
 /// The applications that send `metric`, with the times in `periods`.
 priv fn list_apps(metric: botel.Metric, window: Window, periods: Vec<i64>) -> Apps needs { sql.Db } fails { sql.Error, TooLarge } {
-    let apps = Apps { all: std.Map.new(), of_metrics: std.Map.new(), unknown: App.new(0, [], std.i64.MAX, window.now_ms) }
+    let apps = Apps { all: std.Map.new(), of_metrics: std.Map.new(), unknown: App.new(0, [], std.i64.MAX, window) }
     if periods.is_empty() { return apps }
     let table = apps_table(metric.service_name, periods[0])
     let rows = sql"WITH $table SELECT id, app, last_ms FROM apps WHERE ${is_metric(metric)}".query_as<AppRow>()?
@@ -539,7 +559,7 @@ priv fn list_apps(metric: botel.Metric, window: Window, periods: Vec<i64>) -> Ap
     }
     for row in rows {
         apps.of_metrics.insert(row.id, row.app)
-        if !apps.all.contains(row.app) { apps.all.insert(row.app, App.new(row.app, sent.remove(row.app) ?? [], row.last_ms, window.now_ms)) }
+        if !apps.all.contains(row.app) { apps.all.insert(row.app, App.new(row.app, sent.remove(row.app) ?? [], row.last_ms, window)) }
     }
     apps
 }

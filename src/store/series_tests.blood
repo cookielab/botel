@@ -209,6 +209,23 @@ test "the silence of a delta metric lasts until the last export of its applicati
     }
 }
 
+test "a delta step without a point is 0 while the application sends something, and missing while it doesn't" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // It stops after three minutes and runs again from the tenth to the thirteenth. The last export ends that one.
+            send_quiet_errors([0, 1, 2, 10, 11, 12])?
+            let group = metric_series(SeriesFilter { now_ms: ZERO + 899_000, ..five_minutes() })?[0].groups[0].clone()
+            let expected: Vec<(i64, f64)> = [(0, 5.0), (1, 0.0), (2, 0.0), (3, 0.0), (11, 0.0), (12, 0.0)]
+            assert [ point.time.clone() for point in group.points ] == [ botel.iso_timestamp(ZERO + step * 60_000) for (step, _) in expected ]
+            assert [ point.stats.increase ?? -1.0 for point in group.points ] == [ increase for (_, increase) in expected ]
+            assert group.points[1].stats.rate == .Some(0.0) && group.total.increase == .Some(5.0)
+        }
+    }
+}
+
 test "a sum that is not monotonic has its value, and can decrease" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
