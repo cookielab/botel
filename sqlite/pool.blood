@@ -193,7 +193,7 @@ priv fn session_run(state: std.sync.Mutex<Session>, scope: sql.TxScope, kind: sq
     needs { Sys, std.sys.Clock }
     fails { sql.Error }
 {
-    state.with_try { mut session =>
+    state.with { mut session =>
         match scope {
             .Auto => {
                 if session.tx != 0 { fail .Busy }
@@ -211,7 +211,7 @@ priv fn session_run(state: std.sync.Mutex<Session>, scope: sql.TxScope, kind: sq
 }
 
 priv fn session_script(state: std.sync.Mutex<Session>, text: str) needs { Sys, std.sys.Clock } fails { sql.Error } {
-    state.with_try { mut session =>
+    state.with { mut session =>
         if session.tx != 0 { fail .Busy }
         let out = try run_script(session.conn, text)
         if roll_back_open(session.conn) && out.is_ok() { fail .Transaction }
@@ -220,7 +220,7 @@ priv fn session_script(state: std.sync.Mutex<Session>, text: str) needs { Sys, s
 }
 
 priv fn session_begin(state: std.sync.Mutex<Session>, mode: sql.TxMode) -> u64 needs { Sys, std.sys.Clock } fails { sql.Error } {
-    state.with_try { mut session =>
+    state.with { mut session =>
         if session.tx != 0 { fail .Busy }
         run_script(session.conn, match mode {
             .Deferred | .ReadOnly => "BEGIN DEFERRED",
@@ -235,7 +235,7 @@ priv fn session_begin(state: std.sync.Mutex<Session>, mode: sql.TxMode) -> u64 n
 
 /// Runs `COMMIT` or `ROLLBACK`. A commit that fails leaves the transaction open.
 priv fn session_end(state: std.sync.Mutex<Session>, id: u64, text: str) needs { Sys, std.sys.Clock } fails { sql.Error } {
-    state.with_try { mut session =>
+    state.with { mut session =>
         check_tx(session, id)?
         defer sync_tx(mut session)
         run_script(session.conn, text)?

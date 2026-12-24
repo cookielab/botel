@@ -15,7 +15,7 @@ Store-backed `.blood` language (`.blood/store` else `.blood/store-main`; `--db D
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
-The `v0.0.20` snapshot matches the syntax below.
+The `v0.0.21` snapshot matches the syntax below.
 
 ## Write this
 
@@ -31,7 +31,7 @@ The `v0.0.20` snapshot matches the syntax below.
 | `dbg(expr)` (stderr; banned in external deps) | ad-hoc prints |
 | `std.sys.Stdio.write_out(s)?` (in `Host`) | `std.os.print` (needs FFI) |
 | `pub fn main() -> u8`: the exit status | `std.os.exit(1)` (needs FFI) |
-| `std.os.args()[0]`: the first argument | `std.os.args()[1]` |
+| `std.os.args()[0]`: the first argument, not the program's name | `std.os.args()[1]` |
 | `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)` | `Option.Some { value: x }` |
 | `f() catch { E { .. } => v }`, `f() ?? v` | `catch { _ => () }` |
 | `f(mut x)`, `f(move x)` (dot `mut` is automatic) | `f(x)` for `mut`/`move` |
@@ -39,7 +39,7 @@ The `v0.0.20` snapshot matches the syntax below.
 | `if x is .Some(v)`, `let .Some(v) = x else { return }` | 2-arm `match` -> `bool` |
 | `std.u64.MAX`, `fail .NotFound` | `u64::MAX`, `fail MyErr.NotFound` |
 | `'\n'`, `x + 1`, `[]`, `Map.new()` (omit inferred types) | `10u8`, `Vec.new<T>()` |
-| `x.to_u64()`, `"hi $name (${n + 1})"`, `s.push(t)` | `as`, `+` on `str` |
+| `x.to_u64()`, `"hi $name (${u.age + 1})"`, `s.push(t)` | `as`, `"$u.age"`, `+` on `str` |
 | `for i in 0..n`, `1..=n`; `match` guards `x if ...` | typed binder / range patterns |
 | `xs.filter { x => x.ok }`, `A -> B`, `ensures { r => r > 0 }` | `\|x\|`, `\|A\| -> B` |
 
@@ -159,7 +159,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ```sh
 (
   set -eu
-  ver=0.0.20
+  ver=0.0.21
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;

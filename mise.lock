@@ -3,26 +3,26 @@
 lockfile_version = 5
 
 [[tools."github:anomalyco/blood"]]
-version = "0.0.20"
+version = "0.0.21"
 backend = "github:anomalyco/blood"
-specifiers = ["0.0.20"]
+specifiers = ["0.0.21"]
 
 [tools."github:anomalyco/blood"."platforms.linux-arm64"]
-checksum = "sha256:0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c"
-url = "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-arm64.tar.gz"
-url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/928981844"
+checksum = "sha256:6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870"
+url = "https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/930724264"
 provenance = "github-attestations"
 
 [tools."github:anomalyco/blood"."platforms.linux-x64"]
-checksum = "sha256:84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7"
-url = "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-x86_64.tar.gz"
-url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/928981851"
+checksum = "sha256:d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c"
+url = "https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/930724268"
 provenance = "github-attestations"
 
 [tools."github:anomalyco/blood"."platforms.macos-arm64"]
-checksum = "sha256:37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92"
-url = "https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-macos-arm64.tar.gz"
-url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/928981849"
+checksum = "sha256:6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a"
+url = "https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-macos-arm64.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/930724267"
 provenance = "github-attestations"
 
 [[tools."http:sqlite"]]
