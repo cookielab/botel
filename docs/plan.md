@@ -34,6 +34,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks i
 | 1.11 | Web UI: logs and AI calls | 1.7b, 1.10 | Playwright follows a log and an AI call to their trace |
 | 1.12 | TUI: startup, trace list, services, sort, filter, themes, help, remembered state | 1.7, 1.8 | `filterParser`, `serviceSelection`, `cachedLoader` and `traceSortNav.repro` pass headless. One pseudo-terminal run starts, navigates and quits cleanly |
 | 1.13 | TUI: waterfall, span detail, service logs, attribute picker, copy and open | 1.12 | `waterfallNav`, `waterfallFilter` and the other repro suites pass |
+| 1.13b | Blood 0.0.21 | 1.13 | `mise run ci` passes from a fresh clone. The benchmarks lose nothing that matters. Databases of both versions open with the other one |
 | 1.14 | TUI: AI transcript | 1.7b, 1.13 | All 28 `aiChatModel` tests pass. Fixtures render without overflow at 80 and 160 columns |
 
 ## Phase 2: Blood ecosystem
