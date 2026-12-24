@@ -83,12 +83,12 @@ Phase 1 keeps Motel's tables: `spans`, `span_attributes`, `logs`, `log_attribute
 
 The plans are in the specs of [1.4](specs/1.4-retention-search-indexes.md#query-plans), [1.5](specs/1.5-search.md#query-plans), [1.6](specs/1.6-logs-facets.md#query-plans), [1.7](specs/1.7-ai-docs.md#query-plans) and [1.7b](specs/1.7b-gen-ai.md#query-plans).
 
-Metrics, in 3.1:
+Metrics, since [3.1](specs/3.1-metrics-store.md):
 
-- `metric_series(id, identity UNIQUE, service_name, scope_name, name, type, unit, description, temporality, monotonic, attributes_json, resource_json)`, indexed by service and name, and by name and service.
-- `metric_points(id, series_id, start_time_ms, time_ms, value, count, sum, min, max, distribution_json)`, indexed by series and time, and by time.
+- `metrics` has a row for each resource, scope and metric, with type, unit, temporality and the attributes of the resource. `metric_series` has one for each set of attributes of such a metric. A million series would store the resource a million times otherwise.
+- `metric_points(period, series_id, time_ms, variant, start_time_ms, value, count, sum, min, max, distribution_json)` has no `rowid`, and its first four columns are the key. A period is ten minutes. So the oldest points are next to each other, and deleting them frees whole pages. That took 44 bytes per point instead of 77 with an index on series and time and one on time.
 - `distribution_json` holds histogram buckets or summary quantiles. Rates, resets and percentiles are computed in Blood, per series first and then per group.
-- Points are not unique per timestamp, because Sentry can send several increments in one millisecond. A retried delta export can count twice.
+- A point that is sent again is stored once. Others of the same series and millisecond get a `variant` of their own, because Sentry can send several increments in one.
 
 Errors, in 4.1:
 
@@ -103,7 +103,7 @@ Rules for all tables:
 - `PRAGMA user_version` tracks the schema. Each version adds to the one before, and the server upgrades an older file when it opens it. It decides under the write lock what is missing, and commits all of it with the new version number. `application_id` marks a Botel file, and Botel refuses any other non-empty database.
 - `auto_vacuum = INCREMENTAL` is set before the first table is created.
 
-Maintenance runs every 10 s in short transactions until nothing is left to do: expired rows, compacting the full-text indexes, the size cap, orphans, then `incremental_vacuum` and a checkpoint. It borrows the writer without the 8 s deadline, and so do schema upgrades. The write-ahead log is emptied between the steps too once it is long, because SQLite does that only while nobody reads. The indexes are compacted once enough was deleted, because entries of deleted rows count as size. Pages in use are `page_count - freelist_count`.
+Maintenance runs every 10 s in short transactions until nothing is left to do: expired rows and series without points, compacting the full-text indexes, the size cap, orphans, then `incremental_vacuum` and a checkpoint. It borrows the writer without the 8 s deadline, and so do schema upgrades. The write-ahead log is emptied between the steps too once it is long, because SQLite does that only while nobody reads. The indexes are compacted once enough was deleted, because entries of deleted rows count as size. Pages in use are `page_count - freelist_count`.
 
 Which traces go, since [1.15](specs/1.15-store-limits.md):
 
@@ -113,14 +113,17 @@ Which traces go, since [1.15](specs/1.15-store-limits.md):
 - Logs go by their own time, never with their trace, because a trace that looks finished may still be running.
 - Over the size limit, what is dated more than 14 hours ahead, the largest offset of a time zone, goes before all else.
 
+Points of metrics go by the same rules, in periods of ten minutes. Over the size limit, metrics that have more than half of it lose their oldest points before other live data, because an application that sends a thousand series fills that half in a day.
+
 Rejected: one generic table for all signals. It would rewrite phase 1 and lose the useful indexes.
 
 ## 5. HTTP surface
 
 - The routes that read the database are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
-- The two OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take over a hundred times their size in memory. What it would store, with the attributes of the resource for every span and log, may count 320 MB. That keeps it from holding the writer for much more than 5 s. More gets 413.
+- The three OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take over a hundred times their size in memory. What it would store, with the attributes of the resource for every span, log and metric, may count 320 MB. That keeps it from holding the writer for much more than 5 s. More gets 413.
 - They accept gzip. The limits count the unpacked body, which needs room before it is unpacked.
 - JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
+- What a request for metrics has that cannot be stored, such as exponential histograms, is left out and reported through `partialSuccess`.
 - A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON, except those that the HTTP server makes by itself, such as the 413 for a body that is too long and the 400 for a URL with a broken escape.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
 - A substring has at most 200 characters and is searched in the first 300,000 of a value, because no deadline ends its comparison with one value. Words for the full-text index have no limit. Words in scripts without spaces, such as Japanese, are substrings.
