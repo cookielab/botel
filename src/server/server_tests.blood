@@ -36,6 +36,7 @@ test "openapi.json has the server's routes and their parameters" {
             describe("GET", "/api/docs/{name}", ["name"]),
             describe("POST", "/v1/traces", []),
             describe("POST", "/v1/logs", []),
+            describe("POST", "/v1/metrics", []),
         ]
         for endpoint in Api.contract().endpoints {
             // Parameters in a path go by the names that `Api` has for them.

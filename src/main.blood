@@ -80,6 +80,10 @@ pub enum Command {
         @cli.Command(positional: true, help: "traces or logs") facet_type: str,
         @cli.Command(positional: true, help: "Such as service, operation, status, severity, scope or attribute_keys") field: str,
     },
+    @cli.Command(help: "List the metrics of all services or one")
+    Metrics {
+        @cli.Command(positional: true, allow_hyphen_values: true) service: Option<str>,
+    },
     @cli.Command(help: "Print how to debug with Botel, for agents")
     Instructions,
     @cli.Command(help: "Print the addresses and the path of the database")

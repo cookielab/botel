@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces and logs sent over OTLP, shows them and the calls to language models in the browser and in the terminal, and answers queries over HTTP, on the command line and through MCP. It does what Motel does. Metrics and Sentry come next, as the [plan](docs/plan.md) says.
+A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP, shows traces, logs and the calls to language models in the browser and in the terminal, and answers queries over HTTP, on the command line and through MCP. It does what Motel does. Charts of metrics and Sentry come next, as the [plan](docs/plan.md) says.
 
 ## Build and run
 
@@ -19,14 +19,14 @@ The first build compiles SQLite, which takes about a minute. The link is for the
 
 ### Send telemetry
 
-Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces` and `/v1/logs`. Most SDKs do that with two variables:
+Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces`, `/v1/logs` and `/v1/metrics`. Most SDKs do that with two variables:
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:27686
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 ```
 
-Bodies may be compressed with gzip. gRPC and metrics are not supported yet. [The guide for Blood apps](docs/blood-apps.md) has a complete one in Blood, and [the skill for agents](skills/botel-debug/SKILL.md) has examples for others, also for calls of the AI SDK.
+Bodies may be compressed with gzip. gRPC and exponential histograms are not supported. [The guide for Blood apps](docs/blood-apps.md) has a complete one in Blood, and [the skill for agents](skills/botel-debug/SKILL.md) has examples for others, also for calls of the AI SDK.
 
 ### In the browser
 
@@ -50,6 +50,7 @@ curl 'http://127.0.0.1:27686/api/traces/search?operation=checkout&status=error&a
 curl 'http://127.0.0.1:27686/api/spans/search?parentOperation=checkout&attrContains.db.statement=users'
 curl 'http://127.0.0.1:27686/api/traces/stats?groupBy=operation&agg=p95_duration'
 curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
+curl http://127.0.0.1:27686/api/metrics
 ```
 
 `/docs` describes every route, `/openapi.json` does the same for programs, and `/api/docs` lists the documents for agents. The server reads all of them and the pages from the directory `web` beside its executable, so keep the two together.
@@ -64,6 +65,7 @@ botel search-spans <service> checkout parent=order attr.tenant=acme
 botel search-logs <service> "rate limit" attrContains.url=/api
 botel trace-stats operation p95_duration <service>
 botel facets traces attribute_keys
+botel metrics
 ```
 
 `botel help` lists all commands. They read the database file, so they also work while the server is stopped, except `span`. `""` as the service means all. `botel instructions` prints a text that tells an agent how to debug with Botel.
@@ -106,7 +108,7 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 | `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints and the terminal interface lists |
 | `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints, and most logs of a service in the terminal interface |
 | `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs and traces are deleted. The age of a trace counts from its last span |
-| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs and traces are deleted. The write-ahead log beside the database is not part of it |
+| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs, traces and points of metrics are deleted, and metrics that have more than half of it go first. The write-ahead log beside the database is not part of it |
 | `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
 | `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |

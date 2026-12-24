@@ -191,7 +191,7 @@ pub fn Pools.release(move pools: Pools) {
     pools.queries.release()
 }
 
-priv fn is_telemetry(meta: http.RequestMeta) -> bool { meta.route_id == TRACES_ROUTE || meta.route_id == LOGS_ROUTE }
+priv fn is_telemetry(meta: http.RequestMeta) -> bool { meta.route_id is TRACES_ROUTE | LOGS_ROUTE | METRICS_ROUTE }
 
 /// What the end of a gzip body says about its size without compression. It can be wrong, so unpacking has a limit of its own.
 priv fn claimed_size(body: [u8]) -> u64 { if body.len < 4 { 0 } else { std.bytes.load_u32_le(body, body.len - 4).to_u64() } }

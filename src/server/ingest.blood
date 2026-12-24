@@ -4,7 +4,7 @@ priv const MAX_OTLP_BYTES: u64 = 32 * 1024 * 1024
 
 priv const LARGE_BODY: u64 = 4 * 1024 * 1024
 
-/// The most that one request may write, as `spans_bytes` and `logs_bytes` count it. All other writes wait meanwhile.
+/// The most that one request may write, as `spans_bytes` and the like count it. All other writes wait meanwhile.
 priv const MAX_STORED_MB: u64 = 320
 
 /// The request would write more than that.
@@ -16,7 +16,7 @@ priv fn check_stored(bytes: u64) fails { TooMuch } {
 }
 
 @derive(Copy)
-priv enum Signal { Traces, Logs }
+priv enum Signal { Traces, Logs, Metrics }
 
 @derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
@@ -28,6 +28,22 @@ priv struct IngestedSpans {
 @std.Json(rename_all: "camelCase")
 priv struct IngestedLogs {
     inserted_logs: u64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct IngestedPoints {
+    inserted_points: u64,
+    /// As OTLP has it.
+    @std.Json(omit_empty: true) partial_success: Option<PartialSuccess>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PartialSuccess {
+    /// JSON has 64-bit integers of protobuf as texts.
+    rejected_data_points: str,
+    error_message: str,
 }
 
 /// Small requests wait until it is their turn, because a full batch before them can take longer than exporters try again.
@@ -48,6 +64,13 @@ priv fn log_records(move export: botel.otlp.LogExport) -> Vec<botel.store.Resour
     resources
 }
 
+priv fn metric_records(move export: botel.otlp.MetricExport) -> botel.otlp.MetricRecords needs { std.sys.Random } fails { std.sys.IoError, TooMuch } {
+    check_stored(export.count() * botel.store.POINT_ROW_BYTES)?
+    let records = export.records()?
+    check_stored(botel.store.metrics_bytes(records.resources))?
+    records
+}
+
 priv fn ingest_traces(body: [u8], is_protobuf: bool) -> u64
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
     fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error, TooMuch }
@@ -64,6 +87,27 @@ priv fn ingest_logs(body: [u8], is_protobuf: bool) -> u64
     let export = if is_protobuf { botel.otlp.LogExport.from_protobuf(body)? } else { std.json.decode_bytes<botel.otlp.LogExport>(body)? }
     let resources = log_records(export)?
     provide { sqlite.Connection(writer(body)) } { botel.store.ingest_logs(resources)? }
+}
+
+priv fn ingest_metrics(body: [u8], is_protobuf: bool) -> http.Response
+    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random }
+    fails { std.json.Bad, proto.Error, std.sys.IoError, sql.Error, TooMuch }
+{
+    let export = if is_protobuf { botel.otlp.MetricExport.from_protobuf(body)? } else { std.json.decode_bytes<botel.otlp.MetricExport>(body)? }
+    let records = metric_records(export)?
+    let inserted_points = provide { sqlite.Connection(writer(body)) } { botel.store.ingest_metrics(records.resources)? }
+    let (count, message) = (records.rejected.count(), records.rejected.message())
+    if !is_protobuf {
+        let partial_success: Option<PartialSuccess> = if count == 0 { .None } else { .Some(PartialSuccess { rejected_data_points: "$count", error_message: message }) }
+        return http.Response.json(200, IngestedPoints { inserted_points, partial_success })
+    }
+    let (partial, answer) = (proto.Writer.new(), proto.Writer.new())
+    if count > 0 {
+        partial.int64(1, count.to_i64())
+        partial.string(2, message)
+        answer.message(1, partial.finish())
+    }
+    http.Response.bytes(200, answer.finish())
 }
 
 /// Says so on stderr too, because exporters drop such a request and don't show the answer.
@@ -112,14 +156,16 @@ priv fn post_otlp(signal: Signal, req: http.Request, body: [u8]) -> http.Respons
         let answer = match signal {
             .Traces => http.Response.json(200, IngestedSpans { inserted_spans: ingest_traces(body, is_protobuf)? }),
             .Logs => http.Response.json(200, IngestedLogs { inserted_logs: ingest_logs(body, is_protobuf)? }),
+            .Metrics => ingest_metrics(body, is_protobuf)?,
         }
+        if !is_protobuf { return answer }
         // An empty message says that everything was accepted. Some exporters fail on anything they cannot decode.
-        if is_protobuf { http.Response.bytes(200, []).with_content_type("application/x-protobuf") } else { answer }
+        (if signal is .Metrics { answer } else { http.Response.bytes(200, []) }).with_content_type("application/x-protobuf")
     } catch {
         std.json.Bad { at, expected, .. } => failure(400, "invalid OTLP JSON at byte $at: expected $expected"),
         proto.Error { fault: .FieldLimit { .. }, .. } => too_many_messages(),
         proto.Error { at, fault } => failure(400, "invalid OTLP protobuf at byte $at: $fault"),
-        TooMuch {} => refuse("the request would store over $MAX_STORED_MB MB. Every span and log stores the attributes of its resource and the name of its scope"),
+        TooMuch {} => refuse("the request would store over $MAX_STORED_MB MB. Every span, log and metric stores the attributes of its resource and the name of its scope"),
         std.sys.IoError { kind, .. } => failure(500, kind.message()),
         error => database_failure(error),
     }

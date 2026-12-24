@@ -1,6 +1,6 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
-import { AiCallDetail, AiCallSummary, FacetItem, LogItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
+import { AiCallDetail, AiCallSummary, FacetItem, LogItem, MetricItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
 
 const ErrorResponse = Schema.Struct({ error: Schema.String })
 const NotFound = ErrorResponse.pipe(HttpApiSchema.status(404))
@@ -30,6 +30,12 @@ const Health = Schema.Struct({
 })
 const IngestTraceResponse = Schema.Struct({ insertedSpans: Schema.Number })
 const IngestLogResponse = Schema.Struct({ insertedLogs: Schema.Number })
+const IngestMetricResponse = Schema.Struct({
+	insertedPoints: Schema.Number,
+	partialSuccess: Schema.optionalKey(Schema.Struct({ rejectedDataPoints: Schema.String, errorMessage: Schema.String })).pipe(
+		Schema.annotateKey({ description: "What was left out and why, such as exponential histograms. The other points are stored" }),
+	),
+})
 const TraceSummaryList = Schema.Struct({ data: Schema.Array(TraceSummaryItem), meta: Meta })
 const SpanResponse = Schema.Struct({ data: SpanItem })
 const SpanList = Schema.Struct({ data: Schema.Array(SpanItem) })
@@ -38,6 +44,7 @@ const TraceResponse = Schema.Struct({ data: TraceItem })
 const LogList = Schema.Struct({ data: Schema.Array(LogItem), meta: Meta })
 const FacetList = Schema.Struct({ data: Schema.Array(FacetItem) })
 const StatList = Schema.Struct({ data: Schema.Array(StatsItem) })
+const MetricList = Schema.Struct({ data: Schema.Array(MetricItem), meta: Meta })
 const AiCallList = Schema.Struct({ data: Schema.Array(AiCallSummary), meta: Meta })
 const AiCallDetailResponse = Schema.Struct({ data: AiCallDetail })
 const DocIndex = Schema.Struct({
@@ -104,7 +111,7 @@ const aiFilters = {
 export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 	.annotate(OpenApi.Title, "Botel Telemetry API")
 	.annotate(OpenApi.Version, "1.0.0")
-	.annotate(OpenApi.Description, "Local OpenTelemetry ingest, query, and debugging API. Accepts OTLP HTTP traces and logs, stores them in SQLite, and exposes query endpoints.")
+	.annotate(OpenApi.Description, "Local OpenTelemetry ingest, query, and debugging API. Accepts OTLP HTTP traces, logs and metrics, stores them in SQLite, and exposes query endpoints.")
 	.add(
 		HttpApiGroup.make("telemetry")
 			.annotate(OpenApi.Description, "Query traces, spans, logs, and service metadata from the local telemetry store")
@@ -128,6 +135,14 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				})
 					.annotate(OpenApi.Summary, "Ingest OTLP logs")
 					.annotate(OpenApi.Description, "Accepts OTLP HTTP log export requests and stores them in the local SQLite telemetry store. A protobuf request gets a protobuf answer."),
+
+				HttpApiEndpoint.post("ingestMetrics", "/v1/metrics", {
+					payload: Schema.Unknown,
+					success: IngestMetricResponse,
+					error: BadRequest,
+				})
+					.annotate(OpenApi.Summary, "Ingest OTLP metrics")
+					.annotate(OpenApi.Description, "Accepts OTLP HTTP metric export requests and stores gauges, sums, histograms with explicit buckets, and summaries. Exponential histograms are left out, and the answer says how many. A protobuf request gets a protobuf answer."),
 
 				HttpApiEndpoint.get("services", "/api/services", { success: ServiceList })
 					.annotate(OpenApi.Summary, "List active services")
@@ -335,6 +350,20 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				})
 					.annotate(OpenApi.Summary, "Get facet value counts")
 					.annotate(OpenApi.Description, "Returns distinct values and their counts for a given field, useful for discovering what data exists before querying. Examples: ?type=logs&field=severity returns log level distribution; ?type=traces&field=attribute_keys&service=opencode lists top span attribute keys; ?type=traces&field=attribute_values&key=ai.model.id lists values seen for that key."),
+
+				HttpApiEndpoint.get("metrics", "/api/metrics", {
+					query: {
+						service: ServiceParam,
+						lookback: Schema.optionalKey(Schema.String).pipe(
+							Schema.annotateKey({ description: "Only metrics with a point in this time. Examples: 30m, 1h, 6h, 7d. Default: BOTEL_OTEL_TRACE_LOOKBACK_MINUTES, which is 1d" }),
+						),
+						limit: LimitParam,
+					},
+					success: MetricList,
+					error: [BadRequest, TooLarge],
+				})
+					.annotate(OpenApi.Summary, "List metrics")
+					.annotate(OpenApi.Description, "Returns which metrics exist, by service and name, with type, unit, description, temporality, the number of series and the time of the last point. The same name with another type or unit is another entry."),
 
 				HttpApiEndpoint.get("docs", "/api/docs", { success: DocIndex })
 					.annotate(OpenApi.Summary, "List available documentation")

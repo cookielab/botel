@@ -4,13 +4,14 @@ namespace botel
 pub fn instructions(config: Config) -> str {
     let url = address(config.host, config.port)
     """
-    Botel is a local OpenTelemetry server for traces and logs. Use it for OTLP/HTTP ingestion and as a runtime evidence loop for debugging.
+    Botel is a local OpenTelemetry server for traces, logs and metrics. Use it for OTLP/HTTP ingestion and as a runtime evidence loop for debugging.
 
     Base URL: $url
 
     OTLP ingest:
     - Traces: POST $url/v1/traces
     - Logs: POST $url/v1/logs
+    - Metrics: POST $url/v1/metrics
     - Content-Type: application/json or application/x-protobuf, also with Content-Encoding: gzip
     - No auth required
 
@@ -32,6 +33,7 @@ pub fn instructions(config: Config) -> str {
     - AI call detail: GET $url/api/ai/calls/<span-id>
     - AI stats: GET $url/api/ai/stats
     - Facets: GET $url/api/facets?type=logs&field=severity
+    - Metrics that exist: GET $url/api/metrics
     - OpenAPI: GET $url/openapi.json
     - Docs: GET $url/api/docs
 

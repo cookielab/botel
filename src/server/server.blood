@@ -34,6 +34,7 @@ priv const OPENAPI_ROUTE: u32 = 1003
 priv const DOCS_ROUTE: u32 = 1005
 priv const DOC_ROUTE: u32 = 1006
 priv const ASSET_ROUTE: u32 = 1007
+priv const METRICS_ROUTE: u32 = 1008
 /// The first of `PAGES`. The others follow it.
 priv const PAGE_ROUTES: u32 = 1100
 
@@ -111,6 +112,7 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>): ht
         let otlp = http.RoutePolicy { max_body: .Some(MAX_OTLP_BYTES), body_plan: .Worker {} }
         b.add(.Post, "/v1/traces", TRACES_ROUTE, otlp)?
         b.add(.Post, "/v1/logs", LOGS_ROUTE, otlp)?
+        b.add(.Post, "/v1/metrics", METRICS_ROUTE, otlp)?
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -221,9 +223,10 @@ pub layer Worker(trace_lookback_minutes: u64, held: std.sync.Mutex<Held>, turn: 
         let is_late = is_large(req) && held.with({ mut held => held.is_late(conn, now_ms) })
         defer held.with { mut held => held.finish(conn) }
         .Reply(match meta.route_id {
-            TRACES_ROUTE | LOGS_ROUTE if is_late => failure(503, "the database is busy"),
+            TRACES_ROUTE | LOGS_ROUTE | METRICS_ROUTE if is_late => failure(503, "the database is busy"),
             TRACES_ROUTE => receive_otlp(.Traces, req, conn, held),
             LOGS_ROUTE => receive_otlp(.Logs, req, conn, held),
+            METRICS_ROUTE => receive_otlp(.Metrics, req, conn, held),
             _ => observed_answer(outbox, meta, trace_lookback_minutes, is_full, turn, mut req),
         })
     }

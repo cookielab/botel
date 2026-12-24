@@ -101,6 +101,20 @@ export const StatsItem = Schema.Struct({
 
 export type StatsItem = typeof StatsItem.Type
 
+export const MetricItem = Schema.Struct({
+	name: Schema.String,
+	serviceName: Schema.String,
+	type: Schema.Literals(["gauge", "sum", "histogram", "summary"]),
+	unit: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "Such as ms, By or 1, as the application sent it" })),
+	description: Schema.NullOr(Schema.String),
+	temporality: Schema.NullOr(Schema.Literals(["delta", "cumulative"])).pipe(Schema.annotateKey({ description: "For sums and histograms: whether each point counts from the one before or from the start" })),
+	isMonotonic: Schema.NullOr(Schema.Boolean).pipe(Schema.annotateKey({ description: "For sums: whether it only grows" })),
+	seriesCount: Schema.Number.pipe(Schema.annotateKey({ description: "Number of series, which differ in their attributes, resource or scope" })),
+	lastPointAt: Schema.String.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp of the latest point" })),
+}).annotate({ identifier: "Metric" })
+
+export type MetricItem = typeof MetricItem.Type
+
 export const AiUsage = Schema.Struct({
 	inputTokens: Schema.NullOr(Schema.Number),
 	outputTokens: Schema.NullOr(Schema.Number),

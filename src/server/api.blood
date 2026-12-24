@@ -66,6 +66,10 @@ pub service Api {
     @http.query_params(facet_type: "type", field, key, service, limit, lookback)
     fn facets(facet_type: Option<str>, field: Option<str>, key: Option<str>, service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
 
+    @http.get(path: "/api/metrics", body_plan: .Worker)
+    @http.query_params(service, limit, lookback)
+    fn metrics(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
+
     @http.get(path: "/api/ai/calls", body_plan: .Worker)
     @http.query_params(service, trace_id: "traceId", session_id: "sessionId", function_id: "functionId", provider, model, operation, status, min_duration: "minDurationMs", text, lookback, limit)
     fn ai_calls(service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, text: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response
@@ -359,6 +363,18 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
                 botel.store.list_facets(counted, name, wanted(key), wanted(service), params.since(now), params.limit, now)?
             }
             http.Response.json(200, Data { data })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn metrics(service: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response {
+        try {
+            // Like the services, those that `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` covers.
+            let bounds = ListBounds { default_limit: 100, max_limit: botel.store.MAX_METRICS, default_lookback: trace_lookback_minutes, max_lookback: botel.MAX_AMOUNT }
+            let params = list_params(bounds, limit, lookback, .None)?
+            let found = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_metrics(params.since(now_ms()), wanted(service), params.limit + 1)? }
+            http.Response.json(200, page(found, params) { _ => .None })
         } catch {
             BadParameter { message } => failure(400, message),
             error => database_failure(error),
