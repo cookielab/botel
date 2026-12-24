@@ -20,11 +20,14 @@ priv fn short_attributes(traces: sql.Query) -> sql.Query {
 /// The keys of the attributes of `traces`, each with the number of traces that have it. Those that tell traces apart
 /// come first.
 priv fn attribute_keys(traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
+    // Sorted groups instead of `count(DISTINCT ..)`, whose tables take seconds once they don't fit into memory.
+    let short = short_attributes(traces)
     sql"
         SELECT value, count FROM (
-            SELECT key AS value, count(DISTINCT trace_id) AS count, count(DISTINCT value) AS variants
-            FROM ${short_attributes(traces)} GROUP BY key
-        ) ORDER BY variants = 1, variants DESC, count DESC, value LIMIT $limit
+            SELECT key AS value, count(*) AS variants FROM (SELECT key, value FROM $short GROUP BY key, value) GROUP BY key
+        ) JOIN (
+            SELECT key, count(*) AS count FROM (SELECT key, trace_id FROM $short GROUP BY key, trace_id) GROUP BY key
+        ) ON key = value ORDER BY variants = 1, variants DESC, count DESC, value LIMIT $limit
     ".query_as<botel.Facet>()?
 }
 
