@@ -274,6 +274,22 @@ test "percentiles come from the increase of the buckets, and one in the last buc
     }
 }
 
+test "a percentile at the end of a bucket does not jump over the empty one behind it" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // 19 of 20 are at most 10, whatever share of them a step has.
+            send_points("histogram", CUMULATIVE, histogram(0, 87, 20, "100", "0,19,0,1,0", "5,10,250,500"))?
+            for group in metric_series(five_minutes())?[0].groups {
+                assert group.total.p95 == .Some(10.0)
+                assert [ point.stats.p95 ?? 0.0 for point in group.points ] == [10.0, 10.0]
+            }
+        }
+    }
+}
+
 test "histograms go on when their bounds change, and mix with those that have others or none" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

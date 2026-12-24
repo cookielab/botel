@@ -111,14 +111,16 @@ pub fn Spread.percentile(spread: Spread, share: f64) -> Option<Percentile> {
     let edges = spread.edges.view_of()
     if edges.len == 0 { return .None }
     let rank = share * spread.total
+    // Sums of shares can be a hair smaller than what they stand for.
+    let least = rank * (1.0 - 1e-9)
     let (below, density, at): (f64, f64, f64) = (0.0, 0.0, edges[0].at)
     for edge in edges {
         let reached = below + density * (edge.at - at)
-        if density > 0.0 && reached >= rank { return .Some(Percentile { value: std.num.min(at + (rank - below) / density, edge.at), is_lower_bound: false }) }
+        if density > 0.0 && reached >= least { return .Some(Percentile { value: std.num.min(at + (rank - below) / density, edge.at), is_lower_bound: false }) }
         below = reached + edge.here
-        if edge.here > 0.0 && below >= rank { return .Some(Percentile { value: edge.at, is_lower_bound: false }) }
+        if edge.here > 0.0 && below >= least { return .Some(Percentile { value: edge.at, is_lower_bound: false }) }
         below += edge.or_higher
-        if edge.or_higher > 0.0 && below >= rank { return .Some(Percentile { value: edge.at, is_lower_bound: true }) }
+        if edge.or_higher > 0.0 && below >= least { return .Some(Percentile { value: edge.at, is_lower_bound: true }) }
         density += edge.density
         at = edge.at
     }
