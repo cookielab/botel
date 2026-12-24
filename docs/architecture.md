@@ -110,13 +110,15 @@ Which traces go, since [1.15](specs/1.15-store-limits.md):
 - A span runs until it has an end. One that ends before it starts has ended, and its duration is 0.
 - The age of a trace is the time since its last sign of life, the latest start or end of its spans. That decides for the age limit and for the size limit, whether the trace has finished or not.
 - So a running trace that still gets spans goes last, and one that never ends cannot push out newer data. Motel protects every trace with an open span for ever.
+- Logs go by their own time, never with their trace, because a trace that looks finished may still be running.
+- Over the size limit, what is dated more than an hour ahead goes before all else.
 
 Rejected: one generic table for all signals. It would rewrite phase 1 and lose the useful indexes.
 
 ## 5. HTTP surface
 
 - The routes that read the database are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
-- The two OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take hundreds of times their size in memory. It may store about 256 MB, because every span and log stores the attributes of its resource. More gets 413.
+- The two OTLP routes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take hundreds of times their size in memory. What it would store, with the attributes of the resource for every span and log, may count 256 MB. That keeps it from holding the writer for more than about 5 s. More gets 413.
 - JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
 - A protobuf request gets a protobuf answer. Motel's JSON answer makes Blood's `otel` exporter fail. A body that cannot be decoded gets 400, as OTLP asks. Errors are JSON, except those that the HTTP server makes by itself, such as the 413 for a body that is too long and the 400 for a URL with a broken escape.
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
