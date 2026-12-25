@@ -27,10 +27,11 @@ The same program and schema on both engines, with 12,800 spans:
 
 - Motel's size cap counts pages in use. `bsqlite` cannot merge its full-text index, so dead entries would push out live data. With the C library, both prototypes stayed bounded over 100 replacement rounds and passed `integrity_check`.
 - Queries, row decoding and transactions still use Blood's `sql` package. Moving to `bsqlite` later replaces one layer and the reclaim code.
-- SQLite 3.55.0. Mise downloads the amalgamation and checks its checksum, like the other pinned tools. A Mise task compiles it once into a git-ignored static library. Listing `sqlite3.c` in `c_sources` recompiled it on every test run, about 50 s each time.
+- SQLite 3.55.0. `sqlite/vendor/sqlite3.c` is the unchanged amalgamation, and Blood compiles it as one of the `c_sources` of `sqlite`.
+- Blood 0.0.23 doesn't cache the object of `sqlite3.c`, although it caches those of other C files. Its search for `__DATE__` and `__TIME__` gives up on a file that contains the words `ignored` and `diagnostic` and an `#ifdef` between the arguments of a call. So a build compiles SQLite twice and `blood test` four times. With nothing changed, a build takes 10 s instead of 1 s, and `blood test` 27 s instead of 8 s (arm64, Debian 13 in Docker).
 - Flags: `-O2 -DSQLITE_THREADSAFE=2 -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION`.
 
-Rejected: `bsqlite`, for the reasons above. The system library, because versions differ and every machine would need its headers. Vendoring the source in git, because a checksum gives the same guarantee without 9 MB of C.
+Rejected: `bsqlite`, for the reasons above. The system library, because versions differ and every machine would need its headers. A static library that a Mise task makes from a download, because it needs a task, a cache in CI and a library made by hand for AddressSanitizer, which Blood does by itself.
 
 ## 2. Database access from HTTP
 

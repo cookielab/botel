@@ -1,6 +1,5 @@
 .blood/
 build/
-sqlite/lib/
 node_modules/
 
 CLAUDE.local.md

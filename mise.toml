@@ -1,6 +1,5 @@
 [tools]
 blood = "0.0.23"
-"http:sqlite" = { version = "3.55.0", url = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip" }
 node = "26.15.1" # LTS
 pnpm = "12.26.0"
 
@@ -28,7 +27,7 @@ run = [
 
 [tasks.build]
 description = "Build build/botel and the files it serves"
-depends = ["packages", "sqlite", "assets"]
+depends = ["packages", "assets"]
 run = ["mkdir -p build", "blood build botel.main -o build/botel"]
 
 [tasks.web]
@@ -45,7 +44,7 @@ run = [
 
 [tasks.bench]
 description = "Measure ingest and search, and check that a hundred rounds of retention leave nothing behind"
-depends = ["packages", "sqlite"]
+depends = ["packages"]
 run = ["mkdir -p build", "blood build bench.main -o build/bench", "build/bench"]
 
 [tasks.motel-packages]
@@ -65,7 +64,7 @@ run = '${BENCH_CPUSET:+taskset -c "$BENCH_CPUSET"} node bench/stacks.mts'
 
 [tasks.ci]
 description = "Run every gate"
-depends = ["packages", "sqlite", "assets"]
+depends = ["packages", "assets"]
 run = [
   "uname -m",
   "blood check",
