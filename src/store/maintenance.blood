@@ -528,12 +528,26 @@ priv fn delete_orphans(mut progress: Progress) needs { sql.Db } fails { sql.Erro
     ".exec()?
 }
 
+/// Makes FTS5 merge everything anew. It leaves an index alone if all its parts are on one level or go into one part already. If there
+/// are empty levels behind them, it keeps the marks of deleted rows then, and nothing ever drops them: the index can stay ten times
+/// too large. So one part moves to the next level, and a new one, which has a word and its deletion, comes to the first.
+priv fn split_index(name: str, column: str) needs { sql.Db } fails { sql.Error } {
+    let (index, text) = (sql.frag(name), sql.frag(column))
+    for is_second in [false, true] {
+        if is_second { let _ = sql"INSERT INTO $index($index, rank) VALUES ('merge', 1)".exec()? }
+        // No row has this ID.
+        let _ = sql"INSERT INTO $index(rowid, $text) VALUES (-1, 'x')".exec()?
+        let _ = sql"INSERT INTO $index($index, rowid, $text) VALUES ('delete', -1, 'x')".exec()?
+    }
+}
+
 /// Merges parts of the full-text indexes, which drops entries of deleted rows. A negative `budget` of pages begins to
 /// merge everything, and a positive one goes on with that. Returns whether there is more.
 priv fn merge_indexes(budget: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let names: [str; 3] = ["span_operation_fts", "log_body_fts", "span_attr_fts"]
+    let indexes = [("span_operation_fts", "operation_name"), ("log_body_fts", "body"), ("span_attr_fts", "value")]
     let more = false
-    for name in names {
+    for (name, column) in indexes {
+        if budget < 0 { split_index(name, column)? }
         let before = sql"SELECT total_changes()".scalar<i64>()?
         let _ = sql"INSERT INTO ${sql.frag(name)}(${sql.frag(name)}, rank) VALUES ('merge', $budget)".exec()?
         // Every page written is a change, so a merge with fewer changes than its budget has come to the end. Requests

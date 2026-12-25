@@ -1183,6 +1183,50 @@ test "a page makes room for many small traces at once" {
     }
 }
 
+priv fn body_blocks() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM log_body_fts_data".scalar<i64>()? }
+
+test "compacting drops all entries of deleted rows, however the parts of an index lie" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dirty: Vec<str> = []
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Small blocks make many parts of little data.
+            sql.exec_script("INSERT INTO log_body_fts(log_body_fts, rank) VALUES ('pgsz', 64)")?
+            let random = std.hash.xxh64("", 7)
+            let words: u64 = 0
+            for case in 0..120 {
+                for round in 0..4 {
+                    random = std.hash.xxh64("$random", 7)
+                    // The last time, almost all is deleted, and nobody writes meanwhile.
+                    let (left, budget): (u64, i64) = (0, -10)
+                    if round < 3 {
+                        let _ = store_logs("api", [ log(NOW, rare_words(words + i, 3), .None, .None)? for i in 0..20 ])?
+                        left = random % 12
+                    } else {
+                        sql.exec_script("DELETE FROM logs WHERE id <= (SELECT max(id) FROM logs) - 5")?
+                    }
+                    words += 20
+                    while merge_indexes(budget)? {
+                        budget = 10
+                        if left == 0 { continue }
+                        left -= 1
+                        random = std.hash.xxh64("$random", 7)
+                        let _ = store_logs("api", [ log(NOW, rare_words(words + i, 3), .None, .None)? for i in 0..10 ])?
+                        words += 10
+                        sql.exec_script("DELETE FROM logs WHERE id <= (SELECT max(id) FROM logs) - ${10 + random % 20}")?
+                    }
+                }
+                let found = body_blocks()?
+                sql.exec_script("INSERT INTO log_body_fts(log_body_fts) VALUES ('rebuild')")?
+                if found > 2 * body_blocks()? { dirty.push("$case: $found") }
+            }
+        }
+        assert std.text.join(dirty, ", ") == ""
+    }
+}
+
 test "a metric of a page is gone with its last point, also if there is room again" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
