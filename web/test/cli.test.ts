@@ -3,6 +3,7 @@ import { dirname } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { expect, test } from "vitest"
 import { runBotel, startBotel, temporaryDatabase } from "./botel.ts"
+import { envelope, newId, sendEnvelope } from "./sentry.ts"
 
 const attributes = (values: Record<string, string>) => Object.entries(values).map(([key, stringValue]) => ({ key, value: { stringValue } }))
 
@@ -82,6 +83,45 @@ test("every query command answers from the file, with a server and without one",
 	expect(await runBotel(["span", "s3"], database, settings)).toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining("Run botel start") })
 	expect((await runBotel(["instructions"], database, settings)).stdout).toContain(`GET ${server.url}/api/spans/search`)
 }, 30_000)
+
+test("the commands for errors answer from the file, and hostile text can't control the terminal", async () => {
+	const database = temporaryDatabase()
+	const server = await startBotel(database)
+	const traceId = newId()
+	const report = async (value: string, seconds: number, key: string) => {
+		const event_id = newId()
+		const event = { timestamp: Date.now() / 1000 - seconds, contexts: { trace: { trace_id: traceId, span_id: "b".repeat(16) } }, exception: { values: [{ type: "Error", value, stacktrace: { frames: [{ filename: "/a.js", function: "load", lineno: 5 }] } }] } }
+		expect((await sendEnvelope(server.url, envelope({ event_id }, [{ type: "event" }, event]), {}, key))[0]).toBe(200)
+		return event_id
+	}
+	const hostile = "\u009b31m\u007f\u001b]0;x\u0007 München"
+	const old = await report("no user 1", 3 * 86_400, "shop")
+	const latest = await report(hostile, 5, "shop")
+	const other = await report("no user 2", 9, "mail")
+	await server.stop()
+	const query = async (...args: ReadonlyArray<string>) => {
+		const { code, stdout, stderr } = await runBotel(args, database)
+		expect({ args, code, stderr }).toEqual({ args, code: 0, stderr: "" })
+		expect(stdout).not.toMatch(/[\0-\x09\x0b-\x1f\x7f-\x9f]/)
+		return JSON.parse(stdout)
+	}
+	const [group] = await query("errors", "shop")
+	expect(group).toMatchObject({ count: 1, value: hostile, lastEventId: latest })
+	expect(await query("errors")).toHaveLength(2)
+	expect(await query("errors", "lookback=7d", `groupId=${group.groupId}`)).toMatchObject([{ count: 2 }])
+	const found = async (...args: ReadonlyArray<string>) => (await query("error-events", ...args)).map(({ eventId }: { eventId: string }) => eventId)
+	expect(await found("lookback=7d")).toEqual([latest, other, old])
+	expect(await found("shop", "lookback=7d", "limit=1")).toEqual([latest])
+	expect(await found("shop", `traceId=${traceId}`, `spanId=${"b".repeat(16)}`)).toEqual([latest])
+	expect(await found("mail", `traceId=${traceId}`)).toEqual([other])
+	expect(await query("error", latest)).toMatchObject({ olderEventId: old, newerEventId: null, exceptions: [{ value: hostile, frames: [{ at: "load (/a.js:5)", isApp: true }] }] })
+	expect((await query("whole-error", latest)).event.exception.values[0].stacktrace.frames).toEqual([{ filename: "/a.js", function: "load", lineno: 5 }])
+	expect(await query("error", "none")).toBe(null)
+	expect(await query("services")).toEqual(["mail", "shop"])
+	for (const [args, reason] of [[["errors", "attr.a=b"], "errors have no attributes"], [["errors", "service=shop"], "is not a filter here"], [["errors", "limit=1", "shop"], "The name of a service comes first"], [["error", ""], "a required argument is empty"]] as const) {
+		expect(await runBotel(args, database)).toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining(reason) })
+	}
+})
 
 test("a command refuses a database that it cannot read, says why and leaves it alone", async () => {
 	const missing = temporaryDatabase()

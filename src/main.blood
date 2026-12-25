@@ -94,12 +94,46 @@ pub enum Command {
         @cli.Command(positional: true, allow_hyphen_values: true) name: str,
         @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [groupBy=attr.<key>] [lookback=<time>] [step=<time>] [limit=<groups>] [attr.<key>=<value> ...]") filters: Vec<str>,
     },
+    @cli.Command(help: "List the groups of errors that Sentry SDKs have sent, the one with the latest error first")
+    Errors {
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [groupId=<id>] [lookback=<time>] [limit=<groups>]") filters: Vec<str>,
+    },
+    @cli.Command(help: "List single errors, the newest first")
+    ErrorEvents {
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "[service] [groupId=<id>] [traceId=<id>] [spanId=<id>] [lookback=<time>] [limit=<errors>]") filters: Vec<str>,
+    },
+    @cli.Command(help: "Print what matters of one error: stack traces with source and variables, breadcrumbs, request, tags")
+    Error {
+        @cli.Command(positional: true, allow_hyphen_values: true) event_id: str,
+    },
+    @cli.Command(help: "Print one error as it was sent, which can be megabytes")
+    WholeError {
+        @cli.Command(positional: true, allow_hyphen_values: true) event_id: str,
+    },
     @cli.Command(help: "Print how to debug with Botel, for agents")
     Instructions,
     @cli.Command(help: "Print the addresses and the path of the database")
     Endpoints,
     @cli.Command(help: "Print this help")
     Help,
+}
+
+/// Adds `json` with its DEL and its controls from U+0080 to U+009F escaped, because some terminals obey those. JSON has them only
+/// in texts, and escapes the others already.
+priv fn push_safe(mut out: std.bytes.Bytes, json: [u8]) {
+    let (start, at): (u64, u64) = (0, 0)
+    while at < json.len {
+        let length: u64 = if json[at] == 0x7f { 1 } else if json[at] == 0xc2 && at + 1 < json.len && json[at + 1] < 0xa0 { 2 } else { 0 }
+        if length == 0 {
+            at += 1
+            continue
+        }
+        out.push_bytes(json[start..at])
+        out.push_str("\\u00${std.enc.hex_str(json[at + length - 1..at + length])}")
+        at += length
+        start = at
+    }
+    out.push_bytes(json[start..])
 }
 
 /// Prints JSON as `JSON.stringify(value, null, 2)` does.
@@ -109,8 +143,10 @@ priv fn print_json(text: str) needs { std.sys.Stdio } fails { std.sys.IoError, Q
     std.json.format_pretty_into(text, std.json.PrettyOptions { max_output: std.u32.MAX.to_u64() }, mut out) catch {
         std.json.Bad { .. } => fail QueryFailed { message: "the answer is not JSON or larger than 4 GB" },
     }
-    out.push_str("\n")
-    std.sys.Stdio.write_out(out)?
+    let safe = std.bytes.Bytes.with_capacity(out.len() + 1)
+    push_safe(mut safe, out)
+    safe.push_str("\n")
+    std.sys.Stdio.write_out(safe)?
 }
 
 priv fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, InvalidConfig } { Config.load(std.sys.Fs.resolve(".")?)? }

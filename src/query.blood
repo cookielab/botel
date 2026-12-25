@@ -88,6 +88,7 @@ priv fn check_required(command: Command) fails { QueryFailed } {
         .Trace { trace_id } | .TraceSpans { trace_id } | .TraceLogs { trace_id } => trace_id.is_empty(),
         .Span { span_id } | .SpanLogs { span_id } => span_id.is_empty(),
         .TraceStats { group_by, .. } | .LogStats { group_by, .. } => group_by.is_empty(),
+        .Error { event_id } | .WholeError { event_id } => event_id.is_empty(),
         .Facets { field, .. } => field.is_empty(),
         .MetricAttributes { name, .. } | .MetricSeries { name, .. } => name.is_empty(),
         _ => false,
@@ -104,6 +105,15 @@ priv fn status_filter(filters: [(str, str)]) -> Option<store.Status> fails { Bad
 /// The limit and the time of a list, with the bounds that it has over HTTP.
 priv fn list_params(bounds: server.ListBounds, filters: [(str, str)]) -> server.ListParams fails { BadFilter } {
     server.list_params(bounds, filter_value(filters, "limit"), filter_value(filters, "lookback"), .None) catch { server.BadParameter { message } => fail BadFilter { message } }
+}
+
+/// The filters of a command for errors, which have no attributes. A service comes before them.
+priv fn error_filters(args: [str], names: Vec<str>) -> Vec<(str, str)> fails { BadFilter } {
+    for i in 0..args.len() {
+        if is_filter(args[i]) { fail BadFilter { message: "${std.json.encode(args[i])} is not a filter here, because errors have no attributes" } }
+        if i > 0 && filter_name(args[i]) is .None { fail BadFilter { message: "${std.json.encode(args[i])} is no filter. The name of a service comes first" } }
+    }
+    named_filters(args, names)?
 }
 
 /// Answers `command` as JSON from the open database.
@@ -195,6 +205,28 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
             }
             std.json.encode(series_answer(request.filter(now, READ_MS)?)?)
         },
+        .Errors { filters } => {
+            let named = error_filters(filters, ["groupId", "lookback", "limit"])?
+            let params = list_params(server.ERROR_LIST, named)?
+            std.json.encode(store.list_error_groups(params.since(now), leading(filters), filter_value(named, "groupId"), params.limit)?)
+        },
+        .ErrorEvents { filters } => {
+            let named = error_filters(filters, ["groupId", "traceId", "spanId", "lookback", "limit"])?
+            let params = list_params(server.ERROR_LIST, named)?
+            let filter = store.ErrorFilter {
+                since_ms: params.since(now),
+                service: leading(filters),
+                group_id: filter_value(named, "groupId"),
+                trace_id: filter_value(named, "traceId"),
+                span_id: filter_value(named, "spanId"),
+            }
+            std.json.encode(store.list_errors(filter, params.limit)?)
+        },
+        .Error { event_id } => match store.find_error(event_id, store.MAX_READ)? {
+            .Some(found) => std.json.encode(sentry.brief(found)),
+            .None => "null",
+        },
+        .WholeError { event_id } => std.json.encode(store.find_error(event_id, store.MAX_READ)?),
         _ => fail QueryFailed { message: "this command doesn't read the database" },
     }
 }
