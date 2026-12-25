@@ -32,7 +32,7 @@ To update, install the new archive the same way and run `botel restart`. Then yo
 
 ## Send traces and logs
 
-This is a whole app. It needs Blood 0.0.21, and Clang to build it. Put these three files into an empty directory.
+This is a whole app. It needs Blood 0.0.22, and Clang to build it. Put these three files into an empty directory.
 
 For an app of your own:
 
