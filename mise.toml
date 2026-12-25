@@ -48,24 +48,20 @@ description = "Measure ingest and search, and check that a hundred rounds of ret
 depends = ["packages", "sqlite"]
 run = ["mkdir -p build", "blood build bench.main -o build/bench", "build/bench"]
 
+[tasks.motel-packages]
+description = "Install the locked Motel benchmark dependencies"
+run = "npm ci --prefix bench/motel --ignore-scripts --no-audit --no-fund --prefer-offline"
+
 [tasks.bench-motel]
 description = "Compare Botel and Motel ingest and search over HTTP"
-depends = ["build"]
+depends = ["build", "motel-packages"]
 tools = { bun = "1.5.0" }
-# Match Motel's bun.lock. Newer Effect releases break its Bun adapter.
-run = """
-npm exec --yes --ignore-scripts --package=@kitlangton/motel@0.2.8 \
-  --package=effect@4.0.0-beta.90 --package=@effect/platform-node-shared@4.0.0-beta.90 \
-  -- node bench/motel.mts
-"""
+run = 'PATH="$PWD/bench/motel/node_modules/.bin:$PATH" node bench/motel.mts'
 
 [tasks.bench-stacks]
 description = "Benchmark OTLP latency, throughput, CPU and RAM in Docker Compose"
-depends = ["build"]
-run = [
-  "npm install --prefix build/bench-motel --no-save --ignore-scripts --no-audit --no-fund @kitlangton/motel@0.2.8 effect@4.0.0-beta.90 @effect/platform-node-shared@4.0.0-beta.90",
-  "node bench/stacks.mts",
-]
+depends = ["build", "motel-packages"]
+run = '${BENCH_CPUSET:+taskset -c "$BENCH_CPUSET"} node bench/stacks.mts'
 
 [tasks.ci]
 description = "Run every gate"

@@ -4,7 +4,8 @@ import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { LogItem, MetricSeriesItem, SpanItem, TraceItem } from "../web/src/domain.ts"
-import { gauge, lastSample, samples, series, writeMetrics } from "../web/bench/metrics.mts"
+import { gauge, metricPayloads, series, writeMetrics } from "../web/bench/metrics.mts"
+import { createReport } from "./report.mts"
 import { resources } from "./resources.mts"
 import { ingest, median, payloads, request, spanId, targetLogs, targetSpans, total, traceId, traceSize, writeBatches } from "./workload.mts"
 
@@ -15,7 +16,8 @@ const servers = {
 } as const
 type Signal = keyof typeof servers
 type Server = typeof servers[Signal][number]
-const rounds = 8
+const rounds = Number(process.env.BENCH_ROUNDS ?? 8)
+assert(Number.isSafeInteger(rounds) && rounds > 0, "BENCH_ROUNDS must be a positive integer")
 const project = `botel-bench-${randomUUID()}`
 const password = `${randomUUID()}Aa1!`
 const auth = { authorization: `Basic ${Buffer.from("bench@example.com:" + password).toString("base64")}` }
@@ -46,7 +48,7 @@ type Backend = {
 	logCount?: () => Promise<number>
 	trace?: (id: string) => ReturnType<Read>
 	spans?: Read
-	metric?: (slot: number) => ReturnType<Read>
+	metric?: (slot: number, lastSample: number) => ReturnType<Read>
 }
 
 function promQuery(url: string, headers: Record<string, string> = {}) {
@@ -165,7 +167,7 @@ async function backend(name: Server): Promise<Backend> {
 	await ready(url + "/api/health")
 	return {
 		url,
-		async metric(slot) {
+		async metric(slot, lastSample) {
 			const path = `/api/metrics/series?name=${gauge}&attr.slot=${slot}&step=10s`
 			const { ms, result } = await request<{ data: MetricSeriesItem[] }>(url + path)
 			// Botel can carry the last gauge value forward beyond the last sample.
@@ -239,14 +241,15 @@ async function run(name: Server, signal: Signal) {
 		const headers = name === "openobserve" ? auth : {}
 		// Stop resource measurement before the exhaustive read-back checks.
 		if (signal === "metrics") {
+			const { lastSample, samples, payloads: points } = metricPayloads()
 			const usage = resources(compose("ps", "-q", name))
-			const writes = await writeBatches(i => writeMetrics(api.url, headers, i))
+			const writes = await writeBatches(i => writeMetrics(api.url, headers, points[i]))
 			const { metric } = api
 			assert(metric)
-			const read = await measure(() => metric(series - 1), samples(series - 1))
+			const read = await measure(() => metric(series - 1, lastSample), samples(series - 1))
 			const result = { ...writes, ...read, spanSearch: undefined, ...usage() }
 			for (let i = 0; i < series; i++) {
-				assert.deepEqual((await metric(i)).values.sort(), samples(i))
+				assert.deepEqual((await metric(i, lastSample)).values.sort(), samples(i))
 			}
 			return result
 		}
@@ -276,22 +279,11 @@ async function run(name: Server, signal: Signal) {
 	}
 }
 
-type Result = Awaited<ReturnType<typeof run>>
-function summary(server: Server, runs: Result[]) {
-	const times = runs.flatMap(r => r.times).sort((a, b) => a - b)
-	const percentile = (p: number) => times[Math.ceil(times.length * p / 100) - 1].toFixed(2)
-	const value = (key: Exclude<keyof Result, "times" | "spanSearch">, digits = 2) => median(runs.map(r => r[key])).toFixed(digits)
-	const searches = runs.map(r => r.spanSearch).filter(n => n !== undefined)
-	return {
-		server, "records/s": value("rate", 0), p50: percentile(50), p95: percentile(95), p99: percentile(99),
-		firstRead: value("delay"), warmRead: value("latency"),
-		...(searches.length && { spanSearch: median(searches).toFixed(2) }),
-		cpuMs: value("cpuMs", 1), "CPU %": value("cpuPercent", 1), readyMiB: value("readyMiB", 1), peakMiB: value("peakMiB", 1),
-	}
-}
+export type Result = Awaited<ReturnType<typeof run>>
 
 const selected = process.argv[2]
-assert(!selected || Object.hasOwn(servers, selected), "Choose traces, logs or metrics")
+assert(process.argv.length <= 3 && (selected === undefined || Object.hasOwn(servers, selected)), "Choose traces, logs or metrics")
+const report = createReport(rounds, compose("config", "--images"))
 for (const signal of ["traces", "logs", "metrics"] as const) {
 	if (selected && signal !== selected) continue
 	const results = new Map<Server, Result[]>()
@@ -300,13 +292,13 @@ for (const signal of ["traces", "logs", "metrics"] as const) {
 		for (const server of order) {
 			console.log(`${signal} · ${round}/${rounds} · ${server}`)
 			const result = await run(server, signal)
-			console.log(JSON.stringify({ signal, server, round, ...result }))
+			report.record(signal, server, round, result)
 			const runs = results.get(server) ?? []
 			runs.push(result)
 			results.set(server, runs)
 		}
 		order.push(order.shift()!)
 	}
-	console.log(`${signal} · pooled write percentiles and median reads in ms · 100% CPU = one core`)
-	console.table(Array.from(results, ([server, runs]) => summary(server, runs)))
+	report.summarize(signal, results)
 }
+report.finish()

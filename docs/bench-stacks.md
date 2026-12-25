@@ -1,13 +1,38 @@
 # Local OpenTelemetry servers
 
-Run `mise run bench-stacks` on Linux with local Docker Compose, readable
-[cgroup v2 counters](https://docs.kernel.org/admin-guide/cgroup-v2.html)
-and the [Botel build tools](../README.md#build-from-source). To run a single
-workload, append `traces`, `logs` or `metrics`. The first run downloads
-the images and installs Motel under `build/`.
+## Run it again
+
+On Linux, use the [Botel build tools](../README.md#build-from-source),
+local Docker Compose and readable [cgroup v2 counters](https://docs.kernel.org/admin-guide/cgroup-v2.html).
+
+```sh
+mise run bench-stacks
+```
+
+This builds Botel, installs [Motel's locked packages](../bench/motel/package-lock.json)
+and runs eight rounds of all three workloads. [Compose](../bench/compose.yaml)
+pins the images by multi-platform digest and downloads them on first use.
+The full comparison took about 16 minutes on the machine below.
+
+Each invocation prints a new directory under `build/bench-stacks/`. It contains
+`trials.csv` with one row per verified trial, including all 16 write timings.
+Only a complete run produces `summary.md`, with the same tables as the console,
+tool versions, CPU settings, image digests and the Git revision when available.
+Previous runs stay in place. A failed or interrupted run can leave a partial CSV.
+
+- Append `traces`, `logs` or `metrics` to run a single workload.
+- Set `BENCH_ROUNDS` to a positive integer to change the number of rounds.
+  `BENCH_ROUNDS=1 mise run bench-stacks metrics` is a quick check. With
+  only 16 timed writes per server, p95 and p99 both equal the slowest write.
+- For comparisons, use the same idle host, CPU set, workloads and round
+  count. On the board below, use `BENCH_CPUSET=4-7 mise run bench-stacks`
+  to pin both the Node client and containers. This option needs `taskset`.
+  Choose cores available on your machine or leave the variable unset.
+  Compare the saved summaries, then check the CSV for individual slow
+  trials. Scheduling and background activity still affect timings.
 
 [The runner](../bench/stacks.mts) starts one fresh container per server,
-signal and round, rotating the order over eight rounds. It publishes only
+signal and round, rotating the order each round. It publishes only
 loopback ports and removes containers and volumes afterwards. Images stay
 cached. Jaeger only participates in traces, VictoriaMetrics only in metrics,
 and Motel in traces and logs.
@@ -129,9 +154,9 @@ timed requests. The p99 is sensitive to individual slow writes.
   series with 80 distinct samples each, spaced ten seconds apart. Reads
   select the last series by `slot`. The client checks every timestamp and
   value across all 128 series after timing. It ignores gauge values Botel
-  carries forward past the last sample. The metric timestamps are fixed
-  when the runner starts. If a slow run puts samples outside the one-hour
-  query window, run `mise run bench-stacks metrics` separately.
+  carries forward past the last sample. The published run used timestamps
+  relative to the start of the entire run. Reruns now set the final sample
+  about two minutes before each trial to keep all points in the query window.
 
 Every write checks the HTTP response and any OTLP rejections. Botel and
 Motel also report inserted counts for JSON. All reads request comparable
@@ -154,5 +179,5 @@ On 2026-12-25 the host ran Linux 6.18.68 arm64, Docker 29.10.2,
 Compose 5.8.1 and Node.js 26.15.1. Botel was built from `18452aa` with
 Blood 0.0.23. The board has two types of CPU core. We used
 `BENCH_CPUSET=4-7 taskset -c 4-7 mise run bench-stacks` to keep the client
-and containers on the four Cortex-A76 cores. Omit both settings on other
-machines.
+and containers on the four Cortex-A76 cores. The task now applies
+`taskset` automatically when you supply `BENCH_CPUSET`.

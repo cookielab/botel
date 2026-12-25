@@ -2,8 +2,9 @@
 
 Run `mise run bench-motel` from the repository root. The task builds Botel,
 uses Bun 1.5.0 through Mise and fetches [Motel 0.2.8](https://www.npmjs.com/package/@kitlangton/motel/v/0.2.8)
-through npm. It pins the two Effect dependencies that otherwise resolve to
-incompatible versions. No global installation or running server is needed.
+through npm. Both comparisons use the [same lockfile](../bench/motel/package-lock.json)
+to keep the two Effect dependencies compatible with Motel's Bun adapter.
+No global installation or running server is needed.
 
 ## Results
 

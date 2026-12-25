@@ -1,6 +1,6 @@
 services:
   botel:
-    image: ubuntu:26.04
+    image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     cpuset: ${BENCH_CPUSET:-}
     command: /opt/botel/botel server
     user: "1000:1000"
@@ -13,7 +13,7 @@ services:
     ports: ["127.0.0.1::27686"]
 
   motel:
-    image: oven/bun:1.5.0
+    image: oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8
     cpuset: ${BENCH_CPUSET:-}
     command: bun /app/node_modules/@kitlangton/motel/src/motel.ts server
     working_dir: /app
@@ -21,11 +21,11 @@ services:
       MOTEL_OTEL_HOST: 0.0.0.0
       MOTEL_RUNTIME_DIR: /tmp/motel
     volumes:
-      - ../build/bench-motel/node_modules:/app/node_modules:ro
+      - ./motel/node_modules:/app/node_modules:ro
     ports: ["127.0.0.1::27686"]
 
   lgtm:
-    image: grafana/otel-lgtm:0.44.0
+    image: grafana/otel-lgtm:0.44.0@sha256:9fe7517699e00adb1573b52f5c6217813b1360090629e1f115e2d9f5721a53a2
     healthcheck:
       start_period: 60s
       start_interval: 1s
@@ -35,12 +35,12 @@ services:
     ports: ["127.0.0.1::4318", "127.0.0.1::3100", "127.0.0.1::3200", "127.0.0.1::13133", "127.0.0.1::9090"]
 
   jaeger:
-    image: jaegertracing/jaeger:2.23.0
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
     cpuset: ${BENCH_CPUSET:-}
     ports: ["127.0.0.1::4318", "127.0.0.1::16686"]
 
   openobserve:
-    image: openobserve/openobserve:v1.3.0
+    image: openobserve/openobserve:v1.3.0@sha256:8a7a4e2ea1b7e5ca8b38291e16921ac6c141c2f7370ce45b00e0eb8225c048b9
     cpuset: ${BENCH_CPUSET:-}
     environment:
       ZO_ROOT_USER_EMAIL: bench@example.com
@@ -49,6 +49,6 @@ services:
     ports: ["127.0.0.1::5080"]
 
   victoriametrics:
-    image: victoriametrics/victoria-metrics:v1.159.0
+    image: victoriametrics/victoria-metrics:v1.159.0@sha256:96d3d5b7f49e031b9fab57f4972ac792486fa0efa562bcc3b3113dffb6e1ea14
     cpuset: ${BENCH_CPUSET:-}
     ports: ["127.0.0.1::8428"]
