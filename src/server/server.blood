@@ -424,12 +424,12 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
 }
 
 /// Serves HTTP until a signal or `ServerHandle.shutdown`, then closes `pools`.
-priv fn run_reactor(move server: http.BoundServer, signals: std.sys.SignalWatcher, pools: Pools, held: std.sync.Mutex<Held>, health: Health, assets: Assets, outbox: botel.telemetry.Outbox, trusted_hosts: Vec<str>)
+priv fn run_reactor(move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher, pools: Pools, held: std.sync.Mutex<Held>, health: Health, assets: Assets, outbox: botel.telemetry.Outbox, trusted_hosts: Vec<str>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { ServerFailed }
 {
     defer pools.close()
-    provide { CountedNet(held), CountedPoll(held), Routes(health, assets, held, outbox, trusted_hosts), http.Ticker.None, http.SseHub.None, Lanes(pools, held, outbox), http.PipeLane.None } {
+    provide { CountedNet(held), CountedPoll(held, handle), Routes(health, assets, held, outbox, trusted_hosts), http.Ticker.None, http.SseHub.None, Lanes(pools, held, outbox), http.PipeLane.None } {
         server.run_on_signals(signals) catch {
             std.sys.IoError { kind, .. } => fail ServerFailed { message: kind.message() },
             conflict => fail ServerFailed { message: "$conflict" },
@@ -448,7 +448,7 @@ priv fn run_server(move server: http.BoundServer, signals: std.sys.SignalWatcher
     say("listening on ${config.host.text()}:${handle.port()}")
     scope {
         let database = fork { run_database(config, workers, pools, held, turn, outbox, handle)? }
-        let served = try run_reactor(move server, signals, pools, held, health, assets, outbox, config.trusted_hosts)
+        let served = try run_reactor(move server, handle, signals, pools, held, health, assets, outbox, config.trusted_hosts)
         database.join()?
         served?
     }

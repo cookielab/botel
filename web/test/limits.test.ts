@@ -149,6 +149,14 @@ test("connections that send nothing take no room from others", async () => {
 	expect(silent.filter(({ closed }) => closed).length).toBe(0)
 })
 
+test("connections that send nothing do not delay the stop", async () => {
+	const botel = await startBotel(temporaryDatabase())
+	await connectAll(botel.url, 5, "")
+	const stoppedAt = performance.now()
+	expect(await botel.stop()).toBe(0)
+	expect(performance.now() - stoppedAt).toBeLessThan(2000)
+})
+
 test("connections that were refused take no room from others, although their clients stay and go on sending", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const head = "POST /v1/traces HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\nContent-Length: 30000000\r\n\r\n"

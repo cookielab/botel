@@ -48,6 +48,8 @@ priv struct Client {
     /// The answers that the client hasn't read to their end.
     unread: u64,
     has_sent: bool,
+    /// The server stops, and closes the connection if no request has arrived.
+    is_ending: bool,
     /// The server has sent its last answer. The client may still be there, and may even go on with a body that was refused.
     is_over: bool,
 }
@@ -78,7 +80,7 @@ pub fn Held.open(mut held: Held, fd: i32, conn: u64) {
     // The reactor registers a connection again when it wants other events.
     for client in held.clients { if client.fd == fd && client.conn == conn { return } }
     held.close(fd)
-    held.clients.push(Client { fd, conn, body: 0, is_chunked: false, unread: 0, has_sent: false, is_over: false })
+    held.clients.push(Client { fd, conn, body: 0, is_chunked: false, unread: 0, has_sent: false, is_ending: false, is_over: false })
 }
 
 pub fn Held.close(mut held: Held, fd: i32) { held.clients.retain { client => client.fd != fd } }
@@ -157,11 +159,38 @@ pub fn Held.unread(held: Held) -> u64 {
     total
 }
 
+/// The tokens of the connections that haven't sent anything and were not asked for before.
+pub fn Held.end_silent(mut held: Held) -> Vec<std.sys.Token> {
+    let tokens: Vec<std.sys.Token> = []
+    for client in mut held.clients {
+        if !client.has_sent && !client.is_ending {
+            client.is_ending = true
+            tokens.push(std.sys.Token { raw: client.conn })
+        }
+    }
+    tokens
+}
+
+/// Whether the server doesn't wait for the first request of the connection any more.
+pub fn Held.is_ending(held: Held, fd: i32) -> bool {
+    for client in held.clients { if client.fd == fd { return client.is_ending && !client.has_sent } }
+    false
+}
+
 /// Learns which connection each socket of the reactor is. `http` registers it with the ID of the connection as its token.
-pub layer CountedPoll(held: std.sync.Mutex<Held>): std.sys.Poll needs { std.sys.Poll } {
+///
+/// While the server stops, `http` would wait 5 s for the first request of a connection. So it is told to read from those that
+/// haven't sent anything, and `CountedNet` says that they are over unless a request has just arrived.
+pub layer CountedPoll(held: std.sync.Mutex<Held>, handle: http.ServerHandle): std.sys.Poll needs { std.sys.Poll } {
     fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
         std.sys.Poll.register(mut p, fd, token, interest)?
         held.with { mut held => held.open(fd, token.raw) }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let silent: Vec<std.sys.Token> = if handle.is_stopping() { held.with { mut held => held.end_silent() } } else { [] }
+        let count = std.sys.Poll.wait(mut p, mut out, if silent.is_empty() { timeout_ns } else { .Some(0) })?
+        for token in silent { out.push(std.sys.PollEvent { token, readable: true, writable: false, hangup: false, error: false }) }
+        count + silent.len()
     }
     ..
 }
@@ -169,8 +198,10 @@ pub layer CountedPoll(held: std.sync.Mutex<Held>): std.sys.Poll needs { std.sys.
 /// Counts what goes through the sockets of the reactor.
 pub layer CountedNet(held: std.sync.Mutex<Held>): std.sys.Net needs { std.sys.Net } {
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        let count = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
         let raw = fd.borrow().raw_fd()
+        let result = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+        if result is .Err(error) && error.kind is .WouldBlock && held.with({ held => held.is_ending(raw) }) { return 0 }
+        let count = result?
         // Only a body in chunks can grow over what its head said. It is too late for an answer, and too early for one on a new
         // connection, so it breaks, and exporters try that again too.
         if !held.with({ mut held => held.receive(raw, count) }) { fail std.sys.io_of(std.os.ECONNRESET, "") }
