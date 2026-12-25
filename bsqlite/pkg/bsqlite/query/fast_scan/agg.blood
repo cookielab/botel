@@ -181,7 +181,7 @@ priv fn fast_agg_plan(q: Query, t: TableRef) -> Option<FastAggPlan> {
         let op: FastAggOp = match spec.func {
             .Count => if spec.arg is .None { .CountStar } else { .CountCol },
             .Sum => .Sum, .Total => .Total, .Avg => .Avg, .Min => .Min, .Max => .Max,
-            .Concat => return .None,
+            .Concat | .JsonArray => return .None,
         }
         if op is .Min | .Max { has_minmax = true }
         let term = FastAggTerm { op, col: .Rowid, affinity: .Integer, coll: .Binary }

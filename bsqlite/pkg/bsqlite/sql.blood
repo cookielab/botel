@@ -141,7 +141,7 @@ priv struct LikeArg {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Aggregate { Count, Sum, Min, Max, Avg, Total, Concat }
+priv enum Aggregate { Count, Sum, Min, Max, Avg, Total, Concat, JsonArray }
 
 @derive(Copy, Eq, Show)
 pub struct AggArg {
@@ -721,6 +721,7 @@ priv fn aggregate_of(name: str) -> Option<Aggregate> {
     if name_eq(name, "min") { return .Some(Aggregate.Min) }
     if name_eq(name, "max") { return .Some(Aggregate.Max) }
     if name_eq(name, "avg") { return .Some(Aggregate.Avg) }
+    if name_eq(name, "json_group_array") { return .Some(Aggregate.JsonArray) }
     if name_eq(name, "group_concat") { return .Some(Aggregate.Concat) }
     .None
 }
@@ -805,6 +806,7 @@ priv fn parse_aggregate(mut p: Parser, mut q: Query, func: Aggregate, require_se
         let over_at: u64 = p.peek().off
         let (ref_name, wspec) = parse_over(mut p, mut q)?
         if distinct && !has_order { fail Error.Sql { at: over_at } }
+        if func is .JsonArray { fail Error.Unsupported }
         return push_win_expr(mut q, WinExpr { func: .Agg, agg: spec, ref_name, spec: wspec, at: over_at.to_u32(), node: expr_id(0) })?
     }
     let index: u32 = q.agg_args.len().to_u32()
