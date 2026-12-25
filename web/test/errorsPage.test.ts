@@ -45,7 +45,8 @@ test("the list shows what, where, how often and by whom, and service and time go
 			expect(play.root.head().title).toBe("Errors of shop - Botel")
 			yield* follow(play, "All")
 			const asked = server.asked.filter(({ pathname }) => pathname === "/api/errors").map(({ searchParams }) => `${searchParams.get("service")} ${searchParams.get("lookback")}`)
-			expect(asked).toEqual(["null 1d", "shop 1d", "shop 7d", "shop 36500d"])
+			// Those of all services are for the services beside the list.
+			expect(asked).toEqual(["null 1d", "shop 1d", "shop 7d", "null 7d", "shop 36500d", "null 36500d"])
 		}))
 })
 
@@ -213,6 +214,17 @@ test("a trace that arrives after its error is linked without a refresh", () => {
 			const asked = server.requests["/api/errors/events/g3/brief"]
 			yield* TestClock.adjust("1 minute")
 			expect(server.requests["/api/errors/events/g3/brief"]).toBe(asked)
+		}))
+})
+
+test("services beside the list are those of the time that is shown", () => {
+	const server = fakeServer({ "/api/errors": ({ searchParams }) => Response.json(list([group("a"), ...(searchParams.get("lookback") === "7d" ? [group("b", { serviceName: "cron" })] : [])].filter(({ serviceName }) => [null, serviceName].includes(searchParams.get("service"))))) })
+	return open("/errors?service=shop", server, (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(button("cron")).toBeAbsent()
+			yield* follow(play, "7 days")
+			yield* follow(play, "cron")
+			yield* play.expect(HtmlLocator.role("row", text(/no user in b/))).toExist()
 		}))
 })
 

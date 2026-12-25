@@ -35,6 +35,8 @@ export const ErrorsPageNoDeps = Html.component({
 			dropPrevious: true,
 		},
 		services: { query: ListServices, args: () => ({}) },
+		/** For the services with errors in a longer time than that list goes back. */
+		all: { query: ListErrorGroups, args: ({ props: { route: { search: { range } } } }) => (range === undefined ? undefined : { range }) },
 	},
 }).make({
 	init: () => ({ now: 0 }),
@@ -50,6 +52,7 @@ export const ErrorsPageNoDeps = Html.component({
 		const { search } = h.props.route
 		const { service, range } = search
 		const { during } = RANGES.find((one) => one.range === range)!
+		const older = range === undefined ? [] : AsyncResult.getOrElse(h.queries.all, () => ({ data: [] as ReadonlyArray<ErrorGroupItem> })).data.map(({ serviceName }) => serviceName)
 		const link = (label: string, href: string) => h.a.attr("href", href).class("text-teal underline").children(label)
 
 		const table = (groups: ReadonlyArray<ErrorGroupItem>) => {
@@ -117,7 +120,7 @@ export const ErrorsPageNoDeps = Html.component({
 				})
 
 		return h.div.class("flex flex-1 flex-col md:flex-row").children(
-			ServiceNav(h, { services: h.queries.services, selected: service, hrefOf: (service) => AppRoute.Errors.href({ search: { ...search, service } }) }),
+			ServiceNav(h, { services: AsyncResult.map(h.queries.services, ({ data }) => ({ data: [...new Set([...data, ...older])].sort() })), selected: service, hrefOf: (service) => AppRoute.Errors.href({ search: { ...search, service } }) }),
 			h.section.class("min-w-0 flex-1").children(
 				h.div.class("flex min-h-12 flex-wrap items-center gap-x-4 gap-y-2 border-b border-line px-4 py-2 md:px-6").children(
 					h.h1.class("max-w-full truncate text-base font-medium").children(clip(service ?? "All services")),
