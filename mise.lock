@@ -65,23 +65,6 @@ checksum = "sha256:f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6
 url = "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-darwin-aarch64.zip"
 url_api = "https://api.github.com/repos/oven-sh/bun/releases/assets/900958532"
 
-[[tools."http:sqlite"]]
-version = "3.55.0"
-backend = "http:sqlite"
-specifiers = ["3.55.0"]
-
-[tools."http:sqlite"."platforms.linux-arm64"]
-checksum = "sha256:c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
-url = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"
-
-[tools."http:sqlite"."platforms.linux-x64"]
-checksum = "sha256:c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
-url = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"
-
-[tools."http:sqlite"."platforms.macos-arm64"]
-checksum = "sha256:c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
-url = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"
-
 [[tools.node]]
 version = "26.15.1"
 backend = "core:node"

@@ -1,6 +1,6 @@
 # Toolchain
 
-[mise](https://mise.jdx.dev) installs the Blood compiler from its GitHub releases. It also downloads the SQLite source, which `mise run sqlite` compiles into a static library. It also installs Node LTS and pnpm for `web/`. `mise.toml` pins the versions and `mise.lock` pins the checksums.
+[mise](https://mise.jdx.dev) installs the Blood compiler from its GitHub releases. It also installs Node LTS and pnpm for `web/`. `mise.toml` pins the versions and `mise.lock` pins the checksums.
 
 ```sh
 mise install
@@ -29,21 +29,18 @@ Blood keeps what it has built in `~/.cache/blood`, or in the folder that `BLOOD_
 
 ## AddressSanitizer
 
-Run it after a change to the FFI in `sqlite/`. On Ubuntu the runtime is in `libclang-rt-21-dev`, matching the Clang version. Work in a copy of the repository, because `sqlite/lib` needs an instrumented library:
+Run it after a change to the FFI in `sqlite/`. On Ubuntu the runtime is in `libclang-rt-21-dev`, matching the Clang version. Blood instruments SQLite too:
 
 ```sh
-clang -g -O1 -fsanitize=address -DSQLITE_DEBUG -DSQLITE_ENABLE_API_ARMOR -DSQLITE_OMIT_LOOKASIDE \
-  -DSQLITE_THREADSAFE=2 -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION \
-  -c "$(mise where http:sqlite)/sqlite3.c" -o sqlite3.o
-mkdir -p sqlite/lib
-ar rcs sqlite/lib/libbotel_sqlite3.a sqlite3.o
 blood test sqlite --asan
 ```
+
+For SQLite's own checks as well, add `-DSQLITE_DEBUG`, `-DSQLITE_ENABLE_API_ARMOR` and `-DSQLITE_OMIT_LOOKASIDE` to `c_flags` in a copy of the repository. The last one makes SQLite allocate every small object by itself, so that AddressSanitizer sees it.
 
 Other packages need more:
 
 - `src/server` fails until `build/web` exists. `mise run assets` makes it.
-- `src/store` needs a library without `-DSQLITE_DEBUG` on a slow machine. With it, "live rows survive when only entries of deleted rows exceed the size limit" fails on the arm64 machine with `sql.Error.Timeout`, because a statement takes longer than its deadline of 8 s. It passes on the faster amd64 one, and here with a longer `deadline` in `sqlite/pool.blood`.
+- `src/store` needs SQLite without `-DSQLITE_DEBUG` on a slow machine. With it, "live rows survive when only entries of deleted rows exceed the size limit" fails on the arm64 machine with `sql.Error.Timeout`, because a statement takes longer than its deadline of 8 s. It passes on the faster amd64 one, and here with a longer `deadline` in `sqlite/pool.blood`.
 - `src/store` needs 4.2 GB of memory.
 - `src/store` always exits with 2, because two property tests run only in the VM. Nothing failed if the last line says `failed=0` and `refused=2`.
 
@@ -99,6 +96,6 @@ The last two commands refresh the `blood` agent skill, which ships with the comp
 
 The guide for Blood apps names the version of Blood too, and its test builds the app there with the new one.
 
-For SQLite, change the URL too, and compare the archive's SHA3-256 with the one on [sqlite.org](https://sqlite.org/download.html) before you commit the lock. The test in `sqlite/` also names the version.
+For SQLite, download the amalgamation from [sqlite.org](https://sqlite.org/download.html), compare the archive's SHA3-256 with the one there, and replace `sqlite/vendor/sqlite3.c` with the file from it. Don't change it by hand. The test in `sqlite/` and [the architecture](architecture.md) name the version.
 
 `mise lock` keeps the platforms already in the lockfile: macOS arm64, Linux x64 and Linux arm64. Don't add others. Blood has no builds for Intel Macs or musl, and for Intel Macs mise locks `api-sigs.tar.gz`, which isn't the compiler. The builds for Windows are experimental.

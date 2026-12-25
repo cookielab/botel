@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #MISE description="Pack build/botel-<version>-linux-<arch>.tar.gz. Needs Debian 13, see docs/toolchain.md"
-#MISE depends=["packages", "sqlite", "assets"]
+#MISE depends=["packages", "assets"]
 set -euo pipefail
 
 stage="$(mktemp -d)"

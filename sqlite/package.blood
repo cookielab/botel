@@ -1,12 +1,13 @@
-/// SQLite's C library, linked statically, and the `sql.Db` layer over it. `mise run sqlite` builds the library
-/// into `lib`.
-///
-/// It isn't named `sqlite3`, so a missing build fails to link instead of picking up the system library.
+/// SQLite's C library, compiled from `vendor/sqlite3.c` and linked statically, and the `sql.Db` layer over it.
 Package {
     name: "sqlite"
     deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
     ffi: Ffi {
         symbols: ["sqlite3_*", "botel_sqlite_past_deadline", "memcpy"]
-        common: Link { libs: ["botel_sqlite3", "m"], lib_dirs: ["lib"] }
+        common: Link {
+            c_sources: ["vendor/sqlite3.c"]
+            c_flags: ["-O2", "-DSQLITE_THREADSAFE=2", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_DQS=0", "-DSQLITE_OMIT_LOAD_EXTENSION"]
+            libs: ["m"]
+        }
     }
 }
