@@ -1,9 +1,9 @@
-import { Layer, Option, Schema } from "effect"
+import { Effect, Layer, Option, Schema, Stream } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Command, Component, Head, Router, UiSchema, type View } from "effect/ui"
+import { Command, Component, Head, Router, Subscription, UiSchema, type View } from "effect/ui"
 import { Html } from "effect/ui/html"
-import { BotelClient, GetError, GetErrorGroup, ListGroupErrors } from "../client.ts"
-import { StackTrace } from "../components/StackTrace.ts"
+import { BotelClient, GetError, GetErrorGroup, GetErrorLinks, ListGroupErrors } from "../client.ts"
+import { fitsHeading, StackTrace } from "../components/StackTrace.ts"
 import { clip, Entries, ErrorSign, explain, isNotFound, isPlain, Loaded, LongText, Missing, nameOfError, Notice, Refresh, Severity, TextButton, Unhandled } from "../components/shared.ts"
 import type { ErrorDetail, ErrorEventItem, ErrorGroupItem } from "../domain.ts"
 import { type Breadcrumb, breadcrumbsOf, entriesOf, type Entry, exceptionsOf, flatEntriesOf, type Limited, otherFieldsOf } from "../errors.ts"
@@ -16,7 +16,14 @@ const ErrorPageMessage = UiSchema.TaggedEnum({
 	Stepped: { event: Schema.String },
 	ClickedMore: {},
 	ClickedRefresh: {},
+	/** The group has this many errors, up to this one. */
+	ChangedGroup: { state: Schema.String },
 })
+
+/** Asks again for what is around the error, but not for the error. The list keeps as many pages as it has. */
+class RefreshGroup extends Command.Service<RefreshGroup>()("RefreshGroup", { invalidates: () => [GetErrorLinks, ListGroupErrors] }) {
+	static readonly layer = this.toLayer(() => Effect.void)
+}
 
 /** Breadcrumbs that are shown before the earlier ones fold. */
 const CRUMBS = 20
@@ -81,7 +88,11 @@ const timeOf = (time: Date) => `${formatDay(time)}, ${formatTimestamp(time)}`
 export const ErrorPageNoDeps = Html.component({
 	name: "ErrorPage",
 	props: Schema.Struct({ route: AppRoute.subset(["ErrorGroup"]) }),
-	model: Schema.Struct({}),
+	model: Schema.Struct({
+		/** What the group was like when it was first read. */
+		seen: Schema.NullOr(Schema.String),
+		hasChanged: Schema.Boolean,
+	}),
 	message: ErrorPageMessage,
 	queries: {
 		group: { query: GetErrorGroup, args: ({ props }) => ({ groupId: props.route.params.groupId }) },
@@ -94,16 +105,29 @@ export const ErrorPageNoDeps = Html.component({
 			// An event is too large for the history of the browser.
 			restore: false,
 		},
+		// Only once the error itself can be out of date.
+		links: {
+			query: GetErrorLinks,
+			args: ({ model, queries }) => {
+				const error = Option.getOrUndefined(AsyncResult.value(queries.error))?.data
+				return error !== undefined && (model.hasChanged || (error.traceId !== null && !error.isTraceStored)) ? { eventId: error.eventId } : undefined
+			},
+		},
 		errors: { query: ListGroupErrors, args: ({ props }) => ({ groupId: props.route.params.groupId }), restore: false },
 	},
 }).make({
-	init: () => ({}),
+	init: () => ({ seen: null, hasChanged: false }),
 	update: ($, message) =>
 		ErrorPageMessage.match(message, {
 			Stepped: ({ event }) => $.run(Router.patchSearch(AppRoute, $.props.route, { event }, { history: "push" }).pipe(Command.asNoop)),
 			ClickedMore: () => $.loadMore("errors"),
 			ClickedRefresh: () => $.reset("errors").run(Refresh.make()),
+			ChangedGroup: ({ state }) => ($.model.seen === null ? $.evolve({ seen: state }) : $.model.seen === state ? $.model : $.evolve({ seen: state, hasChanged: true }).run(RefreshGroup.make())),
 		}),
+	subscriptions: ({ queries }) => {
+		const group = Option.getOrUndefined(AsyncResult.value(queries.group))?.data[0]
+		return [group !== undefined && Subscription.make("group", `${group.count} ${group.lastEventId}`, (state) => Stream.succeed(ErrorPageMessage.ChangedGroup({ state })))]
+	},
 	head: ({ queries }) => [Head.title(Option.match(AsyncResult.value(queries.error), { onNone: () => "Error", onSome: ({ data }) => nameOfError(data) }))],
 	view: (h) => {
 		const { params: { groupId }, search } = h.props.route
@@ -206,7 +230,7 @@ export const ErrorPageNoDeps = Html.component({
 							? h.span.class("text-ink-2").children("It belongs to no trace")
 							: error.isTraceStored
 							? link("Show in the trace", AppRoute.Trace.href({ params: { traceId: error.traceId }, search: { span: error.spanId ?? undefined } }))
-							: h.span.class("text-ink-2").children("Botel has no spans of its trace. SDKs send them if tracesSampleRate is set."),
+							: h.span.class("text-ink-2").children("Botel has no spans of its trace yet. SDKs send them after the error, and only if tracesSampleRate is set."),
 					),
 				),
 				// Another error starts folded.
@@ -239,6 +263,11 @@ export const ErrorPageNoDeps = Html.component({
 				children: [h.p(reason), h.p.class("flex flex-wrap items-center gap-4").children(TextButton(h).on("click", ErrorPageMessage.ClickedRefresh()).children("Look again"), ...links, link("Go to the errors", AppRoute.Errors.href()))],
 			})
 
+		/** What is around the error by now. */
+		const linksOf = ({ eventId }: ErrorDetail) => {
+			const links = Option.getOrUndefined(AsyncResult.value(h.queries.links))?.data
+			return links?.eventId === eventId ? { newerEventId: links.newerEventId, olderEventId: links.olderEventId, isTraceStored: links.isTraceStored } : {}
+		}
 		const shown = AsyncResult.value(h.queries.error)
 		const failure = AsyncResult.error(h.queries.error)
 		// The one before stays until the next one is here, but not if that fails.
@@ -256,7 +285,7 @@ export const ErrorPageNoDeps = Html.component({
 							? missing("Botel does not have this group of errors", "It may not have arrived yet, or it was deleted to make room for newer ones.")
 							: isGone
 							? missing("Botel does not have this error", "It was deleted to make room for newer ones, or it belongs to another group.", link("Show the newest one of the group", hrefOf(group.lastEventId)))
-							: Loaded(h, result, { what: "the error", isPage: true, retry: ErrorPageMessage.ClickedRefresh(), children: ({ data }) => body(data, group) }),
+							: Loaded(h, result, { what: "the error", isPage: true, retry: ErrorPageMessage.ClickedRefresh(), children: ({ data }) => body({ ...data, ...linksOf(data) }, group) }),
 					),
 			}),
 		)
@@ -264,5 +293,5 @@ export const ErrorPageNoDeps = Html.component({
 })
 
 export const ErrorPage = ErrorPageNoDeps.pipe(
-	Component.provide(Layer.mergeAll(GetErrorGroup.layer, GetError.layer, ListGroupErrors.layer).pipe(Layer.provide(BotelClient.layer), Layer.merge(Refresh.layer))),
+	Component.provide(Layer.mergeAll(GetErrorGroup.layer, GetError.layer, GetErrorLinks.layer, ListGroupErrors.layer).pipe(Layer.provide(BotelClient.layer), Layer.merge(Layer.merge(Refresh.layer, RefreshGroup.layer)))),
 )

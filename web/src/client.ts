@@ -123,6 +123,17 @@ export class GetError extends UiHttpApi.QueryService<GetError>()("GetError", {
 	request: ({ eventId }) => ({ params: { eventId } }),
 }) {}
 
+/** The error in short, for what is around it: its neighbors, and whether its trace is there. The event itself can have megabytes. */
+export class GetErrorLinks extends UiHttpApi.QueryService<GetErrorLinks>()("GetErrorLinks", {
+	...telemetry,
+	endpoint: "errorBrief",
+	args: { eventId: Schema.String },
+	request: ({ eventId }) => ({ params: { eventId } }),
+	// SDKs send the trace after the error, some only when a page is left. After five minutes it won't come any more.
+	refetchInterval: (result) =>
+		Option.exists(AsyncResult.value(result), ({ data }) => data.traceId !== null && !data.isTraceStored && AsyncResult.isSuccess(result) && result.timestamp - data.timestamp.getTime() < 300_000) ? "5 seconds" : undefined,
+}) {}
+
 /** The errors of a trace. `running` is as for its logs. */
 export class ListTraceErrors extends UiHttpApi.QueryService<ListTraceErrors>()("ListTraceErrors", {
 	...telemetry,
@@ -143,7 +154,7 @@ export class ListGroupErrors extends Query.InfiniteService<ListGroupErrors>()("L
 	error: ErrorEvents.error,
 	cursor: Schema.String,
 	next: ({ meta }) => (meta.truncated ? Option.fromNullOr(meta.nextCursor) : Option.none()),
-	staleTime: "Infinity",
+	staleTime: telemetry.staleTime,
 }) {
 	static readonly layer = this.toLayer(
 		Effect.map(BotelClient, ({ telemetry }) => ({ groupId }, cursor) =>

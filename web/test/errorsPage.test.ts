@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import { TestClock } from "effect/testing"
+import { Router } from "effect/ui"
 import { HtmlLocator } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { expect, test } from "vitest"
@@ -106,7 +107,7 @@ test("an error leads to its trace only if that is there", () =>
 			yield* play.expect(button("Show in the trace")).toHaveAttribute("href", "/trace/t1?span=b")
 			yield* play.click(button("Older"))
 			yield* play.expect(button("Show in the trace")).toBeAbsent()
-			yield* play.expect(shows("Botel has no spans of its trace.")).toExist()
+			yield* play.expect(shows("Botel has no spans of its trace yet.")).toExist()
 			yield* play.click(button("Older"))
 			yield* play.expect(shows("It belongs to no trace")).toExist()
 		})))
@@ -160,6 +161,60 @@ test("nothing that was sent disappears without a word", () => {
 test("the JSON of an event is always one link away", () =>
 	open("/errors/g?event=g3", fakeServer({ ...three, "/api/errors/events/g3": () => detail("g3", { event: { message: "no user in g3" } }) }), (play) =>
 		play.expect(button("Open the whole event as JSON")).toHaveAttribute("href", "/api/errors/events/g3")))
+
+test("what is around an error follows its group, and what is read stays", () => {
+	let count = 1
+	const all = () => Array.from({ length: count }, (_, index) => event(`g${count - index}`))
+	const links = (id: string) => ({ newerEventId: id === `g${count}` ? null : `g${Number(id.slice(1)) + 1}`, olderEventId: id === "g1" ? null : `g${Number(id.slice(1)) - 1}` })
+	const server = fakeServer({
+		"/api/errors": () => Response.json(list([group("g", { count, lastEventId: `g${count}` })])),
+		"/api/errors/events": () => Response.json(list(all())),
+		"/api/errors/events/g1": () => detail("g1", { ...links("g1"), event: { tags: { note: "what is read" } } }),
+		"/api/errors/events/g1/brief": () => Response.json({ data: { ...event("g1"), ...links("g1"), isTraceStored: false, transaction: null, message: null, exceptions: [], breadcrumbs: null, request: null, user: null, tags: null, contexts: null, extra: null, leftOut: [] } }),
+	})
+	return open("/errors/g?event=g1", server, (play) =>
+		Effect.gen(function* () {
+			const others = HtmlLocator.role("region", text(/^Errors of this group/))
+			yield* play.expect(others).toHaveText(/\(1\).*no user in g1$/)
+			// Nothing has changed, so nothing but the group is asked for.
+			yield* TestClock.adjust("10 seconds")
+			expect([server.requests["/api/errors/events"], server.requests["/api/errors/events/g1/brief"]]).toEqual([1, undefined])
+			count = 3
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(others).toHaveText(/\(3\).*no user in g3.*no user in g2.*no user in g1$/)
+			yield* play.expect(button("Newer")).toHaveAttribute("href", "/errors/g?event=g2")
+			yield* play.expect(shows("what is read")).toExist()
+			// It can have megabytes.
+			expect(server.requests["/api/errors/events/g1"]).toBe(1)
+			// The same after the group was left and opened again.
+			yield* follow(play, "Traces")
+			count = 4
+			yield* TestClock.adjust("1 minute")
+			yield* Effect.flatMap(Router.Router, (router) => router.navigate("/errors/g?event=g1"))
+			yield* TestClock.adjust("1 second")
+			yield* play.expect(others).toHaveText(/\(4\).*no user in g4.*no user in g1$/)
+		}))
+})
+
+test("a trace that arrives after its error is linked without a refresh", () => {
+	let isTraceStored = false
+	const error = { ...event("g3"), timestamp: new Date(0).toISOString(), traceId: "t1", spanId: "b", newerEventId: null, olderEventId: "g2" }
+	const server = fakeServer({
+		...three,
+		"/api/errors/events/g3": () => detail("g3", { ...error, isTraceStored }),
+		"/api/errors/events/g3/brief": () => Response.json({ data: { ...error, isTraceStored, transaction: null, message: null, exceptions: [], breadcrumbs: null, request: null, user: null, tags: null, contexts: null, extra: null, leftOut: [] } }),
+	})
+	return open("/errors/g?event=g3", server, (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(shows("Botel has no spans of its trace yet")).toExist()
+			isTraceStored = true
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(button("Show in the trace")).toHaveAttribute("href", "/trace/t1?span=b")
+			const asked = server.requests["/api/errors/events/g3/brief"]
+			yield* TestClock.adjust("1 minute")
+			expect(server.requests["/api/errors/events/g3/brief"]).toBe(asked)
+		}))
+})
 
 test("loading, failed and unknown errors say so, and a group outlives its error", () => {
 	let isDown = true

@@ -4,7 +4,7 @@ import type { AsyncResult } from "effect/reactivity"
 import { AsyncResult as Result } from "effect/reactivity"
 import { Command, type View } from "effect/ui"
 import type { Html } from "effect/ui/html"
-import { GetAiCall, GetError, GetErrorGroup, GetMetricSeries, GetOpenApi, GetTrace, ListAiCalls, ListAiGroups, ListErrorGroups, ListGroupErrors, ListLogs, ListMetricAttributes, ListMetrics, ListServices, ListTraceErrors, ListTraceLogs, ListTraces } from "../client.ts"
+import { GetAiCall, GetError, GetErrorGroup, GetErrorLinks, GetMetricSeries, GetOpenApi, GetTrace, ListAiCalls, ListAiGroups, ListErrorGroups, ListGroupErrors, ListLogs, ListMetricAttributes, ListMetrics, ListServices, ListTraceErrors, ListTraceLogs, ListTraces } from "../client.ts"
 import type { ErrorEventItem, LogItem } from "../domain.ts"
 import type { Entry, Limited } from "../errors.ts"
 import { formatTimestamp } from "../format.ts"
@@ -17,7 +17,7 @@ export class RefreshLogs extends Command.Service<RefreshLogs>()("RefreshLogs", {
 
 /** Asks again for everything that is on the page. */
 export class Refresh extends Command.Service<Refresh>()("Refresh", {
-	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, ListTraceErrors, ListErrorGroups, GetErrorGroup, GetError, ListGroupErrors, ListLogs, ListAiCalls, ListAiGroups, GetAiCall, ListMetrics, ListMetricAttributes, GetMetricSeries, GetOpenApi],
+	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, ListTraceErrors, ListErrorGroups, GetErrorGroup, GetError, GetErrorLinks, ListGroupErrors, ListLogs, ListAiCalls, ListAiGroups, GetAiCall, ListMetrics, ListMetricAttributes, GetMetricSeries, GetOpenApi],
 }) {
 	static readonly layer = this.toLayer(() => Effect.void)
 }
