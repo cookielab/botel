@@ -1,6 +1,6 @@
 # Delivery plan
 
-Merged from two independent plans, by Opus 5.6 and Astra 6.3. It had 24 chunks. Ten were added on the way, so here are 34, by phase. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
+Merged from two independent plans, by Opus 5.6 and Astra 6.3. It had 24 chunks. Eleven were added on the way, so here are 35, by phase. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
 
 ## Rules for every chunk
 
@@ -72,6 +72,7 @@ Not included: PromQL, scraping, alerts, saved dashboards, exemplars, metrics in 
 | 4.2b | Blood 0.0.22 | 4.2 | `mise run ci` passes from a fresh clone. The benchmarks lose nothing that matters. Databases of both versions open with the other one |
 | 4.3 | Errors in the web UI, CLI and MCP, with the way to their trace and back | 1.11, 4.2 | Playwright goes from an error of a real page to the line in the code and to the trace with the request that failed. An agent with only the MCP tools and the skill finds the cause of an error |
 | 4.3b | Botel's web UI reports to Botel. A guide for Sentry apps, and a check that the project is complete | 4.3 | Playwright throws an error in the web UI and finds it on the errors page |
+| 4.4 | Blood 0.0.23, which fixes loops that 0.0.21 and 0.0.22 compiled wrong | 4.3b | `mise run ci` passes from a fresh clone. The benchmarks lose nothing that matters. Databases of both versions open with the other one. It is known whether such a loop was in Botel |
 
 - Stored items: `event`, `transaction`, `span`, `log`, `trace_metric`. Every other type is accepted, counted and discarded.
 - Tested with `@sentry/browser` and `@sentry/node` 11.29.0 in both `stream` and `static` trace modes, because version 11 streams spans by default, and with `@sentry/browser` 10.78.2 for the previous major version.
