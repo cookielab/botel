@@ -721,7 +721,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
         uses_clock = program_uses_clock(cat, prog, fragments.view_of())
         if s.pager.fast_paths { fast = fast_dml_plan(cat, prog, s.rules.cache.units.view_of()) }
         .Data(Box.new(move prog))
-    } else if tok_is(sql, first, "CREATE") || tok_is(sql, first, "DROP") || tok_is(sql, first, "ALTER") {
+    } else if tok_is(sql, first, "ANALYZE") || tok_is(sql, first, "CREATE") || tok_is(sql, first, "DROP") || tok_is(sql, first, "ALTER") {
         require_writer(mut s)?
         if params.count != 0 { fail Error.Usage }
         page_access = true

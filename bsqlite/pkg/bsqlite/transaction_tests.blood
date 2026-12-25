@@ -166,7 +166,7 @@ test "transaction: only transaction verbs can report a transaction state error" 
             assert (try write_test_script(sql)) is .Err(.NotFound)
         }
         for sql in ["ATTACH 'other.db' AS other", "DETACH other",
-            "EXPLAIN SELECT 1", "VACUUM INTO 'x'", "ANALYZE", "CREATE VIEW v AS SELECT 1 FROM other.t"] {
+            "EXPLAIN SELECT 1", "VACUUM INTO 'x'", "ANALYZE other.t", "CREATE VIEW v AS SELECT 1 FROM other.t"] {
             let refused: bool = try { let _ = write_test_script(sql)?; false } catch { e => e is .Unsupported }
             assert refused
         }
@@ -1903,5 +1903,12 @@ test "VALUES subqueries retain their own source and see the pre-insert table" {
 test "subsec as the time argument reads the statement clock" {
     provide { std.sys.MemFs } {
         assert write_test_script("SELECT typeof(unixepoch('subsec')), unixepoch('SUBSECOND') = unixepoch('now','subsec')")? == "real\t1\n"
+    }
+}
+
+test "ANALYZE refreshes prefix counts using index collations" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("CREATE TABLE t(a,b); CREATE INDEX ix ON t(a COLLATE NOCASE,b); INSERT INTO t VALUES('A',1),('a',2),('B',1); PRAGMA optimize; SELECT stat FROM sqlite_stat1 WHERE idx='ix'")? == "3 2 1\n"
+        assert write_test_script("INSERT INTO t VALUES('a',1); ANALYZE; SELECT stat FROM sqlite_stat1 WHERE idx='ix'")? == "4 2 2\n"
     }
 }

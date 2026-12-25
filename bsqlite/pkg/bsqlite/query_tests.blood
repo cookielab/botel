@@ -1145,10 +1145,10 @@ test "cached join plan: DDL invalidation, DML empty/non-empty, rollback, VACUUM,
         checked_finish(move rst, mut rdb)?
         if rw_res is .Err(e) { fail e }
 
-        // Unsupported features (TEMP TABLE, ATTACH, ANALYZE) still report Unsupported cleanly
+        // Unsupported features (TEMP TABLE, ATTACH, qualified ANALYZE) still report Unsupported cleanly
         assert prepare_error(mut db, "CREATE TEMP TABLE tmp_t(a INT)") is .Some(.Unsupported)
         assert prepare_error(mut db, "ATTACH 'other.db' AS other") is .Some(.Unsupported)
-        assert prepare_error(mut db, "ANALYZE") is .Some(.Unsupported)
+        assert prepare_error(mut db, "ANALYZE other.t") is .Some(.Unsupported)
     }
 }
 

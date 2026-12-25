@@ -582,6 +582,14 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
             }
             local_pragma(.JournalMode, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
         }
+        .Optimize => {
+            if s.settings.query_only || !writer_access(s.pager.lease.access) { return }
+            fresh_catalog(mut s)?
+            let .Some(cat) = s.catalog else { fail .Corrupt }
+            if cat.schema.indexes.len() != 0 && cat.schema.table_index("sqlite_stat1") is .None {
+                change_schema(mut s, "ANALYZE")?
+            }
+        }
         .WalStatus => {
             let log = -1i64
             let installed = -1i64
@@ -1068,6 +1076,7 @@ priv fn eval_col_default(t: Table, rules: Rules, defaults: [OwnedVal], col: u64,
 /// DDL is fully decoded at prepare. A drop refers to resolved tree IDs
 /// and names, never a later lookup by unqualified text before a write.
 priv enum SchemaEdit {
+    Analyze,
     NoChange,
     CreateTable { def: WriteDef, untrusted_check: bool },
     CreateIndex(DbIndex),

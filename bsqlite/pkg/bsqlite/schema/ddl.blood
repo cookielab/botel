@@ -691,7 +691,7 @@ priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, has
         if !name_eq(span_text(b, s), "main") { fail Error.Unsupported }
     }
     let name: str = span_text(b, q.name)
-    if !name_eq(name, "sqlite_sequence") { ddl_reserved(name, q.name.off)? }
+    if !name_eq(name, "sqlite_sequence") && sql != STAT1_SQL && sql != STAT4_SQL { ddl_reserved(name, q.name.off)? }
     let after_name: u64 = tok_after(q.name)
     if d.is_word("AS") { fail Error.Unsupported }
     let open_t: Token = d.peek()

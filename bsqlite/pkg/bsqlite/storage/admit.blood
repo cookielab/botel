@@ -1673,7 +1673,7 @@ priv fn bind_catalog_with_key(rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<
         let name = text_field(row, 1)?
         let sql = text_field(row, 4)?
         if name.len == 0 || !name_eq(name, text_field(row, 2)?) || sql.len == 0 { fail Error.Corrupt }
-        if admit_prefix(name, "sqlite_") && !name_eq(name, "sqlite_sequence") { fail Error.Unsupported }
+        if admit_prefix(name, "sqlite_") && !name_eq(name, "sqlite_sequence") && sql != STAT1_SQL && sql != STAT4_SQL { fail Error.Unsupported }
         if starts_create_virtual(sql) {
             let ft = try { fts_parse_ddl(sql)? } catch { e => fail catalog_error(e) }
             if !name_eq(name, ft.name) || !(row[3] is .Int(0)) || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
