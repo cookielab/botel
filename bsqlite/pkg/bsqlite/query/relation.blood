@@ -455,6 +455,18 @@ priv fn sub_in_row_context(q: Query, target: ExprId) -> bool {
 }
 
 priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, parent_exists: bool) needs { std.sys.Fs } fails { Error } {
+    // An inner join's ON predicate can be tested after forming the tuple.
+    // Keep outer joins intact so a failed match still produces its NULL row.
+    for i in 0..q.sources.len() {
+        if !(q.sources[i].join is .Inner) { continue }
+        let .Some(on) = q.sources[i].on else { continue }
+        let nested = for sub in q.subqueries {
+            if expr_reaches(q, on, enclosing_sub_target(q, sub.target), 0) { break true }
+        } else { false }
+        if !nested { continue }
+        q.sources[i].on = .None
+        q.filter = if q.filter is .Some(fe) { .Some(push_node(mut q, .And(fe, on))) } else { .Some(on) }
+    }
     for i in 0..q.subqueries.len() {
         let pre_snap = save_nested_scope(env)
         let target: ExprId = q.subqueries[i].target
@@ -471,7 +483,8 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         // Single-row subqueries (ScalarValue/Exists) clamp non-zero bad_limit via clamp_single_row.
         let can_per_row_base: bool = !in_empty_in && is_plain_sub &&
             q.arms.len() == 0 && q.sources.len() >= 1 && !q.subqueries[i].per_row &&
-            q.group_by.len() == 0 && q.having is .None && !has_win_syntax(q) &&
+            q.having is .None && ((q.group_by.is_empty() && !has_win_syntax(q)) ||
+                (q.filter is .Some(f) && expr_reaches(q, f, enclosing_sub_target(q, target), 0))) &&
             !q.defer_key_err &&
             !(kind is .Membership && child.distinct) &&
             !(child.limit == .Some(0) || child.bad_limit_zero || (kind is .Membership && child.bad_limit is .Some))
@@ -480,7 +493,13 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         let saved_sites_d: u64 = q.sites.len()
         let saved_probe_d: ExprNode = q.exprs[probe.raw]
         let saved_child_d: Option<Query> = if !in_empty_in && references_outer(q, child) { .Some(child.clone()) } else { .None }
-        let lifted: Option<Correlation> = if in_empty_in || (row_context && env.outer is .Some) { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
+        // Derived columns and CTEs can change affinity across rows. The
+        // scalar grouping shortcut requires identical comparison classes.
+        let derived_parent = for src in q.sources {
+            if src.sql.len != 0 || (!src.in_main && lookup_cte(env, src.name) is .Some) { break true }
+        } else { false }
+        let lifted: Option<Correlation> = if in_empty_in || (row_context && env.outer is .Some) ||
+            (can_per_row_base && (derived_parent || child.subqueries.len() != 0) && kind is .ScalarValue) { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
         let per_row_proj_ok: bool = false
         let checked_proj: bool = lifted is .Some(c) && child.exprs[c.inner.raw].qualifier is .None && can_per_row_base
         let unqual_proj: bool = checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)
@@ -501,7 +520,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         if lifted is .Some && env.outer is .Some { fail Error.Unsupported }
         let can_per_row_shape: bool = lifted is .None && can_per_row_base &&
             (row_context || per_row_proj_ok || (q.agg_args.is_empty() && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)))
-        if can_per_row_shape && child.sources.is_empty() && child.filter is .Some &&
+        if can_per_row_shape && lifted is .None &&
             has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? {
             defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
             continue

@@ -189,7 +189,22 @@ priv fn partial_pred_implied(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth:
         return partial_pred_implied(pq, l, q, qe, depth + 1, mut budget) &&
             partial_pred_implied(pq, r, q, qe, depth + 1, mut budget)
     }
-    filter_has_conjunct(pq, pe, q, qe, 0, mut budget)
+    if filter_has_conjunct(pq, pe, q, qe, 0, mut budget) { return true }
+    // A single proven disjunct implies the whole partial predicate.
+    if pq.exprs[pe.raw].kind is .Or(l, r) {
+        return partial_pred_implied(pq, l, q, qe, depth + 1, mut budget) ||
+            partial_pred_implied(pq, r, q, qe, depth + 1, mut budget)
+    }
+    false
+}
+
+/// Compare like syntax. Queries with deferred subqueries retain unfurled
+/// comparisons until their outer values are bound.
+priv fn partial_for_query(table: Table, predicate: str, q: Query) -> Query fails { Error } {
+    let pred = parse_schema_expr(predicate)?
+    pred.has_per_row_sub = q.has_per_row_sub
+    bind_schema_expr_ref(mut pred, writable_ref(table), table.name, false)?
+    pred
 }
 
 /// True when `q` is a direct single-table query whose top-level `WHERE`
@@ -198,7 +213,7 @@ priv fn partial_pred_implied(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth:
 /// filtering intact (`all_stripped = false`, `unique_eq = false`).
 priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> bool {
     if q.sources.len() != 1 || q.sources[0].on is .Some || q.sources[0].sql.len != 0 { return false }
-    if q.arms.len() != 0 || q.outer is .Some || q.defer_key_err || q.defer_filter is .Some { return false }
+    if q.arms.len() != 0 || q.defer_key_err || q.defer_filter is .Some { return false }
     let .Some(fe) = q.filter else { return false }
     let .Some(ti) = s.table_index(ix.table) else { return false }
     let table: Table = s.tables[ti]
@@ -206,7 +221,7 @@ priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> 
         table.rowid_alias != t.rowid_alias || table.cols.len() != t.cols.len {
         return false
     }
-    let pq: Query = match (try bind_partial_expr(table, ix.predicate)) {
+    let pq: Query = match (try partial_for_query(table, ix.predicate, q)) {
         .Ok(bound) => bound,
         .Err(_) => return false,
     }
@@ -230,7 +245,7 @@ priv fn validate_join_hint(s: Schema, q: Query, t: TableRef, src: u64, name: str
         if !name_eq(ix.table, table.name) || !name_eq(ix.name, name) { continue }
         if ix.root < 2 || ix.layout.arity == 0 { fail Error.Unsupported }
         if ix.predicate.len == 0 { return }
-        let pred = bind_partial_expr(table, ix.predicate)?
+        let pred = partial_for_query(table, ix.predicate, q)?
         let root = pred.cols[0].expr
         let budget = PARTIAL_NODE_BUDGET
         if !expr_partial_safe(pred, root, 0, mut budget) { fail Error.Unsupported }

@@ -2598,7 +2598,6 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         q.outer_refs = move q_saved_refs
         q.per_row_need_cols = move q_saved_need
         q.outer_track = move q_saved_trk
-        q_scan.has_per_row_sub = false
         q_scan.group_by.clear()
         q_scan.having = .None
         q_scan.distinct = false
@@ -2668,6 +2667,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         let msink = Output.memory()
         let scan_mode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
         let scan_index = if q.filter is .Some { choose_index(s, q_scan, t)? } else { index }
+        q_scan.has_per_row_sub = false
         run_plan(mut p, mut q_scan, t, s, mut env, ids, scan_index, scan_mode, mut mat, mut msink)?
     }
     let mat_charge: u64 = mat.retained
