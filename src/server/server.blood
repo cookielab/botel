@@ -53,6 +53,7 @@ pub struct Assets {
     pub debug: Option<str> = .None,
     pub effect: Option<str> = .None,
     pub blood: Option<str> = .None,
+    pub sentry: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -167,13 +168,15 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, out
                     Doc { name: "debug", title: "Botel Debug Workflow", path: "/api/docs/debug" },
                     Doc { name: "effect", title: "Effect Instrumentation Guide", path: "/api/docs/effect" },
                     Doc { name: "blood", title: "Guide for Blood Apps", path: "/api/docs/blood" },
+                    Doc { name: "sentry", title: "Guide for Apps with a Sentry SDK", path: "/api/docs/sentry" },
                 ],
             }),
             DOC_ROUTE => match req.param(0) ?? "" {
                 "debug" => asset(assets.debug, "debug.md", PLAIN),
                 "effect" => asset(assets.effect, "effect.md", PLAIN),
                 "blood" => asset(assets.blood, "blood.md", PLAIN),
-                _ => failure(404, "Unknown doc. Available: debug, effect, blood"),
+                "sentry" => asset(assets.sentry, "sentry.md", PLAIN),
+                _ => failure(404, "Unknown doc. Available: debug, effect, blood, sentry"),
             },
             _ => http.Response.json(200, health),
         })
@@ -504,6 +507,7 @@ pub fn serve(move config: botel.Config)
         debug: read_asset("debug.md"),
         effect: read_asset("effect.md"),
         blood: read_asset("blood.md"),
+        sentry: read_asset("sentry.md"),
     }
     let entry = botel.daemon.Entry {
         pid: health.pid,

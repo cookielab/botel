@@ -72,7 +72,7 @@ test("the official client lists 26 tools and gets an answer from each", async ()
 		search_errors: [{ traceId: TRACE, cursor: null }, expect.objectContaining({ data: [expect.objectContaining({ eventId: EVENT, traceId: TRACE })] })],
 		get_error: [{ eventId: EVENT }, { data: expect.objectContaining({ exceptions: [expect.objectContaining({ frames: [{ at: "load (/a.js:5)", isApp: true }] })], leftOut: ["modules"], isTraceStored: false }) }],
 		get_whole_error: [{ eventId: EVENT }, { data: expect.objectContaining({ event: expect.objectContaining({ modules: { a: "1" } }) }) }],
-		docs_index: [{}, { docs: [expect.objectContaining({ name: "debug" }), expect.objectContaining({ name: "effect" }), expect.objectContaining({ name: "blood" })] }],
+		docs_index: [{}, { docs: [expect.objectContaining({ name: "debug" }), expect.objectContaining({ name: "effect" }), expect.objectContaining({ name: "blood" }), expect.objectContaining({ name: "sentry" })] }],
 		get_doc: [{ name: "debug" }, { data: expect.stringContaining("# Botel debug") }],
 		openapi: [{}, expect.objectContaining({ openapi: "3.1.0" })],
 	}

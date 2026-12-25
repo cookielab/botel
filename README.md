@@ -38,54 +38,9 @@ Sentry.init({ dsn: "http://shop@127.0.0.1:27686/1" })
 
 Its errors, transactions, spans, logs and metrics are stored, and everything else, such as sessions and replays, is discarded. Errors are grouped and have [pages of their own](#in-the-browser). All the rest is shown with what comes over OTLP.
 
-**One trace from a page to its services** needs this in the page:
-
-```js
-const name = { "service.name": "web-shop" }
-Sentry.init({
-  dsn: "http://web_shop@127.0.0.1:27686/1",
-  tracesSampleRate: 1,
-  // The services that it calls, and the header that OpenTelemetry reads.
-  tracePropagationTargets: ["http://localhost:4000"],
-  propagateTraceparent: true,
-  // A name that a DSN can't have. SDKs send tags with errors and transactions, and attributes with the rest.
-  initialScope: { tags: name, attributes: name },
-})
-```
-
-- A service on another origin has to allow the headers `traceparent`, `sentry-trace` and `baggage` in its answer to the preflight (`Access-Control-Allow-Headers`).
-- `@sentry/node` needs `propagateTraceparent: true` too if it calls services with OpenTelemetry. The other way round, it reads only `sentry-trace`, so a caller with OpenTelemetry begins another trace there.
+[The guide for apps with a Sentry SDK](docs/sentry-apps.md) has a page and a service that send one trace. It also says what a service with OpenTelemetry needs for that, and **what personal data the SDKs send by default**. Botel stores that as it is. It stays in the database on your machine until it expires.
 
 Pages on `localhost` and on private addresses may send. For a page on another host, such as `https://shop.test`, set `BOTEL_TRUSTED_HOSTS=shop.test`. No page can read anything from Botel, except its own.
-
-**The SDKs send personal data by default, and Botel stores it as it is.** It stays in the database on your machine until it expires. This is what they sent in a test, a `POST` with an error and with tracing on:
-
-| SDK | By default | Turned off as below |
-|---|---|---|
-| `@sentry/browser` 11 | The address with its query, the user agent | Nothing of that |
-| `@sentry/browser` 10 | The same | The user agent |
-| `@sentry/node` 11 | Cookies and all other headers, the address with its query, the IP address of the caller, the user agent, the name of the machine | The user agent |
-| `@sentry/node` 10 | The same and the body of the request. A cookie named `sid` was not hidden | The body, the IP address, the user agent |
-| `sentry-sdk` 3.1 for Python | Cookies and all other headers, the body, the address with its query, the IP address, the user agent, the name of the machine, local variables, the arguments of the command | The user agent and the arguments, on spans |
-| `sentry-sdk` 2.78 for Python | The same, but cookies only if a local variable has them | Nothing of that |
-
-The body was JSON, and Python sent it with Flask. Otherwise the SDKs hide what looks like a password or a token, by its name only.
-
-```js
-// serverName replaces the name of the machine in @sentry/node.
-Sentry.init({ dsn, serverName: "dev", dataCollection: { userInfo: false, cookies: false, httpHeaders: false, urlQueryParams: false, httpBodies: [], stackFrameVariables: false } })
-```
-
-```python
-from sentry_sdk.integrations.argv import ArgvIntegration
-off = {"mode": "off"}
-sentry_sdk.init(
-    dsn=dsn, server_name="dev", disabled_integrations=[ArgvIntegration()],
-    data_collection={"user_info": False, "cookies": off, "http_headers": {"request": off}, "url_query_params": off, "http_bodies": [], "stack_frame_variables": False},
-)
-```
-
-What the application sets itself, such as with `setUser`, is always sent.
 
 ### In the browser
 
@@ -155,7 +110,7 @@ The state directory, `~/.local/state/botel` by default, holds the database, the 
 
 ### Botel in Botel
 
-With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements, its logs and metrics as the service `botel`. The metrics say what it receives, stores and refuses, how long requests take and wait, and how much memory and disk it uses. Run `botel restart` with it if a server already runs. The pages don't record what they ask for only to stay up to date. If `BOTEL_OTEL_EXPORTER_ENDPOINT` names another server, it also gets the addresses of the requests, with the IDs and the texts that somebody searched for.
+With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements, its logs and metrics as the service `botel`. The metrics say what it receives, stores and refuses, how long requests take and wait, and how much memory and disk it uses. Run `botel restart` with it if a server already runs. Its pages report their errors, page loads and clicks as the service `botel_web`, each with the requests that it caused. They don't record what they ask for only to stay up to date. If `BOTEL_OTEL_EXPORTER_ENDPOINT` names another server, it also gets the addresses of the requests, with the IDs and the texts that somebody searched for, and the pages report nothing.
 
 ### Development
 

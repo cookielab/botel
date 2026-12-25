@@ -324,6 +324,10 @@ If the target repo uses Effect, read `references/effect.md` before you change it
 
 If the target repo is written in Blood, read `GET /api/docs/blood` before you add instrumentation. It has a file to copy that sends spans and logs, and says how to use it. If the app already exports with `otel` or `log.otlp`, change only the address. In debug blocks, set the keys above with `span.set_str("debug.hypothesis", "cache-miss")`, and in logs with `.Str("debug.hypothesis", "cache-miss")` in the list of fields.
 
+## Sentry SDKs
+
+If the target repo has a Sentry SDK, or a web page that you want to see in the traces of its services, read `GET /api/docs/sentry`. It has a page and a service whose requests are one trace, and says what personal data the SDKs send. In debug blocks, use `Sentry.startSpan({ name, attributes: { "debug.hypothesis": "cache-miss" } }, () => ...)`, or `Sentry.logger.info("...", { "debug.hypothesis": "cache-miss" })` with `enableLogs: true`.
+
 ## Cleanup
 
 `scripts/clear-botel-debug.mts` removes every block between the two markers from the JavaScript and TypeScript files below a directory. It needs Node 22.18 or newer:

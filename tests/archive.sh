@@ -40,7 +40,7 @@ assets="$(grep -oE '/assets/[^"]+' <<<"$page")"
 styles="$(curl -fsS "$url$(grep -E '\.css$' <<<"$assets")")"
 assets+=$'\n'"$(grep -oE '/assets/[^)"]+\.woff2?' <<<"$styles")"
 [ "$(wc -l <<<"$assets")" -gt 10 ] || fail "too few assets: $assets"
-for path in $assets /traces /openapi.json /api/docs/debug /api/docs/effect /api/docs/blood; do
+for path in $assets /traces /openapi.json /api/docs/debug /api/docs/effect /api/docs/blood /api/docs/sentry; do
   curl -fsS -o /dev/null "$url$path" || fail "$path"
 done
 

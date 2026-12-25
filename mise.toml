@@ -23,6 +23,7 @@ run = [
   "cp skills/botel-debug/SKILL.md build/web/debug.md",
   "cp skills/botel-debug/references/effect.md build/web/effect.md",
   "cp docs/blood-apps.md build/web/blood.md",
+  "cp docs/sentry-apps.md build/web/sentry.md",
 ]
 
 [tasks.build]

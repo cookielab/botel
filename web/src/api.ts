@@ -492,13 +492,13 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 
 				HttpApiEndpoint.get("doc", "/api/docs/:name", {
 					params: {
-						name: Schema.String.pipe(Schema.annotateKey({ description: "Document name: 'debug' for the debug workflow skill, 'effect' for Effect-specific instrumentation guidance" })),
+						name: Schema.String.pipe(Schema.annotateKey({ description: "Document name, as GET /api/docs lists it" })),
 					},
 					success: PlainText,
 					error: NotFound,
 				})
 					.annotate(OpenApi.Summary, "Get a documentation page")
-					.annotate(OpenApi.Description, "Returns the full markdown content of a documentation page. Available documents: 'debug' (hypothesis-driven debugging workflow using Botel), 'effect' (Effect-specific instrumentation and runtime guidance), 'blood' (setup and instrumentation of Blood apps)."),
+					.annotate(OpenApi.Description, "Returns the full markdown content of a documentation page. Available documents: 'debug' (hypothesis-driven debugging workflow using Botel), 'effect' (Effect-specific instrumentation and runtime guidance), 'blood' (setup and instrumentation of Blood apps), 'sentry' (the same with a Sentry SDK)."),
 
 				HttpApiEndpoint.get("aiCalls", "/api/ai/calls", {
 					query: {
