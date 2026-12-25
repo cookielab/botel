@@ -336,7 +336,7 @@ priv fn is_read_only_pragma(op: PragmaOp) -> bool {
         .ForeignKeyList | .CacheSize | .TableInfo | .TableXInfo |
         .IndexList | .IndexInfo | .IndexXInfo | .DatabaseList |
         .BusyTimeout | .IntegrityCheck | .LockingMode | .Fullfsync |
-        .TempStore | .MmapSize | .Threads | .TrustedSchema | .BsqliteFastPaths
+        .QueryOnly | .JournalLimit | .WalStatus | .TempStore | .MmapSize | .Threads | .TrustedSchema | .BsqliteFastPaths
 }
 
 @derive(Copy)

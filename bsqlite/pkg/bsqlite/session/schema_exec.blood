@@ -668,7 +668,7 @@ priv fn ss_needs_exclusive_start(sql: str, b: [u8], t: Token) -> bool {
 priv fn ss_reads_pages(op: Control, b: [u8], t: Token) -> bool {
     match op {
         .Pragma(request) => request is .AutoVacuum | .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
-            .SetAutoVacuum | .IncrementalVacuum | .SetUserVersion | .ApplicationId | .SetApplicationId | .WalCheckpoint |
+            .SetAutoVacuum | .IncrementalVacuum | .SetUserVersion | .ApplicationId | .SetApplicationId | .WalCheckpoint | .WalStatus |
             .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList |
             .TableInfo(_) | .TableXInfo(_) | .IndexList(_) | .IndexInfo(_) | .IndexXInfo(_) |
             .IntegrityCheck,

@@ -551,6 +551,7 @@ pub fn Pager.open(path: str) -> Pager needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn release_pager(move p: Pager) needs { std.sys.Fs } {
+    close_main_map(mut p)
     release_pager_locks(mut p)
     close_workspace(move p.work)
     retire_index(p.files)

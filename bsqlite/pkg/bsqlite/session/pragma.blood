@@ -7,7 +7,10 @@ enum PragmaOp {
     SetSynchronous(SyncPolicy),
     WalAutocheckpoint,
     SetWalAutocheckpoint(u64),
-    WalCheckpoint(Checkpoint),
+    WalCheckpoint(Checkpoint), WalStatus,
+    QueryOnly, SetQueryOnly(bool),
+    JournalLimit, SetJournalLimit(i64),
+    Optimize,
     PageSize,
     SetPageSize(u64),
     PageCount,
@@ -37,7 +40,7 @@ enum PragmaOp {
     LockingMode, SetLockingMode(bool),
     Fullfsync, SetFullfsync(bool),
     TempStore, SetTempStore(u8),
-    MmapSize,
+    MmapSize, SetMmapSize(i64),
     Threads,
     TrustedSchema, SetTrustedSchema(bool),
     BsqliteFastPaths, SetBsqliteFastPaths(bool),
@@ -72,6 +75,9 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
     let paren = p.punct('(')
     if !paren && !p.punct('=') {
         end_statement(p)?
+        if name_eq(name, "query_only") { return .QueryOnly }
+        if name_eq(name, "journal_size_limit") { return .JournalLimit }
+        if name_eq(name, "optimize") { return .Optimize }
         if name_eq(name, "journal_mode") { return .JournalMode }
         if name_eq(name, "synchronous") { return .Synchronous }
         if name_eq(name, "wal_autocheckpoint") { return .WalAutocheckpoint }
@@ -125,6 +131,11 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
     let text = span_text(p.b, tok)
     if paren { p.expect_punct(')')? }
     end_statement(p)?
+    if name_eq(name, "query_only") { return .SetQueryOnly(!negative && pragma_bool(text)) }
+    if name_eq(name, "journal_size_limit") {
+        return .SetJournalLimit(std.num.max(-1i64, pragma_number(text, negative, tok.off)?))
+    }
+    if name_eq(name, "optimize") { return .Optimize }
     if name_eq(name, "auto_vacuum") && !signed {
         if name_eq(text, "incremental") || text == "2" { return .SetAutoVacuum(true) }
         if name_eq(text, "none") || text == "0" { return .SetAutoVacuum(false) }
@@ -167,10 +178,7 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
         if name_eq(text, "normal") { return .SetLockingMode(false) }
         return .LockingMode
     } else if name_eq(name, "mmap_size") {
-        // Pages are read through the buffer pool, never a mapping: like SQLite
-        // built with SQLITE_MAX_MMAP_SIZE=0, any request answers the effective 0.
-        let _ = pragma_number(text, negative, tok.off)?
-        return .MmapSize
+        return .SetMmapSize(pragma_number(text, negative, tok.off)?)
     } else if name_eq(name, "threads") {
         // Single-threaded execution: like SQLite built with
         // SQLITE_MAX_WORKER_THREADS=0, any valid pragma argument leaves the
@@ -183,6 +191,7 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
         if !negative && (text == "2" || name_eq(text, "memory")) { fail Error.Unsupported }
         return .SetTempStore(0)
     } else if name_eq(name, "wal_checkpoint") {
+        if name_eq(text, "noop") { return .WalStatus }
         if name_eq(text, "truncate") { return .WalCheckpoint(.Truncate) }
         if name_eq(text, "passive") { return .WalCheckpoint(.Passive) }
         if name_eq(text, "full") { return .WalCheckpoint(.Full) }
@@ -289,7 +298,11 @@ priv fn pragma_labels(op: PragmaOp) -> Vec<str> {
         .JournalMode | .SetJournalMode => ["journal_mode"],
         .Synchronous => ["synchronous"],
         .WalAutocheckpoint | .SetWalAutocheckpoint => ["wal_autocheckpoint"],
-        .WalCheckpoint => ["busy", "log", "checkpointed"],
+        .QueryOnly => ["query_only"],
+        .SetQueryOnly => [],
+        .JournalLimit | .SetJournalLimit => ["journal_size_limit"],
+        .Optimize => ["optimize"],
+        .WalCheckpoint | .WalStatus => ["busy", "log", "checkpointed"],
         .PageSize => ["page_size"],
         .AutoVacuum => ["auto_vacuum"],
         .SetAutoVacuum | .IncrementalVacuum => [],
@@ -317,7 +330,7 @@ priv fn pragma_labels(op: PragmaOp) -> Vec<str> {
         .LockingMode | .SetLockingMode => ["locking_mode"],
         .Fullfsync => ["fullfsync"],
         .TempStore => ["temp_store"],
-        .MmapSize => ["mmap_size"],
+        .MmapSize | .SetMmapSize => ["mmap_size"],
         .Threads => ["threads"],
         .TrustedSchema => ["trusted_schema"],
         .BsqliteFastPaths | .SetBsqliteFastPaths => ["bsqlite_fast_paths"],
@@ -368,7 +381,11 @@ priv fn local_pragma(op: PragmaOp, h: DbHeader, pages: u64, mut cfg: Settings, h
         .TempStore => .Int(cfg.temp_store.to_i64()),
         .SetTempStore(n) => { cfg.temp_store = n; return }
         .LockingMode => .Text(std.bytes.of_str(if cfg.exclusive { "exclusive" } else { "normal" })),
-        .MmapSize => .Int(0),
+        .QueryOnly => .Int(if cfg.query_only { 1 } else { 0 }),
+        .SetQueryOnly(on) => { cfg.query_only = on; return }
+        .JournalLimit => .Int(cfg.journal_limit),
+        .SetJournalLimit(n) => { cfg.journal_limit = n; .Int(n) }
+        .Optimize => return,
         .Threads => .Int(0),
         .SetWalAutocheckpoint(n) => { cfg.threshold = n; OwnedVal.Int(n.to_i64()) }
         .WalAutocheckpoint => .Int(cfg.threshold.to_i64()),

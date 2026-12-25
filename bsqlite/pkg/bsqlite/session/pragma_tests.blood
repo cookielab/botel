@@ -737,3 +737,20 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
         }
     }
 }
+
+test "pool pragmas report WAL status, reject query-only writes and expose page counters" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1); PRAGMA journal_size_limit=128")?
+        let before = db.query("PRAGMA wal_checkpoint(NOOP)")?
+        let after = db.query("PRAGMA wal_checkpoint(NOOP)")?
+        assert before.rows[0].vals[2] is .Int(a) && after.rows[0].vals[2] is .Int(b) && a == b
+        assert db.query("PRAGMA journal_size_limit")?.rows[0].vals[0] is .Int(128)
+        let _ = db.exec("PRAGMA query_only=ON")?
+        assert (try db.exec("INSERT INTO t VALUES(2)")) is .Err(.Transaction)
+        assert db.query("SELECT page_count, page_size, freelist_count FROM pragma_page_count, pragma_page_size, pragma_freelist_count")?.rows.len() == 1
+        let _ = db.exec("PRAGMA query_only=OFF; INSERT INTO t VALUES(3)")?
+        assert db.query("SELECT sum(x) FROM t")?.rows[0].vals[0] is .Int(4)
+    }
+}

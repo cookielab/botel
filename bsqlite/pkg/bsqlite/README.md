@@ -85,3 +85,11 @@ the signal and return `Error.Interrupted`. Call `db.clear_cancel_signal()`
 before reuse and `CancelSignal.close(move signal)` to release the token.
 Signals are single-use. The C shim also supports progress handlers and
 interrupts inside a step. Individual I/O calls cannot be interrupted.
+
+Connection settings include `query_only`, `journal_size_limit` and
+`mmap_size`. Mapped reads use pinned main-file pages within the requested
+range. Unmapped pages and WAL frames continue through descriptor I/O.
+A fully backfilled oversized WAL can be truncated when reader locks permit.
+`wal_checkpoint(NOOP)` reports frame counts without backfilling. The
+`pragma_page_count`, `pragma_page_size` and `pragma_freelist_count` relations
+expose the current snapshot. `PRAGMA optimize` currently performs no analysis.

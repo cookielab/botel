@@ -325,7 +325,7 @@ priv fn fast_delete_plan(cat: Catalog, m: Mutation) -> Option<FastDml> {
 /// error has poisoned the pager and reports no changes. No row values,
 /// cells or oversized record stay pinned on the session afterwards.
 priv fn fast_dml(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    if !s.pager.fast_paths { return false }
+    if s.settings.query_only || !s.pager.fast_paths { return false }
     let ran = try fd_route(mut s, fast, prog, values)
     if s.insert.row.vals.len() != 0 { s.insert.row.vals.clear() }
     if s.insert.cells.len() != 0 { s.insert.cells.clear() }
