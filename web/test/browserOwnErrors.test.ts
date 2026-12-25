@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite"
 import { setTimeout as sleep } from "node:timers/promises"
 import { expect, test } from "vitest"
 import { startBotel, temporaryDatabase } from "./botel.ts"
-import { openPage } from "./browser.ts"
+import { openPage, send } from "./browser.ts"
 import { groupsOf } from "./sentry.ts"
 
 const ON = { BOTEL_OTEL_ENABLED: "1" }
@@ -45,16 +45,41 @@ test("an error in the web app is on the page of errors, and leads to its page lo
 	expect((await traceOf(botel.url, "navigation /trace/{id}", 3)).filter((span) => span.includes("GET /api/traces/{trace_id}"))).toHaveLength(2)
 })
 
+test("a selected span is no trace, and a quick Back is one of its own", async () => {
+	const botel = await startBotel(temporaryDatabase(), ON)
+	const address = await send(botel.url, [1, 2, 3, 4].map((id) => ({ id, name: `step ${id}`, ...(id === 1 ? {} : { parent: 1 }) })))
+	const { page } = await openPage()
+	await page.goto(address)
+	await traceOf(botel.url, "pageload /trace/{id}", 3)
+	await page.getByRole("treegrid").press("Home")
+	for (const key of ["ArrowDown", "ArrowDown", "ArrowDown"]) {
+		await page.keyboard.press(key)
+		await sleep(300)
+	}
+	expect(page.url()).toContain("span=")
+	await page.getByRole("link", { name: "Traces", exact: true }).click()
+	// What was answered in the last 2 s isn't asked for again.
+	await sleep(2500)
+	await page.getByRole("link", { name: "Logs", exact: true }).click()
+	await sleep(600)
+	await page.goBack()
+	const traces = async (): Promise<ReadonlyArray<any>> => quietly(`${botel.url}/api/traces?service=botel_web`)
+	await expect.poll(async () => (await traces()).map(({ rootOperationName }) => rootOperationName), { timeout: 15_000 }).toEqual(["navigation /traces", "navigation /logs", "navigation /traces", "pageload /trace/{id}"])
+	const [back] = await traces()
+	expect((await quietly(`${botel.url}/api/traces/${back.traceId}`)).spans.map(({ operationName }: any) => operationName)).toContain("GET /api/traces")
+})
+
 test("a page that stays open adds nothing, also if Botel fails, and one that breaks in a loop says so 20 times", async () => {
 	const database = temporaryDatabase()
 	const botel = await startBotel(database, ON)
-	const probe = new DatabaseSync(database, { readOnly: true })
 	const count = () => probe.prepare("SELECT (SELECT count(*) FROM spans) AS spans, (SELECT count(*) FROM logs) AS logs, (SELECT count(*) FROM error_events) AS errors").get()
 	const { page, asked } = await openPage()
 	const reports = () => asked.filter((url) => url.includes("/envelope/")).length
 	await page.goto(`${botel.url}/errors`)
 	await expect.poll(reports, { timeout: 15_000 }).toBe(1)
 	await sleep(2500)
+	// The server listens before it has created the file.
+	const probe = new DatabaseSync(database, { readOnly: true })
 	const before = count()
 	const refreshes = asked.length
 	await sleep(6000)

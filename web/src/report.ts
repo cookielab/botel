@@ -5,6 +5,9 @@ import * as Sentry from "@sentry/browser"
 const MOST_ERRORS = 20
 let errorCount = 0
 
+/** What the page asks for again to stay up to date. Botel doesn't record it. */
+const REFRESH = "botel.refresh"
+
 const client = Sentry.init({
 	dsn: `${location.protocol}//botel_web@${location.host}/1`,
 	// Reports about reports count in no metric of Botel.
@@ -16,18 +19,26 @@ const client = Sentry.init({
 	tracePropagationTargets: [],
 	integrations: (defaults) => [
 		...defaults.filter(({ name }) => name !== "BrowserSession"),
-		// Every trace and error that somebody opens would have a name of its own.
-		Sentry.browserTracingIntegration({ enableInp: false, beforeStartSpan: (span) => ({ ...span, name: span.name.replace(/^(\/\w+)\/.+/, `${span.op} $1/{id}`) }) }),
+		// Every trace and error that somebody opens would have a name of its own. And a quick Back is no redirect, or its requests
+		// would be in the trace of the page before.
+		Sentry.browserTracingIntegration({ enableInp: false, detectRedirects: false, beforeStartSpan: (span) => ({ ...span, name: span.name.replace(/^(\/\w+)\/.+/, `${span.op} $1/{id}`) }) }),
 	],
 	beforeSend: (event) => (++errorCount > MOST_ERRORS ? null : event),
-	// The server records its requests itself.
-	beforeSendTransaction: (event) => ({ ...event, spans: event.spans?.filter(({ op }) => op !== "http.client") ?? [] }),
+	beforeSendTransaction: (event) => {
+		const spans = event.spans ?? []
+		// The selected span is in the address, so each key in a waterfall is a navigation.
+		if (event.contexts?.trace?.op === "navigation" && !spans.some(({ op, data }) => op === "http.client" && !data[REFRESH])) return null
+		// The server records its requests itself.
+		return { ...event, spans: spans.filter(({ op }) => op !== "http.client") }
+	},
 })
 
 // Botel's span of a request goes below the page load or click that caused it.
-client?.on("beforeOutgoingRequestSpan", (_, { input }) => {
+client?.on("beforeOutgoingRequestSpan", (span, { input }) => {
 	const page = Sentry.getActiveSpan()?.spanContext()
-	if (page && Array.isArray(input)) input[1] = { ...input[1], headers: { ...input[1]?.headers, "x-botel-page-span": `00-${page.traceId}-${page.spanId}-01` } }
+	if (!page || !Array.isArray(input)) return
+	if (input[1]?.headers?.["x-botel-refresh"]) span.setAttribute(REFRESH, true)
+	else input[1] = { ...input[1], headers: { ...input[1]?.headers, "x-botel-page-span": `00-${page.traceId}-${page.spanId}-01` } }
 })
 
 // Effect UI catches what fails in a view, and logs `[time] ERROR (#1):`, where that was, and the stack as a text.
