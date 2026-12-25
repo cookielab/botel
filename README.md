@@ -1,6 +1,6 @@
 # Botel
 
-A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP or by Sentry's SDKs, and the errors of the latter. Traces, logs and the calls to language models are shown in the browser and in the terminal, and metrics as charts in the browser. Everything can be queried over HTTP, and all but the errors through MCP and on the command line, which has only the spans of calls to language models. Pages and commands for errors come next, as the [plan](docs/plan.md) says.
+A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP or by Sentry's SDKs, and the errors of the latter. Traces, logs and the calls to language models are shown in the browser and in the terminal, and errors and metrics in the browser. Everything can be queried over HTTP, through MCP and on the command line, which has only the spans of calls to language models.
 
 ## Build and run
 
@@ -36,7 +36,7 @@ Use this DSN. The name before the `@` becomes the name of the service. SDKs allo
 Sentry.init({ dsn: "http://shop@127.0.0.1:27686/1" })
 ```
 
-Its errors, transactions, spans, logs and metrics are stored, and everything else, such as sessions and replays, is discarded. Errors are grouped. For now, only [HTTP](#queries) returns them: `/api/errors` lists the groups. All the rest is shown with what comes over OTLP.
+Its errors, transactions, spans, logs and metrics are stored, and everything else, such as sessions and replays, is discarded. Errors are grouped and have [pages of their own](#in-the-browser). All the rest is shown with what comes over OTLP.
 
 **One trace from a page to its services** needs this in the page:
 
@@ -89,7 +89,7 @@ What the application sets itself, such as with `setUser`, is always sent.
 
 ### In the browser
 
-Open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Logs** searches the logs of all services, **Metrics** draws counters, gauges, histograms and summaries over time, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
+Open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Errors** lists what failed and how often. An error has its stack traces with source lines and variables, what happened before it, and a link to its trace. **Logs** searches the logs of all services, **Metrics** draws counters, gauges, histograms and summaries over time, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
 
 ### In the terminal
 
@@ -113,7 +113,7 @@ curl http://127.0.0.1:27686/api/metrics
 curl 'http://127.0.0.1:27686/api/metrics/series?name=http.server.request.duration&groupBy=attr.http.route'
 curl http://127.0.0.1:27686/api/errors
 curl 'http://127.0.0.1:27686/api/errors/events?groupId=<group-id>'
-curl http://127.0.0.1:27686/api/errors/events/<event-id>
+curl http://127.0.0.1:27686/api/errors/events/<event-id>/brief
 ```
 
 `/docs` describes every route, `/openapi.json` does the same for programs, and `/api/docs` lists the documents for agents. The server reads all of them and the pages from the directory `web` beside its executable, so keep the two together.
@@ -128,6 +128,8 @@ botel search-spans <service> checkout parent=order attr.tenant=acme
 botel search-logs <service> "rate limit" attrContains.url=/api
 botel trace-stats operation p95_duration <service>
 botel facets traces attribute_keys
+botel errors <service> lookback=7d
+botel error <event-id>
 botel metrics
 botel metric-series http.server.request.duration <service> groupBy=attr.http.route lookback=6h
 ```
@@ -136,7 +138,7 @@ botel metric-series http.server.request.duration <service> groupBy=attr.http.rou
 
 ### MCP
 
-`botel mcp` gives coding agents 22 tools for traces, logs, metrics and calls to language models. Register it once, with the full path if `botel` isn't in your `PATH`:
+`botel mcp` gives coding agents 26 tools for traces, logs, metrics, errors and calls to language models. Register it once, with the full path if `botel` isn't in your `PATH`:
 
 ```sh
 claude mcp add --scope user botel -- botel mcp

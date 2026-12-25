@@ -55,7 +55,7 @@ src/        package botel
   store/      schema, ingest, maintenance, queries
   server/     routes, reactor routes, worker
   daemon/  mcp/  tui/
-  sentry/     envelope parsing and mapping (4.1)
+  sentry/     envelope parsing and mapping (4.1), errors in short (4.3)
   telemetry/  self-observation (2.1)
 sqlite/     package sqlite: FFI, pool, sql.Db layer
 bench/      package bench: ingest and retention benchmarks
@@ -93,7 +93,7 @@ Metrics, since [3.1](specs/3.1-metrics-store.md):
 
 Errors, since [4.1](specs/4.1-sentry-errors.md):
 
-- `error_events(event_id PRIMARY KEY, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, payload_json)`, indexed by fingerprint and time, by time, by service and time, and by trace and span. `payload_json` is the event as it was sent, and `bytes` an estimate of what the row takes.
+- `error_events(event_id PRIMARY KEY, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, payload_json, page_origin)`, indexed by fingerprint and time, by time, by service and time, and by trace and span. `payload_json` is the event as it was sent, `bytes` an estimate of what the row takes, and `page_origin`, since [4.3](specs/4.3-errors.md), the origin of the page that sent it.
 - Groups are a `GROUP BY fingerprint`. The fingerprint is a hash of the service and of the application's own if set, otherwise of the exception types and the path through the code of the application, otherwise of the message. The spec of [4.1](specs/4.1-sentry-errors.md#groups) says what follows from it. With only the top frame, all errors that one helper throws would be one group.
 
 Transactions, spans, logs and metrics of Sentry, since [4.2](specs/4.2-sentry-telemetry.md):
@@ -184,6 +184,7 @@ Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is d
 
 - CLI and TUI call `store` and share `domain` types. TUI queries run in forked tasks and drop results that arrive after the selection has changed. Its structure is in the spec of [1.12](specs/1.12-tui.md#structure).
 - MCP passes the server's JSON through, as tool text and as structured content.
+- An error can have 32 MB, so agents get a brief of at most about 50 KB, over HTTP, MCP and on the command line. `src/sentry/brief.blood` makes it. The web app reads the whole event in `web/src/errors.ts`, because it shows everything. Both take the same frames for those of the application as the groups do.
 - The web app uses Effect UI queries over the contract in `api.ts`, and polls to refresh. At most two of its requests wait for the server at a time, and a 503 is tried again. A query for a metric that got a 422 is not repeated by itself. Charts are plain SVG, see [3.2](specs/3.2-web-metrics.md).
 
 ## 8. Tests and CI
