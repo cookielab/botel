@@ -1964,3 +1964,10 @@ test "forced indexes combine correlated and join keys" {
         assert write_test_script("SELECT b.t,a.v FROM b CROSS JOIN a INDEXED BY ix ON a.t='p' AND a.k=b.k AND a.k='x' ORDER BY b.t")? == "p\tone\nq\tone\n"
     }
 }
+
+test "clustered appends and shuffled secondary keys keep leaves dense" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT) WITHOUT ROWID; CREATE INDEX ix ON t(s); BEGIN; INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000) SELECT i,printf('%064d',i*997%2000) FROM n; COMMIT;")?
+        assert write_test_script("SELECT page_count < 95 FROM pragma_page_count; PRAGMA integrity_check; SELECT count(*) FROM t INDEXED BY ix WHERE s>='0'")? == "1\nok\n2000\n"
+    }
+}
