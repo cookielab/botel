@@ -37,8 +37,8 @@ Rejected: `bsqlite`, for the reasons above. The system library, because versions
 - The reactor thread answers health, OpenAPI, docs and static files. It never touches the database.
 - `http.WorkerPool` runs every database route. `sqlite.File` is a `shareable` service that owns the connections. A `sql.Db` layer borrows one for the length of a request and rolls back anything left open, so query functions only declare `needs { sql.Db }`. A query function whose statements must agree with each other runs them in one read transaction, because telemetry arrives in between.
 - Telemetry has one worker for bodies of over 1 MB and one for the others, and queries have up to four with a reader each. So queries and telemetry never wait for each other, and a small request only for the batch that is being written. The writer is one connection.
-- A request waits up to 5 s for the writer and 250 ms for a reader, then gets `503`. Queries have an 8 s deadline, enforced by SQLite's progress handler.
-- Ingest decodes and validates before it takes the writer, and serialises the response after it lets go. A large request that waited over 5 s for its worker gets `503`. A small one waits as long as it takes, because exporters lose what is refused until they give up.
+- A request waits up to 250 ms for a reader, then gets `503`. One with over 1 MB of OTLP waits up to 5 s for the writer. Smaller ones and envelopes wait as long as it takes. Queries have an 8 s deadline, enforced by SQLite's progress handler.
+- Ingest decodes and validates before it takes the writer, and serialises the response after it lets go. A large one of OTLP that waited over 5 s for its worker gets `503`. The others wait, because exporters lose what is refused until they give up, and Sentry's SDKs don't send it again.
 - The socket opens before the database is ready. Requests for database routes wait in the worker queue until the schema is in place, as in Motel. If setup fails, the server exits with a clear message.
 
 Measured: health stayed at 0.6 ms median during four 6.7 s queries, and ingest at 1 ms. Ingest behind 12 slow queries waited 1.8 s, which we accept for a local tool.
@@ -129,7 +129,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 ## 5. HTTP surface
 
 - The routes that read the database are one `@derive(http.Api)` service with worker bodies. Handlers read dynamic `attr.<key>` parameters from the raw query through `@http.request`, next to their typed parameters.
-- The three OTLP routes and the one for envelopes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take over a hundred times their size in memory. What it would store, with the attributes of the resource for every span, log and metric, may count 320 MB. That keeps it from holding the writer for much more than 5 s. More gets 413.
+- The three OTLP routes and the one for envelopes take raw bodies up to 32 MB, everything else 1 MiB. They are registered by hand, because a worker route of `http.Api` cannot exceed the limit of the whole server. A request may hold 1 million messages, because tiny ones take over a hundred times their size in memory. What it would store, with the attributes of the resource for every span, log and metric, may count 320 MB. That keeps it from holding the writer for much more than 5 s. More gets 413, but of an envelope only the items beyond the limit are refused, and the answer is 200.
 - They accept gzip, and envelopes deflate, zstd and brotli too. The limits count the unpacked body, which needs room before it is unpacked.
 - JSON and protobuf decode into the same records with one recursive value decoder. Blood's `otel` decoder is not used for ingest, because it drops nested key-value lists.
 - What a request for metrics has that cannot be stored, such as exponential histograms, is left out and reported through `partialSuccess`.
@@ -151,7 +151,7 @@ Since [1.15b](specs/1.15b-memory-limits.md). In one measurement the server staye
 | What | Bound | Above it |
 |---|---|---|
 | Bodies that arrive or wait | 128 MB together, and 32 MB more for those of up to 1 MB | 503 at the head |
-| Decoding and storing | One large and one small request at a time, 0.5 GB for the worst one | A large one waits 5 s, then 503 |
+| Decoding and storing | One large and one small request at a time. The worst of OTLP took 0.5 GB, and the worst envelope [725 MB](specs/4.2-sentry-telemetry.md#measured) | A large one of OTLP waits 5 s, then 503. An envelope waits |
 | Spans and logs for one answer | 100 MB as JSON, which take 300 MB while the answer is made | 422 |
 | What one statement returns, such as names | 128 MB as JSON. Over 20 MB one at a time, and spans and logs over 16 MB | 422, or 503 after 2 s |
 | What SQLite sorts and groups for a reader | About 2 MB. The rest goes to files | |
