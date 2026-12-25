@@ -218,13 +218,59 @@ priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> 
     partial_pred_implied(pq, root, q, fe, 0, mut c_budget)
 }
 
+/// Translate the predicate's local columns to the alias's slots in the
+/// joined tuple. An ON clause of a LEFT JOIN constrains only its right input.
+/// A WHERE on a null-extended input cannot justify omitting matching rows.
+priv fn validate_join_hint(s: Schema, q: Query, t: TableRef, src: u64, name: str) fails { Error } {
+    let source = q.sources[src]
+    if !source.is_main_table { fail Error.Unsupported }
+    let .Some(ti) = s.table_index(source.name) else { fail Error.NotFound }
+    let table = s.tables[ti]
+    for ix in s.indexes {
+        if !name_eq(ix.table, table.name) || !name_eq(ix.name, name) { continue }
+        if ix.root < 2 || ix.layout.arity == 0 { fail Error.Unsupported }
+        if ix.predicate.len == 0 { return }
+        let pred = bind_partial_expr(table, ix.predicate)?
+        let root = pred.cols[0].expr
+        let budget = PARTIAL_NODE_BUDGET
+        if !expr_partial_safe(pred, root, 0, mut budget) { fail Error.Unsupported }
+        let base = for i in 0..t.cols.len {
+            if t.cols[i].source.to_u64() == src { break i }
+        } else { fail Error.Unsupported }
+        let off = (base + if table.without_rowid { 0u64 } else { 1u64 }).to_u32()
+        for node in mut pred.exprs {
+            match node.kind {
+                .Col(ci) => node.kind = .Col(ci + off),
+                .CmpCol(c) => { let shifted = c; shifted.col += off; node.kind = .CmpCol(shifted) }
+                .Rowid => fail Error.Unsupported,
+                _ => (),
+            }
+        }
+        let parts: Vec<ExprId> = []
+        flatten_and(pred, root, mut parts)
+        let remaining = PARTIAL_CONJ_BUDGET
+        for part in parts {
+            if !(source.join is .Left) && q.filter is .Some(fe) && filter_has_conjunct(pred, part, q, fe, 0, mut remaining) { continue }
+            let proven = for i in 0..q.sources.len() {
+                if i != src && (source.join is .Left || q.sources[i].join is .Left) { continue }
+                if q.sources[i].on is .Some(e) && filter_has_conjunct(pred, part, q, e, 0, mut remaining) { break true }
+            } else { false }
+            if !proven { fail Error.Unsupported }
+        }
+        return
+    }
+    fail Error.NotFound
+}
+
 /// A hint is binding. An unsupported ordering never becomes a partial proof:
 /// either walk the specified index in full (accepting a partial index only for
 /// explicit `INDEXED BY` when `WHERE` syntactically implies its predicate) or
 /// reject it.
 priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fails { Error } {
     if t.root == 0 {
-        for src in q.sources { if src.hint is .Force { fail Error.Unsupported } }
+        for i in 0..q.sources.len() {
+            if q.sources[i].hint is .Force(name) { validate_join_hint(s, q, t, i, name)? }
+        }
         return .None
     }
     let src: Source = q.sources[0]
