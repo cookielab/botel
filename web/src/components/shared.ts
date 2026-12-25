@@ -4,9 +4,11 @@ import type { AsyncResult } from "effect/reactivity"
 import { AsyncResult as Result } from "effect/reactivity"
 import { Command, type View } from "effect/ui"
 import type { Html } from "effect/ui/html"
-import { GetAiCall, GetMetricSeries, GetOpenApi, GetTrace, ListAiCalls, ListAiGroups, ListLogs, ListMetricAttributes, ListMetrics, ListServices, ListTraceLogs, ListTraces } from "../client.ts"
-import type { LogItem } from "../domain.ts"
+import { GetAiCall, GetError, GetErrorGroup, GetMetricSeries, GetOpenApi, GetTrace, ListAiCalls, ListAiGroups, ListErrorGroups, ListGroupErrors, ListLogs, ListMetricAttributes, ListMetrics, ListServices, ListTraceErrors, ListTraceLogs, ListTraces } from "../client.ts"
+import type { ErrorEventItem, LogItem } from "../domain.ts"
+import type { Entry, Limited } from "../errors.ts"
 import { formatTimestamp } from "../format.ts"
+import { AppRoute } from "../routes.ts"
 
 /** Asks again for the logs with these filters. */
 export class RefreshLogs extends Command.Service<RefreshLogs>()("RefreshLogs", { args: ListLogs.args, invalidates: (filters) => [ListLogs.entry(filters)] }) {
@@ -15,7 +17,7 @@ export class RefreshLogs extends Command.Service<RefreshLogs>()("RefreshLogs", {
 
 /** Asks again for everything that is on the page. */
 export class Refresh extends Command.Service<Refresh>()("Refresh", {
-	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, ListLogs, ListAiCalls, ListAiGroups, GetAiCall, ListMetrics, ListMetricAttributes, GetMetricSeries, GetOpenApi],
+	invalidates: () => [ListServices, ListTraces, GetTrace, ListTraceLogs, ListTraceErrors, ListErrorGroups, GetErrorGroup, GetError, ListGroupErrors, ListLogs, ListAiCalls, ListAiGroups, GetAiCall, ListMetrics, ListMetricAttributes, GetMetricSeries, GetOpenApi],
 }) {
 	static readonly layer = this.toLayer(() => Effect.void)
 }
@@ -67,6 +69,7 @@ type Failure = HttpApiClientError.HttpApiClientError | { readonly error: string 
 export const explain = (error: Failure | undefined): string => {
 	if (error instanceof HttpApiClientError.HttpApiClientError) {
 		if (error.kind === "TransportError") return "Botel does not answer. The command botel status says whether it runs."
+		if (error.status === 403) return `Botel is not known as ${globalThis.location?.hostname}. Open it at http://127.0.0.1 with its port, or add the name to BOTEL_TRUSTED_HOSTS and restart Botel.`
 		if (error.status === 503) return "The database is busy, or this took it too long. Try again in a moment."
 		if (error.status === 500) return "Botel failed to answer. The file daemon.log in its state directory may say why."
 		return `Botel sent an answer that this page cannot use: ${error.message}. After an update of Botel, reload the page.`
@@ -126,15 +129,31 @@ export const Severity = <M>(h: Html.H<M>, severity: string) =>
 	h.span.class("font-medium", SEVERITY_COLORS[severity.toUpperCase()] ?? "text-ink-2").children(severity)
 
 /** Keys and values. Both come from telemetry, so they only ever become text. */
-export const Attributes = <M>(h: Html.H<M>, attributes: Readonly<Record<string, string>>) =>
-	h.dl.class("space-y-1 font-mono text-xs/5").children(
-		Object.entries(attributes).map(([key, value]) =>
-			h.div.key(key).class("grid gap-x-3 sm:grid-cols-[2fr_3fr]").children(
+export const Attributes = <M>(h: Html.H<M>, attributes: Readonly<Record<string, string>>) => Entries(h, { items: Object.entries(attributes), missing: 0 })
+
+export const Entries = <M>(h: Html.H<M>, { items, missing }: Limited<Entry>) =>
+	h.div.children(
+		h.dl.class("space-y-1 font-mono text-xs/5").children(items.map(([key, value], index) =>
+			h.div.key(`${index} ${key}`).class("grid gap-x-3 sm:grid-cols-[2fr_3fr]").children(
 				h.dt.class("wrap-anywhere text-ink-2").children(LongText(h, key)),
 				h.dd.class("whitespace-pre-wrap wrap-anywhere").children(LongText(h, value)),
 			)
-		),
+		)),
+		Missing(h, missing, "entries"),
 	)
+
+/** Says how many entries of a list the page leaves out. */
+export const Missing = <M>(h: Html.H<M>, count: number, what: string) =>
+	count > 0 && h.p.class("mt-1 text-ink-2").children(`${count.toLocaleString("en-US")} more ${what} are only in the JSON of the event.`)
+
+/** The type and message of an error in one line. */
+export const nameOfError = ({ type, value }: Pick<ErrorEventItem, "type" | "value">) => clip([type, value].filter((part) => part !== null && part !== "").join(": ") || "An error without a message")
+
+/** An error as a link to its page. */
+export const ErrorLink = <M>(h: Html.H<M>, error: ErrorEventItem) =>
+	h.a.attrs({ href: AppRoute.ErrorGroup.href({ params: { groupId: error.groupId }, search: { event: error.eventId } }), title: nameOfError(error) }).class("text-teal hover:underline").children(nameOfError(error))
+
+export const Unhandled = <M>(h: Html.H<M>) => h.span.class("shrink-0 rounded-sm border border-error px-1 text-xs/4 text-error").children("unhandled")
 
 /** The logs of one span. */
 export const SpanLogs = <M>(h: Html.H<M>, logs: ReadonlyArray<LogItem>) =>

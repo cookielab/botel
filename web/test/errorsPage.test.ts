@@ -1,0 +1,164 @@
+import { Effect } from "effect"
+import { TestClock } from "effect/testing"
+import { HtmlLocator } from "effect/ui/html/testing"
+import { Locator } from "effect/ui/testing"
+import { expect, test } from "vitest"
+import { fakeServer, follow, heading, list, open, text } from "./fakeServer.ts"
+import { namesOf } from "./play.ts"
+import { START } from "./spans.ts"
+
+const at = (seconds: number) => new Date(START - seconds * 1000).toISOString()
+const group = (groupId: string, fields: Record<string, unknown> = {}) => ({
+	groupId, serviceName: "shop", type: "TypeError", value: `no user in ${groupId}`, culprit: "load (/a.js:5)", level: "error", count: 3, unhandledCount: 0, firstSeenAt: at(100), lastSeenAt: at(1), lastEventId: `${groupId}3`, pageOrigin: null, ...fields,
+})
+const event = (eventId: string, fields: Record<string, unknown> = {}) => ({
+	eventId, groupId: "g", serviceName: "shop", type: "TypeError", value: `no user in ${eventId}`, culprit: "load (/a.js:5)", level: "error", timestamp: at(1), handled: true, environment: null, release: null, traceId: null, spanId: null, pageOrigin: null, ...fields,
+})
+const detail = (eventId: string, fields: Record<string, unknown> = {}) => Response.json({ data: { ...event(eventId), newerEventId: null, olderEventId: null, isTraceStored: false, event: {}, ...fields } })
+const missing = () => Response.json({ error: "Error not found" }, { status: 404 })
+const shows = (name: string) => Locator.text(name)
+const button = (name: string) => HtmlLocator.role("link", text(name))
+/** Three errors of one group. */
+const three = {
+	"/api/errors": () => Response.json(list([group("g")])),
+	"/api/errors/events": () => Response.json(list([event("g3"), event("g2"), event("g1")])),
+	"/api/errors/events/g3": () => detail("g3", { olderEventId: "g2" }),
+	"/api/errors/events/g2": () => detail("g2", { olderEventId: "g1", newerEventId: "g3" }),
+	"/api/errors/events/g1": () => detail("g1", { newerEventId: "g2" }),
+}
+
+test("the list shows what, where, how often and by whom, and service and time go to the address and the server", () => {
+	const server = fakeServer({
+		"/api/errors": () => Response.json(list([group("a", { unhandledCount: 2, pageOrigin: "http://localhost:5173" }), group("b", { type: null, value: "queue is long", culprit: null, level: "warning" }), group("c", { unhandledCount: 3 })])),
+	})
+	return open("/errors", server, (play, address) =>
+		Effect.gen(function* () {
+			const row = (name: string) => HtmlLocator.role("row", text(new RegExp(name)))
+			yield* play.expect(row("no user in a")).toHaveText(/TypeError.*unhandled.*load \(\/a\.js:5\).*From a page of http:\/\/localhost:5173.*3.*2 unh/)
+			yield* play.expect(row("queue is long")).toHaveText(/^warningqueue is long/)
+			yield* play.expect(row("no user in c")).toHaveText(/unhandled/)
+			expect(HtmlLocator.queryAllByRole(play.root.container, "link", { name: "TypeError" })[0]!.attrs!.href).toBe("/errors/a?event=a3")
+			yield* follow(play, "shop")
+			yield* follow(play, "7 days")
+			expect(address()).toBe("/errors?service=shop&range=7d")
+			expect(play.root.head().title).toBe("Errors of shop - Botel")
+			yield* follow(play, "All")
+			const asked = server.asked.filter(({ pathname }) => pathname === "/api/errors").map(({ searchParams }) => `${searchParams.get("service")} ${searchParams.get("lookback")}`)
+			expect(asked).toEqual(["null 1d", "shop 1d", "shop 7d", "shop 36500d"])
+		}))
+})
+
+test("a list that is cut says what it ranks by, and an empty one what to do", () => {
+	let groups = list([group("a"), group("b")], "")
+	const server = fakeServer({ "/api/errors": () => Response.json({ ...groups, meta: { ...groups.meta, truncated: groups.data.length > 0, nextCursor: null } }) })
+	return open("/errors?service=shop", server, (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("status")).toHaveText("The 2 groups with the latest errors")
+			groups = list([])
+			// The list asks again by itself.
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(heading("No errors of shop in the last 24 hours")).toExist()
+			yield* follow(play, "Show errors of any age")
+			yield* follow(play, "Show the errors of all services")
+			yield* play.expect(heading("No errors yet")).toExist()
+			yield* play.expect(shows("http://my_app@")).toExist()
+		}))
+})
+
+test("one goes from error to error, and what is read stays while newer ones come", () => {
+	let latest = "g3"
+	let isDown = false
+	const server = fakeServer({ ...three, "/api/errors": () => isDown ? new Response("", { status: 400 }) : Response.json(list([group("g", { lastEventId: latest, count: 4 })])) })
+	return open("/errors/g?event=g3", server, (play, address) =>
+		Effect.gen(function* () {
+			yield* play.expect(button("Newer")).toHaveAttribute("aria-disabled", "true")
+			yield* play.click(button("Older"))
+			yield* play.expect(shows("no user in g2")).toExist()
+			expect(address()).toBe("/errors/g?event=g2")
+			yield* play.click(button("Older"))
+			// It keeps the focus, so it stays.
+			yield* play.expect(button("Older")).toHaveAttribute("aria-disabled", "true")
+			yield* play.click(button("Older"))
+			yield* play.expectIgnored()
+			expect(address()).toBe("/errors/g?event=g1")
+			latest = "g4"
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(button("Newest")).toHaveAttribute("href", "/errors/g?event=g4")
+			expect(address()).toBe("/errors/g?event=g1")
+			yield* play.click(button("Newer"))
+			expect(address()).toBe("/errors/g?event=g2")
+			isDown = true
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(shows("This is the last answer")).toExist()
+			yield* play.expect(shows("no user in g2")).toExist()
+			// The event is large, so only its group is asked for again.
+			expect([server.requests["/api/errors/events/g1"], server.requests["/api/errors"]! > 1]).toEqual([1, true])
+		}))
+})
+
+test("an error leads to its trace only if that is there", () =>
+	open("/errors/g?event=g3", fakeServer({
+		...three,
+		"/api/errors/events/g3": () => detail("g3", { traceId: "t1", spanId: "b", isTraceStored: true, olderEventId: "g2" }),
+		"/api/errors/events/g2": () => detail("g2", { traceId: "t2", spanId: "b", olderEventId: "g1" }),
+	}), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(button("Show in the trace")).toHaveAttribute("href", "/trace/t1?span=b")
+			yield* play.click(button("Older"))
+			yield* play.expect(button("Show in the trace")).toBeAbsent()
+			yield* play.expect(shows("Botel has no spans of its trace.")).toExist()
+			yield* play.click(button("Older"))
+			yield* play.expect(shows("It belongs to no trace")).toExist()
+		})))
+
+test("the parts of an event have their places, and characters that a terminal obeys are shown by their number", () =>
+	open("/errors/g?event=g3", fakeServer({
+		...three,
+		"/api/errors/events/g3": () =>
+			detail("g3", {
+				value: "bad \u001b[201~\rrm", handled: false, environment: "dev", event: {
+					transaction: "GET /cart", tags: { tenant: "acme" }, request: { headers: { Accept: "*/*" } }, contexts: { cart: { id: 42 } }, sdk: { name: "x" }, server_name: "\u202eexe",
+					exception: { values: [{ type: "E", value: "bad \u001b[201~\rrm", stacktrace: { frames: [{ filename: "/lib.js", function: "run", in_app: false }, { filename: "/a.js", function: "load", lineno: 5, in_app: true, context_line: "throw it", vars: { id: "7" } }] } }] },
+					breadcrumbs: Array.from({ length: 25 }, (_, index) => ({ category: "c", message: `crumb ${index}` })),
+				},
+			}),
+	}), (play) =>
+		Effect.gen(function* () {
+			const part = (name: string | RegExp) => HtmlLocator.role("region", text(name))
+			yield* play.expect(part("Stack trace")).toHaveText(/load.*\/a\.js:5.*throw it.*id7.*1 frame of libraries.*run/)
+			yield* play.expect(part("Breadcrumbs (25)")).toHaveText(/^Breadcrumbs \(25\)5 earlier/)
+			yield* play.expect(part("Request")).toHaveText(/headers\.Accept\*\/\*/)
+			yield* play.expect(part("Contexts")).toHaveText(/cart\.id42/)
+			yield* play.expect(part("Everything else")).toHaveText(/sdk.*server_name\[U\+202E\]exe.*Open the whole event as JSON/)
+			yield* play.expect(HtmlLocator.role("complementary", text("Facts of the error"))).toHaveText(/Caughtno.*InGET \/cart.*Environmentdev.*botel error g3/)
+			yield* play.expect(shows("bad [U+001B][201~[U+000D]rm")).toExist()
+		})))
+
+test("loading, failed and unknown errors say so, and a group outlives its error", () => {
+	let isDown = true
+	const server = fakeServer({ ...three, "/api/errors": ({ searchParams }) => (isDown ? new Response("", { status: 400 }) : Response.json(list(searchParams.get("groupId") === "g" ? [group("g")] : []))), "/api/errors/events/gone": missing, "/api/errors/events/g2": () => new Response("", { status: 400 }) })
+	return open("/errors/g?event=gone", server, (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("alert")).toHaveText(/Can't load the errors/)
+			isDown = false
+			yield* play.click(HtmlLocator.role("button", text("Try again")))
+			yield* play.expect(heading("Botel does not have this error")).toExist()
+			yield* follow(play, "Show the newest one of the group")
+			yield* play.expect(shows("no user in g3")).toExist()
+			// The next one fails, and the one before would pass for it.
+			yield* play.click(button("Older"))
+			yield* play.expect(heading("Can't load the error")).toExist()
+			yield* play.expect(shows("no user in g3")).toBeAbsent()
+		}))
+})
+
+test("a group that nobody knows says so", () =>
+	open("/errors/none", fakeServer({ "/api/errors": () => Response.json(list([])) }), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(heading("Botel does not have this group of errors")).toExist()
+			yield* follow(play, "Go to the errors")
+			expect(namesOf(play, "link", /^Errors$/)).toHaveLength(1)
+		})))
+
+test("a refusal because of the name of the host says what to do", () =>
+	open("/errors", fakeServer({ "/api/errors": () => Response.json({ error: "no" }, { status: 403 }) }), (play) => play.expect(HtmlLocator.role("alert")).toHaveText(/BOTEL_TRUSTED_HOSTS/)))

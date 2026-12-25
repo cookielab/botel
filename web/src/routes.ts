@@ -7,8 +7,10 @@ export const AppRoute = Route.union(
 		Traces: Route.make("/traces", { search: { service: Schema.optional(Schema.String) } }),
 		Trace: Route.make("/trace/:traceId", {
 			params: { traceId: Schema.String },
-			search: { span: Schema.optional(Schema.String), view: Schema.optional(Schema.Literal("logs")) },
+			search: { span: Schema.optional(Schema.String), view: Schema.optional(Schema.Literals(["logs", "errors"])) },
 		}),
+		Errors: Route.make("/errors", { search: { service: Schema.optional(Schema.String), range: Schema.optional(Schema.Literals(["7d", "all"])) } }),
+		ErrorGroup: Route.make("/errors/:groupId", { params: { groupId: Schema.String }, search: { event: Schema.optional(Schema.String) } }),
 		Logs: Route.make("/logs", {
 			search: { service: Schema.optional(Schema.String), severity: Schema.optional(Schema.String), body: Schema.optional(Schema.String) },
 		}),

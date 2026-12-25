@@ -100,6 +100,57 @@ export class ListTraceLogs extends UiHttpApi.QueryService<ListTraceLogs>()("List
 	refetchInterval: (_result, { running }) => (running ? "5 seconds" : undefined),
 }) {}
 
+const forErrors = { ...telemetry, endpoint: "errors", refetchInterval: "5 seconds" } as const
+
+/** The groups with an error in the last day, in a longer time, or of any age. */
+export class ListErrorGroups extends UiHttpApi.QueryService<ListErrorGroups>()("ListErrorGroups", {
+	...forErrors,
+	args: { service: Schema.optional(Schema.String), range: Schema.optional(Schema.Literals(["7d", "all"])) },
+	request: ({ service, range = "1d" }) => ({ query: { ...defined({ service }), limit: 500, lookback: range === "all" ? EVER : range } }),
+}) {}
+
+/** One group with all of its errors, as a list of one or none. */
+export class GetErrorGroup extends UiHttpApi.QueryService<GetErrorGroup>()("GetErrorGroup", {
+	...forErrors,
+	args: { groupId: Schema.String },
+	request: ({ groupId }) => ({ query: { groupId, limit: 1, lookback: EVER } }),
+}) {}
+
+export class GetError extends UiHttpApi.QueryService<GetError>()("GetError", {
+	...telemetry,
+	endpoint: "errorEvent",
+	args: { eventId: Schema.String },
+	request: ({ eventId }) => ({ params: { eventId } }),
+}) {}
+
+/** The errors of a trace. `running` is as for its logs. */
+export class ListTraceErrors extends UiHttpApi.QueryService<ListTraceErrors>()("ListTraceErrors", {
+	...telemetry,
+	endpoint: "errorEvents",
+	args: { traceId: Schema.String, running: Schema.Boolean },
+	request: ({ traceId }) => ({ query: { traceId, limit: 500, lookback: EVER } }),
+	refetchInterval: (_result, { running }) => (running ? "5 seconds" : undefined),
+}) {}
+
+const ErrorEvents = UiHttpApi.schemas({ api: BotelHttpApi, group: "telemetry", endpoint: "errorEvents" })
+
+/** The errors of a group, the newest first, 50 at a time. */
+export class ListGroupErrors extends Query.InfiniteService<ListGroupErrors>()("ListGroupErrors", {
+	args: { groupId: Schema.String },
+	page: ErrorEvents.success,
+	items: ({ data }) => data,
+	key: ({ eventId }) => eventId,
+	error: ErrorEvents.error,
+	cursor: Schema.String,
+	next: ({ meta }) => (meta.truncated ? Option.fromNullOr(meta.nextCursor) : Option.none()),
+	staleTime: "Infinity",
+}) {
+	static readonly layer = this.toLayer(
+		Effect.map(BotelClient, ({ telemetry }) => ({ groupId }, cursor) =>
+			HttpApiClientError.wrap(telemetry.errorEvents({ query: { groupId, ...(Option.isSome(cursor) ? { cursor: cursor.value } : {}), limit: 50, lookback: EVER } }))),
+	)
+}
+
 const Logs = UiHttpApi.schemas({ api: BotelHttpApi, group: "telemetry", endpoint: "logs" })
 
 /** The newest logs that match, a hundred at a time. */
