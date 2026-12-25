@@ -5,15 +5,24 @@ import type { Result } from "./stacks.mts"
 import { batchSize, batches, median, warmup } from "./workload.mts"
 
 function summary(server: string, runs: Result[]) {
-	const times = runs.flatMap(r => r.times).sort((a, b) => a - b)
+	const usage = {
+		cpuMs: median(runs.map(r => r.cpuMs)).toFixed(1),
+		"CPU %": median(runs.map(r => r.cpuPercent)).toFixed(1),
+		readyMiB: median(runs.map(r => r.readyMiB)).toFixed(1),
+		peakMiB: median(runs.map(r => r.peakMiB)).toFixed(1),
+	}
+	const timings = runs.map(r => r.timing).filter(t => t !== undefined)
+	if (!timings.length) return { server, ...usage }
+	const times = timings.flatMap(t => t.times).sort((a, b) => a - b)
 	const percentile = (p: number) => times[Math.ceil(times.length * p / 100) - 1].toFixed(2)
-	const value = (key: Exclude<keyof Result, "times" | "spanSearch">, digits = 2) => median(runs.map(r => r[key])).toFixed(digits)
-	const searches = runs.map(r => r.spanSearch).filter(n => n !== undefined)
+	const searches = timings.map(t => t.spanSearch).filter(n => n !== undefined)
 	return {
-		server, "records/s": value("rate", 0), p50: percentile(50), p95: percentile(95), p99: percentile(99),
-		firstRead: value("delay"), warmRead: value("latency"),
+		server, "records/s": median(timings.map(t => t.rate)).toFixed(0),
+		p50: percentile(50), p95: percentile(95), p99: percentile(99),
+		firstRead: median(timings.map(t => t.delay)).toFixed(2),
+		warmRead: median(timings.map(t => t.latency)).toFixed(2),
 		...(searches.length && { spanSearch: median(searches).toFixed(2) }),
-		cpuMs: value("cpuMs", 1), "CPU %": value("cpuPercent", 1), readyMiB: value("readyMiB", 1), peakMiB: value("peakMiB", 1),
+		...usage,
 	}
 }
 
@@ -34,7 +43,8 @@ export function createReport(rounds: number, images: string) {
 		`- Rounds per server ${rounds}, ${warmup} warm-up and ${batches} timed writes per round, ${batchSize} records per write`,
 		"",
 		`Write percentiles pool ${rounds * batches} acknowledgements per server and signal. Other figures are medians.`,
-		"Times are in ms. CPU includes reads and polling. 100% CPU equals one core. Peak memory includes startup.",
+		"OTLP protobuf. Times are in ms. CPU includes reads and polling. 100% CPU equals one core.",
+		"Single-signal peak memory includes startup. Mixed peaks sample total memory every 10 ms from readiness through reads.",
 		"",
 	]
 	mkdirSync("build/bench-stacks", { recursive: true })
@@ -49,19 +59,24 @@ export function createReport(rounds: number, images: string) {
 
 	return {
 		record(signal: string, server: string, round: number, result: Result) {
-			console.log(JSON.stringify({ signal, server, round, ...result }))
+			const { timing, ...usage } = result
+			console.log(JSON.stringify({ signal, server, round, ...timing, ...usage }))
 			const row = [
-				signal, server, round, result.rate, result.delay, result.latency, result.spanSearch,
-				result.cpuMs, result.cpuPercent, result.readyMiB, result.peakMiB, ...result.times,
+				signal, server, round, timing?.rate, timing?.delay, timing?.latency, timing?.spanSearch,
+				result.cpuMs, result.cpuPercent, result.readyMiB, result.peakMiB, ...(timing?.times ?? Array<string>(batches).fill("")),
 			]
 			appendFileSync(csv, row.join(",") + "\n")
 		},
 		summarize(signal: string, results: ReadonlyMap<string, Result[]>) {
 			const rows = Array.from(results, ([server, runs]) => summary(server, runs))
-			console.log(`${signal} · pooled write percentiles and median reads in ms · 100% CPU = one core`)
+			console.log(signal === "mixed" ? "mixed · total stack resources" : `${signal} · pooled write percentiles and median reads in ms · 100% CPU = one core`)
 			console.table(rows)
 			const keys = Object.keys(rows[0])
-			report.push(`## ${signal}`, "", keys.join(" | "), keys.map(() => "---").join(" | "))
+			report.push(`## ${signal}`, "")
+			if (signal === "mixed") {
+				report.push("Each cycle writes spans, logs and metrics. The Victoria row combines VictoriaTraces, VictoriaLogs and VictoriaMetrics.", "")
+			}
+			report.push(keys.join(" | "), keys.map(() => "---").join(" | "))
 			for (const row of rows) report.push(Object.values(row).join(" | "))
 			report.push("")
 		},

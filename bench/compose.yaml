@@ -52,3 +52,13 @@ services:
     image: victoriametrics/victoria-metrics:v1.159.0@sha256:96d3d5b7f49e031b9fab57f4972ac792486fa0efa562bcc3b3113dffb6e1ea14
     cpuset: ${BENCH_CPUSET:-}
     ports: ["127.0.0.1::8428"]
+
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.57.0@sha256:371f181146fcf9c3797f9f0a5dbbde2acf202def80529c455b8e889875ab6e3a
+    cpuset: ${BENCH_CPUSET:-}
+    ports: ["127.0.0.1::9428"]
+
+  victoriatraces:
+    image: victoriametrics/victoria-traces:v0.13.0@sha256:3018df8f99429d7d3029167ab9f70848bf0a778c31c49dff16c86c7e34759fbd
+    cpuset: ${BENCH_CPUSET:-}
+    ports: ["127.0.0.1::10428"]

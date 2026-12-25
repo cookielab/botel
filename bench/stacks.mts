@@ -4,18 +4,23 @@ import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { LogItem, MetricSeriesItem, SpanItem, TraceItem } from "../web/src/domain.ts"
-import { gauge, metricPayloads, series, writeMetrics } from "../web/bench/metrics.mts"
+import { gauge, metricPayloads, series } from "../web/bench/metrics.mts"
+import { encode, writeOtlp } from "../web/bench/otlp.mts"
 import { createReport } from "./report.mts"
 import { resources } from "./resources.mts"
-import { ingest, median, payloads, request, spanId, targetLogs, targetSpans, total, traceId, traceSize, writeBatches } from "./workload.mts"
+import { batches, median, records, request, requestText, spanId, targetLogs, targetSpans, total, traceId, traceSize, warmup, writeBatches } from "./workload.mts"
 
+const victoria = { traces: "victoriatraces", logs: "victorialogs", metrics: "victoriametrics" } as const
+const signals = ["traces", "logs", "metrics"] as const
 const servers = {
-	traces: ["botel", "motel", "lgtm", "jaeger", "openobserve"],
-	logs: ["botel", "motel", "lgtm", "openobserve"],
-	metrics: ["botel", "victoriametrics", "lgtm", "openobserve"],
+	traces: ["botel", "motel", "lgtm", "jaeger", "openobserve", victoria.traces],
+	logs: ["botel", "motel", "lgtm", "openobserve", victoria.logs],
+	metrics: ["botel", victoria.metrics, "lgtm", "openobserve"],
+	mixed: ["botel", "lgtm", "victoria"],
 } as const
-type Signal = keyof typeof servers
-type Server = typeof servers[Signal][number]
+type Signal = typeof signals[number]
+type Workload = keyof typeof servers
+type Server = typeof servers[Workload][number]
 const rounds = Number(process.env.BENCH_ROUNDS ?? 8)
 assert(Number.isSafeInteger(rounds) && rounds > 0, "BENCH_ROUNDS must be a positive integer")
 const project = `botel-bench-${randomUUID()}`
@@ -60,8 +65,32 @@ function promQuery(url: string, headers: Record<string, string> = {}) {
 	}
 }
 
-async function backend(name: Server): Promise<Backend> {
+async function backend(name: Exclude<Server, "victoria">): Promise<Backend> {
 	const port = (n: number) => "http://" + compose("port", name, String(n))
+	if (name === "victorialogs" || name === "victoriatraces") {
+		const url = port(name === "victorialogs" ? 9428 : 10428)
+		await ready(url + "/health")
+		const query = url + "/select/logsql/query?query="
+		// LogsQL streams one JSON object per line. A limit selects the newest matches.
+		async function search(filter: string, field: "_msg" | "span_id") {
+			const { ms, body } = await requestText(query + encodeURIComponent(filter) + "&limit=100")
+			const values = body.trim().split("\n").filter(Boolean).map(line => {
+				const row: Record<string, string> = JSON.parse(line)
+				return row[field]
+			})
+			return { ms, values }
+		}
+		return {
+			url: url + "/insert/opentelemetry",
+			logs: () => search('service.name:="bench-api" _msg:target', "_msg"),
+			async logCount() {
+				const { result } = await request<{ n: string }>(query + encodeURIComponent("* | stats count() as n"))
+				return Number(result.n)
+			},
+			spans: () => search('name:="search.target" "span_attr:tenant":="tenant-9"', "span_id"),
+			trace: id => search(`trace_id:="${id}"`, "span_id"),
+		}
+	}
 	if (name === "victoriametrics") {
 		const url = port(8428)
 		await ready(url + "/health")
@@ -217,7 +246,7 @@ async function measure(read: Read, expected: string[]) {
 		assert.deepEqual(values.sort(), expected)
 		if (i >= 0) times.push(ms)
 	}
-	return { delay, latency: median(times) }
+	return { delay, latency: median(times), spanSearch: undefined }
 }
 
 const traces = total / traceSize
@@ -234,45 +263,77 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 	})
 }
 
-async function run(name: Server, signal: Signal) {
-	try {
-		compose("up", "-d", "--wait", "--wait-timeout", "90", name)
-		const api = await backend(name)
-		const headers = name === "openobserve" ? auth : {}
-		// Stop resource measurement before the exhaustive read-back checks.
-		if (signal === "metrics") {
-			const { lastSample, samples, payloads: points } = metricPayloads()
-			const usage = resources(compose("ps", "-q", name))
-			const writes = await writeBatches(i => writeMetrics(api.url, headers, points[i]))
-			const { metric } = api
-			assert(metric)
-			const read = await measure(() => metric(series - 1, lastSample), samples(series - 1))
-			const result = { ...writes, ...read, spanSearch: undefined, ...usage() }
-			for (let i = 0; i < series; i++) {
-				assert.deepEqual((await metric(i, lastSample)).values.sort(), samples(i))
+function prepare(api: Backend, signal: Signal, headers: Record<string, string>, data: ReturnType<typeof records>) {
+	if (signal === "metrics") {
+		const metrics = metricPayloads()
+		const { metric } = api
+		assert(metric)
+		const read = (slot: number) => metric(slot, metrics.lastSample)
+		return {
+			send: (index: number) => writeOtlp(api.url, signal, metrics.payloads[index], headers),
+			measure: () => measure(() => read(series - 1), metrics.samples(series - 1)),
+			async verify() {
+				for (let i = 0; i < series; i++) {
+					assert.deepEqual((await read(i)).values.sort(), metrics.samples(i))
+				}
+			},
+		}
+	}
+	const payloads = encode(signal, data)
+	const send = (index: number) => writeOtlp(api.url, signal, payloads[index], headers)
+	if (signal === "logs") {
+		const { logs, logCount } = api
+		assert(logs && logCount)
+		return {
+			send,
+			measure: () => measure(logs, targetLogs.slice(-100)),
+			async verify() { assert.equal(await logCount(), total) },
+		}
+	}
+	const { trace, spans } = api
+	assert(trace && spans)
+	return {
+		send,
+		async measure() {
+			const read = await measure(() => trace(traceId(traces - 1)), ids(traces - 1))
+			const search = await measure(spans, targetSpans.filter((_, i) => i % 10 === 9))
+			return { ...read, spanSearch: search.latency }
+		},
+		async verify() {
+			for (let i = 0; i < traces; i++) {
+				assert.deepEqual((await trace(traceId(i))).values.sort(), ids(i))
 			}
-			return result
-		}
+		},
+	}
+}
 
-		const data = payloads()
-		const usage = resources(compose("ps", "-q", name))
-		const standard = name !== "botel" && name !== "motel"
-		const writes = await ingest(api.url, signal, data, standard, headers)
-		if (signal === "logs") {
-			assert(api.logs && api.logCount)
-			const read = await measure(api.logs, targetLogs.slice(-100))
-			const result = { ...writes, ...read, spanSearch: undefined, ...usage() }
-			assert.equal(await api.logCount(), total)
-			return result
+async function run(name: Server, workload: Workload) {
+	const services = name === "victoria" ? Object.values(victoria) : [name]
+	try {
+		compose("up", "-d", "--wait", "--wait-timeout", "90", ...services)
+		const apis = new Map(await Promise.all(services.map(async service => [service, await backend(service)] as const)))
+		const data = workload === "metrics" ? [] : records()
+		const jobs = (workload === "mixed" ? signals : [workload]).map(signal => {
+			const api = apis.get(name === "victoria" ? victoria[signal] : name)
+			assert(api)
+			return prepare(api, signal, name === "openobserve" ? auth : {}, data)
+		})
+		const containers = services.map(service => compose("ps", "-q", service))
+		using usage = resources(containers, workload === "mixed")
+		let timing
+		if (workload === "mixed") {
+			for (let i = 0; i < warmup + batches; i++) {
+				for (const job of jobs) await job.send(i)
+			}
+			for (const job of jobs) await job.measure()
+		} else {
+			const [job] = jobs
+			const writes = await writeBatches(job.send)
+			const read = await job.measure()
+			timing = { ...writes, ...read }
 		}
-		const { trace, spans } = api
-		assert(trace && spans)
-		const read = await measure(() => trace(traceId(traces - 1)), ids(traces - 1))
-		const search = await measure(spans, targetSpans.filter((_, i) => i % 10 === 9))
-		const result = { ...writes, ...read, spanSearch: search.latency, ...usage() }
-		for (let i = 0; i < traces; i++) {
-			assert.deepEqual((await trace(traceId(i))).values.sort(), ids(i))
-		}
+		const result = { ...usage.finish(), timing }
+		for (const job of jobs) await job.verify()
 		return result
 	} finally {
 		cleanup()
@@ -282,9 +343,9 @@ async function run(name: Server, signal: Signal) {
 export type Result = Awaited<ReturnType<typeof run>>
 
 const selected = process.argv[2]
-assert(process.argv.length <= 3 && (selected === undefined || Object.hasOwn(servers, selected)), "Choose traces, logs or metrics")
+assert(process.argv.length <= 3 && (selected === undefined || Object.hasOwn(servers, selected)), "Choose traces, logs, metrics or mixed")
 const report = createReport(rounds, compose("config", "--images"))
-for (const signal of ["traces", "logs", "metrics"] as const) {
+for (const signal of [...signals, "mixed"] as const) {
 	if (selected && signal !== selected) continue
 	const results = new Map<Server, Result[]>()
 	const order: Server[] = [...servers[signal]]

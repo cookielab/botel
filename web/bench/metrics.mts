@@ -45,20 +45,3 @@ export function metricPayloads() {
 	})
 	return { lastSample, samples, payloads }
 }
-
-export async function writeMetrics(url: string, headers: Record<string, string>, payload: Buffer<ArrayBuffer>) {
-	const signal = AbortSignal.timeout(15_000)
-	const before = performance.now()
-	const response = await fetch(url + "/v1/metrics", {
-		method: "POST",
-		headers: { ...headers, "content-type": "application/x-protobuf" },
-		body: payload,
-		signal,
-	})
-	const body = await response.bytes()
-	const ms = performance.now() - before
-	assert(response.ok, `${url} returned ${response.status}: ${Buffer.from(body).toString()}`)
-	const { partialSuccess } = ProtobufMetricsSerializer.deserializeResponse(body)
-	assert.equal(partialSuccess?.rejectedDataPoints ?? 0, 0, partialSuccess?.errorMessage)
-	return ms
-}
