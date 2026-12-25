@@ -1,0 +1,108 @@
+namespace bsqlite
+
+priv fn explain_key(mut out: std.bytes.Bytes, t: TableRef, key: IndexKey, op: str, mut first: bool) {
+    if !first { out.push_str(" AND ") }
+    first = false
+    if key.column.to_u64() < t.cols.len { out.push_str(t.cols[key.column].name) }
+    else { out.push_str("<expr>") }
+    out.push_str(op)
+}
+
+priv fn explain_index(s: Schema, t: TableRef, name: str, ix: IndexPlan, covering: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if ix.access is .All { "SCAN " } else { "SEARCH " })
+    out.push_str(name)
+    if ix.tail is .Clustered {
+        out.push_str(" USING PRIMARY KEY")
+    } else {
+        for index in s.indexes {
+            if index.root == ix.root {
+                out.push_str(if covering { " USING COVERING INDEX " } else { " USING INDEX " })
+                out.push_str(index.name)
+                break
+            }
+        }
+    }
+    let first = true
+    if !(ix.access is .All) { out.push_str(" (") }
+    match ix.access {
+        .All => (),
+        .Bounded(k, _, b) => {
+            if b.equal { explain_key(mut out, t, k, "=?", mut first) }
+            else {
+                if b.lo is .Some { explain_key(mut out, t, k, ">?", mut first) }
+                if b.hi is .Some { explain_key(mut out, t, k, "<?", mut first) }
+            }
+        }
+        .Composite(c) => {
+            for i in 0..c.eq_count.to_u64() { explain_key(mut out, t, c.eq_keys[i], "=?", mut first) }
+            if c.range_lo is .Some { explain_key(mut out, t, c.range_key, ">?", mut first) }
+            if c.range_hi is .Some { explain_key(mut out, t, c.range_key, "<?", mut first) }
+        }
+    }
+    if !(ix.access is .All) { out.push_byte(')') }
+    out.into_str() ?? ""
+}
+
+priv fn explain_sources(s: Schema, q: Query, t: TableRef, index: Option<IndexPlan>, mut steps: Vec<str>) {
+    if q.sources.len() == 0 { steps.push("SCAN CONSTANT ROW"); return }
+    for source in q.sources {
+        let name = source.alias ?? source.name
+        let plan = index
+        if t.root != 0 && q.operands.len() != 0 && q.filter is .Some(fe) &&
+            plan_param_index(s, q, t, fe) is .Some((param, _)) { plan = .Some(param) }
+        if plan is .Some(ix) {
+            steps.push(explain_index(s, t, name, ix, covering_slots(s, t, q, ix).len() != 0))
+        } else if source.hint is .Force(hint) {
+            steps.push("SCAN $name USING INDEX $hint")
+        } else {
+            let r = RowRange {}
+            if t.root != 0 && !t.without_rowid && q.filter is .Some(fe) { narrow_bound(q, t, fe, [], mut r) }
+            if r.lo == r.hi { steps.push("SEARCH $name USING INTEGER PRIMARY KEY (rowid=?)") }
+            else { steps.push("SCAN $name") }
+        }
+    }
+}
+
+/// Run the description pass only. Parameters stay symbolic and no cursor
+/// steps or user expressions are executed to produce these rows.
+priv fn explain_read(mut s: Session, sql: str, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    fresh_catalog(mut s)?
+    let .Some(cat) = s.catalog else { fail .Corrupt }
+    let params = number_slots_with_key(sql, s.hash_key)?
+    let slots = SlotSource { uses: params.uses.view_of(), base: .Some(0) }
+    let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe(slots.uses), hash_key: s.hash_key, explaining: true }
+    let rel = relation()
+    let sink = Output.memory()
+    let first = lex_at(sql, 0)
+    if is_read(sql, first) {
+        let q = parse_read(sql, [], .Some(slots))?
+        let _ = run_query(mut s.pager, mut q, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
+    } else {
+        let prog = compile_change(sql, cat, tok_is(sql, first, "UPDATE"), .Some(slots), [])?
+        match prog.body {
+            .Delete(m) | .Update(m) => {
+                let .Table(ti) = m.target else { fail .Unsupported }
+                let name = cat.schema.tables[ti.raw].name
+                if mu_pick_range(cat, s.pager, ti, m.query, s.facts) is .Some((tree, _)) &&
+                    cat.trees[tree.raw].kind is .Secondary(ii) {
+                    let ix = cat.schema.indexes[ii.raw].name
+                    env.steps.push("SEARCH $name USING INDEX $ix")
+                } else { env.steps.push("SCAN $name") }
+            }
+            _ => fail .Unsupported,
+        }
+    }
+    let r = relation()
+    for detail in env.steps {
+        let id = r.rows.len().to_i64() + 1
+        report_row(mut r, [.Int(id), .Int(0), .Int(0), ss_text(detail)])?
+    }
+    if out.destination is .Typed {
+        let cursor = read_cursor(s.pager, cat.schema, empty_query(), move r)?
+        s.reading.push(move cursor)
+    } else if !(out.destination is .Discard) {
+        if header { put_bytes(mut out, "id\tparent\tnotused\tdetail\n")? }
+        for row in r.rows { render_vals(row.vals.view_of(), mut out)? }
+    }
+}

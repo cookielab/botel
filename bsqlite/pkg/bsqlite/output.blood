@@ -3,6 +3,7 @@ namespace bsqlite
 /// No descriptor that can reach the caller enters the query engine. A batch
 /// owns its TSV until the last statement and snapshot check both succeed.
 struct Output {
+    index_root: u32 = 0,
     destination: Destination = .Tsv,
     cells: Vec<OwnedVal> = [],
     returning: Spool = spool_new(),

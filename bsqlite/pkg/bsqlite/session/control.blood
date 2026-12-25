@@ -906,6 +906,10 @@ priv fn parse_control(sql: [u8]) -> Control fails { Error } {
         end_statement(p)?
         return .Vacuum
     }
+    if p.consume("EXPLAIN") {
+        if !p.consume("QUERY") || !p.consume("PLAN") || !(is_read(sql, p.peek()) || p.word("DELETE") || p.word("UPDATE")) { fail .Unsupported }
+        return .Explain(std.text.from_utf8_slice(sql[p.peek().off..sql.len]) ?? "")
+    }
     if p.word("ALTER") || p.word("ATTACH") || p.word("DETACH") || p.word("EXPLAIN") ||
         p.word("ANALYZE") { fail Error.Unsupported }
     fail Error.Sql { at: first.off }

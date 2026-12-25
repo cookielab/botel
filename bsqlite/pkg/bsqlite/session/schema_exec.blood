@@ -691,7 +691,7 @@ priv fn ss_reads_pages(op: Control, b: [u8], t: Token) -> bool {
             .IntegrityCheck,
         .Begin(mode) => mode is .Immediate || mode is .Exclusive,
         .Vacuum => true,
-        .Reindex(_) => true,
+        .Explain | .Reindex(_) => true,
         _ => false,
     }
 }
@@ -807,6 +807,7 @@ priv fn run_statements(mut s: Session, sql: str, header: bool, mut out: Output) 
         let extent = sql_extent(b, start.off)?
         let end = extent.end
         clear_pager_err(mut s.pager)
+        out.index_root = 0
         let result = try ss_execute(mut s, sql[start.off..end], header, mut out, .Some(insert_tail(extent, start.off)))
         res = staged_outcome(result, mut out)?
         at = end + 1
@@ -859,7 +860,13 @@ pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: st
 /// reader that hung up fails `BrokenPipe`. SQL dates use the UTC time the script starts,
 /// read once from `std.sys.Clock`.
 pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
-    let .Some(s) = open_script(path, sql, scratch)? else { return ss_none() }
+    let (result, _) = execute_script_plan(path, sql, header, scratch)?
+    result
+}
+
+/// Also return the selected secondary index for the final statement.
+pub fn execute_script_plan(path: str, sql: str, header: bool, scratch: str) -> (Outcome, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let .Some(s) = open_script(path, sql, scratch)? else { return (ss_none(), "") }
     defer close_session(move s)
     s.pager.clock_wall_ns = .Some(std.sys.Clock.wall().ns)
     let out = Output.staged(scratch)
@@ -868,5 +875,10 @@ pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> 
     abort_session(mut s)?
     check_lease(s.pager)?
     out.publish_stdio()?
-    res
+    if res.plan is .IndexEq | .IndexRange | .IndexScan && s.catalog is .Some(cat) {
+        for ix in cat.schema.indexes {
+            if ix.root == out.index_root { return (res, ix.name.clone()) }
+        }
+    }
+    (res, "")
 }
