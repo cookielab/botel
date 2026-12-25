@@ -139,7 +139,7 @@ priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output)
         .Schema(sql) => change_schema(mut s, sql)?
         .Vacuum => {
             require_writer(mut s)?
-            if current_head(s.pager).rest.incremental != 0 { fail Error.Unsupported }
+            if current_head(s.pager).rest.incremental != 0 && !s.settings.vacuum_to_none { fail Error.Unsupported }
             if in_transaction(s.pager) { fail Error.Transaction }
             let shared = s.pager.lease.access is .SharedWriter
             let rb = !shared && is_rollback_dynamic(s.pager) && s.pager.files.main is .Some(_)
@@ -490,6 +490,7 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
             let boundary = open_write_boundary(mut s)?
             try {
                 if op is .SetAutoVacuum(on) {
+                    s.settings.vacuum_to_none = !on
                     if page_count(s.pager) <= 1 {
                         map_root(mut s.pager, if on { 1 } else { 0 })?
                     }
