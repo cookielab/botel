@@ -2,3 +2,6 @@
 build/
 sqlite/lib/
 node_modules/
+
+CLAUDE.local.md
+AGENTS.override.md
