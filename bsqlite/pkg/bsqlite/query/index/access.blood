@@ -243,7 +243,7 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
         if !name_eq(ix.table, src.name) { continue }
         if src.hint is .Force(name) && !name_eq(ix.name, name) { continue }
         let is_partial: bool = ix.predicate.len > 0
-        if is_partial && (!forced || !partial_index_implied(s, ix, q, t)) {
+        if is_partial && ((!forced && ix.layout.expressions.is_empty()) || !partial_index_implied(s, ix, q, t)) {
             if forced { fail Error.Unsupported }
             continue
         }
@@ -258,9 +258,12 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
         }
         if q.filter is .Some(fe) && ix.layout.keys.len() > 0 {
             let strip = ExprStripSet {}
-            if narrow_keys(q, t, ix.layout.keys.view_of(), fe, false, mut strip) is .Some(access) {
+            if narrow_layout(q, t, ix.layout, fe, false, mut strip) is .Some(access) {
                 plan.access = access
-                if !is_partial {
+                if is_partial && !forced {
+                    let sc = access_score(access, false, false, ix.layout.keys.len())
+                    if sc > best_score { best_score = sc; best = .Some(plan) }
+                } else if !is_partial {
                     plan.unique_eq = ix.unique && is_full_eq_access(access, ix.layout.keys.len())
                     plan.all_stripped = expr_all_stripped(q, fe, strip)
                     let ord_bonus: u64 = if plan.all_stripped && !has_second_phase(plan) &&
@@ -354,7 +357,7 @@ priv fn plan_param_index(s: Schema, q: Query, t: TableRef, fe: ExprId) -> Option
         if !name_eq(ix.table, src.name) || ix.predicate.len > 0 || ix.layout.arity == 0 || ix.root < 2 { continue }
         if ix.layout.keys.len() == 0 { continue }
         let strip = ExprStripSet {}
-        if narrow_keys(q, t, ix.layout.keys.view_of(), fe, true, mut strip) is .Some(access) {
+        if narrow_layout(q, t, ix.layout, fe, true, mut strip) is .Some(access) {
             let sc = access_score(access, false, ix.unique, ix.layout.keys.len())
             if sc > best_score {
                 let tail: IndexTail = if t.without_rowid { .Primary(i) } else { .Rowid }

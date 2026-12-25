@@ -888,6 +888,13 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
 /// no index applies or an unforced, untrimmed probe reaches `probe_budget` with
 /// `acc` and `out` untouched.
 priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
+    if index is .Some(ix) {
+        let slots = covering_slots(s, t, q, ix)
+        if !slots.is_empty() {
+            scan_covering(mut p, q, ix, slots.view_of(), mut acc, mut out)?
+            return .Done(index_plan(ix))
+        }
+    }
     let probed = probe_physical_index(mut p, q, t, s, index)?
     match move probed {
         .Empty(range) => .Done(Plan.RowidRange(range)),

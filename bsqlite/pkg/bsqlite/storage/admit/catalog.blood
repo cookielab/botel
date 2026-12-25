@@ -1040,7 +1040,7 @@ priv fn read_catalog_with_key(mut p: Pager, at: VisibilityAt, hash_key: std.cryp
             let id = TreeId { raw: trees.len().to_u32() }
             let unique = reader_unique(t, ix, s.tables.len(), ti, mut defs, hash_key)
             let pred: Option<Query> = if ix.predicate.len > 0 { .Some(bind_partial_expr(t, ix.predicate)?) } else { .None }
-            trees.push(secondary_spec(t, ix.layout.keys, unique, IndexId { raw: ii.to_u32() }, id, catalog_root(p, ix.root)?, pred))
+            trees.push(secondary_spec(t, ix.layout, unique, IndexId { raw: ii.to_u32() }, id, catalog_root(p, ix.root)?, pred))
             if unique is .Terms { s.indexes[ii].unique = true }
             secondaries.push(id)
         }

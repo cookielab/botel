@@ -187,7 +187,7 @@ priv fn mu_resolve(mut p: Pager, primary: TreeSpec, t: Table, ix: TreeSpec, entr
         .Record(buf.view_of(), primary.order.len().to_u32())
     }
     let row = mu_load(mut p, primary, t, key, mut d)?
-    put_record(row.vals.view_of(), row.id, ix.slots.view_of(), mut buf)?
+    put_tree_record(t, ix, row, mut buf)?
     if !mu_bytes(entry, buf.view_of()) &&
         !mu_certify_entry_eq(t, ix, buf.view_of(), entry, mut d.left, mut d.right)? {
         fail Error.Corrupt
@@ -216,6 +216,26 @@ priv fn mu_matches(q: Query, t: Table, row: WriteRow, mut tmp: std.bytes.Bytes, 
     let tuple = mu_tuple(t, row)?
     tmp.clear()
     predicate(q, mu_view(writable_ref(t), tuple, row.id, [], sql), expr, mut tmp)? is .True
+}
+
+/// The extra values exist only while encoding a secondary record. Nothing
+/// in the table record, SELECT * or the table column numbering changes.
+priv fn put_tree_record(t: Table, spec: TreeSpec, row: WriteRow, mut out: std.bytes.Bytes) fails { Error } {
+    if spec.expressions.is_empty() {
+        put_record(row.vals.view_of(), row.id, spec.slots.view_of(), mut out)?
+        return
+    }
+    let tuple = mu_tuple(t, row)?
+    let view = mu_view(writable_ref(t), tuple, row.id, [], SqlState {})
+    view.sql.schema = true
+    let vals = row.vals.clone()
+    let tmp = std.bytes.Bytes.new()
+    for expr in spec.expressions {
+        tmp.clear()
+        vals.push(eval_generated(expr, view, .Blob, mut tmp)?)
+    }
+    record_budget(vals.view_of(), row.id, spec.slots.view_of())?
+    put_record(vals.view_of(), row.id, spec.slots.view_of(), mut out)?
 }
 
 /// Evaluate a partial index predicate for one row.
@@ -421,7 +441,7 @@ priv fn mu_pk_scan_affinity(mut p: Pager, cat: Catalog, primary: TreeSpec, t: Ta
             if mu_matches(q, t, row, mut e.result, sql)? {
                 if verify is .Some(id) {
                     let ix = cat.trees[id.raw]
-                    encode_record_into(row, ix.slots.view_of(), mut work.key_buf)?
+                    put_tree_record(t, ix, row, mut work.key_buf.bytes)?
                     mu_require(mut p, t, ix, work.key_buf.bytes.view_of(), mut e.decode)?
                 }
                 mu_locator(primary, row, mut e.row)?
@@ -449,7 +469,7 @@ priv fn mu_pk_prefix_scan(mut p: Pager, cat: Catalog, primary: TreeSpec, t: Tabl
             if mu_matches(q, t, row, mut e.result, live_sql(p))? {
                 if verify is .Some(id) {
                     let ix = cat.trees[id.raw]
-                    encode_record_into(row, ix.slots.view_of(), mut work.key_buf)?
+                    put_tree_record(t, ix, row, mut work.key_buf.bytes)?
                     mu_require(mut p, t, ix, work.key_buf.bytes.view_of(), mut e.decode)?
                 }
                 mu_locator(primary, row, mut e.row)?
@@ -474,7 +494,7 @@ priv fn mu_pk_prefix_scan(mut p: Pager, cat: Catalog, primary: TreeSpec, t: Tabl
         if mu_matches(q, t, row, mut e.result, sql)? {
             if verify is .Some(id) {
                 let ix = cat.trees[id.raw]
-                encode_record_into(row, ix.slots.view_of(), mut work.key_buf)?
+                put_tree_record(t, ix, row, mut work.key_buf.bytes)?
                 mu_require(mut p, t, ix, work.key_buf.bytes.view_of(), mut e.decode)?
             }
             mu_locator(primary, row, mut e.row)?
@@ -503,7 +523,7 @@ priv fn mu_primary(mut p: Pager, cat: Catalog, table: TableId, q: Query, verify:
         if mu_matches(q, t, row, mut e.result, live_sql(p))? {
             if verify is .Some(id) {
                 let ix = cat.trees[id.raw]
-                encode_record_into(row, ix.slots.view_of(), mut work.key_buf)?
+                put_tree_record(t, ix, row, mut work.key_buf.bytes)?
                 mu_require(mut p, t, ix, work.key_buf.bytes.view_of(), mut e.decode)?
             }
             mu_locator(primary, row, mut e.row)?
@@ -652,7 +672,7 @@ priv fn mu_pick_range(cat: Catalog, p: Pager, table: TableId, q: Query, facts: E
     let best_rank = 0u32
     for tree in secondaries {
         let ix = cat.trees[tree.raw]
-        if ix.partial is .Some || ix.slots.len() == 0 || ix.order.len() == 0 { continue }
+        if !ix.expressions.is_empty() || ix.partial is .Some || ix.slots.len() == 0 || ix.order.len() == 0 { continue }
         if ix.order[0].field != 0 || !(ix.order[0].coll is .Binary) || !(ix.order[0].direction is .Asc) { continue }
         let .Column(column) = ix.slots[0] else { continue }
         if is_rowid_col(tref, column.raw) || !(column_affinity(tref, column.raw) is .Integer) { continue }
@@ -775,7 +795,7 @@ priv fn mu_find_index_prefix(cat: Catalog, table: TableId, q: Query, expr: ExprI
     let best_rank = 0u64
     for tree in cat.tables[table.raw].secondaries {
         let ix = cat.trees[tree.raw]
-        if ix.partial is .Some || ix.slots.len() == 0 || ix.order.len() == 0 { continue }
+        if !ix.expressions.is_empty() || ix.partial is .Some || ix.slots.len() == 0 || ix.order.len() == 0 { continue }
         let cur: Vec<OwnedVal> = []
         for idx in 0..ix.order.len() {
             let term = ix.order[idx]
@@ -985,7 +1005,7 @@ priv fn mu_select(mut p: Pager, cat: Catalog, table: TableId, q: Query, facts: E
         let bound = class_bound(facts, table, column, x)
         for tree in cat.tables[table.raw].secondaries {
             let ix = cat.trees[tree.raw]
-            if ix.partial is .Some { continue }
+            if !ix.expressions.is_empty() || ix.partial is .Some { continue }
             if ix.slots.len() == 0 || ix.slots[0] != .Column(column) || !(ix.order[0].coll is .Binary) { continue }
             if mu_scan_index(mut p, cat, q, MuScanSpec { table, tree, mode: .Exact([.Int(x)], bound) }, mut e, mut work)? is .Some(n) {
                 return .Bounded(tree, n)
@@ -1040,7 +1060,7 @@ priv fn mu_select_for_modify(mut p: Pager, cat: Catalog, table: TableId, q: Quer
             let bound = class_bound(facts, table, column, x)
             for tree in cat.tables[table.raw].secondaries {
                 let ix = cat.trees[tree.raw]
-                if ix.partial is .Some { continue }
+                if !ix.expressions.is_empty() || ix.partial is .Some { continue }
                 if ix.slots.len() == 0 || ix.slots[0] != .Column(column) || !(ix.order[0].coll is .Binary) { continue }
                 if !mu_coverage_exact(cat, p, facts, ix) {
                     if mu_scan_index(mut p, cat, q, MuScanSpec { table, tree, mode: .Exact([.Int(x)], bound) }, mut e, mut work)? is .Some(n) {

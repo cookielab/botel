@@ -15,7 +15,7 @@ priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram
     if rules.strict.len() != 0 && rules.strict.len() != ncols { return false }
     let sec = cat.trees[fast.unique_tree.raw]
     let .Terms(n_terms) = sec.unique else { return false }
-    if sec.partial is .Some || !mu_coverage_exact(cat, s.pager, s.facts, sec) { return false }
+    if !sec.expressions.is_empty() || sec.partial is .Some || !mu_coverage_exact(cat, s.pager, s.facts, sec) { return false }
     let usable = s.pager.pool.geometry.usable
     let sec_max = tr_index_max_local(s.pager.pool.geometry)
     if usable < 35 || sec_max == 0 { return false }
@@ -427,7 +427,7 @@ priv fn fast_update_checked_plan(cat: Catalog, m: Mutation, units: [TriggerUnit]
         let in_rules = for rs in rules.secondaries { if rs == sid { break true } } else { false }
         if !in_rules { return .None }
         let sec = cat.trees[sid.raw]
-        if !(sec.kind is .Secondary) || sec.partial is .Some { return .None }
+        if !(sec.kind is .Secondary) || !sec.expressions.is_empty() || sec.partial is .Some { return .None }
         let sslots = sec.slots.view_of()
         if sslots.len() < 2 || sslots.len() - 1 > FD_MAX_SEC_COLS { return .None }
         if !(sslots[sslots.len() - 1] is .Rowid) { return .None }
@@ -737,7 +737,7 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
     let max_local = usable - 35
     if fast.has_sec {
         let sec = cat.trees[fast.sec_tree.raw]
-        if sec.partial is .Some || !mu_coverage_exact(cat, s.pager, s.facts, sec) { return false }
+        if !sec.expressions.is_empty() || sec.partial is .Some || !mu_coverage_exact(cat, s.pager, s.facts, sec) { return false }
         if tr_index_max_local(s.pager.pool.geometry) == 0 { return false }
     }
     let none_sets: [FastSet; 0] = []

@@ -14,6 +14,7 @@ priv struct TreeSpec {
     priv id: TreeId, priv root: PageId, priv kind: TreeKind,
     priv slots: Vec<Field>, priv order: Vec<SortTerm>, priv unique: UniquePrefix,
     priv partial: Option<Query> = .None,
+    priv expressions: Vec<Query> = [],
 }
 priv struct Rules {
     priv primary: TreeId, priv secondaries: Vec<TreeId>,
@@ -982,7 +983,7 @@ priv fn secondary_sink(spec: TreeSpec, t: Table, rules: Rules) -> AdmitSink {
     let sink = admit_sink()
     let strict = rules.strict.len() != 0
     for i in 0..spec.slots.len() {
-        if spec.slots[i] is .Column(col) {
+        if spec.slots[i] is .Column(col) && col.raw.to_u64() < t.cols.len() {
             if t.without_rowid && t.cols[col.raw].pk { require_slot(mut sink, i) }
             if strict { sink.strict.push(rules.strict[col.raw]) }
         } else if strict { sink.strict.push(.Any) }
@@ -1625,9 +1626,10 @@ priv fn primary_spec(t: Table, primary: [IndexKey], tid: TableId, id: TreeId, ro
 /// `keys` is the physical layout, including any missing clustered PK terms.
 /// Only the declared prefix decides UNIQUE. The signed rowid locator of a
 /// rowid secondary is always ascending.
-priv fn secondary_spec(t: Table, keys: [IndexKey], unique: UniquePrefix, iid: IndexId, id: TreeId, root: PageId, partial: Option<Query>) -> TreeSpec {
+priv fn secondary_spec(t: Table, layout: IndexLayout, unique: UniquePrefix, iid: IndexId, id: TreeId, root: PageId, partial: Option<Query>) -> TreeSpec {
     let slots: Vec<Field> = []
     let order: Vec<SortTerm> = []
+    let keys = layout.keys.view_of()
     for k in keys {
         order.push(sort_term(k, slots.len()))
         slots.push(.Column(ColumnId { raw: k.column }))
@@ -1636,7 +1638,7 @@ priv fn secondary_spec(t: Table, keys: [IndexKey], unique: UniquePrefix, iid: In
         order.push(SortTerm { field: slots.len().to_u32(), coll: .Binary, direction: .Asc })
         slots.push(.Rowid)
     }
-    TreeSpec { id, root, kind: .Secondary(iid), slots, order, unique, partial: partial.clone() }
+    TreeSpec { id, root, kind: .Secondary(iid), slots, order, unique, partial: partial.clone(), expressions: layout.expressions.clone() }
 }
 
 priv fn admit_owner(defs: [WriteDef], name: str) -> Option<u64> {

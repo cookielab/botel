@@ -1,0 +1,21 @@
+namespace bsqlite
+
+test "expression indexes maintain partial, covering and mixed keys" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/expr.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY,k TEXT,v TEXT);
+            INSERT INTO a VALUES(1,'m','x'),(2,'m','y');
+            CREATE INDEX i ON a(k, substr(v,1,64), octet_length(v), id);
+            CREATE INDEX p ON a(substr(v,instr(v,'a'),428)) WHERE k='m';")?
+        let (rows, plan) = isp_query_tsv(mut db, "SELECT id FROM a WHERE k='m' AND substr(v,1,64)='y'")?
+        assert rows == "2\n" && plan is .IndexEq
+        let _ = db.exec("UPDATE a SET v='ha' WHERE id=2;
+            INSERT INTO a VALUES(1,'m','hé') ON CONFLICT(id) DO UPDATE SET v=excluded.v;
+            DELETE FROM a WHERE id=2; INSERT INTO a VALUES(3,'z',NULL)")?
+        let (more, range) = isp_query_tsv(mut db, "SELECT substr(v,1,64),octet_length(v),id FROM a WHERE k='m' AND substr(v,1,64)>'a'")?
+        assert more == "hé\t3\t1\n" && range is .IndexRange
+        assert tpd_fmt(db.query_params("SELECT id FROM a WHERE k=? AND substr(v,1,64)=?", [.Text(b"m".to_vec()), .Text(std.bytes.of_str("hé"))])?) == "1"
+        assert tpd_fmt(db.query("PRAGMA integrity_check")?) == "ok"
+    }
+}

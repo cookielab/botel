@@ -171,7 +171,7 @@ test "write_index canonicalizes and keeps key direction and collation" {
     assert ix.layout.keys[1].coll is .Binary
 }
 
-test "write_index accepts partial indexes and refuses expression indexes" {
+test "write_index accepts partial indexes and refuses unsupported expressions" {
     let d: WriteDef = write_table("CREATE TABLE t(a INT, b INT)")?
     let partial = write_index("CREATE INDEX i ON t(a) WHERE a > 0", d.table)?
     assert partial.predicate == "a > 0"

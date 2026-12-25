@@ -506,6 +506,8 @@ pub struct IndexKey {
 priv struct IndexLayout {
     priv arity: u64,
     priv keys: Vec<IndexKey>,
+    // Expression slots follow declared columns, in expression order.
+    priv expressions: Vec<Query> = [],
 }
 
 /// A bare NULL is a constant even if the table declares "null". Neither
@@ -575,7 +577,7 @@ priv fn normalize_desc(mut keys: Vec<IndexKey>, format: u32) {
 
 priv fn primary_layout(def: WriteDef, ix: DbIndex) -> IndexLayout {
     let keys: Vec<IndexKey> = secondary_keys(def, ix)
-    IndexLayout { arity: keys.len(), keys }
+    IndexLayout { arity: keys.len(), keys, expressions: ix.layout.expressions.clone() }
 }
 
 priv enum CachedDef { Unparsed, Failed, Ready(WriteDef) }
@@ -628,6 +630,9 @@ priv fn index_layout(s: Schema, ix: DbIndex, format: u32, mut defs: Vec<CachedDe
     let keys: Vec<IndexKey> = []
     for item in items {
         let .Some(key) = index_key(t, b, item, format >= 4) else {
+            if format >= 4 && (try write_index(ix.sql, t)) is .Ok(bound) {
+                return bound.layout
+            }
             return IndexLayout { arity: items.len(), keys: [] }
         }
         keys.push(key)
