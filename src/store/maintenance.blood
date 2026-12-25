@@ -416,10 +416,13 @@ priv fn evict_pages(retention: Retention, now_ms: i64) -> bool needs { sql.Db } 
             ${first.period.saturating_mul(PERIOD_MS)} AS points,
             ${batch_end("error_events WHERE page_bytes > 0", "timestamp_ms", "timestamp_ms, event_id", PAGES_AHEAD)} AS errors
     ".query_one<Ends>()?
-    delete_ended_of(true, first)?
-        || delete_traces(sql"page_bytes > 0 AND ended_at_ms <= min(${ends.logs}, ${ends.points}, ${ends.errors}) ORDER BY ended_at_ms", PAGE_BATCH, max_bytes)?
+    if delete_points(sql"period = ${first.period} AND series_id < 0 AND ${ends.points} <= min(${ends.traces}, ${ends.logs}, ${ends.errors})", max_bytes)? {
+        // At once, because a metric is listed as long as it has a series.
+        let _ = delete_ended_of(true, first_point(true, std.i64.MIN)? ?? FirstPoint { period: std.i64.MAX, series_id: std.i64.MIN })?
+        return true
+    }
+    delete_traces(sql"page_bytes > 0 AND ended_at_ms <= min(${ends.logs}, ${ends.points}, ${ends.errors}) ORDER BY ended_at_ms", PAGE_BATCH, max_bytes)?
         || delete_logs(sql"page_bytes > 0 AND timestamp_ms <= min(${ends.traces}, ${ends.points}, ${ends.errors})", PAGE_BATCH, max_bytes)?
-        || delete_points(sql"period = ${first.period} AND series_id < 0 AND ${ends.points} <= min(${ends.traces}, ${ends.logs}, ${ends.errors})", max_bytes)?
         || delete_errors(sql"page_bytes > 0 AND timestamp_ms <= min(${ends.traces}, ${ends.logs}, ${ends.points})", max_bytes)?
 }
 

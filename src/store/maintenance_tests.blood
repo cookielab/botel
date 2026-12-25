@@ -1182,3 +1182,25 @@ test "a page makes room for many small traces at once" {
         }
     }
 }
+
+test "a metric of a page is gone with its last point, also if there is room again" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+                set_up()?
+                // Older points of a service keep the usual cleanup of series from getting there.
+                let _ = ingest_metrics([own_point("service", -9_000_000, false)])?
+                for i in 0..40 { for j in 0..30 { let _ = ingest_metrics([own_point("$i $j", i.to_i64() * 200_000 - 8_000_000, true)])? } }
+            } }? }
+            // After every step, because each can be the last one before there is room.
+            while provide { sqlite.Connection(.Upkeep) } { run_step(.EvictPages, Retention { max_size_mb: 1, ..default_retention() }, NOW)? } {
+                let left = rows_left()?
+                assert left[4][1] == left[3][1]
+            }
+            let left = rows_left()?
+            assert left[3][1] > 0 && left[3][1] < 1200 && left[4][1] == left[3][1]
+        }
+    }
+}
