@@ -69,6 +69,7 @@ Not included: PromQL, scraping, alerts, saved dashboards, exemplars, metrics in 
 |---|---|---|---|
 | 4.1 | Envelope endpoint, DSN parsing, compressed bodies, CORS on this route only, errors with grouping, errors API | 1.9, 2.1 | Real SDKs report handled and unhandled errors, one of them from a real browser page. Bad envelopes fail safely. Query endpoints stay closed to other origins |
 | 4.2 | Sentry transactions, spans, logs and metrics mapped into the existing stores | 3.1b, 4.1 | A browser page using Sentry calls a Node service using OTLP, and both appear in one trace with the error on its span |
+| 4.2b | Blood 0.0.22 | 4.2 | `mise run ci` passes from a fresh clone. The benchmarks lose nothing that matters. Databases of both versions open with the other one |
 | 4.3 | Errors in the web UI, CLI and MCP. Botel's web UI reports to Botel | 1.11, 4.2 | Playwright throws an error in the web UI and finds it on the errors page |
 
 - Stored items: `event`, `transaction`, `span`, `log`, `trace_metric`. Every other type is accepted, counted and discarded.
