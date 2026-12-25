@@ -346,7 +346,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     let index: Option<IndexPlan> = choose_index(s, q, t)?
     // Drop an unforced order-only secondary scan whose LIMIT + OFFSET exceeds
     // probe_budget so we neither waste index probes nor bypass fast_topk.
-    if index is .Some(ix) && ix.access is .All && !(ix.tail is .Clustered) &&
+    if index is .Some(ix) && ix.access is .All && !(ix.tail is .Clustered) && !q.has_agg &&
         !(q.sources[0].hint is .Force) &&
         trim_index_order(s, q, t, ix, probe_budget(p)) is .None {
         index = .None

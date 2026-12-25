@@ -3307,3 +3307,17 @@ test "correlated WHERE accepts unqualified inner columns across forms, aliases, 
         assert tp_rows(mut db, "SELECT id FROM mum WHERE 300 = (SELECT sum(val) FROM kid WHERE parent = mum.id)") == "1"
     }
 }
+
+test "recursive queues deduplicate cycles and seek the next distinct key" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE a(k TEXT); CREATE INDEX i ON a(k);
+            INSERT INTO a VALUES(NULL),('m'),('m'),('n')")?
+        assert r9_sql("/db", "WITH RECURSIVE x AS (SELECT 1 q), n(i) AS (SELECT q FROM x UNION ALL SELECT i+1 FROM n WHERE i<3) SELECT i FROM n")? == "1\n2\n3\n"
+        assert r9_sql("/db", "WITH RECURSIVE n(i) AS (VALUES(1) UNION SELECT 3-i FROM n) SELECT i FROM n")? == "1\n2\n"
+        assert r9_sql("/db", "WITH RECURSIVE n(k) AS (SELECT min(k) FROM a UNION ALL SELECT (SELECT min(a.k) FROM a WHERE a.k>n.k) FROM n WHERE n.k IS NOT NULL) SELECT k FROM n WHERE k IS NOT NULL")? == "m\nn\n"
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        assert db.query("SELECT min(k) FROM a WHERE k>'m'")?.outcome.plan is .IndexRange
+        assert (try db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT i FROM n")) is .Err(.ResourceLimit)
+    }
+}

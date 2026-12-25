@@ -229,6 +229,14 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
     }
     let src: Source = q.sources[0]
     let forced: bool = src.hint is .Force
+    if !t.without_rowid && !(src.hint is .Table) && q.filter is .None && minimum_key(q, t) is .Some(key) {
+        for ix in s.indexes {
+            if src.hint is .Force(name) && !name_eq(name, ix.name) { continue }
+            if ix.root >= 2 && name_eq(ix.table, src.name) && matches_minimum(ix, key) {
+                return .Some(IndexPlan { tail: .Rowid, root: ix.root, arity: ix.layout.arity, access: .All, all_stripped: true })
+            }
+        }
+    }
     let order_only: bool = !forced && q.filter is .None && q.order.len() > 0 && q.limit is .Some &&
         !q.has_per_row_sub && !has_win_syntax(q)
     if src.hint is .Table || (!forced && q.filter is .None && !order_only) { return .None }

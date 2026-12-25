@@ -29,7 +29,32 @@ priv fn narrow_layout(q: Query, t: TableRef, layout: IndexLayout, fe: ExprId, pa
     narrow_keys(bound, t, layout.keys.view_of(), fe, params, mut strip)
 }
 
+/// A scalar MIN over the leading ascending key needs just the first
+/// non-null entry in the qualifying range, including for correlated probes.
+priv fn minimum_key(q: Query, t: TableRef) -> Option<IndexKey> {
+    if !q.has_agg || q.agg_args.len() != 1 || q.cols.len() != 1 || q.group_by.len() > 0 ||
+        q.order.len() > 0 || q.having is .Some || q.defer_filter is .Some || q.defer_key_err ||
+        q.has_per_row_sub || has_win_syntax(q) || !(q.exprs[q.cols[0].expr.raw].kind is .Agg) { return .None }
+    let spec = q.agg_args[0]
+    if !(spec.func is .Min) || spec.filter is .Some { return .None }
+    let .Some(e) = spec.arg else { return .None }
+    let .Col(ci) = q.exprs[e.raw].kind else { return .None }
+    if ci.to_u64() >= t.cols.len || t.cols[ci].affinity is .Real { return .None }
+    .Some(IndexKey { column: ci, coll: expr_coll(q, e), desc: false })
+}
+
+priv fn matches_minimum(ix: DbIndex, key: IndexKey) -> bool {
+    if ix.layout.keys.is_empty() || ix.predicate.len > 0 { return false }
+    let first = ix.layout.keys[0]
+    !first.desc && first.column == key.column && first.coll == key.coll
+}
+
 priv fn covering_slots(s: Schema, t: TableRef, q: Query, plan: IndexPlan) -> Vec<u64> {
+    if plan.tail is .Rowid && plan.all_stripped && !has_second_phase(plan) && minimum_key(q, t) is .Some(key) {
+        for ix in s.indexes {
+            if ix.root == plan.root && matches_minimum(ix, key) { return [0] }
+        }
+    }
     if !(plan.tail is .Rowid) || (!plan.all_stripped && q.filter is .Some) ||
         q.has_agg || q.has_per_row_sub || q.order.len() != 0 || q.row_order is .Some ||
         q.defer_filter is .Some || has_second_phase(plan) || has_win_syntax(q) { return [] }
@@ -72,7 +97,7 @@ priv fn scan_covering(mut p: Pager, q: Query, plan: IndexPlan, slots: [u64], mut
     projected.filter = .None
     let cols: Vec<ColSpec> = []
     for i in 0..slots.len {
-        let id = projected.cols[i].expr
+        let id = if projected.has_agg && projected.agg_args[0].arg is .Some(e) { e } else { projected.cols[i].expr }
         projected.exprs[id.raw].kind = .Col(i.to_u32())
         cols.push(result_column("", .Blob, .Binary, slots[i]))
     }
@@ -90,8 +115,10 @@ priv fn scan_covering(mut p: Pager, q: Query, plan: IndexPlan, slots: [u64], mut
             page[cell.payload_off..(cell.payload_off + cell.local)]
         } else { c.scratch.view_of() }
         rec_fill(payload, plan.arity + 1, mut c.rec)?
+        if q.has_agg && rec_val(payload, c.rec, 0)? is .Null { continue }
         let row = RowView { table, payload, types: c.rec.types.view_of(), offsets: c.rec.offs.view_of(),
                             values: [], aggs: [], rowid: 0, sql: live_sql(p) }
         emit(mut p, projected, row, no_tail(), mut acc, mut out)?
+        if q.has_agg { break }
     }
 }
