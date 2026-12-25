@@ -14,8 +14,11 @@ priv const MAX_CRUMBS: u64 = 20
 priv const STACK_ROOM: u64 = 24_000
 priv const MAX_MESSAGE: u64 = 2000
 priv const MAX_SHORT_TEXT: u64 = 300
-/// The bytes of a source line, around the column.
-priv const MAX_LINE: u64 = 200
+/// The bytes of a source line. The SDK for Node cuts lines itself, around the place that failed.
+priv const MAX_LINE: u64 = 600
+/// The lines before the one that failed, and after it.
+priv const MAX_LINES: u64 = 10
+priv const MAX_LEFT_OUT: u64 = 60
 
 /// How many bytes a part may still take.
 priv struct Space {
@@ -44,8 +47,40 @@ priv fn Space.cut(mut space: Space, text: str, max: u64) -> str {
 
 priv fn Space.cut_some(mut space: Space, text: Option<str>, max: u64) -> Option<str> { if text is .Some(found) { .Some(space.cut(found, max)) } else { .None } }
 
+/// Adds what is missing to the list, once.
+priv fn note(mut left_out: Vec<str>, what: str) {
+    let name = what[..std.text.floor_char_boundary(what, 200)].clone()
+    if left_out.contains(name) { return }
+    if left_out.len() < MAX_LEFT_OUT { left_out.push(name) } else if left_out.len() == MAX_LEFT_OUT { left_out.push("others") }
+}
+
+/// Names the fields of an object that aren't in `shown`. `place` comes before each name.
+priv fn note_others(object: std.json.Cursor, shown: Vec<str>, place: str, mut left_out: Vec<str>) {
+    let fields = object
+    while left_out.len() <= MAX_LEFT_OUT && (fields.next_field() ?? .None) is .Some(field) {
+        let name = field.key_str() ?? ""
+        if !shown.contains(name) && !((field.value.kind() ?? .Null) is .Null) { note(mut left_out, "$place$name") }
+    }
+}
+
 /// The JSON of a value.
 priv fn json_of(value: std.json.Cursor) -> str { std.text.from_utf8_slice(value.raw() ?? []) ?? "null" }
+
+/// Writes the fields of an object that aren't in `written`, in the way of `write_short`.
+priv fn write_fields(mut w: std.json.Writer, object: std.json.Cursor, written: Vec<str>, depth: u64, mut space: Space) {
+    let (fields, count): (std.json.Cursor, u64) = (object, 0)
+    while (fields.next_field() ?? .None) is .Some(field) {
+        if written.contains(field.key_str() ?? "") { continue }
+        let key = space.cut(field.key_str() ?? "", MAX_SHORT_TEXT)
+        if count == 30 || depth == 0 || !space.take(key) {
+            space.is_cut = true
+            break
+        }
+        w.key(key)
+        write_short(mut w, field.value, depth - 1, mut space)
+        count += 1
+    }
+}
 
 /// Writes a value with short texts and few entries, as long as there is space.
 priv fn write_short(mut w: std.json.Writer, value: std.json.Cursor, depth: u64, mut space: Space) {
@@ -56,17 +91,7 @@ priv fn write_short(mut w: std.json.Writer, value: std.json.Cursor, depth: u64, 
         },
         .Object => {
             w.begin_object()
-            let (fields, count): (std.json.Cursor, u64) = (value, 0)
-            while (fields.next_field() ?? .None) is .Some(field) {
-                let key = space.cut(field.key_str() ?? "", MAX_SHORT_TEXT)
-                if count == 30 || depth == 0 || !space.take(key) {
-                    space.is_cut = true
-                    break
-                }
-                w.key(key)
-                write_short(mut w, field.value, depth - 1, mut space)
-                count += 1
-            }
+            write_fields(mut w, value, [], depth, mut space)
             w.end_object()
         },
         .Array => {
@@ -100,60 +125,62 @@ priv fn part(event: std.json.Cursor, name: str, bytes: u64, mut left_out: Vec<st
     let .Some(value) = field(event, name) else { return "null" }
     let (w, space) = (std.json.Writer.new(), Space { bytes })
     write_short(mut w, value, 6, mut space)
-    if space.is_cut { left_out.push("parts of $name") }
+    if space.is_cut { note(mut left_out, "parts of $name") }
     w.finish()
 }
 
-/// A source line, or its part around the column if it is long, as in minified code.
-priv fn source_line(line: str, column: u64) -> str {
-    if line.len() <= MAX_LINE { return line.clone() }
-    let middle = std.num.min(column, line.len())
-    let start = std.text.floor_char_boundary(line, if middle > MAX_LINE / 2 { middle - MAX_LINE / 2 } else { 0 })
-    let end = std.text.floor_char_boundary(line, std.num.min(start + MAX_LINE, line.len()))
-    "…${line[start..end]}…"
-}
-
 /// The lines around the one that failed, which has a `>`.
-priv fn source(frame: std.json.Cursor) -> Option<str> {
+priv fn source(frame: std.json.Cursor, mut space: Space) -> Option<str> {
     let failed = text(frame, "context_line")?
-    let column = (try frame.u64_or("colno", 0)).ok() ?? 0
     let lines: Vec<str> = []
     if field(frame, "pre_context") is .Some(found) {
-        for line in last_items(found, 3).0 { lines.push("  ${source_line(std.json.Cursor.new(line).as_str() ?? "", 0)}") }
+        let (before, skipped) = last_items(found, MAX_LINES)
+        if skipped > 0 { space.is_cut = true }
+        for line in before { lines.push("  ${space.cut(std.json.Cursor.new(line).as_str() ?? line, MAX_LINE)}") }
         lines.reverse()
     }
-    lines.push("> ${source_line(failed, column)}")
+    lines.push("> ${space.cut(failed, MAX_LINE)}")
     if field(frame, "post_context") is .Some(found) {
         let (list, count): (std.json.Cursor, u64) = (found, 0)
-        while count < 3 && next(mut list) is .Some(line) {
-            lines.push("  ${source_line(line.as_str() ?? "", 0)}")
+        while next(mut list) is .Some(line) {
+            if count == MAX_LINES {
+                space.is_cut = true
+                break
+            }
+            lines.push("  ${space.cut(line.as_str() ?? json_of(line), MAX_LINE)}")
             count += 1
         }
     }
     .Some(std.text.join(lines, "\n"))
 }
 
-/// A frame as `function (file:line:column)`. One of a crash has a library instead, and often only its address in memory.
-priv fn frame_place(frame: std.json.Cursor) -> str {
-    let has_file = text(frame, "filename") is .Some(_) || text(frame, "module") is .Some(_)
-    if has_file && describe(frame) is .Some(place) {
-        let column = (try frame.opt_u64("colno")).ok() ?? .None
-        if column is .Some(c) && place.ends_with(")") { return "${place[..place.len() - 1]}:$c)" }
-        return if column is .Some(c) { "$place:$c" } else { place }
+/// A frame as `function (file:line:column)`. One of a crash has a library instead, and often only its address in memory. `read`
+/// gets the fields that it is made of.
+priv fn frame_place(frame: std.json.Cursor, mut read: Vec<str>) -> str {
+    let name = text(frame, "function")
+    if name is .Some("?") | .Some("<anonymous>") { name = .None }
+    for key in ["filename", "module"] {
+        let .Some(file) = text(frame, key) else { continue }
+        read.push(key.clone())
+        let at = file
+        for number in ["lineno", "colno"] { if (try frame.opt_u64(number)).ok() is .Some(.Some(n)) { at = "$at:$n" } }
+        return if name is .Some(function) { "$function ($at)" } else { at }
     }
-    let package = text(frame, "package") ?? "an unknown library"
-    "${text(frame, "function") ?? text(frame, "instruction_addr") ?? "unknown address"} in $package"
+    read.push("package")
+    if name is .None { read.push("instruction_addr") }
+    "${name ?? text(frame, "instruction_addr") ?? "unknown address"} in ${text(frame, "package") ?? "an unknown library"}"
 }
 
 /// Whether the frame is of the application. If no frame says so, those count that don't say anything.
 priv fn is_own(frame: std.json.Cursor, needs_app: bool) -> bool { is_app(frame) == .Some(true) || !needs_app && is_app(frame) is .None }
 
-/// Writes the frames from where the exception was thrown, which is the last one of the event. Returns how many are missing.
-priv fn write_frames(mut w: std.json.Writer, frames: std.json.Cursor, mut space: Space) -> u64 {
+/// Writes the frames from where the exception was thrown, which is the last one of the event. `whose` names the exception.
+priv fn write_frames(mut w: std.json.Writer, frames: std.json.Cursor, mut space: Space, whose: str, mut left_out: Vec<str>) {
     let needs_app = has_app(frames)
     let (own, other): (u64, u64) = (0, 0)
     let list = frames
     while next(mut list) is .Some(frame) { if is_own(frame, needs_app) { own += 1 } else { other += 1 } }
+    let has_own = own > 0
     let missing = own - std.num.min(own, MAX_APP_FRAMES) + other - std.num.min(other, MAX_OTHER_FRAMES)
     // Whether each is of the application, and its JSON.
     let kept: Vec<(bool, str)> = []
@@ -163,29 +190,37 @@ priv fn write_frames(mut w: std.json.Writer, frames: std.json.Cursor, mut space:
         if is_app { own -= 1 } else { other -= 1 }
         if (if is_app { own < MAX_APP_FRAMES } else { other < MAX_OTHER_FRAMES }) { kept.push((is_app, json_of(frame))) }
     }
-    let detailed: u64 = 0
+    let (detailed, bare): (u64, u64) = (0, 0)
     for i in 0..kept.len() {
         let (is_app, raw) = kept[kept.len() - 1 - i]
         let frame = std.json.Cursor.new(raw)
-        let place = space.cut(frame_place(frame), MAX_SHORT_TEXT)
+        let read: Vec<str> = ["function", "lineno", "colno", "in_app", "vars"]
+        let place = space.cut(frame_place(frame, mut read), MAX_SHORT_TEXT)
         if !space.take(place) {
             missing += kept.len() - i
             break
         }
+        let has_source = text(frame, "context_line") is .Some(_)
+        if has_source { for key in ["pre_context", "context_line", "post_context"] { read.push(key.clone()) } }
+        note_others(frame, read, "frames[].", mut left_out)
         w.begin_object()
         w.field_str("at", place)
         w.field_bool("isApp", is_app)
-        if is_app && detailed < DETAILED_FRAMES {
+        let variables = field(frame, "vars")
+        if (is_app || !has_own) && detailed < DETAILED_FRAMES {
             detailed += 1
-            if source(frame) is .Some(lines) && space.take(lines) { w.field_str("source", lines) }
-            if field(frame, "vars") is .Some(variables) {
+            if source(frame, mut space) is .Some(lines) && space.take(lines) { w.field_str("source", lines) }
+            if variables is .Some(found) {
                 w.key("variables")
-                write_short(mut w, variables, 4, mut space)
+                write_short(mut w, found, 4, mut space)
             }
+        } else if has_source || variables is .Some(_) {
+            bare += 1
         }
         w.end_object()
     }
-    missing
+    if missing > 0 { note(mut left_out, "$missing frames of $whose") }
+    if bare > 0 { note(mut left_out, "source and variables of $bare frames of $whose") }
 }
 
 /// The frames of a message as JSON, or of an exception that has none: that of the thread that crashed, or else of the current one.
@@ -224,7 +259,7 @@ priv fn exceptions_of(event: std.json.Cursor, mut left_out: Vec<str>) -> str {
     if found is .Some(object) && field(object, "values") is .Some(values) { found = .Some(values) }
     let (kept, skipped) = last_items(found ?? std.json.Cursor.new("[]"), MAX_EXCEPTIONS)
     if kept.is_empty() { kept.push("{}") }
-    if skipped > 0 { left_out.push("$skipped causes") }
+    if skipped > 0 { note(mut left_out, "$skipped causes") }
     let w = std.json.Writer.new()
     w.begin_array()
     for i in 0..kept.len() {
@@ -235,20 +270,20 @@ priv fn exceptions_of(event: std.json.Cursor, mut left_out: Vec<str>) -> str {
         let value = text(exception, "value")
         if value is .None && i == 0 { value = message(event, false) }
         w.field("value", space.cut_some(value, MAX_MESSAGE))
-        if field(exception, "mechanism") is .Some(mechanism) {
-            w.field_opt("source", space.cut_some(text(mechanism, "source"), MAX_SHORT_TEXT))
-            w.field_opt("handled", (try mechanism.opt_bool("handled")).ok() ?? .None)
-        }
+        for name in ["type", "value"] { if text(exception, name) is .None && has_content(exception, name) { note(mut left_out, "exceptions[$i].$name") } }
+        write_fields(mut w, exception, ["type", "value", "stacktrace"], 5, mut space)
         let frames: Option<str> = .None
-        if field(exception, "stacktrace") is .Some(stack) && field(stack, "frames") is .Some(list) { frames = .Some(json_of(list)) }
+        if field(exception, "stacktrace") is .Some(stack) {
+            if field(stack, "frames") is .Some(list) { frames = .Some(json_of(list)) }
+            note_others(stack, ["frames"], "exceptions[$i].stacktrace.", mut left_out)
+        }
         if frames is .None && i == 0 { frames = thread_frames(event) }
         w.key("frames")
         w.begin_array()
-        let missing = if frames is .Some(list) { write_frames(mut w, std.json.Cursor.new(list), mut space) } else { 0 }
+        if frames is .Some(list) { write_frames(mut w, std.json.Cursor.new(list), mut space, "exceptions[$i]", mut left_out) }
         w.end_array()
         w.end_object()
-        if missing > 0 { left_out.push("$missing frames of exceptions[$i]") }
-        if space.is_cut { left_out.push("parts of exceptions[$i]") }
+        if space.is_cut { note(mut left_out, "parts of exceptions[$i]") }
     }
     w.end_array()
     w.finish()
@@ -269,20 +304,23 @@ priv fn breadcrumbs_of(event: std.json.Cursor, mut left_out: Vec<str>) -> str {
             break
         }
         let w = std.json.Writer.new()
-        w.begin_object()
-        if time_ms(crumb, "timestamp") is .Some(ms) { w.field_str("time", botel.iso_timestamp(ms)) }
-        for name in ["type", "category", "level", "message", "data"] {
-            if field(crumb, name) is .Some(value) {
-                w.key(name)
-                write_short(mut w, value, 3, mut space)
+        if (crumb.kind() ?? .Null) is .Object {
+            let read: Vec<str> = []
+            w.begin_object()
+            if time_ms(crumb, "timestamp") is .Some(ms) {
+                w.field_str("time", botel.iso_timestamp(ms))
+                read.push("timestamp")
             }
+            write_fields(mut w, crumb, read, 4, mut space)
+            w.end_object()
+        } else {
+            write_short(mut w, crumb, 3, mut space)
         }
-        w.end_object()
         written.push(w.finish())
     }
     written.reverse()
-    if skipped > 0 { left_out.push("$skipped earlier breadcrumbs") }
-    if space.is_cut { left_out.push("parts of breadcrumbs") }
+    if skipped > 0 { note(mut left_out, "$skipped earlier breadcrumbs") }
+    if space.is_cut { note(mut left_out, "parts of breadcrumbs") }
     "[${std.text.join(written, ",")}]"
 }
 
@@ -291,22 +329,50 @@ priv const SHOWN: [str; 15] = [
     "event_id", "timestamp", "level", "environment", "release", "transaction", "exception", "message", "logentry", "breadcrumbs", "request", "user", "tags", "contexts", "extra",
 ]
 
-/// The message of an event, if it says something else than its exception.
-priv fn message_beside(event: std.json.Cursor, value: Option<str>) -> Option<str> {
+/// Whether there is something else than an empty text.
+priv fn has_content(object: std.json.Cursor, name: str) -> bool { if field(object, name) is .Some(value) { !(json_of(value) == "\"\"") } else { false } }
+
+/// The message of an event, if it isn't that of its exception.
+priv fn message_beside(event: std.json.Cursor, mut left_out: Vec<str>) -> Option<str> {
     let said = message(event, false)?
-    // The list has the first bytes of it.
-    if said.starts_with(value ?? "") && value is .Some(_) { return .None }
+    // The fields that `message` didn't choose.
+    for name in ["logentry", "message"] {
+        let .Some(entry) = field(event, name) else { continue }
+        let chosen = if text(entry, "formatted") is .Some(_) { "formatted" } else { "message" }
+        if text(entry, chosen) is .Some(_) {
+            note_others(entry, [chosen], "$name.", mut left_out)
+        } else if text(event, name) != .Some(said.clone()) {
+            note(mut left_out, name)
+        }
+    }
+    let found = field(event, "exception")
+    if found is .Some(object) && field(object, "values") is .Some(values) { found = .Some(values) }
+    // Without a value, the exception has the message instead.
+    let last = last_items(found ?? std.json.Cursor.new("[]"), 1).0
+    let value = text(std.json.Cursor.new(last.get_cloned(0) ?? "{}"), "value")?
+    if value == said { return .None }
     let space = Space { bytes: MAX_MESSAGE }
-    .Some(space.cut(said, MAX_MESSAGE))
+    let shown = space.cut(said, MAX_MESSAGE)
+    if space.is_cut { note(mut left_out, "parts of message") }
+    .Some(shown)
 }
 
 /// The error without what an agent rarely needs, and what that is.
 pub fn brief(move detail: botel.ErrorDetail) -> botel.ErrorBrief {
     let event = std.json.Cursor.new(detail.event)
     let left_out: Vec<str> = []
+    let space = Space { bytes: 0 }
+    let transaction = space.cut_some(text(event, "transaction"), MAX_SHORT_TEXT)
+    if space.is_cut { note(mut left_out, "parts of transaction") }
+    if transaction is .None && has_content(event, "transaction") { note(mut left_out, "transaction") }
+    // The lists have only the first bytes of these.
+    let shown: Vec<(str, Option<str>)> = [("level", .Some(detail.error.level.clone())), ("environment", detail.error.environment.clone()), ("release", detail.error.release.clone())]
+    for (name, value) in shown {
+        if has_content(event, name) && text(event, name) != value { note(mut left_out, name) }
+    }
     let result = botel.ErrorBrief {
-        transaction: if text(event, "transaction") is .Some(name) { .Some(name[..std.text.floor_char_boundary(name, MAX_SHORT_TEXT)].clone()) } else { .None },
-        message: message_beside(event, detail.error.value),
+        transaction,
+        message: message_beside(event, mut left_out),
         exceptions: exceptions_of(event, mut left_out),
         breadcrumbs: breadcrumbs_of(event, mut left_out),
         request: part(event, "request", 3000, mut left_out),
@@ -318,11 +384,7 @@ pub fn brief(move detail: botel.ErrorDetail) -> botel.ErrorBrief {
         error: detail.error.clone(),
         links: detail.links.clone(),
     }
-    let fields = event
-    while left_out.len() < 40 && (fields.next_field() ?? .None) is .Some(field) {
-        let name = field.key_str() ?? ""
-        if !SHOWN.to_vec().contains(name) { left_out.push(name[..std.text.floor_char_boundary(name, 100)].clone()) }
-    }
+    note_others(event, SHOWN.to_vec(), "", mut left_out)
     result.left_out = left_out
     result
 }

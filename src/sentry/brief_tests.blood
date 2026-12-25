@@ -1,8 +1,8 @@
 namespace botel.sentry
 
 /// The brief of an event with these fields.
-priv fn brief_of(fields: str, value: Option<str> = .None) -> botel.ErrorBrief {
-    let error = botel.ErrorEvent { event_id: "e", group_id: "g", service_name: "shop", timestamp: "", level: "error", type: .None, value: value.clone(), culprit: .None, handled: .None, environment: .None, release: .None, trace_id: .None, span_id: .None, page_origin: .None }
+priv fn brief_of(fields: str) -> botel.ErrorBrief {
+    let error = botel.ErrorEvent { event_id: "e", group_id: "g", service_name: "shop", timestamp: "", level: "error", type: .None, value: .None, culprit: .None, handled: .None, environment: .None, release: .None, trace_id: .None, span_id: .None, page_origin: .None }
     brief(botel.ErrorDetail { error, links: botel.ErrorLinks { newer_event_id: .None, older_event_id: .None, is_trace_stored: false }, event: "{$fields}" })
 }
 
@@ -12,7 +12,7 @@ test "the brief has the exceptions from the outermost to its cause, with their f
         let detailed = ",\"pre_context\":[\"1\",\"2\",\"3\",\"4\"],\"context_line\":\"throw x\",\"post_context\":[\"6\"],\"vars\":{\"user\":{\"id\":\"7\"}}"
         let cause = "{\"type\":\"Refused\",\"value\":\"no db\",\"mechanism\":{\"source\":\"cause\",\"handled\":true},\"stacktrace\":{\"frames\":[${frame("/a.js", "load", 7)},$library]}}"
         let found = brief_of("\"exception\":{\"values\":[$cause,${exception("TypeError", "no user", "${frame("http://localhost/b.js?t=1", "main", 1)},${frame("/a.js", "show", 5, detailed)}")}]}")
-        assert found.exceptions == "[{\"type\":\"TypeError\",\"value\":\"no user\",\"frames\":[{\"at\":\"show (/a.js:5:3)\",\"isApp\":true,\"source\":\"  2\\n  3\\n  4\\n> throw x\\n  6\",\"variables\":{\"user\":{\"id\":\"7\"}}},{\"at\":\"main (/b.js:1:3)\",\"isApp\":true}]},{\"type\":\"Refused\",\"value\":\"no db\",\"source\":\"cause\",\"handled\":true,\"frames\":[{\"at\":\"connect (node:net:9)\",\"isApp\":false},{\"at\":\"load (/a.js:7:3)\",\"isApp\":true}]}]"
+        assert found.exceptions == "[{\"type\":\"TypeError\",\"value\":\"no user\",\"frames\":[{\"at\":\"show (/a.js:5:3)\",\"isApp\":true,\"source\":\"  1\\n  2\\n  3\\n  4\\n> throw x\\n  6\",\"variables\":{\"user\":{\"id\":\"7\"}}},{\"at\":\"main (http://localhost/b.js?t=1:1:3)\",\"isApp\":true}]},{\"type\":\"Refused\",\"value\":\"no db\",\"mechanism\":{\"source\":\"cause\",\"handled\":true},\"frames\":[{\"at\":\"connect (node:net:9)\",\"isApp\":false},{\"at\":\"load (/a.js:7:3)\",\"isApp\":true}]}]"
         assert found.left_out.is_empty() && found.request == "null" && found.breadcrumbs == "null"
     }
 }
@@ -29,11 +29,11 @@ test "messages, thread stacks, crashes with only addresses and minified lines ar
         assert brief_of("\"exception\":[{\"stacktrace\":{\"frames\":[{\"function\":\"main\",\"package\":\"Shop\"}]}}]").exceptions.contains("\"at\":\"main in Shop\"")
         // What was said beside an exception isn't lost, and what the exception says already isn't repeated.
         let both = "\"message\":\"while paying\",\"threads\":{},\"exception\":[{\"type\":\"E\",\"value\":\"no\"}]"
-        assert brief_of(both, .Some("no")).message == .Some("while paying") && brief_of(both, .Some("while paying")).message is .None
-        assert brief_of(both, .Some("no")).left_out == ["threads"]
-        // The column is in the middle of a long line of two-byte letters.
-        let minified = brief_of("\"exception\":[${exception("E", "", "{\"filename\":\"/m.js\",\"lineno\":1,\"colno\":5001,\"context_line\":\"${"é".repeat(2500)}HERE${"é".repeat(2500)}\"}")}]")
-        assert minified.exceptions.contains("éHEREé") && minified.exceptions.len() < 400
+        assert brief_of(both).message == .Some("while paying") && brief_of(both).left_out == ["threads"]
+        assert brief_of(both.replace("while paying", "no at all")).message == .Some("no at all") && brief_of(both.replace("while paying", "no")).message is .None
+        // The SDK for Node cuts long lines around the place itself, and its column counts characters.
+        let line = "try{ const label=\\\"${"名".repeat(70)}\\\"; throw new Error('Failure') }"
+        assert brief_of("\"exception\":[${exception("E", "", "{\"filename\":\"/m.js\",\"lineno\":1,\"colno\":98,\"context_line\":\"$line\"}")}]").exceptions.contains("throw new Error('Failure')")
     }
 }
 
@@ -55,6 +55,42 @@ test "the brief of a huge or odd event stays small and says what is missing" {
             let fields: Vec<str> = [ "\"$name\":$value" for name in ["exception", "breadcrumbs", "threads", "stacktrace", "request", "user", "tags", "contexts", "extra", "message", "transaction", "odd"] ]
             let odd = brief_of(std.text.join(fields, ","))
             assert (try std.json.decode<std.json.Value>(std.json.encode(odd))).is_ok()
+        }
+    }
+}
+
+/// Fields that each have a text of their own.
+priv fn said(names: Vec<str>) -> str { std.text.join([ "\"$name\":\"the $name\"" for name in names ], ",") }
+
+test "nothing that was sent disappears without a word" {
+    provide { std.sys.Host } {
+        let frame = "{${said(["filename", "abs_path", "module", "function", "package", "context_line", "symbol"])},\"pre_context\":[\"the pre_context\"],\"post_context\":[\"the post_context\"],\"vars\":{${said(["variable"])}}}"
+        let exception = "{${said(["type", "value", "exception_module", "thread_id"])},\"mechanism\":{${said(["mechanism_type"])},\"data\":{${said(["mechanism_data"])}},\"meta\":{\"errno\":{${said(["errno"])}}}},\"stacktrace\":{${said(["registers"])},\"frames\":[$frame]}}"
+        let crumb = "{${said(["category", "crumb_type", "crumb_level", "crumb_message", "event_id"])},\"data\":{${said(["crumb_data"])}}}"
+        let parts = std.text.join([ "\"$name\":{\"a\":{\"b\":\"the $name\"}}" for name in ["request", "user", "tags", "contexts", "extra", "sdk", "modules", "threads", "stacktrace"] ], ",")
+        let event = "\"logentry\":{\"message\":\"the template\",\"params\":[\"the params\"]},${said(["transaction", "environment", "release", "platform", "server_name", "odd"])},\"exception\":{\"values\":[$exception]},\"breadcrumbs\":[$crumb,\"the bare crumb\"],$parts"
+        let found = brief_of(event)
+        let answer = std.json.encode(found)
+        // With the end of each, because `modules` isn't `module`.
+        let missing = "${std.text.join(found.left_out, ", ")}, "
+        for name in ["filename", "abs_path", "module", "function", "package", "context_line", "symbol", "pre_context", "post_context", "variable", "type", "value", "exception_module", "thread_id", "mechanism_type", "mechanism_data", "errno", "registers", "category", "crumb_type", "crumb_level", "crumb_message", "event_id", "crumb_data", "template", "params", "transaction", "environment", "release", "platform", "server_name", "odd", "bare crumb", "request", "user", "tags", "contexts", "extra", "sdk", "modules", "threads", "stacktrace"] {
+            if !answer.contains("the $name") && !missing.contains("$name, ") { assert name == "is in the brief or in leftOut" }
+        }
+        // What is cut says so, wherever it is.
+        let long = "x".repeat(3000)
+        assert brief_of("\"transaction\":\"$long\"").left_out == ["parts of transaction"]
+        assert brief_of("\"message\":\"$long\",\"exception\":[{\"type\":\"E\",\"value\":\"no\"}]").left_out == ["parts of message"]
+        assert brief_of("\"breadcrumbs\":[{\"message\":\"$long\"}]").left_out == ["parts of breadcrumbs"]
+    }
+}
+
+test "the first frames have their source, and the others are counted, also if none is of the application" {
+    provide { std.sys.Host } {
+        for in_app in ["true", "false"] {
+            let frames = std.text.join([ "{\"filename\":\"/a.py\",\"function\":\"f$i\",\"lineno\":$i,\"in_app\":$in_app,\"context_line\":\"line $i\",\"vars\":{\"depth\":\"$i\"}}" for i in 0..9 ], ",")
+            let found = brief_of("\"exception\":[${exception("E", "", frames)}]")
+            assert found.exceptions.contains("> line 8") && found.exceptions.contains("> line 4") && !found.exceptions.contains("> line 3")
+            assert found.left_out == ["source and variables of 4 frames of exceptions[0]"]
         }
     }
 }

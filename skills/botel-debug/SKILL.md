@@ -256,7 +256,7 @@ The tools are `botel_error_groups`, `botel_get_error`, `botel_search_errors`, `b
 - `exceptions` begins with the one that was reported. The next ones caused it, so **the last is often the root cause**. `frames` begins where the error was thrown. `isApp` marks code of the application, and `at` is where to look in the repository.
 - `variables` are the values at that moment. The Python SDK sends them, others often don't.
 - `breadcrumbs` are what happened before, the last one right before the error.
-- `leftOut` says what was cut. Ask for `GET /api/errors/events/<eventId>` only if you need that, because it can have megabytes: `curl -s <url> | jq .data.event.<field>`.
+- `leftOut` names everything that was cut or isn't there, such as `source and variables of 7 frames of exceptions[0]`. An empty one means that you have it all. Ask for `GET /api/errors/events/<eventId>` only if you need that, because it can have megabytes: `curl -s <url> | jq .data.event.<field>`.
 - Compare errors of one group with `GET /api/errors/events?groupId=<groupId>`: what do those that fail have in common, such as a release or a page? The list has no tags. Those are in the brief of each error, and not among the attributes of its trace.
 - `pageOrigin` is the origin of the web page that sent an error. A page can use the name of any service.
 - If `isTraceStored` is `false`, the SDK didn't send the trace. It does with `tracesSampleRate: 1`.
