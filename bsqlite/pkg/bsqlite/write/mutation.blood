@@ -335,9 +335,49 @@ priv fn mu_pk_prefix(primary: TreeSpec, q: Query, expr: ExprId) -> Option<(Vec<O
     .Some((move vals, move exprs))
 }
 
+/// A pair of inclusive bounds in physical primary-key order. Only integer
+/// literals (or symbolic parameters during description) use this fast path.
+priv fn mu_tuple_bounds(primary: TreeSpec, t: Table, q: Query, describe: bool) -> Option<(u64, u64)> {
+    let .Some(fe) = q.filter else { return .None }
+    let .And(a,b) = q.exprs[fe.raw].kind else { return .None }
+    let width = primary.order.len()
+    let lo = 0u64
+    let hi = 0u64
+    for id in [a,b] {
+        let .SetTest(x) = q.exprs[id.raw].kind else { return .None }
+        let .RowListCmp(op) = x.kind else { return .None }
+        let set = q.sets[x.id]
+        let first = set.probe_first.to_u64()
+        if set.width.to_u64() != width || first + width * 2 > q.args.len() { return .None }
+        for i in 0..width {
+            let term = primary.order[i]
+            if !(term.direction is .Asc) || !(term.coll is .Binary) || term.field.to_u64() != i { return .None }
+            let .Column(col) = primary.slots[i] else { return .None }
+            if !(t.cols[col.raw].affinity is .Integer) { return .None }
+            let .Col(ci) = q.exprs[q.args[first+i].raw].kind else { return .None }
+            if ci != col.raw { return .None }
+            let rhs = q.exprs[q.args[first+width+i].raw].kind
+            if !(rhs is .Lit(.Int(_))) && !(describe && rhs is .Extension) { return .None }
+        }
+        if op == CMP_GE { lo = first + width }
+        if op == CMP_LE { hi = first + width }
+    }
+    if lo == 0 || hi == 0 { return .None }
+    .Some((lo, hi))
+}
+
+priv fn mu_tuple_key(q: Query, first: u64, width: u64, mut buf: std.bytes.Bytes) fails { Error } {
+    let vals: Vec<OwnedVal> = []
+    for i in 0..width {
+        let .Lit(.Int(n)) = q.exprs[q.args[first+i].raw].kind else { fail .Corrupt }
+        vals.push(.Int(n))
+    }
+    put_record(vals.view_of(), 0, [], mut buf)?
+}
+
 priv fn mu_has_primary_narrow(primary: TreeSpec, t: Table, tref: TableRef, q: Query) -> bool fails { Error } {
     let .Some(filter) = q.filter else { return false }
-    if t.without_rowid { return mu_pk_prefix(primary, q, filter)? is .Some }
+    if t.without_rowid { return mu_tuple_bounds(primary, t, q, false) is .Some || mu_pk_prefix(primary, q, filter)? is .Some }
     let range = RowRange {}
     narrow_rows(q, tref, filter, mut range)
     range.lo != std.i64.MIN || range.hi != std.i64.MAX
@@ -453,6 +493,14 @@ priv fn mu_pk_scan_affinity(mut p: Pager, cat: Catalog, primary: TreeSpec, t: Ta
 }
 
 priv fn mu_pk_prefix_scan(mut p: Pager, cat: Catalog, primary: TreeSpec, t: Table, q: Query, expr: ExprId, verify: Option<TreeId>, mut e: ExecScratch, mut work: StatementWork) -> bool needs { std.sys.Fs } fails { Error } {
+    if mu_tuple_bounds(primary, t, q, false) is .Some((lo, hi)) {
+        let lower = std.bytes.Bytes.new()
+        let upper = std.bytes.Bytes.new()
+        mu_tuple_key(q, lo, primary.order.len(), mut lower)?
+        mu_tuple_key(q, hi, primary.order.len(), mut upper)?
+        mu_scan_keys(mut p, cat, primary, t, q, verify, lower.view_of(), upper.view_of(), primary.order.len().to_u32(), mut e, mut work)?
+        return true
+    }
     let .Some(found) = mu_pk_prefix(primary, q, expr)? else { return false }
     let (vals, pk_exprs) = found
     if mu_tree_prefix_has_mixed_affinity(mut p, primary, vals.view_of(), mut e.decode)? {
@@ -480,16 +528,21 @@ priv fn mu_pk_prefix_scan(mut p: Pager, cat: Catalog, primary: TreeSpec, t: Tabl
     }
     let prefix_key = std.bytes.Bytes.new()
     put_record(vals.view_of(), 0, [], mut prefix_key)?
+    mu_scan_keys(mut p, cat, primary, t, q, verify, prefix_key.view_of(), prefix_key.view_of(), nterms, mut e, mut work)?
+    true
+}
+
+priv fn mu_scan_keys(mut p: Pager, cat: Catalog, primary: TreeSpec, t: Table, q: Query, verify: Option<TreeId>, lower: [u8], upper: [u8], nterms: u32, mut e: ExecScratch, mut work: StatementWork) needs { std.sys.Fs } fails { Error } {
     let defaults = ss_defaults_at(t, p.sql.now_ns)?
     let sql = live_sql(p)
     let c = open_cursor(p, primary, .Current, .Asc)
-    let at = seek(mut p, primary, mut c, .Record(prefix_key.view_of(), nterms), .Lower, mut e.decode)?
+    let at = seek(mut p, primary, mut c, .Record(lower, nterms), .Lower, mut e.decode)?
     while at is .Some(pos) {
         let data = payload_at(mut p, primary, c, pos)?
         load_payload(mut p, .Current, data, mut e.decode.bytes)?
-        let ord = compare_split(primary, e.decode.bytes.view_of(), prefix_key.view_of(), nterms, mut e.decode.left, mut e.decode.right)?
+        let ord = compare_split(primary, e.decode.bytes.view_of(), upper, nterms, mut e.decode.left, mut e.decode.right)?
         if ord is .Greater { break }
-        if ord is .Less { fail Error.Corrupt }
+        if ord is .Less && compare_split(primary, e.decode.bytes.view_of(), lower, nterms, mut e.decode.left, mut e.decode.right)? is .Less { fail Error.Corrupt }
         let row = mu_decode(primary, t, defaults.view_of(), 0, mut e.decode)?
         if mu_matches(q, t, row, mut e.result, sql)? {
             if verify is .Some(id) {
@@ -502,7 +555,6 @@ priv fn mu_pk_prefix_scan(mut p: Pager, cat: Catalog, primary: TreeSpec, t: Tabl
         }
         at = advance(mut p, primary, mut c, mut e.decode)?
     }
-    true
 }
 
 priv fn mu_primary(mut p: Pager, cat: Catalog, table: TableId, q: Query, verify: Option<TreeId>, mut e: ExecScratch, mut work: StatementWork) needs { std.sys.Fs } fails { Error } {
@@ -987,7 +1039,7 @@ priv fn mu_select(mut p: Pager, cat: Catalog, table: TableId, q: Query, facts: E
     let tref = writable_ref(t)
     let primary = cat.trees[cat.tables[table.raw].primary.raw]
     reject_indexed_between(tref, q)?
-    if t.without_rowid && q.filter is .Some(filter) && mu_pk_prefix(primary, q, filter)? is .Some {
+    if t.without_rowid && mu_has_primary_narrow(primary, t, tref, q)? {
         mu_primary(mut p, cat, table, q, .None, mut e, mut work)?
         return .Primary
     }
