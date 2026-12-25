@@ -1946,3 +1946,11 @@ test "ordered covering reads keep rowids and residual filters" {
         assert write_test_script("SELECT id FROM t WHERE s IS NULL ORDER BY id")? == "4\n"
     }
 }
+
+test "clustered mutations seek inclusive tuple ranges" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(a INTEGER,b INTEGER,v,PRIMARY KEY(a,b)) WITHOUT ROWID; INSERT INTO t VALUES(1,1,'a'),(1,2,'b'),(2,1,'c'),(2,2,'d')")?
+        assert write_test_script("EXPLAIN QUERY PLAN DELETE FROM t WHERE (a,b)>=(?,?) AND (a,b)<=(?,?)")? == "1\t0\t0\tSEARCH t USING PRIMARY KEY ((a,b)>(?,?) AND (a,b)<(?,?))\n"
+        assert write_test_script("DELETE FROM t WHERE (a,b)<=(2,1) AND (a,b)>=(1,2); SELECT v FROM t ORDER BY a,b")? == "a\nd\n"
+    }
+}

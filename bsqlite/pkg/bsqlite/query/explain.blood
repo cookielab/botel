@@ -83,8 +83,20 @@ priv fn explain_read(mut s: Session, sql: str, header: bool, mut out: Output) ne
         match prog.body {
             .Delete(m) | .Update(m) => {
                 let .Table(ti) = m.target else { fail .Unsupported }
-                let name = cat.schema.tables[ti.raw].name
-                if mu_pick_range(cat, s.pager, ti, m.query, s.facts) is .Some((tree, _)) &&
+                let table = cat.schema.tables[ti.raw]
+                let name = table.name
+                let primary = cat.trees[cat.tables[ti.raw].primary.raw]
+                if table.without_rowid && mu_tuple_bounds(primary, table, m.query, true) is .Some {
+                    let cols = ""
+                    let args = ""
+                    for term in primary.order {
+                        let .Column(col) = primary.slots[term.field] else { fail .Corrupt }
+                        if cols.len() > 0 { cols.push(","); args.push(",") }
+                        cols.push(table.cols[col.raw].name)
+                        args.push("?")
+                    }
+                    env.steps.push("SEARCH $name USING PRIMARY KEY (($cols)>($args) AND ($cols)<($args))")
+                } else if mu_pick_range(cat, s.pager, ti, m.query, s.facts) is .Some((tree, _)) &&
                     cat.trees[tree.raw].kind is .Secondary(ii) {
                     let ix = cat.schema.indexes[ii.raw].name
                     env.steps.push("SEARCH $name USING INDEX $ix")
