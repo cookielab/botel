@@ -96,7 +96,7 @@ test("large retained schema maintenance cannot block health", async () => {
 		DROP INDEX idx_spans_ai_calls; DROP INDEX idx_spans_ai_parents; DROP INDEX idx_span_attributes_ai_start; DROP INDEX idx_span_attributes_ai_answer;
 		${traces(50_000, Date.now() - 3_600_000)}
 		DROP INDEX idx_trace_summaries_pages; DROP INDEX idx_logs_pages; DROP INDEX idx_error_events_pages;
-		ALTER TABLE spans DROP COLUMN page_bytes; ALTER TABLE trace_summaries DROP COLUMN page_bytes; ALTER TABLE logs DROP COLUMN page_bytes; ALTER TABLE error_events DROP COLUMN page_bytes;
+		ALTER TABLE spans DROP COLUMN page_bytes; ALTER TABLE trace_summaries DROP COLUMN page_bytes; ALTER TABLE logs DROP COLUMN page_bytes; ALTER TABLE error_events DROP COLUMN page_bytes; ALTER TABLE error_events DROP COLUMN page_origin;
 		PRAGMA user_version = 2;
 		COMMIT
 	`)

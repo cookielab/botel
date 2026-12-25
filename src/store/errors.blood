@@ -20,7 +20,8 @@ pub struct ErrorRecord {
     pub release: Option<str>,
     /// The event as it was sent.
     pub payload: str,
-    pub is_from_page: bool = false,
+    /// Of the page in a browser that has sent it.
+    pub page_origin: Option<str> = .None,
 }
 
 /// The most bytes of a message in a list.
@@ -28,7 +29,7 @@ priv const MAX_VALUE: u64 = 1000
 
 /// About what an error takes in the database with its part of the indexes.
 priv fn error_bytes(error: ErrorRecord) -> i64 {
-    let names = error.level.len() + (error.type ?? "").len() + (error.culprit ?? "").len() + (error.environment ?? "").len() + (error.release ?? "").len()
+    let names = error.level.len() + (error.type ?? "").len() + (error.culprit ?? "").len() + (error.environment ?? "").len() + (error.release ?? "").len() + (error.page_origin ?? "").len()
     // The IDs, the numbers, and the lengths of all columns take about 140.
     let row = 140 + error.service_name.len() + names + (error.value ?? "").len() + error.payload.len()
     // Two indexes have the name of the service, and long names leave more of their pages empty.
@@ -44,14 +45,15 @@ pub fn ingest_error(move error: ErrorRecord) -> bool needs { sql.Db } fails { sq
     error.culprit = cut_some(error.culprit)
     error.environment = cut_some(error.environment)
     error.release = cut_some(error.release)
+    error.page_origin = cut_some(error.page_origin)
     let bytes = error_bytes(error)
     sql.tx_write { mut tx =>
         tx.exec(sql"
             INSERT OR IGNORE INTO error_events (
-                event_id, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, page_bytes, payload_json
+                event_id, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, bytes, page_bytes, page_origin, payload_json
             ) VALUES (
                 ${error.event_id}, ${error.fingerprint}, ${error.trace_id}, ${error.span_id}, ${error.service_name}, ${error.time_ms}, ${error.level},
-                ${error.type}, ${error.value}, ${error.culprit}, ${error.handled}, ${error.environment}, ${error.release}, $bytes, ${if error.is_from_page { bytes } else { 0 }}, ${error.payload}
+                ${error.type}, ${error.value}, ${error.culprit}, ${error.handled}, ${error.environment}, ${error.release}, $bytes, ${if error.page_origin is .Some(_) { bytes } else { 0 }}, ${error.page_origin}, ${error.payload}
             )
         ")? > 0
     }?
@@ -70,6 +72,7 @@ priv struct GroupRow {
     pub first_ms: i64,
     pub last_ms: i64,
     pub event_id: str,
+    pub page_origin: Option<str>,
 }
 
 /// The groups with an error at `since_ms` or later, the one with the latest error first. They show what that one has.
@@ -86,7 +89,7 @@ pub fn list_error_groups(since_ms: i64, service: Option<str>, group_id: Option<s
             GROUP BY fingerprint ORDER BY last_ms DESC, fingerprint LIMIT $limit
         )
         SELECT g.fingerprint, e.service_name, e.type, e.value, e.culprit, e.level, g.count, g.unhandled_count,
-            (SELECT min(timestamp_ms) FROM error_events WHERE fingerprint = g.fingerprint) AS first_ms, g.last_ms, e.event_id
+            (SELECT min(timestamp_ms) FROM error_events WHERE fingerprint = g.fingerprint) AS first_ms, g.last_ms, e.event_id, e.page_origin
         FROM groups g JOIN error_events e
             ON e.event_id = (SELECT event_id FROM error_events WHERE fingerprint = g.fingerprint ORDER BY timestamp_ms DESC, event_id DESC LIMIT 1)
         ORDER BY g.last_ms DESC, g.fingerprint
@@ -103,6 +106,7 @@ pub fn list_error_groups(since_ms: i64, service: Option<str>, group_id: Option<s
         first_seen_at: botel.iso_timestamp(row.first_ms),
         last_seen_at: botel.iso_timestamp(row.last_ms),
         last_event_id: row.event_id.clone(),
+        page_origin: row.page_origin.clone(),
     } for row in rows]
 }
 
@@ -121,9 +125,10 @@ priv struct ErrorRow {
     pub handled: Option<bool>,
     pub environment: Option<str>,
     pub release: Option<str>,
+    pub page_origin: Option<str>,
 }
 
-priv const ERROR_COLUMNS: str = "event_id, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release"
+priv const ERROR_COLUMNS: str = "event_id, fingerprint, trace_id, span_id, service_name, timestamp_ms, level, type, value, culprit, handled, environment, release, page_origin"
 
 priv fn to_error(move row: ErrorRow) -> botel.ErrorEvent {
     botel.ErrorEvent {
@@ -140,6 +145,7 @@ priv fn to_error(move row: ErrorRow) -> botel.ErrorEvent {
         handled: row.handled,
         environment: row.environment,
         release: row.release,
+        page_origin: row.page_origin,
     }
 }
 
@@ -180,6 +186,13 @@ pub fn find_error(event_id: str, max_bytes: u64) -> Option<botel.ErrorDetail> ne
         found.check(max_bytes, "The error has", "It can't be read in parts.")?
         match tx.query_opt<ErrorRow>(sql"SELECT ${sql.frag(ERROR_COLUMNS)} FROM error_events WHERE event_id = $event_id")? {
             .Some(row) => .Some(botel.ErrorDetail {
+                links: tx.query_one<botel.ErrorLinks>(sql"
+                    SELECT
+                        (SELECT n.event_id FROM error_events n WHERE n.fingerprint = e.fingerprint AND (n.timestamp_ms, n.event_id) > (e.timestamp_ms, e.event_id) ORDER BY n.timestamp_ms, n.event_id LIMIT 1) AS newer_event_id,
+                        (SELECT o.event_id FROM error_events o WHERE o.fingerprint = e.fingerprint AND (o.timestamp_ms, o.event_id) < (e.timestamp_ms, e.event_id) ORDER BY o.timestamp_ms DESC, o.event_id DESC LIMIT 1) AS older_event_id,
+                        EXISTS (SELECT 1 FROM spans WHERE trace_id = e.trace_id) AS is_trace_stored
+                    FROM error_events e WHERE e.event_id = $event_id
+                ")?,
                 error: to_error(row),
                 event: found.take(try tx.scalar<str>(sql"SELECT payload_json FROM error_events WHERE event_id = $event_id"), max_bytes, "The error has", "It can't be read in parts.")?,
             }),

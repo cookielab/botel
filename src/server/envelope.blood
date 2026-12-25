@@ -158,7 +158,7 @@ priv fn post_envelope(req: http.Request, body: [u8], retention: botel.store.Rete
                         continue
                     },
                 }
-                record.is_from_page = sender.origin is .Some(_)
+                record.page_origin = sender.origin.clone()
                 let _ = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_error(record)? }
                 counts.errors.refused -= 1
                 counts.errors.stored += 1

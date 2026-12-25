@@ -255,6 +255,10 @@ const errorFields = {
 	level: Schema.String.pipe(Schema.annotateKey({ description: "fatal, error, warning, info or debug" })),
 }
 
+const pageOrigin = Schema.NullOr(Schema.String).pipe(
+	Schema.annotateKey({ description: "Origin of the web page that sent it, as the browser said, for the latest one of a group. A page can use the name of any service. Null for services" }),
+)
+
 export const ErrorGroupItem = Schema.Struct({
 	groupId: Schema.String,
 	...errorFields,
@@ -263,6 +267,7 @@ export const ErrorGroupItem = Schema.Struct({
 	firstSeenAt: DateFromString.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp of the oldest error stored, whatever time was asked for" })),
 	lastSeenAt: DateFromString.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp" })),
 	lastEventId: Schema.String.pipe(Schema.annotateKey({ description: "The latest error, for /api/errors/events/{eventId}" })),
+	pageOrigin,
 }).annotate({ identifier: "ErrorGroup" })
 
 export type ErrorGroupItem = typeof ErrorGroupItem.Type
@@ -277,14 +282,22 @@ const eventFields = {
 	release: Schema.NullOr(Schema.String),
 	traceId: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "For /api/traces/{traceId}. SDKs send it also if they don't send the trace" })),
 	spanId: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "For /api/spans/{spanId}" })),
+	pageOrigin,
 }
 
 export const ErrorEventItem = Schema.Struct(eventFields).annotate({ identifier: "ErrorEvent" })
 
 export type ErrorEventItem = typeof ErrorEventItem.Type
 
+const errorLinks = {
+	newerEventId: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "The next error of the group" })),
+	olderEventId: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "The one before it" })),
+	isTraceStored: Schema.Boolean.pipe(Schema.annotateKey({ description: "Whether /api/traces/{traceId} has spans" })),
+}
+
 export const ErrorDetail = Schema.Struct({
 	...eventFields,
+	...errorLinks,
 	event: Schema.Record(Schema.String, Schema.Unknown).pipe(Schema.annotateKey({ description: "The event as the SDK sent it, with stack trace, breadcrumbs, tags, request, user and contexts. It can hold personal data" })),
 }).annotate({ identifier: "ErrorDetail" })
 

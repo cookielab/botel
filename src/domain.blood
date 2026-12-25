@@ -211,6 +211,8 @@ pub struct ErrorGroup {
     pub first_seen_at: str,
     pub last_seen_at: str,
     pub last_event_id: str,
+    /// Of the page that has sent the latest one, as the browser says it. `.None` if no page has.
+    pub page_origin: Option<str>,
 }
 
 @derive(std.Json)
@@ -230,11 +232,25 @@ pub struct ErrorEvent {
     pub release: Option<str>,
     pub trace_id: Option<str>,
     pub span_id: Option<str>,
+    /// Of the page that has sent it, as the browser says it. `.None` if no page has.
+    pub page_origin: Option<str>,
+}
+
+/// Where one can go from an error.
+@derive(std.Json, sql.Row)
+@std.Json(rename_all: "camelCase")
+pub struct ErrorLinks {
+    /// The next one in its group.
+    pub newer_event_id: Option<str>,
+    pub older_event_id: Option<str>,
+    /// SDKs send the ID of a trace also if they don't send the trace.
+    pub is_trace_stored: bool,
 }
 
 @derive(std.Json)
 pub struct ErrorDetail {
     @std.Json(flatten: true) pub error: ErrorEvent,
+    @std.Json(flatten: true) pub links: ErrorLinks,
     /// Everything as the SDK sent it.
     @std.Json(raw: true) pub event: str,
 }

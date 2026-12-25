@@ -67,7 +67,7 @@ test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
             assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
             // Setting up again finds the tables and changes nothing.
             set_up()?
-            assert schema_version()? == 11
+            assert schema_version()? == 12
         }
     }
 }
@@ -86,7 +86,7 @@ test "incrementally backfills historical AI FTS content" {
             ")?
             assert schema_version()? == 2
             set_up()?
-            assert schema_version()? == 11
+            assert schema_version()? == 12
         }
         provide { sqlite.File.Open(path, .{}) } {
             assert found("historical")? == [1, 1, 1] && found("backfill")? == [0, 0, 1]
@@ -114,7 +114,7 @@ test "a database whose version was set back is repaired" {
                     finish_old()?
                     sql.exec_script("PRAGMA user_version = $version")?
                     set_up()?
-                    assert schema_version()? == 11
+                    assert schema_version()? == 12
                 }
                 assert found("kept")? == [1, 0, 1]
                 check_integrity()?
@@ -182,7 +182,7 @@ test "a database of version 8 keeps its data and stores metrics" {
             finish_old()?
             sql.exec_script("PRAGMA user_version = 8")?
             set_up()?
-            assert schema_version()? == 11
+            assert schema_version()? == 12
             let _ = store_metrics("", "", gauge("m", 0, "1", ""))?
             for table in ["spans", "span_attributes WHERE key = 'env'", "logs", "metric_points"] {
                 assert sql"SELECT count(*) FROM ${sql.frag(table)}".scalar<i64>()? == 1
@@ -206,7 +206,7 @@ test "a database of version 9 keeps its data and stores errors" {
             finish_old()?
             sql.exec_script("PRAGMA user_version = 9")?
             set_up()?
-            assert schema_version()? == 11 && ingest_error(error(1, "a", 0))?
+            assert schema_version()? == 12 && ingest_error(error(1, "a", 0))?
             for table in ["spans", "logs", "metric_points", "error_events"] { assert sql"SELECT count(*) FROM ${sql.frag(table)}".scalar<i64>()? == 1 }
         }
     }
@@ -226,12 +226,29 @@ test "a database of version 10 keeps its data, which counts as not from pages" {
             finish_old()?
             sql.exec_script("INSERT INTO error_events VALUES ('old', 'a', NULL, NULL, 'api', $NOW, 'error', NULL, NULL, NULL, NULL, NULL, NULL, 700, '{}'); PRAGMA user_version = 10")?
             set_up()?
-            assert schema_version()? == 11 && ingest_error(error(1, "a", 0))?
+            assert schema_version()? == 12 && ingest_error(error(1, "a", 0))?
             let counts: Vec<(str, i64)> = [("spans", 1), ("trace_summaries", 1), ("logs", 1), ("error_events", 2)]
             for (table, count) in counts {
                 assert sql"SELECT count(*) FROM ${sql.frag(table)} WHERE page_bytes = 0".scalar<i64>()? == count
             }
             assert sql"SELECT count(*) FROM metric_points".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "a database of version 11 keeps its errors, whose pages nobody knows" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let old = error(1, "a", 0)
+            old.page_origin = .Some("http://localhost")
+            assert ingest_error(old.clone())?
+            sql.exec_script("ALTER TABLE error_events DROP COLUMN page_origin; PRAGMA user_version = 11")?
+            set_up()?
+            assert schema_version()? == 12 && ingest_error(error(2, "a", 1))?
+            assert find_error(old.event_id, MAX_READ)? is .Some(found) && found.error.page_origin is .None && found.links.newer_event_id is .Some(_)
         }
     }
 }
@@ -244,7 +261,7 @@ test "a database with other content is refused" {
             ("CREATE TABLE notes(x)", "it is not a Botel database"),
             ("PRAGMA user_version = 5", "it is not a Botel database"),
             ("PRAGMA application_id = 5", "it is not a Botel database"),
-            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 12", "it has schema version 12, but this Botel needs 11"),
+            ("PRAGMA application_id = 0x426f746c; PRAGMA user_version = 13", "it has schema version 13, but this Botel needs 12"),
         ]
         for i in 0..cases.len() {
             let path = dir.join("$i.sqlite")?

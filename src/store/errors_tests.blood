@@ -85,6 +85,36 @@ test "lists cut long texts, and one error has all that was sent, up to a limit" 
     }
 }
 
+test "an error knows its neighbors, its trace and the page that sent it" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Two in one millisecond, one of another group between them, and an older one.
+            let errors: Vec<ErrorRecord> = [error(4, "a", 0), error(3, "a", 0), error(2, "other", 0), error(1, "a", -5)]
+            errors[0].page_origin = .Some("http://localhost:3000")
+            let ids = [ one.event_id.clone() for one in errors ]
+            store_errors(errors)?
+            let _ = ingest("shop", [span_json("trace1", "s", "", "op", 0, 1, "")])?
+            let (chain, at): (Vec<str>, Option<str>) = ([], .Some(ids[0].clone()))
+            while at is .Some(id) {
+                let .Some(found) = find_error(id, MAX_READ)? else { break }
+                chain.push(id.clone())
+                if chain.len() > 1 { assert found.links.newer_event_id == .Some(chain[chain.len() - 2].clone()) } else { assert found.links.newer_event_id is .None }
+                // 4 and 1 are of `trace1`, and 3 is of `trace0`, which nobody has sent.
+                assert found.links.is_trace_stored == (id != ids[1])
+                assert found.error.page_origin == (if id == ids[0] { .Some("http://localhost:3000") } else { .None })
+                at = found.links.older_event_id.clone()
+            }
+            assert chain == [ids[0].clone(), ids[1].clone(), ids[3].clone()]
+            assert list_error_groups(0, .None, .Some("a"), 1)?[0].page_origin == .Some("http://localhost:3000")
+            assert list_services(0, true)? == ["shop", "worker"] && list_services(0, false)? == ["shop"]
+            assert list_services(NOW + 1, true)?.is_empty()
+        }
+    }
+}
+
 test "every list of errors is found by an index" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

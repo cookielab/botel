@@ -2,7 +2,7 @@ namespace botel.store
 
 /// "Botl", in the header of every Botel database.
 priv const APPLICATION_ID: i64 = 0x426f_746c
-pub const SCHEMA_VERSION: i64 = 11
+pub const SCHEMA_VERSION: i64 = 12
 
 /// Version 1: Motel's tables for traces. `duration_ms` is there for the queries that sort and aggregate by it.
 priv const TRACES_SCHEMA: [str; 10] = [
@@ -263,6 +263,9 @@ priv const PAGES_SCHEMA: [str; 4] = [
     "CREATE INDEX idx_error_events_pages ON error_events(timestamp_ms, event_id, page_bytes) WHERE page_bytes > 0",
 ]
 
+/// Version 12: the origin of the page that sent an error.
+priv const PAGE_ORIGIN: str = "ALTER TABLE error_events ADD COLUMN page_origin TEXT"
+
 /// The database has content that this Botel cannot use.
 pub struct WrongDatabase {
     pub message: str,
@@ -327,6 +330,7 @@ priv fn upgrade() needs { sql.Db } fails { sql.Error, WrongDatabase } {
     if version < 9 { run_all(METRICS_SCHEMA)? }
     if version < 10 { run_all(ERRORS_SCHEMA)? }
     if version < 11 { run_all(PAGES_SCHEMA)? }
+    if version < 12 { run_all([PAGE_ORIGIN])? }
     run_all(["PRAGMA user_version = $SCHEMA_VERSION"])?
 }
 

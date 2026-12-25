@@ -180,7 +180,7 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 
 				HttpApiEndpoint.get("services", "/api/services", { success: ServiceList })
 					.annotate(OpenApi.Summary, "List active services")
-					.annotate(OpenApi.Description, "Returns service names that have sent spans, logs or metrics within the default lookback window. Use this to discover what services are reporting, then query their traces, logs or metrics."),
+					.annotate(OpenApi.Description, "Returns service names that have sent spans, logs, metrics or errors within the default lookback window. Use this to discover what services are reporting, then query their traces, logs, metrics or errors."),
 
 				HttpApiEndpoint.get("traces", "/api/traces", {
 					query: {

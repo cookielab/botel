@@ -967,7 +967,7 @@ priv fn own_point(series: str, at: i64, is_from_page: bool) -> ResourceMetrics {
 /// An error with 4 KB.
 priv fn own_error(at: i64, is_from_page: bool) -> ErrorRecord {
     let whose = if is_from_page { "page" } else { "service" }
-    ErrorRecord { event_id: "$whose $at", is_from_page, ..error(1, whose, at, "{\"a\":\"${"x".repeat(4000)}\"}") }
+    ErrorRecord { event_id: "$whose $at", page_origin: if is_from_page { .Some("http://localhost") } else { .None }, ..error(1, whose, at, "{\"a\":\"${"x".repeat(4000)}\"}") }
 }
 
 /// How many traces, logs, errors, points and series there are, of services and of pages.
