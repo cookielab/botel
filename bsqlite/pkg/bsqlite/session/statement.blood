@@ -749,7 +749,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
         let op = parse_control(sql)?
         if op is .Explain {
             for name in ["id", "parent", "notused", "detail"] {
-                columns.push(result_column(name, .None, .Binary, columns.len()))
+                columns.push(result_column(name.clone(), .None, .Binary, columns.len()))
             }
         } else if params.count != 0 { fail Error.Usage }
         page_access = ss_reads_pages(op, sql, first)
