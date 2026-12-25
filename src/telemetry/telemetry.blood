@@ -139,11 +139,10 @@ pub layer Statements: sql.Db needs { sql.Db, Trace } {
                 fail error
             },
         }
-        // Moved, because a borrowed one would be copied with all its rows.
-        match move out {
+        match out {
             .Rows { rows } => {
                 Trace.end(move span, .Some(rows.len()), .None)
-                .Rows { rows: move rows }
+                .Rows { rows }
             },
             .Exec { changes } => {
                 Trace.end(move span, .None, .None)
