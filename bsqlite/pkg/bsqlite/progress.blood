@@ -1,0 +1,39 @@
+namespace bsqlite
+
+/// This token is independent of the database lease so another thread can
+/// cancel while a statement owns the connection. Closing it also cancels
+/// any operation still using it. Install a fresh token for a new deadline.
+pub linear struct CancelSignal { priv id: u64 }
+
+pub fn CancelSignal.new() -> CancelSignal fails { Error } {
+    match std.hot.try_box_new_shared(false) {
+        .Ok(id) => CancelSignal { id },
+        .Err(_) => fail Error.ResourceLimit,
+    }
+}
+
+pub fn CancelSignal.cancel(signal: CancelSignal) {
+    loop {
+        if std.hot.try_with_box_mut<bool, bool>(signal.id, |mut flag: bool| -> bool { flag = true; true }) is .Some { break }
+    }
+}
+
+pub fn CancelSignal.close(move signal: CancelSignal) {
+    let CancelSignal { id } = move signal
+    while !std.hot.try_box_drop<bool>(id) {}
+}
+
+pub fn Database.set_cancel_signal(mut db: Database, signal: CancelSignal) {
+    db.session.pager.progress = signal.id
+}
+
+pub fn Database.clear_cancel_signal(mut db: Database) {
+    db.session.pager.progress = 0
+}
+
+@inline
+priv fn check_progress(progress: u64) needs { std.sys.Fs } fails { Error } {
+    if progress != 0 && (std.hot.try_with_box<bool, bool>(progress, |flag: bool| -> bool { flag }) ?? true) {
+        fail Error.Interrupted
+    }
+}

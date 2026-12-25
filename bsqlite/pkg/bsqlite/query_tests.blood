@@ -3321,3 +3321,19 @@ test "recursive queues deduplicate cycles and seek the next distinct key" {
         assert (try db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT i FROM n")) is .Err(.ResourceLimit)
     }
 }
+
+test "cancel signals stop pending reads and permit connection reuse" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE nums(n); INSERT INTO nums VALUES(1),(2)")?
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        let signal = CancelSignal.new()?
+        defer CancelSignal.close(move signal)
+        db.set_cancel_signal(signal)
+        assert db.query("SELECT sum(n) FROM nums")?.rows[0].vals[0] is .Int(3)
+        signal.cancel()
+        assert (try db.query("SELECT sum(n) FROM nums")) is .Err(.Interrupted)
+        db.clear_cancel_signal()
+        assert db.query("SELECT sum(n) FROM nums")?.rows[0].vals[0] is .Int(3)
+    }
+}

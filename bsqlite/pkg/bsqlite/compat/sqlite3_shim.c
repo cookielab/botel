@@ -202,7 +202,7 @@ typedef void (*sqlite3_destructor_type)(void *);
 #define BS_SHADOW_CAP    (64u * 1024u * 1024u)
 #define BS_LIMIT_COUNT   12
 #define BS_STATIC_MTX_N  12 /* SQLITE_MUTEX_STATIC_MAIN (2) .. STATIC_VFS3 (13) */
-#define BS_INTERRUPT     (-9)
+
 
 #define BS_FLAG_LOCKED       1u
 #define BS_FLAG_TRAPPED      2u
@@ -390,6 +390,7 @@ struct sqlite3_stmt {
     bs_col_buf           inline_cols[BS_INLINE_COLS];
 };
 
+#include "progress.h"
 struct sqlite3 {
     /* Leading cache line: hot-path fields read on every statement operation. */
     uint64_t             handle;       /* 0 for failed-open zombie carrying errmsg */
@@ -417,6 +418,11 @@ struct sqlite3 {
     struct sqlite3_mutex db_mtx;
     int                (*busy_handler)(void *, int);
     void                *busy_arg;
+    int                (*progress)(void *);
+    bs_progress          hook;
+    void                *progress_arg;
+    int                  progress_interval;
+    int                  progress_left;
     bs_clientdata       *clientdata;
     void                *deser_buf;    /* owned by sqlite3_free on close/replace */
     int                  limits[BS_LIMIT_COUNT];
@@ -515,6 +521,18 @@ static inline int bs_is_interrupted(const sqlite3 *db) {
     return (atomic_load_explicit(&db->fast_flags, memory_order_acquire) & BS_FLAG_INTERRUPTED) != 0;
 }
 
+/* Called synchronously on the thread holding the connection. Blood counts
+ * execution checkpoints, since this engine has no SQLite VM opcodes. */
+static int bs_poll_progress(void *ctx) {
+    sqlite3 *db = ctx;
+    if (bs_is_interrupted(db)) return 1;
+    if (db->progress && --db->progress_left <= 0) {
+        db->progress_left = db->progress_interval;
+        return db->progress(db->progress_arg) || bs_is_interrupted(db);
+    }
+    return 0;
+}
+
 static void bs_maybe_clear_interrupt_locked(sqlite3 *db) {
     if (!bs_is_interrupted(db)) return;
     db->reset_epoch++;
@@ -549,7 +567,7 @@ static inline int bs_map_primary(int32_t rc) {
         case BSQLITE_BUSY:        return SQLITE_BUSY;
         case BSQLITE_FILE_BUSY:   return SQLITE_BUSY;
         case BSQLITE_READONLY:    return SQLITE_READONLY;
-        case BS_INTERRUPT:        return SQLITE_INTERRUPT;
+        case BSQLITE_INTERRUPT:        return SQLITE_INTERRUPT;
         case BSQLITE_IO:          return SQLITE_IOERR;
         case BSQLITE_CORRUPT:     return SQLITE_CORRUPT;
         case BSQLITE_NOTFOUND:    return SQLITE_ERROR;
@@ -683,6 +701,10 @@ BS_COLD static int bs_record_trap(sqlite3 *db) {
 }
 
 BS_COLD static int bs_record_err(sqlite3 *db, uint64_t src_handle, int32_t rc) {
+    if (rc == BSQLITE_INTERRUPT) {
+        bs_maybe_clear_interrupt_locked(db);
+        return bs_set_simple_err(db, SQLITE_INTERRUPT, "interrupted");
+    }
     if (BS_UNLIKELY(rc == BSQLITE_TRAP)) {
         return bs_record_trap(db);
     }
@@ -1626,6 +1648,12 @@ BS_EXPORT int sqlite3_open_v2(const char *filename, sqlite3 **ppDb, int flags, c
     }
 
     db->handle = h;
+    db->hook = (bs_progress){bs_poll_progress, db};
+    rc = bsqlite_progress(h, (uint64_t)(uintptr_t)&db->hook);
+    if (rc != BSQLITE_OK) {
+        *ppDb = db;
+        return bs_record_err(db, h, rc);
+    }
     db->readonly = (bs_flags & BSQLITE_OPEN_READONLY) ? 1 : 0;
     *ppDb = db;
     return SQLITE_OK;
@@ -6098,8 +6126,7 @@ BS_EXPORT int sqlite3_busy_handler(sqlite3 *db, int (*xBusy)(void *, int), void 
     return SQLITE_OK;
 }
 
-/* Lock-free interrupt signal. Fires at the next prepare/step/exec boundary or
- * busy_handler retry iteration (mid-single-step cancellation is not yet wired). */
+/* Also observed by execution checkpoints inside a single step. */
 BS_EXPORT void sqlite3_interrupt(sqlite3 *db) {
     if (!db) return;
     bs_flag_set(db, BS_FLAG_INTERRUPTED);
@@ -6959,6 +6986,8 @@ BS_EXPORT int sqlite3_deserialize(sqlite3 *db, const char *zSchema, unsigned cha
                         ret = (rrc != SQLITE_OK) ? rrc : bs_record_err(db, old_h, crc);
                     } else {
                         db->handle = new_h;
+                        if (bsqlite_progress(new_h, (uint64_t)(uintptr_t)&db->hook) != BSQLITE_OK)
+                            ret = bs_record_trap(db);
                         db->readonly = ro ? 1 : 0;
                         db->write_epoch++;
                         db->reset_epoch++;
@@ -7219,10 +7248,12 @@ BS_EXPORT int sqlite3_load_extension(sqlite3 *db, const char *zFile, const char 
 }
 
 BS_EXPORT void sqlite3_progress_handler(sqlite3 *db, int nOps, int (*xProgress)(void *), void *pArg) {
-    (void)pArg;
-    if (nOps > 0 && xProgress) {
-        (void)bs_unsupported(db, "bsqlite: progress handler is not supported");
-    }
+    if (!db) return;
+    bs_lock(db);
+    db->progress = nOps > 0 ? xProgress : NULL;
+    db->progress_arg = pArg;
+    db->progress_left = db->progress_interval = nOps;
+    bs_unlock(db);
 }
 
 BS_EXPORT void sqlite3_result_blob(sqlite3_context *ctx, const void *z, int n, void (*xDel)(void *)) {

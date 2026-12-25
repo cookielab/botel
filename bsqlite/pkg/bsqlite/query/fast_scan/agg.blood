@@ -1214,5 +1214,5 @@ priv fn fast_agg_with_key(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_k
     let access = plan.filter.base.access()
     let results = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(hash_key), cap: topk_cap(q), win: WinBuf { hash_key } }
     let acc = Acc { results, buckets, header: mode.header, tmp: std.bytes.Bytes.new() }
-    .Done(finish(q, t, access, mode, move acc, mut rel, mut out)?)
+    .Done(finish(p.progress, q, t, access, mode, move acc, mut rel, mut out)?)
 }

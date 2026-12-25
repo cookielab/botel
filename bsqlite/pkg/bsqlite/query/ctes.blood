@@ -151,6 +151,7 @@ priv fn recursive_rows(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
             result.rows.push(move row)
         }
         if next == result.rows.len() && next != 0 { break }
+        check_progress(p.progress)?
         if next >= 100_000 { fail Error.ResourceLimit }
         env.tables[table].rows.clear()
         if next < result.rows.len() { env.tables[table].rows.push(result.rows[next].clone()) }

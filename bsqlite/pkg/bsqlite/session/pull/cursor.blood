@@ -490,6 +490,7 @@ priv fn pull_point(mut p: Pager, q: Query, args: RowArgs, t: TableRef, key: i64,
 }
 
 priv fn next_ordered_leaf(mut p: Pager, u: u64, mut c: ReadCursor) -> Option<CursorLeaf> needs { std.sys.Fs } fails { Error } {
+    check_progress(p.progress)?
     c.usable = u
     if c.resume is .End { return .None }
     if c.mutation != .Some(p.mutation) {
@@ -739,6 +740,7 @@ priv fn pull_next(mut p: Pager, schema: Schema, q0: Query, values: [OwnedVal], t
 }
 
 priv fn pull_next_live(mut p: Pager, schema: Schema, q: Query, values: [OwnedVal], t: TableRef, mut c: ReadCursor, mut cells: Vec<OwnedVal>, live: SqlState) -> StepResult needs { std.sys.Fs } fails { Error } {
+    check_progress(p.progress)?
     let args = RowArgs { values, line: .None, cap: c.cap }
     while c.remaining > 0 {
         let visible = match c.resume {

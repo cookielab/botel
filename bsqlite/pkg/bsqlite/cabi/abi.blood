@@ -261,3 +261,6 @@ pub fn c_bs_export_db(db: u64, mut out: [u8], mut needed: u64) -> i32 {
     if std.os.target() is .Wasm { provide { std.sys.MemFs } { bsqlite.c_bs_export_db(db, mut out, mut needed) } }
     else { provide { std.sys.SystemFs } { bsqlite.c_bs_export_db(db, mut out, mut needed) } }
 }
+
+@export("BSQLITE_INTERRUPT")
+pub const ABI_INTERRUPT: i32 = -9

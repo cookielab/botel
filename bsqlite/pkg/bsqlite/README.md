@@ -75,3 +75,13 @@ ABI version 1 exports `bsqlite_*` — **not** the SQLite C ABI — from the nest
 ## Interop and related packages
 
 Run `sh pkg/bsqlite/oracle/acid.sh BSQLITE SQLITE3` with `blood` on `PATH`; see the [ACID test guide](oracle/bench_acid_README.md). [compat/](compat/README.md) is a C11 `libsqlite3` shim; [pkg/sql/sqlite](../sql/sqlite/README.md) is the typed SQL layer.
+
+### Cancellation
+
+Use `CancelSignal.new()` and `db.set_cancel_signal(signal)` before running a
+query. A concurrent caller can use `signal.cancel()` while the database is
+busy. Scans, aggregation, sorting, FTS5 matching and recursive queues check
+the signal and return `Error.Interrupted`. Call `db.clear_cancel_signal()`
+before reuse and `CancelSignal.close(move signal)` to release the token.
+Signals are single-use. The C shim also supports progress handlers and
+interrupts inside a step. Individual I/O calls cannot be interrupted.

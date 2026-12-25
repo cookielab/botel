@@ -268,6 +268,7 @@ priv fn no_tail() -> RowTail {
 
 /// One row, a table cursor and a join all enter the same pipeline here.
 priv fn emit(mut p: Pager, q: Query, row: RowView, tail: RowTail, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    check_progress(p.progress)?
     acc.tmp.clear()
     if q.filter is .Some(fe) {
         let matched: bool = predicate(q, row, fe, mut acc.tmp)? is .True
@@ -418,6 +419,7 @@ priv fn scan_table(mut p: Pager, q: Query, t: TableRef, range: RowRange, mut acc
     let shape = 0u64
     let u = usable(p)
     while !acc.stopped {
+        check_progress(p.progress)?
         let .Some(h) = c.next(mut p, mut b.page)? else { break }
         let i: u64 = 0
         while i < h.count && !acc.stopped {
@@ -1026,6 +1028,7 @@ priv fn count_index_cells(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } f
     let total: u64 = 0
     let max_total: u64 = 0x7fff_ffff_ffff_ffffu64
     while (try pending.pop()).ok() is .Some(node) {
+        check_progress(p.progress)?
         if node.pgno < 2 { fail Error.Corrupt }
         if node.pgno.to_u64() > total_pages { fail Error.Truncated }
         if remaining == 0 || node.depth > MAX_BTREE_DEPTH { fail Error.Corrupt }
@@ -1161,6 +1164,7 @@ priv fn count_cells(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails {
     let total: u64 = 0
     let cur = root
     loop {
+        check_progress(p.progress)?
         if remaining == 0 || stack.len() > MAX_BTREE_DEPTH { fail Error.Corrupt }
         remaining -= 1
         let (t, missed) = count_fetch(mut p, cur, limit, gen)?

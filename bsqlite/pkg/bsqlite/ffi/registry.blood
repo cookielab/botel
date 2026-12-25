@@ -42,6 +42,7 @@ pub const ABI_CORRUPT: i32 = -11
 pub const ABI_NOTFOUND: i32 = -12
 pub const ABI_FULL: i32 = -13
 pub const ABI_LIMIT: i32 = -18
+pub const ABI_INTERRUPT: i32 = -9
 pub const ABI_CONSTRAINT: i32 = -19
 pub const ABI_MISMATCH: i32 = -20
 pub const ABI_MISUSE: i32 = -21
@@ -87,6 +88,7 @@ priv fn abi_code(e: Error) -> i32 {
         .Corrupt => ABI_CORRUPT,
         .NotFound => ABI_NOTFOUND,
         .ResourceLimit => ABI_LIMIT,
+        .Interrupted => ABI_INTERRUPT,
         .Full => ABI_FULL,
         .Constraint => ABI_CONSTRAINT,
         .Mismatch => ABI_MISMATCH,
