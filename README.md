@@ -1,10 +1,42 @@
 # Botel
 
-A local OpenTelemetry store for development, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood). It stores traces, logs and metrics sent over OTLP or by Sentry's SDKs, and the errors of the latter. Traces, logs and the calls to language models are shown in the browser and in the terminal, and errors and metrics in the browser. Everything can be queried over HTTP, through MCP and on the command line, which has only the spans of calls to language models.
+Botel is a local OpenTelemetry and Sentry telemetry store for development and coding agents. It ships as one native executable backed by SQLite, rewritten from [Motel](https://github.com/kitlangton/motel) in [Blood](https://github.com/anomalyco/blood).
 
-## Build and run
+Botel collects traces, logs, metrics, Sentry errors, and AI SDK calls over OTLP/HTTP or a Sentry DSN without a separate database or collector stack.
 
-You need [Mise](https://mise.jdx.dev), Clang 16 or newer, LLD and Linux (arm64 or x86-64-v3). Blood also builds for macOS 15 on arm64, but nobody has tried Botel there. Mise installs the rest.
+| Interface | What it includes |
+|---|---|
+| Web UI (`http://127.0.0.1:27686`) | Trace waterfalls, grouped Sentry errors with stack traces, log search, metric charts, AI SDK conversations, and API docs |
+| Terminal UI (`botel`) | Live trace list, trace waterfalls, span attributes, AI SDK conversations, and service logs |
+| MCP server (`botel mcp`) | 26 tools for coding agents to query traces, spans, logs, metrics, errors, and AI calls |
+| CLI (`botel <command>`) | JSON queries for services, traces, spans, logs, metrics, facets, and errors that read SQLite directly |
+| HTTP API (`/api/*`) | Query endpoints documented at `/docs` and `/openapi.json` |
+
+## Quick start
+
+### Run with Docker
+
+Multi-arch images for `amd64` and `arm64` are published to `cookielab/botel`, `public.ecr.aws/cookielab/botel`, and `ghcr.io/cookielab/botel`. Tag the image with a [release version](https://github.com/cookielab/botel/releases), since there is no `latest` tag:
+
+```sh
+docker run -d --name botel \
+  -p 127.0.0.1:27686:27686 \
+  -v botel:/data \
+  cookielab/botel:0.0.1
+```
+
+Open <http://127.0.0.1:27686> in your browser, run CLI commands against the container, or register it as an MCP server:
+
+```sh
+docker exec botel botel services
+claude mcp add --scope user botel -- docker exec -i botel botel mcp
+```
+
+Botel has no authentication, so bind the published port to `127.0.0.1`. Other containers on the same Docker network can send telemetry to `http://botel:27686`. To query Botel under that hostname too, pass `-e BOTEL_TRUSTED_HOSTS=botel`. The container runs `botel server`, so the terminal UI cannot attach to it.
+
+### Build from source
+
+Building from source requires [Mise](https://mise.jdx.dev), Clang 16 or newer, LLD, and Linux on `arm64` or `x86-64-v3`. Blood also builds for macOS 15 on `arm64`, though Botel has not been tested there. Mise installs Blood, Node.js, pnpm, and SQLite.
 
 ```sh
 mise trust
@@ -13,81 +45,100 @@ mkdir -p ~/.local/bin && ln -s "$PWD/build/botel" ~/.local/bin/botel
 botel start
 ```
 
-The first build compiles SQLite, which takes about a minute. The link is for the commands below, which expect `botel` in your `PATH`, so `~/.local/bin` must be in it.
+The first build compiles SQLite from source and takes about a minute. Keep `build/web` next to the `botel` executable, because the server loads the web UI, OpenAPI schema, and agent docs from `web` beside its binary. Ensure `~/.local/bin` is in your `PATH`.
 
-`botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. If it runs at another address than the settings want, `start` fails, and `botel restart` moves it. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON, except that `botel restart` opens the terminal interface if it has a terminal. `botel server` runs in the foreground instead, until Ctrl-C. The other commands don't start a second server beside it and don't stop it.
+## Sending telemetry
 
-### In a container
+### OpenTelemetry over OTLP/HTTP
 
-The image for amd64 and arm64 is `cookielab/botel`, `public.ecr.aws/cookielab/botel` or `ghcr.io/cookielab/botel`, with [the version of a release](https://github.com/cookielab/botel/releases) as its tag:
-
-```sh
-docker run -d --name botel -p 127.0.0.1:27686:27686 -v botel:/data cookielab/botel:0.0.1
-docker exec botel botel services
-claude mcp add --scope user botel -- docker exec -i botel botel mcp
-```
-
-Botel has no login, so whoever reaches the port can read everything. That is why `127.0.0.1` is in front of it. Other containers in the same network send to `http://botel:27686`. To read from it under that name too, the server needs `-e BOTEL_TRUSTED_HOSTS=botel`. The terminal interface doesn't run beside this server, as with any `botel server`.
-
-### Send telemetry
-
-Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces`, `/v1/logs` and `/v1/metrics`. Most SDKs do that with two variables:
+Point OTLP/HTTP exporters at `http://127.0.0.1:27686/v1/traces`, `/v1/logs`, and `/v1/metrics`. Most SDKs read these two environment variables:
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:27686
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 ```
 
-Bodies may be compressed with gzip. gRPC and exponential histograms are not supported. [The guide for Blood apps](docs/blood-apps.md) has a complete one in Blood, and [the skill for agents](skills/botel-debug/SKILL.md) has examples for others, also for calls of the AI SDK.
+Botel accepts JSON and protobuf payloads, with or without gzip compression. gRPC and exponential histograms are not supported.
 
-### Use a Sentry SDK
+See [the Blood apps guide](docs/blood-apps.md) for a complete Blood example, and [the agent debug skill](skills/botel-debug/SKILL.md) for Effect and AI SDK examples.
 
-Use this DSN. The name before the `@` becomes the name of the service. SDKs allow letters, digits and `_` in it, and any number at the end:
+### Sentry SDKs
+
+Configure any Sentry SDK with a Botel DSN. The value before `@` becomes the service name, using letters, digits, and `_`, and the path takes any numeric project ID:
 
 ```js
 Sentry.init({ dsn: "http://shop@127.0.0.1:27686/1" })
 ```
 
-Its errors, transactions, spans, logs and metrics are stored, and everything else, such as sessions and replays, is discarded. Errors are grouped and have [pages of their own](#in-the-browser). All the rest is shown with what comes over OTLP.
+Botel stores errors, transactions, spans, logs, and metrics, and discards other envelope items such as sessions and replays. Errors are grouped and shown under **Errors** in the web UI. Transactions, spans, logs, and metrics appear alongside OTLP data.
 
-[The guide for apps with a Sentry SDK](docs/sentry-apps.md) has a page and a service that send one trace. It also says what a service with OpenTelemetry needs for that, and **what personal data the SDKs send by default**. Botel stores that as it is. It stays in the database on your machine until it expires.
+Browser pages on `localhost`, `*.localhost`, `[::1]`, and private IPv4 addresses can send Sentry envelopes directly. To allow a page on another host, such as `https://shop.test`, set `BOTEL_TRUSTED_HOSTS=shop.test`. Cross-origin pages cannot read data from Botel.
 
-Pages on `localhost` and on private addresses may send. For a page on another host, such as `https://shop.test`, set `BOTEL_TRUSTED_HOSTS=shop.test`. No page can read anything from Botel, except its own.
+See [the Sentry apps guide](docs/sentry-apps.md) for a browser-to-service distributed trace setup and details on personal data that Sentry SDKs send by default. Botel stores payloads as sent in your local SQLite file until they expire.
 
-### In the browser
+### AI SDK calls
 
-Open <http://127.0.0.1:27686>. The page lists the traces of each service and draws them as a waterfall. The arrow keys move through the spans, `+`, `-` and `0` zoom, and the address keeps what you see. **Errors** lists what failed and how often. An error has its stack traces with source lines and variables, what happened before it, and a link to its trace. **Logs** searches the logs of all services, **Metrics** draws counters, gauges, histograms and summaries over time, and **AI calls** shows the prompts, answers and tool calls that the AI SDK reports.
+Botel detects [AI SDK](https://ai-sdk.dev) spans automatically from `ai.*` attributes and AI SDK 7 `gen_ai.operation.name` spans. Prompts, responses, tool calls, and token usage are indexed for the web UI, terminal UI, HTTP API, and MCP tools. See [the agent debug skill](skills/botel-debug/SKILL.md#calls-to-language-models) for AI SDK 7 setup and `sessionId` tagging.
 
-### In the terminal
+## Coding agents
 
-`botel` without a command starts the server if necessary, as `botel start` does, and lists the newest traces of a service. `Enter` goes to the waterfall of a trace and to a span, and `Esc` back. A call to a language model opens as a conversation: `h` and `l` fold a message, `Enter` shows all of it, and `v` shows the attributes instead. `Tab` shows the logs of the service, `[` and `]` change the service, `/` and `f` filter, `y` copies, `o` opens the browser and `?` shows all keys.
+### MCP server
 
-Beside a `botel server` that runs in a terminal, it ends with an error, because it may not stop or replace that one. Stop it there with Ctrl-C first, or use the browser and the commands below, which work with both.
-
-### Queries
-
-Programs read the same data over HTTP:
+`botel mcp` serves 26 MCP tools over stdio for inspecting traces, spans, logs, metrics, errors, AI calls, and built-in docs. Register it once with your coding agent, using the full path to `botel` if it is not in your `PATH`:
 
 ```sh
-curl http://127.0.0.1:27686/api/services
-curl http://127.0.0.1:27686/api/traces
-curl http://127.0.0.1:27686/api/traces/<trace-id>
-curl http://127.0.0.1:27686/api/logs
-curl http://127.0.0.1:27686/api/spans/<span-id>/logs
-curl 'http://127.0.0.1:27686/api/traces/search?operation=checkout&status=error&attr.tenant=acme'
-curl 'http://127.0.0.1:27686/api/spans/search?parentOperation=checkout&attrContains.db.statement=users'
-curl 'http://127.0.0.1:27686/api/traces/stats?groupBy=operation&agg=p95_duration'
-curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
-curl http://127.0.0.1:27686/api/metrics
-curl 'http://127.0.0.1:27686/api/metrics/series?name=http.server.request.duration&groupBy=attr.http.route'
-curl http://127.0.0.1:27686/api/errors
-curl 'http://127.0.0.1:27686/api/errors/events?groupId=<group-id>'
-curl http://127.0.0.1:27686/api/errors/events/<event-id>/brief
+claude mcp add --scope user botel -- botel mcp
+codex mcp add botel -- botel mcp
 ```
 
-`/docs` describes every route, `/openapi.json` does the same for programs, and `/api/docs` lists the documents for agents. The server reads all of them and the pages from the directory `web` beside its executable, so keep the two together.
+By default, `botel mcp` locates the running `botel start` daemon automatically, even if the daemon starts or restarts on a different port later. When several daemons run on the same machine, it picks the one whose working directory contains the agent's working directory.
 
-The same data on the command line, as JSON:
+To point `botel mcp` at a specific server, set `BOTEL_URL`:
+
+```sh
+claude mcp add --scope user botel -e BOTEL_URL=http://127.0.0.1:27700 -- botel mcp
+```
+
+If `BOTEL_URL` uses a hostname instead of an IP address, such as `http://host.docker.internal:27686`, add that hostname to `BOTEL_TRUSTED_HOSTS` on the server.
+
+### Agent debugging skill
+
+[`skills/botel-debug`](skills/botel-debug) provides a structured debugging workflow for coding agents. Copy that directory into the folder where your agent loads skills. You can also run `botel instructions` to print agent debugging instructions, or query `/api/docs` on a running server.
+
+## Inspecting telemetry
+
+### Web UI
+
+Open <http://127.0.0.1:27686> in a browser:
+
+- **Traces.** Per-service trace list and span waterfall. Move through spans with arrow keys, zoom with `+`, `-`, and `0`, and copy the URL to share the exact view.
+- **Errors.** Grouped Sentry exceptions with occurrence counts, stack traces with source lines and local variables when available, breadcrumbs, and links to the parent trace.
+- **Logs.** Full-text and attribute search across all services.
+- **Metrics.** Time-series charts for counters, gauges, histograms, and summaries, with attribute filtering and grouping.
+- **AI calls.** Prompts, model responses, tool calls, and token statistics for AI SDK spans.
+- **API reference.** Route documentation at `/docs` and machine-readable OpenAPI schema at `/openapi.json`.
+
+### Terminal UI
+
+Run `botel` with no arguments, or `botel tui`, to open the terminal interface. It starts the background server if needed and shows the newest traces for a service.
+
+| Key | Action |
+|---|---|
+| `Enter` / `Esc` | Open trace waterfall, span, or full AI message, and navigate back |
+| `h` / `l` | Collapse or expand spans and AI conversation messages |
+| `v` | Switch between conversation view and raw attributes on an AI span |
+| `Tab` | Switch between traces and service logs |
+| `[` / `]` | Switch service |
+| `/` / `f` | Filter traces or spans, including `:error` and `:ai <words>`, or filter by span attribute |
+| `y` / `c` | Copy IDs, attribute values, or messages, or copy agent instructions |
+| `o` / `O` | Open the current trace or the web UI in the browser |
+| `?` | Show all keyboard shortcuts |
+
+The terminal UI exits with an error if a foreground `botel server` is already running on the same configuration, because it will not stop or replace a foreground server. Stop `botel server` with Ctrl-C first, or use the web UI and CLI commands instead.
+
+### Command line
+
+CLI query commands print formatted JSON and read the SQLite database directly, so they work even while the server is stopped, except `botel span`. Pass `""` as the service name to query all services. For AI SDK calls, the CLI queries their underlying spans through `search-spans` and `trace`. Run `botel help` to list every command.
 
 ```sh
 botel services
@@ -103,54 +154,95 @@ botel metrics
 botel metric-series http.server.request.duration <service> groupBy=attr.http.route lookback=6h
 ```
 
-`botel help` lists all commands. They read the database file, so they also work while the server is stopped, except `span`. `""` as the service means all. `botel instructions` prints a text that tells an agent how to debug with Botel.
+### HTTP API
 
-### MCP
-
-`botel mcp` gives coding agents 26 tools for traces, logs, metrics, errors and calls to language models. Register it once, with the full path if `botel` isn't in your `PATH`:
+All query routes are available over HTTP, documented at `/docs`, `/openapi.json`, and `/api/docs`:
 
 ```sh
-claude mcp add --scope user botel -- botel mcp
-codex mcp add botel -- botel mcp
+# Services, traces, and spans
+curl http://127.0.0.1:27686/api/services
+curl http://127.0.0.1:27686/api/traces
+curl http://127.0.0.1:27686/api/traces/<trace-id>
+curl 'http://127.0.0.1:27686/api/traces/search?operation=checkout&status=error&attr.tenant=acme'
+curl 'http://127.0.0.1:27686/api/spans/search?parentOperation=checkout&attrContains.db.statement=users'
+curl 'http://127.0.0.1:27686/api/traces/stats?groupBy=operation&agg=p95_duration'
+
+# Logs
+curl http://127.0.0.1:27686/api/logs
+curl http://127.0.0.1:27686/api/spans/<span-id>/logs
+
+# AI calls
+curl 'http://127.0.0.1:27686/api/ai/calls?model=gpt-5.4&text=refund'
+
+# Metrics
+curl http://127.0.0.1:27686/api/metrics
+curl 'http://127.0.0.1:27686/api/metrics/series?name=http.server.request.duration&groupBy=attr.http.route'
+
+# Errors
+curl http://127.0.0.1:27686/api/errors
+curl 'http://127.0.0.1:27686/api/errors/events?groupId=<group-id>'
+curl http://127.0.0.1:27686/api/errors/events/<event-id>/brief
 ```
 
-It asks the server that `botel start` launched, also if that starts or moves later. If several servers run, it takes the one whose work directory contains that of the agent. `BOTEL_URL` in its environment names one instead: `claude mcp add --scope user botel -e BOTEL_URL=http://127.0.0.1:27700 -- botel mcp`. If that is a name and no address, such as `http://host.docker.internal:27686`, the server needs `BOTEL_TRUSTED_HOSTS=host.docker.internal`.
+## Server lifecycle and storage
 
-`skills/botel-debug` is a skill for coding agents. It explains how to debug an application with Botel. Copy the directory to where your agent looks for skills.
+One background daemon serves all projects on the machine:
 
-### Data and updates
-
-The state directory, `~/.local/state/botel` by default, holds the database, the log `daemon.log`, and the list of running servers in `instances`. After an update of Botel run `botel restart`, because `botel start` keeps the old server if it still runs. The new one may have to upgrade a large database, which takes minutes. `start` and `restart` wait for that and say so. If you interrupt it, the server goes on.
-
-### Botel in Botel
-
-With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements, its logs and metrics as the service `botel`. The metrics say what it receives, stores and refuses, how long requests take and wait, and how much memory and disk it uses. Run `botel restart` with it if a server already runs. Its pages report their errors, page loads and clicks as the service `botel_web`, each with the requests that it caused. So addresses with the IDs and the texts that somebody searched for are in the database. The pages don't record what they ask for only to stay up to date. If `BOTEL_OTEL_EXPORTER_ENDPOINT` names another server, it also gets the addresses of the requests, with the IDs and the texts that somebody searched for, and the pages report nothing.
-
-### Development
-
-`mise run ci` runs every check, the same way CI does. It downloads a browser for the tests of the pages, which on Linux needs [some libraries](https://playwright.dev/docs/browsers#install-system-dependencies). `pnpm dev` in `web/` serves the pages while you change them, with the data of the server at `BOTEL_URL`, by default the one on port 27686. `mise run archive` packs an archive for machines without a compiler, which must be [built on Debian 13](docs/toolchain.md#archive). `mise run bench` measures ingest and search, and tests retention over a hundred rounds.
-
-## Settings
-
-| Variable | Default |
+| Command | Behavior |
 |---|---|
-| `BOTEL_OTEL_BASE_URL` | `http://127.0.0.1:27686`. If it isn't set, `BOTEL_OTEL_QUERY_URL` and then `BOTEL_OTEL_COLLECTOR_URL` count, as in Motel |
-| `BOTEL_OTEL_HOST` | The host in the base URL. Must be an IPv4 address or `localhost` |
-| `BOTEL_OTEL_PORT` | The port in the base URL |
-| `BOTEL_OTEL_DB_PATH` | `telemetry.sqlite` in the state directory |
-| `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services`, the terminal interface and the commands for services, traces, spans, facets and the list of metrics look. Commands for logs have no limit, and those for errors and a single metric take `lookback=` |
-| `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui`. The service that `traces`, `logs` and the searches ask about if they get none, and that the terminal interface opens with instead of the last one |
-| `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints and the terminal interface lists |
-| `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints, and most logs of a service in the terminal interface |
-| `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs, traces, errors and points of metrics are deleted. The age of a trace counts from its last span, and points go up to ten minutes later |
-| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024`. Above it, the oldest logs, traces, errors and points of metrics are deleted. First goes what web pages have sent, until it has an eighth, then metrics of services beyond a half and their errors beyond a quarter. The write-ahead log beside the database is not part of it |
-| `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100`. Most traces deleted in one transaction |
-| `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000`. Most logs deleted in one transaction |
-| `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10`. Pause between two rounds of cleaning up |
-| `BOTEL_OTEL_ENABLED` | Off. `1` makes the server record its own requests, logs and metrics |
-| `BOTEL_OTEL_EXPORTER_ENDPOINT` | This server. Another OTLP server for them, such as `http://127.0.0.1:4318`, with an IPv4 address or `localhost` |
-| `BOTEL_TRUSTED_HOSTS` | None. Host names with commas between them, such as `shop.test,devbox`. Their pages may send with a Sentry SDK, and Botel can be opened and queried under these names. Without it, Botel answers queries only under an IP address or `localhost`. `null` stands for pages without a host, such as files. Name only hosts that you control |
-| `BOTEL_RUNTIME_DIR` | The state directory: `$XDG_STATE_HOME/botel`, or `~/.local/state/botel`. Another one, with another port, gives a second, separate daemon |
-| `BOTEL_URL` | The server that `botel mcp` asks. By default it finds one that runs. If it has a name instead of an address, set `BOTEL_TRUSTED_HOSTS` for the server |
+| `botel start` | Starts the background daemon, waits until it accepts telemetry, and prints JSON. Reports the existing server if already running. Fails if a server runs at a different address than configured. |
+| `botel status` | Prints server status, URL, PID, database path, and log path as JSON. |
+| `botel stop` | Stops the background daemon and prints JSON. |
+| `botel restart` | Restarts the background daemon with the current binary and settings. Opens the terminal UI when attached to a terminal, otherwise prints JSON. |
+| `botel server` | Runs the server in the foreground until Ctrl-C. Daemon commands do not start a second server beside it and do not stop it. |
 
-The server creates the database and its directory. It upgrades a database from an older Botel, and refuses one that another program or a newer Botel made.
+The state directory defaults to `~/.local/state/botel`, or `$XDG_STATE_HOME/botel` when set. It stores the SQLite database `telemetry.sqlite`, the daemon log `daemon.log`, and the `instances` registry of running daemons.
+
+The server creates the database and its directory automatically. It upgrades databases from older Botel versions and refuses databases created by other programs or newer Botel versions.
+
+After updating Botel, run `botel restart`, because `botel start` leaves an older running daemon in place. Upgrading a large database may take several minutes. `start` and `restart` report progress while waiting, and the server finishes the upgrade even if you interrupt the command.
+
+## Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `BOTEL_OTEL_BASE_URL` | `http://127.0.0.1:27686` | Base server URL. Falls back to `BOTEL_OTEL_QUERY_URL`, then `BOTEL_OTEL_COLLECTOR_URL`, for Motel compatibility. |
+| `BOTEL_OTEL_HOST` | Host in base URL | Bind address. Must be an IPv4 address or `localhost`. |
+| `BOTEL_OTEL_PORT` | Port in base URL | Bind port. |
+| `BOTEL_OTEL_DB_PATH` | `<state_dir>/telemetry.sqlite` | Path to the SQLite database file. |
+| `BOTEL_RUNTIME_DIR` | `$XDG_STATE_HOME/botel` or `~/.local/state/botel` | State directory for the database, logs, and daemon registry. Set a distinct directory and port to run a second isolated daemon. |
+| `BOTEL_URL` | Auto-discovered | Target server URL for `botel mcp` and `pnpm dev` in `web/`. If set to a hostname rather than an IP address, add it to `BOTEL_TRUSTED_HOSTS` on the server. |
+| `BOTEL_TRUSTED_HOSTS` | Empty | Comma-separated hostnames, such as `shop.test,devbox`, whose browser pages may send Sentry envelopes and under which Botel may be queried. Without this, Botel accepts queries only by IP address or `localhost`. Use `null` for pages without a host, such as local files. Add only hosts you control. |
+| `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440` | Lookback window in minutes for `/api/services`, the terminal UI, and CLI commands for services, traces, spans, facets, and metric lists. Log commands have no lookback limit; error commands and `metric-series` accept `lookback=`. |
+| `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui` | Default service for CLI query commands when omitted, and initial service opened by the terminal UI instead of the last viewed service. |
+| `BOTEL_OTEL_TRACE_LIMIT` | `100` | Maximum traces returned by CLI query commands and listed in the terminal UI. |
+| `BOTEL_OTEL_LOG_LIMIT` | `80` | Maximum spans or logs returned by CLI query commands, and maximum logs per service in the terminal UI. |
+| `BOTEL_OTEL_RETENTION_HOURS` | `168` | Age limit in hours before logs, traces, errors, and metric points are deleted. Trace age counts from the last span, and metric points expire up to 10 minutes past the cutoff. |
+| `BOTEL_OTEL_MAX_DB_SIZE_MB` | `1024` | Database size cap in MB, excluding the write-ahead log. When exceeded, Botel evicts browser-sent telemetry down to 12.5% of the cap, then service metrics down to 50%, then service errors down to 25%, then the oldest remaining data. |
+| `BOTEL_OTEL_RETENTION_TRACE_BATCH` | `100` | Maximum traces deleted in a single maintenance transaction. |
+| `BOTEL_OTEL_RETENTION_LOG_BATCH` | `5000` | Maximum logs deleted in a single maintenance transaction. |
+| `BOTEL_OTEL_RETENTION_INTERVAL_SECONDS` | `10` | Delay in seconds between retention and cleanup runs. |
+| `BOTEL_OTEL_ENABLED` | Off | Set to `1` to record Botel's own requests, SQL statements, logs, and metrics. |
+| `BOTEL_OTEL_EXPORTER_ENDPOINT` | This server | Alternative OTLP/HTTP endpoint for Botel's self-observation telemetry, such as `http://127.0.0.1:4318`. Must use `http://` with an IPv4 address or `localhost`. |
+
+## Self-observation
+
+Set `BOTEL_OTEL_ENABLED=1` and run `botel restart` to record Botel's own activity:
+
+- The server reports its HTTP requests, SQL statements, logs, and metrics under service `botel`. Its metrics track ingest volume, refusals, request latency, queue wait time, memory use, and disk use.
+- The web UI reports its errors, page loads, and clicks under service `botel_web`, correlated with the API requests they trigger. Background polling requests are excluded.
+
+Self-observation records request URLs, including trace IDs and search text. If `BOTEL_OTEL_EXPORTER_ENDPOINT` points to another server, those request URLs are sent there and `botel_web` reporting is disabled.
+
+## Development
+
+- `mise run ci` runs type checks, linting, unit tests, the build, smoke tests, and Playwright web tests. On Linux, Playwright requires [system libraries](https://playwright.dev/docs/browsers#install-system-dependencies).
+- `pnpm dev` in `web/` runs the frontend dev server against the Botel instance at `BOTEL_URL`, defaulting to `http://127.0.0.1:27686`.
+- `mise run bench` benchmarks ingest and search and tests retention over 100 rounds.
+- `mise run archive` builds a portable archive for machines without a compiler. Archives must be [built on Debian 13](docs/toolchain.md#archive).
+
+See [docs/architecture.md](docs/architecture.md) for system design and [docs/toolchain.md](docs/toolchain.md) for toolchain, sanitizer, and release details.
+
+## License
+
+[MIT](LICENSE). Rewritten from [Motel](https://github.com/kitlangton/motel).
