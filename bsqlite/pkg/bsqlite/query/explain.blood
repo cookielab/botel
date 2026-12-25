@@ -44,9 +44,52 @@ priv fn explain_index(s: Schema, t: TableRef, name: str, ix: IndexPlan, covering
     out.into_str() ?? ""
 }
 
+priv fn explain_forced_join(s: Schema, q: Query, t: TableRef, src: u64, hint: str) -> Option<IndexPlan> {
+    let source = q.sources[src]
+    let .Some(ti) = s.table_index(source.name) else { return .None }
+    let table = s.tables[ti]
+    let start = for i in 0..t.cols.len {
+        if t.cols[i].source.to_u64() == src { break i }
+    } else { return .None }
+    for i in 0..s.indexes.len() {
+        let ix = s.indexes[i]
+        if !name_eq(ix.table, table.name) || !name_eq(ix.name, hint) { continue }
+        let tail: IndexTail = if table.without_rowid { .Primary(i) } else { .Rowid }
+        let plan = IndexPlan { root: ix.root, arity: ix.layout.arity, access: .All, tail }
+        let off = (start + if table.without_rowid { 0u64 } else { 1u64 }).to_u32()
+        let keys: Vec<IndexKey> = []
+        for term in ix.layout.keys {
+            if term.column.to_u64() >= table.cols.len() { break }
+            let key = term
+            key.column += off
+            keys.push(key)
+        }
+        if source.on is .Some(on) {
+            let probes: Vec<JoinKey> = []
+            collect_on_keys(q, t, q.sources.len(), src, start, on, true, mut probes)
+            if !probes.is_empty() {
+                add_literal_keys(q, t, src, start, mut probes)
+                let (n, _) = match_index_prefix(table, ix.layout.keys.view_of(), probes.view_of())
+                if n > 0 {
+                    let spec = CompositeSpec { eq_count: n }
+                    for j in 0..n.to_u64() { spec.eq_keys[j] = keys[j] }
+                    plan.access = .Composite(spec)
+                    return .Some(plan)
+                }
+            }
+        }
+        let strip = ExprStripSet {}
+        if !(source.join is .Left) && q.filter is .Some(fe) &&
+            narrow_keys(q, t, keys.view_of(), fe, true, mut strip) is .Some(access) { plan.access = access }
+        return .Some(plan)
+    }
+    .None
+}
+
 priv fn explain_sources(s: Schema, q: Query, t: TableRef, index: Option<IndexPlan>, mut steps: Vec<str>) {
     if q.sources.len() == 0 { steps.push("SCAN CONSTANT ROW"); return }
-    for source in q.sources {
+    for src in 0..q.sources.len() {
+        let source = q.sources[src]
         let name = source.alias ?? source.name
         let plan = index
         if t.root != 0 && q.operands.len() != 0 && q.filter is .Some(fe) &&
@@ -54,7 +97,9 @@ priv fn explain_sources(s: Schema, q: Query, t: TableRef, index: Option<IndexPla
         if plan is .Some(ix) {
             steps.push(explain_index(s, t, name, ix, !covering_slots(s, t, q, ix).is_empty() || !ordered_cover(s, t, q, ix).is_empty()))
         } else if source.hint is .Force(hint) {
-            steps.push("SCAN $name USING INDEX $hint")
+            if q.sources.len() > 1 && explain_forced_join(s, q, t, src, hint) is .Some(joined) {
+                steps.push(explain_index(s, t, name, joined, false))
+            } else { steps.push("SCAN $name USING INDEX $hint") }
         } else {
             let r = RowRange {}
             if t.root != 0 && !t.without_rowid && q.filter is .Some(fe) { narrow_bound(q, t, fe, [], mut r) }

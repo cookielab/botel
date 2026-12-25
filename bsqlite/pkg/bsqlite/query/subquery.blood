@@ -724,7 +724,7 @@ priv fn decorrelate(
         return .None
     }
     if (((how is .Exists) || scalar_like) && child.bad_limit_zero) ||
-       child.arms.len() != 0 || child.sources.len() != 1 ||
+       child.arms.len() != 0 || child.sources.len() != 1 || child.sources[0].hint is .Force ||
        child.group_by.len() != 0 || child.having is .Some || has_win(child) {
         if cap_single { clamp_single_row(mut child) }
         return .None
@@ -1520,6 +1520,13 @@ priv fn build_row_outer_scopes(
 /// during describe/bind and on 0-row inputs.
 priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, depth: u64) needs { std.sys.Fs } fails { Error } {
     let dummy: Vec<OwnedVal> = Vec.filled(t.cols.len, .Null)
+    // NULL outer slots would suppress every correlated equality seek in EQP.
+    if env.explaining {
+        for i in 0..t.cols.len {
+            if t.cols[i].affinity is .Text { dummy[i] = .Text([]) }
+            else if t.cols[i].affinity is .Integer { dummy[i] = .Int(0) }
+        }
+    }
     let base_charge: u64 = outer_pair_bytes(env.outer, env.outer_extra.view_of())
     if base_charge > 0 { charge(mut env.retained, base_charge)? }
     let (new_o, new_e, cur_depth) = build_row_outer_scopes(q, t, 0, dummy.view_of(), env.outer, env.outer_extra.view_of(), s, true, env.tracking)

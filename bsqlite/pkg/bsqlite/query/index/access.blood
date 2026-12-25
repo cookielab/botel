@@ -342,6 +342,7 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
             let strip = ExprStripSet {}
             if narrow_layout(q, t, ix.layout, fe, false, mut strip) is .Some(access) {
                 plan.access = access
+                if is_partial && forced { plan.all_stripped = expr_all_stripped(q, fe, strip) }
                 if is_partial && !forced {
                     let sc = access_score(access, false, false, ix.layout.keys.len())
                     if sc > best_score { best_score = sc; best = .Some(plan) }

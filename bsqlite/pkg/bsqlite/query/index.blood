@@ -520,7 +520,7 @@ priv fn narrow_col(q: Query, t: TableRef, key: IndexKey, aff: Affinity, allow_pa
             n = ColNarrow { aff: x.aff }
         }
         let edge = KeyEdge { value: .Lit(x.lit), inclusive: x.op != CMP_LT && x.op != CMP_GT }
-        let tag: Option<ExprId> = if x.aff == aff && is_strippable_col(t, key, aff) { .Some(e) } else { .None }
+        let tag: Option<ExprId> = if (x.aff == aff || (aff is .Text && x.aff is .Blob && is_text(x.lit))) && is_strippable_col(t, key, aff) { .Some(e) } else { .None }
         apply_cmp_edge(x.op, edge, n.aff, key.coll, lits, tag, mut n)
     } else if n.aff == aff && expr is .Bin(bn) &&
         bn.op != CMP_NE && bn.op >= CMP_EQ && bn.op <= CMP_GE {

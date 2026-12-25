@@ -1954,3 +1954,13 @@ test "clustered mutations seek inclusive tuple ranges" {
         assert write_test_script("DELETE FROM t WHERE (a,b)<=(2,1) AND (a,b)>=(1,2); SELECT v FROM t ORDER BY a,b")? == "a\nd\n"
     }
 }
+
+test "forced indexes combine correlated and join keys" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE a(t TEXT,k TEXT,v TEXT); CREATE INDEX ix ON a(t,k,substr(v,1,2)) WHERE k='x'; CREATE TABLE b(t TEXT,k TEXT); INSERT INTO a VALUES ('p','x','one'),('q','x','two'),('p','y','three'); INSERT INTO b VALUES ('q','x'),('p','x')")?
+        let sql = "SELECT (SELECT substr(v,1,2) FROM a INDEXED BY ix WHERE a.t=b.t AND a.k='x') FROM b"
+        assert write_test_script("EXPLAIN QUERY PLAN $sql")? == "1\t0\t0\tSCAN b\n2\t0\t0\tSEARCH a USING COVERING INDEX ix (t=? AND k=?)\n"
+        assert write_test_script(sql)? == "tw\non\n"
+        assert write_test_script("SELECT b.t,a.v FROM b CROSS JOIN a INDEXED BY ix ON a.t='p' AND a.k=b.k AND a.k='x' ORDER BY b.t")? == "p\tone\nq\tone\n"
+    }
+}

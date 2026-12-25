@@ -21,6 +21,7 @@ priv struct JoinKey {
     priv mode: KeyCoercion,
     priv matched: ExprId,
     priv can_strip: bool,
+    priv literal: bool = false,
 }
 
 priv struct Lookup {
@@ -626,6 +627,21 @@ priv fn join_key(q: Query, t: TableRef, source: u64, start: u64, e: ExprId) -> O
     let right: u32 = if a < b { b } else { a }
     if left.to_u64() >= start || t.cols[right].source.to_u64() != source { return .None }
     equi_key_from(q, t, op, a, b, left, right, start, e)
+}
+
+/// A forced composite probe can have a constant prefix supplied by the
+/// outer query. Keep these keys out of hash joins and retain their filters.
+priv fn add_literal_keys(q: Query, t: TableRef, src: u64, start: u64, mut keys: Vec<JoinKey>) {
+    let .Some(on) = q.sources[src].on else { return }
+    let parts: Vec<ExprId> = []
+    flatten_and(q, on, mut parts)
+    for e in parts {
+        let .Some(x) = as_col_lit_cmp(q, t, e) else { continue }
+        if x.op != CMP_EQ || x.col.to_u64() >= t.cols.len || t.cols[x.col].source.to_u64() != src ||
+            !(t.cols[x.col].affinity is .Text) || !(x.aff is .Text | .Blob) || !is_text(x.lit) { continue }
+        keys.push(JoinKey { left: 0, right: x.col - start.to_u32(), coll: x.coll,
+            mode: .Direct, matched: e, can_strip: false, literal: true })
+    }
 }
 
 priv fn push_unique_join_key(k: JoinKey, mut out: Vec<JoinKey>) -> bool {
@@ -1503,6 +1519,9 @@ priv fn plan_src_access_with_rows(q: Query, t: TableRef, schema: Schema, table_i
             if !name_eq(ix.table, table.name) || !name_eq(ix.name, name) { continue }
             let tail: IndexTail = if table.without_rowid { .Primary(i) } else { .Rowid }
             let plan = IndexPlan { root: ix.root, arity: ix.layout.arity, access: .All, tail }
+            if narrow_src_keys(q, t, table, start, ix.layout.keys.view_of(), exprs) is .Some((bound, _, _, _)) {
+                plan.access = bound
+            }
             return SourceEstimate { access: .IndexScan(plan, false, false), est_rows: table_rows, table_rows, selective: false }
         }
     }
