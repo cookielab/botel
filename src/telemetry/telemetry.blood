@@ -59,12 +59,21 @@ priv const REFRESH_HEADER: str = "x-botel-refresh"
 /// On every request with Botel's own telemetry.
 priv const SELF_HEADER: str = "x-botel-self"
 
+/// The span of a page load or click that made the web app ask, like a `traceparent`. Only the app sends it, and only if it reports to
+/// this server, so that span will be here. A `traceparent` says nothing about that and is ignored.
+priv const PAGE_SPAN_HEADER: str = "x-botel-page-span"
+
+priv fn page_span(req: http.Request) -> otel.SpanContext {
+    let .Some(text) = req.header(PAGE_SPAN_HEADER) else { return otel.SpanContext.invalid() }
+    otel.parse_traceparent(text) ?? otel.SpanContext.invalid()
+}
+
 /// Starts the span of a request, which had to wait for its worker since it arrived. `http` knows that time to the millisecond.
 pub fn Outbox.start_request(outbox: Outbox, meta: http.RequestMeta, req: http.Request) -> otel.Span needs { std.sys.Clock } {
     if !outbox.observes(req) { return otel.Span.non_recording(otel.SpanContext.invalid()) }
     let waited = std.sys.Clock.now().saturating_sub(meta.start_ns + 1_000_000)
     let (method, route) = (http.method_name(req.head.method), req.pattern.clone())
-    let span = outbox.tracer.with { mut tracer => tracer.start_span("$method $route", .Server, otel.SpanContext.invalid(), wall_ns().saturating_sub(waited)) }
+    let span = outbox.tracer.with { mut tracer => tracer.start_span("$method $route", .Server, page_span(req), wall_ns().saturating_sub(waited)) }
     span.set_str("http.request.method", method)
     span.set_str("http.route", route)
     span.set_str("url.scheme", "http")

@@ -57,6 +57,18 @@ test("a request to the API becomes a trace with its statements, without their va
 	}
 })
 
+test("a request goes into the trace of the page that says so, and into no other one", async () => {
+	const { url } = await startBotel(temporaryDatabase(), ON)
+	const [page, other] = ["a", "b"].map((digit) => `00-${digit.repeat(32)}-${digit.repeat(16)}-01`)
+	await fetch(`${url}/api/services`, { headers: { "x-botel-page-span": page!, traceparent: other! } })
+	await fetch(`${url}/api/traces`, { headers: { traceparent: other! } })
+	await fetch(`${url}/api/logs`, { headers: { "x-botel-page-span": "00-a-b-01" } })
+	// Nobody has sent the span of the page, so the trace says that it is missing.
+	expect((await traceOf(url, "GET /api/services")).slice(0, 2)).toMatchObject([{ spanId: "a".repeat(16), operationName: "[missing parent aaaaaaaa]" }, { parentSpanId: "a".repeat(16), operationName: "GET /api/services" }])
+	expect((await quietly(`${url}/api/traces/${"a".repeat(32)}`)).data.spanCount).toBeGreaterThan(1)
+	for (const route of ["GET /api/traces", "GET /api/logs"]) expect((await traceOf(url, route))[0]).toMatchObject({ operationName: route, parentSpanId: null })
+})
+
 test("a request that the server fails is an error with a log, and one that the client gets wrong is not", async () => {
 	const database = temporaryDatabase()
 	const { url } = await startBotel(database, ON)
