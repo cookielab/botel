@@ -44,6 +44,8 @@ priv fn fts_read_config(mut p: Pager, sh: FtsShadows, mut d: Decode) -> FtsConfi
                 let .Int(v) = vv else { fail Error.Corrupt }
                 cfg.version = v
                 cfg.has_version = true
+            } else if k == "usermerge" {
+                if vv is .Int(v) && v >= 2 && v <= 16 { cfg.usermerge = v.to_u64() }
             } else if k == "pgsz" {
                 if vv is .Int(v) {
                     let pv = if v < FTS_MIN_PGSZ.to_i64() { FTS_MIN_PGSZ }
@@ -890,6 +892,7 @@ priv fn fts_stream_merge(
     pgsz: u64,
     segs: [FtsSeg],
     drop_tombstones: bool,
+    mut progress: MergeProgress,
     mut tmp: TreeWork,
 ) -> u64 needs { std.sys.Fs } fails { Error } {
     let tomb_ret: u64 = 0
@@ -908,6 +911,7 @@ priv fn fts_stream_merge(
     }
     fts_sc_check_budget(cursors.view_of(), tomb_ret)?
     let pb = fts_pb_new(new_id, pgsz)
+    pb.pgno = progress.first
     let emitted = false
     let has_out_term = false
     let out_term: Vec<u8> = []
@@ -925,6 +929,16 @@ priv fn fts_stream_merge(
             ci += 1
         }
         let .Some(bi) = best else { break }
+        if pb.pgno - progress.first >= progress.budget &&
+            !(std.slice.cmp<u8>(cursors[bi].cur_term.view_of(), out_term.view_of()) is .Equal) {
+            progress.remaining = Vec.filled(segs.len, 0u64)
+            for sc in cursors {
+                if sc.done { continue }
+                fts_trim_input(mut p, sh, sc, mut tmp)?
+                progress.remaining[segs.len - 1 - sc.rank.to_u64()] = sc.start_pg
+            }
+            break
+        }
         let win_term = cursors[bi].cur_term.clone()
         let win_rowid = cursors[bi].rowid
         let win_has_pos = cursors[bi].has_pos
@@ -984,7 +998,7 @@ priv fn fts_stream_merge(
         out_prev_rowid = win_rowid
         emitted = true
     }
-    if !emitted { return 0u64 }
+    if !emitted { return progress.first - 1 }
     if pb.buf.len() > 4 {
         fts_pb_flush(mut p, sh, mut pb, false, mut tmp)?
     }
@@ -1009,7 +1023,8 @@ priv fn fts_maybe_compact(mut p: Pager, sh: FtsShadows, pgsz: u64, mut st: FtsSt
         let end = nm + FTS_MERGE_FANIN
         let drop_tomb = nm == 0 && lvl + 1 == st.levels.len()
         let new_id = fts_next_segid(st)?
-        let pg_last = fts_stream_merge(mut p, sh, new_id, pgsz, st.levels[lvl].segs.view_of()[nm..end], drop_tomb, mut tmp)?
+        let progress = MergeProgress {}
+        let pg_last = fts_stream_merge(mut p, sh, new_id, pgsz, st.levels[lvl].segs.view_of()[nm..end], drop_tomb, mut progress, mut tmp)?
         let new_orig1 = if st.is_v2 { st.levels[lvl].segs[nm].origin1 } else { 0u64 }
         let new_orig2 = if st.is_v2 { st.levels[lvl].segs[nm].origin2 } else { 0u64 }
         let new_entries: u64 = 0

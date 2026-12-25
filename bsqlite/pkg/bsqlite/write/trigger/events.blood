@@ -378,7 +378,7 @@ priv fn drive_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: 
             match frame.event.verb {
                 .Insert => {
                     let .Some(row) = std.mem.replace(mut frame.event.new, .None) else { fail Error.Corrupt }
-                    rid = fts_apply_insert(mut p, cat, fi, mut work.fts, row, frame.event.automatic, mut facts, mut tmp)?
+                    rid = fts_apply_insert(mut p, cat, fi, mut work.fts, mut work.nested_total, row, frame.event.automatic, mut facts, mut tmp)?
                     changed = true
                     sets_last = true
                 }

@@ -173,6 +173,7 @@ priv fn fts_apply_insert(
     cat: Catalog,
     fi: u64,
     mut pending: FtsPending,
+    mut changes: u64,
     row: WriteRow,
     automatic: bool,
     mut facts: Evidence,
@@ -215,13 +216,24 @@ priv fn fts_apply_insert(
         }
         .Text(cb) => {
             let cs = std.text.from_utf8_slice(cb.view_of()) ?? ""
-            if name_eq(cs, "pgsz") {
+            if name_eq(cs, "merge") || name_eq(cs, "optimize") {
+                let amount = if name_eq(cs, "optimize") { std.i64.MIN } else {
+                    if ncols + 1 >= row.vals.len() { fail Error.Sql { at: 0 } }
+                    let .Int(v) = row.vals[ncols + 1] else { fail Error.Sql { at: 0 } }
+                    v
+                }
+                changes += fts_manual_merge(mut p, sh, cfg, amount, mut tmp)?
+                0i64
+            } else if name_eq(cs, "pgsz") || name_eq(cs, "usermerge") {
                 if ncols + 1 >= row.vals.len() { fail Error.Sql { at: 0 } }
                 let .Int(v) = row.vals[ncols + 1] else { fail Error.Sql { at: 0 } }
-                if v < FTS_MIN_PGSZ.to_i64() || v > FTS_MAX_PGSZ.to_i64() { fail Error.Sql { at: 0 } }
+                let usermerge = name_eq(cs, "usermerge")
+                if usermerge {
+                    if v < 2 || v > 16 { fail Error.Sql { at: 0 } }
+                } else if v < FTS_MIN_PGSZ.to_i64() || v > FTS_MAX_PGSZ.to_i64() { fail Error.Sql { at: 0 } }
                 let st = fts_read_struct(mut p, sh, mut tmp.decode)?
                 st.cookie = st.cookie.wrapping_add(1u32)
-                fts_write_config_int(mut p, sh, "pgsz", v, mut tmp)?
+                fts_write_config_int(mut p, sh, if usermerge { "usermerge" } else { "pgsz" }, v, mut tmp)?
                 fts_write_struct(mut p, sh, st, mut tmp)?
                 0i64
             } else if name_eq(cs, "delete") {

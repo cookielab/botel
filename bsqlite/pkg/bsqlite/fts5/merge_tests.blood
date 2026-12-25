@@ -1,0 +1,32 @@
+namespace bsqlite
+
+test "FTS5 merges resume across connections and stop changing an idle index" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/merge.db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE l(id INTEGER PRIMARY KEY, b TEXT);
+                CREATE VIRTUAL TABLE f USING fts5(b, content='l', content_rowid='id');
+                INSERT INTO f(f,rank) VALUES('usermerge',2),('pgsz',128)")?
+            for i in 1..81 {
+                let _ = db.exec("INSERT INTO l VALUES($i,'common word$i'); INSERT INTO f(rowid,b) SELECT id,b FROM l WHERE id=$i")?
+            }
+            let _ = db.exec("INSERT INTO f(f,rowid,b) VALUES('delete',1,'common word1'); DELETE FROM l WHERE id=1")?
+            let before = db.total_changes()
+            let _ = db.exec("INSERT INTO f(f,rank) VALUES('merge',-1)")?
+            assert db.total_changes() - before > 1
+        }
+        let db = Database.open_writer("/merge.db", "/")?
+        defer Database.close(move db)
+        assert b10e_read_i64(mut db, "SELECT v FROM f_config WHERE k='usermerge'")? == 2
+        let stopped = false
+        for _ in 0..50 {
+            let before = db.total_changes()
+            let _ = db.exec("INSERT INTO f(f,rank) VALUES('merge',1)")?
+            assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'common'")? == 79
+            if db.total_changes() - before < 2 { stopped = true; break }
+        }
+        assert stopped
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'word1'")? == 0
+    }
+}
