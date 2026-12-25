@@ -637,7 +637,7 @@ priv fn fast_wr_insert_plan(cat: Catalog, ins: InsertProgram) -> Option<FastDml>
     let has_unique_sec = false
     for sid in rules.secondaries {
         let ix = cat.trees[sid.raw]
-        if !(ix.kind is .Secondary) || ix.partial is .Some || !fd_col_slots_ok(ix, t.cols.len()) { return .None }
+        if !(ix.kind is .Secondary) || !ix.expressions.is_empty() || ix.partial is .Some || !fd_col_slots_ok(ix, t.cols.len()) { return .None }
         if ix.unique is .Terms(n) {
             if n == 0 || n.to_u64() > ix.order.len() || !tr_order_is_prefix(ix, n) { return .None }
             has_unique_sec = true
@@ -709,7 +709,7 @@ priv fn fd_upsert_rhs(terms: BoundTerms, t: Table, primary: TreeSpec, e: ExprId,
 }
 
 priv fn fd_unique_sec_ok(sec: TreeSpec, ncols: u64) -> Option<u32> {
-    if !(sec.kind is .Secondary) || sec.partial is .Some { return .None }
+    if !(sec.kind is .Secondary) || !sec.expressions.is_empty() || sec.partial is .Some { return .None }
     let .Terms(n) = sec.unique else { return .None }
     if n == 0 || n.to_u64() >= sec.slots.len() || sec.slots.len() > FD_MAX_COLS { return .None }
     if sec.order.len() != sec.slots.len() || !tr_order_is_prefix(sec, n) { return .None }

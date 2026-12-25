@@ -215,6 +215,8 @@ priv fn open_scan(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow: O
             if !k.ordered { fail Error.Unsupported }
             c.slots = locator_slots(schema.indexes[i].layout.keys, k.terms)?
             c.primary = k.terms.clone()
+        } else if active.tail is .Rowid {
+            c.slots = covering_slots(schema, t, q, active)
         }
         let eff = plan_for_phase(active, 0)
         if c.ordered.len() == 0 {

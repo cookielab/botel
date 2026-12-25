@@ -885,7 +885,7 @@ priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, has
 }
 
 /// Parses and validates CREATE [UNIQUE] INDEX [IF NOT EXISTS] [main.]name ON table (...) [WHERE predicate].
-/// Expression index keys are refused (only table columns with optional COLLATE and ASC/DESC are accepted).
+/// Non-unique rowid indexes can also store deterministic string expressions.
 /// Partial-index `WHERE` predicates are accepted when non-empty and validated by `bind_partial_expr`
 /// (a single scalar expression over `table`; qualified columns and `rowid` are permitted, while
 /// parameters, subqueries, aggregates, window functions, non-deterministic functions (including
@@ -923,8 +923,29 @@ priv fn write_index(sql: str, table: Table) -> DbIndex fails { Error } {
     let items: Vec<(u64, u64)> = split_items(b, open.off + 1, close)
     if items.len() == 0 || items.len() > 2_000 { fail Error.Unsupported }
     let keys: Vec<IndexKey> = []
+    let expressions: Vec<Query> = []
     for item in items {
         let kd: Ddl = Ddl { b, at: item.0 }
+        let head = kd.peek()
+        if tok_punct(b, lex_at(b, tok_after(head)), '(') {
+            if unique || table.without_rowid { fail Error.Unsupported }
+            let end = find_close_paren(b, lex_at(b, tok_after(head)).off)
+            if end >= item.1 { fail Error.Unsupported }
+            let text = raw_text(b, Token { kind: TK_IDENT, off: head.off, len: end + 1 - head.off })
+            let expr = try { bind_schema_expr(table, text)? } catch { _ => fail Error.Unsupported }
+            let .Call(call) = expr.exprs[expr.cols[0].expr.raw].kind else { fail Error.Unsupported }
+            if !(call.func is .Core(.Substr) | .Octets | .Core(.Instr)) { fail Error.Unsupported }
+            let budget = PARTIAL_NODE_BUDGET
+            if !expr_partial_safe(expr, expr.cols[0].expr, 0, mut budget) { fail Error.Unsupported }
+            kd.at = end + 1
+            let desc = kd.accept("DESC")
+            if !desc { kd.accept("ASC") }
+            if kd.peek().off < item.1 { fail Error.Unsupported }
+            let column = (table.cols.len() + expressions.len()).to_u32()
+            expressions.push(move expr)
+            keys.push(IndexKey { column, coll: .Binary, desc })
+            continue
+        }
         let t: Token = kd.peek()
         if !index_column_token(b, t) || tok_after(t) > item.1 { fail Error.Unsupported }
         let .Some(ci) = table.col_index(span_text(b, t)) else {
@@ -975,7 +996,7 @@ priv fn write_index(sql: str, table: Table) -> DbIndex fails { Error } {
     let canonical: str = ddl_canonical(prefix, raw_text(b, q.name), b[after_name..rest_end])?
     DbIndex {
         name, table: table.name.clone(), root: 0, unique,
-        layout: IndexLayout { arity: keys.len(), keys }, sql: canonical, predicate,
+        layout: IndexLayout { arity: keys.len(), keys, expressions }, sql: canonical, predicate,
     }
 }
 

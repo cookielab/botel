@@ -30,7 +30,10 @@ priv fn buffer_record(vals: [OwnedVal], mut bytes: std.bytes.Bytes) fails { Erro
 priv fn write_budget(cat: Catalog, rules: Rules, row: WriteRow, indexes: IndexSet) fails { Error } {
     record_budget(row.vals.view_of(), row.id, cat.trees[rules.primary.raw].slots.view_of())?
     for tree in mu_indexes(rules, indexes) {
-        record_budget(row.vals.view_of(), row.id, cat.trees[tree.raw].slots.view_of())?
+        // Expression keys are budgeted after evaluation, in put_tree_record.
+        if cat.trees[tree.raw].expressions.is_empty() {
+            record_budget(row.vals.view_of(), row.id, cat.trees[tree.raw].slots.view_of())?
+        }
     }
 }
 

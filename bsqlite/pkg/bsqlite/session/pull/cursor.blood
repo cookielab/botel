@@ -71,7 +71,9 @@ priv fn read_cursor_entry(mut ic: IndexCursor, mut p: Pager, u: u64, i: u64, eff
             let payload = page[cell.payload_off..(cell.payload_off + cell.local)]
             let (ord, id) = index_entry(payload, eff, lits, mut rec)?
             if ord is .Equal {
-                if slots.len > 0 { index_locator(slots, payload, rec, mut target)? }
+                if slots.len > 0 && eff.tail is .Rowid {
+                    project_index(payload, eff.arity, slots, mut rec, mut target)?
+                } else if slots.len > 0 { index_locator(slots, payload, rec, mut target)? }
                 if save_key {
                     idx_key.clear()
                     idx_key.push_bytes(payload)
@@ -83,7 +85,13 @@ priv fn read_cursor_entry(mut ic: IndexCursor, mut p: Pager, u: u64, i: u64, eff
     }
     let page = ic.frames[top].bytes.view_range(0, u)
     let (ord, id) = index_at(mut p, h, page, i, eff, lits, mut idx_key, mut rec)?
-    if ord is .Equal && slots.len > 0 { index_locator(slots, idx_key.view_of(), rec, mut target)? }
+    if ord is .Equal && slots.len > 0 {
+        let cell = index_cell(page, h, i)?
+        if eff.tail is .Rowid {
+            let payload = if cell.local == cell.total { page[cell.payload_off..(cell.payload_off + cell.local)] } else { idx_key.view_of() }
+            project_index(payload, eff.arity, slots, mut rec, mut target)?
+        } else { index_locator(slots, idx_key.view_of(), rec, mut target)? }
+    }
     (ord, id)
 }
 
@@ -337,7 +345,7 @@ priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: Tab
         if unique_eq { c.resume = .End }
         return emitted
     }
-    let slots_view: [u64] = if plan.tail is .Primary { c.slots.view_of() } else { [] }
+    let slots_view: [u64] = c.slots.view_of()
     let (ord, id) = read_cursor_entry(
         mut c.ordered[0], mut p, u, i, eff, c.use_bound_lits, c.bound_lits, q_lits,
         save_key, mut c.idx_key, mut c.buf.rec, slots_view, mut c.target,
@@ -351,6 +359,12 @@ priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: Tab
     if id is .Some(key) {
         // A plan may have dropped a rowid bound from its filter; its range enforces it.
         if key < c.walk.range.lo || key > c.walk.range.hi { return false }
+        if !c.slots.is_empty() {
+            if c.skip > 0 { c.skip -= 1; return false }
+            cells.clear()
+            cells.append_move(std.mem.take(mut c.target))
+            return true
+        }
         let allow_fast = p.fast_paths
         return match seek_local_rowid(mut p, t.root, key)? {
             .Missing => fail Error.Corrupt,

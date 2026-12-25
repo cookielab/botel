@@ -557,7 +557,7 @@ priv fn scan_int_keys(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, mem_cap
     let t = cat.schema.tables[ti]
     let primary = cat.trees[cat.tables[ti].primary.raw]
     let spec = cat.trees[tree.raw]
-    if !(primary.kind is .Rowids(_)) || !(spec.kind is .Secondary(_)) || spec.partial is .Some(_) || t.generated.len() != 0 { return .Spill }
+    if !(primary.kind is .Rowids(_)) || !(spec.kind is .Secondary(_)) || !spec.expressions.is_empty() || spec.partial is .Some(_) || t.generated.len() != 0 { return .Spill }
     if table_has_unsupported_short_default(t) { return .Spill }
     if spec.slots.len() != 2 || spec.order.len() != 2 || !(spec.slots[1] is .Rowid) || !(spec.order[0].coll is .Binary) { return .TryGeneral }
     if spec.order[0].field != 0 || spec.order[1].field != 1 || !(spec.order[1].direction is .Asc) { return .Spill }
@@ -889,7 +889,7 @@ priv fn collect_index_keys(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, me
     let primary = cat.trees[cat.tables[ti].primary.raw]
     let spec = cat.trees[tree.raw]
     if !(primary.kind is .Rowids(_)) || !(spec.kind is .Secondary(_)) { return .None }
-    if spec.partial is .Some(_) || t.generated.len() != 0 || table_has_unsupported_short_default(t) { return .None }
+    if !spec.expressions.is_empty() || spec.partial is .Some(_) || t.generated.len() != 0 || table_has_unsupported_short_default(t) { return .None }
     let nslots = spec.slots.len()
     if nslots < 2 || nslots > LOCAL_FIELDS || nslots > MAX_INDEX_KEY_SLOTS || spec.order.len() != nslots { return .None }
     let nkeys = nslots - 1

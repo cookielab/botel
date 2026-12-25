@@ -419,6 +419,10 @@ priv fn dependent_indexes(cat: Catalog, ti: u64, targets: [Target]) -> Vec<TreeI
     for tree in rules.secondaries {
         if tree.raw.to_u64() >= cat.trees.len() { fail Error.Corrupt }
         let spec = cat.trees[tree.raw]
+        if !spec.expressions.is_empty() {
+            out.push(tree)
+            continue
+        }
         let hit = false
         for slot in spec.slots {
             match slot {

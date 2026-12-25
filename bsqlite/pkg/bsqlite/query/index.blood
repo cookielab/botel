@@ -446,6 +446,7 @@ priv fn tighter_hi(cand: KeyEdge, prev: KeyEdge, aff: Affinity, coll: Collation,
 }
 
 priv fn is_strippable_col(t: TableRef, key: IndexKey, aff: Affinity) -> bool {
+    if key.column.to_u64() >= t.cols.len && key.column != ROWID_COL { return aff is .Blob }
     if key.coll is .Unknown || is_rowid_col(t, key.column) || key.column.to_u64() >= t.cols.len { return false }
     let col = t.cols[key.column]
     !col.generated_virtual && col.slot >= 0 && col.affinity == aff

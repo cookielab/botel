@@ -12,7 +12,7 @@ namespace bsqlite;
 @overflow(wrap)
 priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: TreeSpec, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
     if !p.fast_paths || p.phase is .Poisoned || t.generated.len() != 0 { return false }
-    if !(primary.kind is .Rowids) || !(ix.kind is .Secondary) || ix.partial is .Some { return false }
+    if !(primary.kind is .Rowids) || !(ix.kind is .Secondary) || !ix.expressions.is_empty() || ix.partial is .Some { return false }
     if ix.slots.len() != 2 || ix.order.len() != 2 || primary.slots.len() == 0 { return false }
     let .Column(col) = ix.slots[0] else { return false }
     if !(ix.slots[1] is .Rowid) { return false }
@@ -305,7 +305,7 @@ priv fn mu_certify_verified(
             if !(ord is .Equal) { fail .Corrupt }
         }
         if partial_match(ix, t, row, mut pbuf)? {
-            encode_record_into(row, ix.slots.view_of(), mut tmp.out)?
+            put_tree_record(t, ix, row, mut tmp.out.bytes)?
             mu_require_at(mut p, t, ix, mut idx, tmp.out.bytes.view_of(), mut tmp.decode)?
             count += 1
         }
@@ -331,7 +331,7 @@ priv fn mu_certify(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, mut
     while at is .Some(pos) {
         let row = mu_at(mut p, primary, t, defaults.view_of(), src, pos, mut tmp.decode)?
         if partial_match(ix, t, row, mut pbuf)? {
-            encode_record_into(row, ix.slots.view_of(), mut tmp.out)?
+            put_tree_record(t, ix, row, mut tmp.out.bytes)?
             sort_add(mut p.work, mut rows, cat, ix.id, .Add, seq, tmp.out.bytes.view_of())?
             seq += 1
         }
@@ -637,18 +637,18 @@ priv fn mu_check_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, facts
     .Apply
 }
 
-priv fn mu_add_tree(mut p: Pager, spec: TreeSpec, row: WriteRow,
+priv fn mu_add_tree(mut p: Pager, t: Table, spec: TreeSpec, row: WriteRow,
                mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    encode_record_into(row, spec.slots.view_of(), mut work.val_buf)?
+    put_tree_record(t, spec, row, mut work.val_buf.bytes)?
     let after = work.val_buf.bytes.view_of()
     let terms = spec.order.len().to_u32()
     let key: Key = if spec.kind is .Rowids { .Rowid(row.id) } else { .Record(after, terms) }
     change_cell(mut p, spec, .Add(key, after), mut tmp)?
 }
 
-priv fn mu_add_tree_at(mut p: Pager, spec: TreeSpec, row: WriteRow, h: ChangeHint,
+priv fn mu_add_tree_at(mut p: Pager, t: Table, spec: TreeSpec, row: WriteRow, h: ChangeHint,
                   val_ready: bool, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    if !val_ready { encode_record_into(row, spec.slots.view_of(), mut work.val_buf)? }
+    if !val_ready { put_tree_record(t, spec, row, mut work.val_buf.bytes)? }
     let after = work.val_buf.bytes.view_of()
     let terms = spec.order.len().to_u32()
     let key: Key = if spec.kind is .Rowids { .Rowid(row.id) } else { .Record(after, terms) }
@@ -664,19 +664,19 @@ priv fn mu_write_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, mut f
     let pbuf = std.bytes.Bytes.new()
     let primary_first = h.tree == pspec.id
     if primary_first {
-        mu_add_tree_at(mut p, pspec, row, h, primary_ready, mut work, mut tmp)?
+        mu_add_tree_at(mut p, t, pspec, row, h, primary_ready, mut work, mut tmp)?
     }
     for tree in rules.secondaries {
         let spec = cat.trees[tree.raw]
         if !partial_match(spec, t, row, mut pbuf)? { continue }
         if !primary_first && h.tree == spec.id {
-            mu_add_tree_at(mut p, spec, row, h, false, mut work, mut tmp)?
+            mu_add_tree_at(mut p, t, spec, row, h, false, mut work, mut tmp)?
         } else {
-            mu_add_tree(mut p, spec, row, mut work, mut tmp)?
+            mu_add_tree(mut p, t, spec, row, mut work, mut tmp)?
         }
     }
     if !primary_first {
-        mu_add_tree(mut p, pspec, row, mut work, mut tmp)?
+        mu_add_tree(mut p, t, pspec, row, mut work, mut tmp)?
     }
     mu_account(mut facts, table, row, true)
 }
@@ -713,10 +713,10 @@ priv fn mu_edit(mut p: Pager, t: Table, spec: TreeSpec, old: Option<view WriteRo
     let old_active = old is .Some && (!secondary || active.old)
     let next_active = next is .Some && (!secondary || active.next)
     if !(spec.kind is .Rowids) && old_active {
-        if old is .Some(a) { encode_record_into(a, spec.slots.view_of(), mut work.key_buf)? }
+        if old is .Some(a) { put_tree_record(t, spec, a, mut work.key_buf.bytes)? }
     }
     if next_active {
-        if next is .Some(b) { encode_record_into(b, spec.slots.view_of(), mut work.val_buf)? }
+        if next is .Some(b) { put_tree_record(t, spec, b, mut work.val_buf.bytes)? }
     }
     let before = work.key_buf.bytes.view_of()
     let after = work.val_buf.bytes.view_of()

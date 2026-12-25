@@ -862,7 +862,7 @@ priv fn ss_build_index(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, mut wo
         ss_row_values(primary, t, defaults.view_of(), d.bytes.view_of(), rowid, mut d.left, mut row.vals)?
         compute_virtual_row(t, mut row, mut gbuf, live_sql(p))?
         if partial_match(spec, t, row, mut pbuf)? {
-            put_record(row.vals.view_of(), rowid, spec.slots.view_of(), mut work.key_buf.bytes)?
+            put_tree_record(t, spec, row, mut work.key_buf.bytes)?
             sort_add(mut p.work, mut rows, cat, tree, .Add, seq, work.key_buf.bytes.view_of())?
             seq += 1
         }

@@ -1,0 +1,97 @@
+namespace bsqlite
+
+priv fn indexed_expression(layout: IndexLayout, t: TableRef, q: Query, id: ExprId) -> Option<u32> {
+    if !(q.exprs[id.raw].kind is .Call) { return .None }
+    for i in 0..layout.expressions.len() {
+        let expr = layout.expressions[i]
+        let root = expr.cols[0].expr
+        let budget = PARTIAL_NODE_BUDGET
+        if same_expr(expr, root, q, id) && partial_expr_same_facts(expr, root, q, id, 0, mut budget) {
+            return .Some((t.cols.len + i).to_u32())
+        }
+    }
+    .None
+}
+
+// Substitute only in the planner copy. A table fallback or residual filter
+// must evaluate the original expression against the base row.
+priv fn narrow_layout(q: Query, t: TableRef, layout: IndexLayout, fe: ExprId, params: bool,
+                      mut strip: ExprStripSet) -> Option<IndexAccess> {
+    if layout.expressions.is_empty() {
+        return narrow_keys(q, t, layout.keys.view_of(), fe, params, mut strip)
+    }
+    let bound = q.clone()
+    for i in 0..q.exprs.len() {
+        if indexed_expression(layout, t, q, ExprId { raw: i.to_u32() }) is .Some(col) {
+            bound.exprs[i].kind = .Col(col)
+        }
+    }
+    narrow_keys(bound, t, layout.keys.view_of(), fe, params, mut strip)
+}
+
+priv fn covering_slots(s: Schema, t: TableRef, q: Query, plan: IndexPlan) -> Vec<u64> {
+    if !(plan.tail is .Rowid) || (!plan.all_stripped && q.filter is .Some) ||
+        q.has_agg || q.has_per_row_sub || q.order.len() != 0 || q.row_order is .Some ||
+        q.defer_filter is .Some || has_second_phase(plan) || has_win_syntax(q) { return [] }
+    for ix in s.indexes {
+        if ix.root != plan.root || ix.layout.expressions.is_empty() { continue }
+        let slots: Vec<u64> = []
+        for proj in q.cols {
+            let ci = match q.exprs[proj.expr.raw].kind {
+                .Rowid => ROWID_COL,
+                .Col(c) => c,
+                _ => indexed_expression(ix.layout, t, q, proj.expr) ?? ROWID_COL,
+            }
+            if is_rowid_col(t, ci) {
+                if !(q.exprs[proj.expr.raw].kind is .Rowid | .Col(_)) { return [] }
+                slots.push(plan.arity)
+                continue
+            }
+            if ci.to_u64() < t.cols.len && t.cols[ci].affinity is .Real { return [] }
+            let slot = for k in 0..ix.layout.keys.len() {
+                if ix.layout.keys[k].column == ci { break k }
+            } else { return [] }
+            slots.push(slot)
+        }
+        return slots
+    }
+    []
+}
+
+priv fn project_index(payload: [u8], arity: u64, slots: [u64], mut rec: Rec, mut cells: Vec<OwnedVal>) fails { Error } {
+    rec_fill(payload, arity + 1, mut rec)?
+    let buf = Buf { row: payload, lits: b"", agg: b"" }
+    cells.clear()
+    for slot in slots { cells.push(owned_of(rec_val(payload, rec, slot)?, buf)) }
+}
+
+priv fn scan_covering(mut p: Pager, q: Query, plan: IndexPlan, slots: [u64], mut acc: Acc,
+                      mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let c = IndexCursor.open(p, plan.root, .Some(plan))
+    let projected = q.clone()
+    projected.filter = .None
+    let cols: Vec<ColSpec> = []
+    for i in 0..slots.len {
+        let id = projected.cols[i].expr
+        projected.exprs[id.raw].kind = .Col(i.to_u32())
+        cols.push(result_column("", .Blob, .Binary, slots[i]))
+    }
+    let table = TableRef { cols: cols.view_of(), rowid_alias: .None, root: plan.root }
+    let lits = q.lits.view_of()
+    while !acc.stopped {
+        let .Some(i) = c.next(mut p, lits)? else { break }
+        let frame = c.frames[c.frames.len() - 1]
+        let page = frame.bytes.view_range(0, usable(p))
+        let cell = index_cell(page, frame.layout, i)?
+        let (ord, _) = index_at(mut p, frame.layout, page, i, plan, lits, mut c.scratch, mut c.rec)?
+        if ord is .Greater { break }
+        if ord is .Less { fail Error.Corrupt }
+        let payload = if cell.total == cell.local {
+            page[cell.payload_off..(cell.payload_off + cell.local)]
+        } else { c.scratch.view_of() }
+        rec_fill(payload, plan.arity + 1, mut c.rec)?
+        let row = RowView { table, payload, types: c.rec.types.view_of(), offsets: c.rec.offs.view_of(),
+                            values: [], aggs: [], rowid: 0, sql: live_sql(p) }
+        emit(mut p, projected, row, no_tail(), mut acc, mut out)?
+    }
+}
