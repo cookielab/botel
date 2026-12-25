@@ -444,6 +444,14 @@ priv fn record_sub_outer(mut q: Query, i: u64, min_non_trig: u32, min_outer: u32
     if min_outer < q.min_outer_depth { q.min_outer_depth = min_outer }
 }
 
+priv fn sub_in_row_context(q: Query, target: ExprId) -> bool {
+    let root = enclosing_sub_target(q, target)
+    if q.filter is .Some(fe) && expr_reaches(q, fe, root, 0) { return true }
+    for ord in q.order { if expr_reaches(q, ord.expr, root, 0) { return true } }
+    for agg in q.agg_args { if agg.arg is .Some(e) && expr_reaches(q, e, root, 0) { return true } }
+    false
+}
+
 priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, parent_exists: bool) needs { std.sys.Fs } fails { Error } {
     for i in 0..q.subqueries.len() {
         let pre_snap = save_nested_scope(env)
@@ -461,15 +469,16 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         // Single-row subqueries (ScalarValue/Exists) clamp non-zero bad_limit via clamp_single_row.
         let can_per_row_base: bool = !in_empty_in && is_plain_sub &&
             q.arms.len() == 0 && q.sources.len() >= 1 && !q.subqueries[i].per_row &&
-            q.group_by.len() == 0 && q.having is .None && q.agg_args.len() == 0 && !has_win_syntax(q) &&
+            q.group_by.len() == 0 && q.having is .None && !has_win_syntax(q) &&
             !q.defer_key_err &&
             !(kind is .Membership && child.distinct) &&
             !(child.limit == .Some(0) || child.bad_limit_zero || (kind is .Membership && child.bad_limit is .Some))
+        let row_context = can_per_row_base && sub_in_row_context(q, target)
         let saved_lits_d: u64 = q.lits.len()
         let saved_sites_d: u64 = q.sites.len()
         let saved_probe_d: ExprNode = q.exprs[probe.raw]
         let saved_child_d: Option<Query> = if !in_empty_in && references_outer(q, child) { .Some(child.clone()) } else { .None }
-        let lifted: Option<Correlation> = if in_empty_in { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
+        let lifted: Option<Correlation> = if in_empty_in || (row_context && env.outer is .Some) { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
         let per_row_proj_ok: bool = false
         let checked_proj: bool = lifted is .Some(c) && child.exprs[c.inner.raw].qualifier is .None && can_per_row_base
         let unqual_proj: bool = checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)
@@ -489,7 +498,12 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         }
         if lifted is .Some && env.outer is .Some { fail Error.Unsupported }
         let can_per_row_shape: bool = lifted is .None && can_per_row_base &&
-            (per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))
+            (row_context || per_row_proj_ok || (q.agg_args.is_empty() && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)))
+        if can_per_row_shape && child.sources.is_empty() && child.filter is .Some &&
+            has_unqualified_outer_ref(mut p, q, probe, mut child, s, mut env, depth, .None)? {
+            defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
+            continue
+        }
         let child_has_tvf: bool = for cs in child.sources { if !(cs.tvf_kind is .None) { break true } } else { false }
         let skip_tvf_lift: bool = can_per_row_shape && child.sources.len() == 1 && !(child.sources[0].tvf_kind is .None)
         let route_truth_per_row: bool = can_per_row_shape && (skip_tvf_lift || child_has_tvf)

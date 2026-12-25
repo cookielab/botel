@@ -873,7 +873,7 @@ priv fn expr_scope_ref(q: Query, e: ExprId, depth: u32) -> ScopeRef fails { Erro
         .Outer
     } else if sub_idx is .Some(si) {
         let sub = q.subqueries[si]
-        if sub.per_row { fail .Unsupported }
+        if sub.per_row { return .Local }
         let s = sub.scope_ref
         if node.kind is .Lit {
             s = merge_scope_ref(s, expr_scope_ref(q, sub.probe, next)?)

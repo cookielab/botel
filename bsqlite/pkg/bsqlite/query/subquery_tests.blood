@@ -804,3 +804,24 @@ test "correlated subquery folds safe affinity-bearing outer comparisons for inde
         assert tp_rows(mut db, "SELECT ($q15a) FROM orbig") == "1"
     }
 }
+
+test "correlated filters, ordering and aggregate arguments run per surviving row" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE s(t TEXT, id TEXT, up TEXT, op TEXT, st TEXT, ms INTEGER, PRIMARY KEY(t, id));
+            CREATE TABLE a(t TEXT, id TEXT, k TEXT, v TEXT, PRIMARY KEY(t, id, k));
+            CREATE TABLE j(id INTEGER PRIMARY KEY, r TEXT);
+            INSERT INTO s VALUES ('t','1',NULL,'ai.x','ok',1), ('t','2','1','b','error',2), ('t','3','2','ai.y','ok',3);
+            INSERT INTO a VALUES ('t','1','m','x'), ('t','2','m','y'), ('t','2','n','z');
+            INSERT INTO j VALUES (1,'[1,2]'), (2,'[3]');")?
+        assert r9_sql("/db", "SELECT id FROM s WHERE EXISTS (SELECT 1 FROM a WHERE a.t = s.t AND a.id = s.id AND a.k = 'n');")? == "2\n"
+        assert r9_sql("/db", "SELECT id FROM s WHERE (SELECT v LIKE '%y%' FROM a WHERE a.t = s.t AND a.id = s.id AND a.k = 'm');")? == "2\n"
+        assert r9_sql("/db", "SELECT id FROM s WHERE rowid IN (1, 2) AND coalesce((SELECT v FROM a WHERE a.t = s.t AND a.id = s.id AND a.k = 'm'), op) = 'y';")? == "2\n"
+        assert r9_sql("/db", "SELECT j.id FROM j JOIN s ON s.ms = j.id WHERE coalesce((SELECT value FROM json_each(j.r) WHERE key = 0), s.op) = 3;")? == "2\n"
+        assert r9_sql("/db", "SELECT id FROM s WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.t = s.t AND a.id = s.id AND EXISTS (SELECT 1 FROM a b WHERE b.t = s.t AND b.id = a.id AND b.k = 'n'));")? == "1\n3\n"
+        assert r9_sql("/db", "SELECT sum((SELECT count(*) FROM a WHERE a.t = s.t AND a.id = s.id)) FROM s;")? == "3\n"
+        assert r9_sql("/db", "SELECT id FROM s ORDER BY (SELECT v FROM a WHERE a.t = s.t AND a.id = s.id AND a.k = 'm');")? == "3\n1\n2\n"
+        assert r9_sql("/db", "SELECT (SELECT iif(1, ms, 0) WHERE id > 0) FROM s;")? == "1\n2\n3\n"
+        assert r9_sql("/db", "SELECT count(*) FROM a WHERE rowid IN (SELECT a.rowid FROM a WHERE NOT EXISTS (SELECT 1 FROM s WHERE s.t = a.t AND s.id = a.id) LIMIT 5);")? == "0\n"
+        assert r9_sql("/db", "SELECT id FROM s WHERE ms>1 AND (SELECT abs(iif(ms=1,-9223372036854775808,ms)) WHERE ms>0)>0 LIMIT 1 OFFSET 1")? == "3\n"
+    }
+}
