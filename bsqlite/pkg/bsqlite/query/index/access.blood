@@ -176,6 +176,19 @@ priv fn filter_has_conjunct(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth: 
         return filter_has_conjunct(pq, pe, q, l, depth + 1, mut budget) ||
             filter_has_conjunct(pq, pe, q, r, depth + 1, mut budget)
     }
+    // Ordinary comparisons can only be TRUE for a non-NULL operand.
+    if pq.exprs[pe.raw].kind is .IsNull(null_check) && null_check.negated &&
+        pq.exprs[null_check.operand.raw].kind is .Col(ci) {
+        match q.exprs[qe.raw].kind {
+            .CmpCol(c) => if c.col == ci && c.op >= CMP_EQ && c.op <= CMP_GE { return true },
+            .Bin(b) => if b.op >= CMP_EQ && b.op <= CMP_GE {
+                for arg in [b.lhs, b.rhs] {
+                    if q.exprs[arg.raw].kind is .Col(c) && c == ci { return true }
+                }
+            },
+            _ => (),
+        }
+    }
     let q_budget: u32 = PARTIAL_NODE_BUDGET
     let f_budget: u32 = PARTIAL_NODE_BUDGET
     expr_partial_safe(q, qe, 0, mut q_budget) &&
@@ -312,7 +325,7 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
         if !name_eq(ix.table, src.name) { continue }
         if src.hint is .Force(name) && !name_eq(ix.name, name) { continue }
         let is_partial: bool = ix.predicate.len > 0
-        if is_partial && ((!forced && ix.layout.expressions.is_empty()) || !partial_index_implied(s, ix, q, t)) {
+        if is_partial && !partial_index_implied(s, ix, q, t) {
             if forced { fail Error.Unsupported }
             continue
         }

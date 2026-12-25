@@ -90,18 +90,18 @@ priv fn project_index(payload: [u8], arity: u64, slots: [u64], mut rec: Rec, mut
     for slot in slots { cells.push(owned_of(rec_val(payload, rec, slot)?, buf)) }
 }
 
-priv fn scan_covering(mut p: Pager, q: Query, plan: IndexPlan, slots: [u64], mut acc: Acc,
+priv fn scan_covering(mut p: Pager, q: Query, plan: IndexPlan, slots: [u64], mapped: TableRef, mut acc: Acc,
                       mut out: Output) needs { std.sys.Fs } fails { Error } {
     let c = IndexCursor.open(p, plan.root, .Some(plan))
     let projected = q.clone()
-    projected.filter = .None
+    if slots.len > 0 { projected.filter = .None }
     let cols: Vec<ColSpec> = []
     for i in 0..slots.len {
         let id = if projected.has_agg && projected.agg_args[0].arg is .Some(e) { e } else { projected.cols[i].expr }
         projected.exprs[id.raw].kind = .Col(i.to_u32())
         cols.push(result_column("", .Blob, .Binary, slots[i]))
     }
-    let table = TableRef { cols: cols.view_of(), rowid_alias: .None, root: plan.root }
+    let table = if slots.len == 0 { mapped } else { TableRef { cols: cols.view_of(), rowid_alias: .None, root: plan.root } }
     let lits = q.lits.view_of()
     while !acc.stopped {
         let .Some(i) = c.next(mut p, lits)? else { break }
@@ -116,9 +116,38 @@ priv fn scan_covering(mut p: Pager, q: Query, plan: IndexPlan, slots: [u64], mut
         } else { c.scratch.view_of() }
         rec_fill(payload, plan.arity + 1, mut c.rec)?
         if q.has_agg && rec_val(payload, c.rec, 0)? is .Null { continue }
+        let .Int(rowid) = rec_val(payload, c.rec, plan.arity)? else { fail .Corrupt }
         let row = RowView { table, payload, types: c.rec.types.view_of(), offsets: c.rec.offs.view_of(),
-                            values: [], aggs: [], rowid: 0, sql: live_sql(p) }
+                            values: [], aggs: [], rowid, sql: live_sql(p) }
         emit(mut p, projected, row, no_tail(), mut acc, mut out)?
         if q.has_agg { break }
     }
+}
+
+/// An ordered query still evaluates its filters and sort expressions. Keep
+/// their logical column numbers and point the metadata at index record slots.
+priv fn ordered_cover(s: Schema, t: TableRef, q: Query, plan: IndexPlan) -> Vec<ColSpec> {
+    if q.order.is_empty() || q.has_agg || q.has_per_row_sub || has_win_syntax(q) ||
+        q.defer_filter is .Some || has_second_phase(plan) || !(plan.tail is .Rowid) { return [] }
+    for ix in s.indexes {
+        if ix.root != plan.root || ix.layout.keys.len() != plan.arity { continue }
+        let cols: Vec<ColSpec> = []
+        for col in t.cols { cols.push(col.clone()) }
+        for col in mut cols { col.slot = -1 }
+        for i in 0..ix.layout.keys.len() {
+            let ci = ix.layout.keys[i].column
+            if ci.to_u64() < cols.len() { cols[ci].slot = i.to_i64() }
+        }
+        for node in q.exprs {
+            let ci = match node.kind {
+                .Col(c) => c,
+                .CmpCol(c) => c.col,
+                _ => continue,
+            }
+            if is_rowid_col(t, ci) { continue }
+            if ci.to_u64() >= cols.len() || cols[ci].slot < 0 || cols[ci].generated_virtual { return [] }
+        }
+        return cols
+    }
+    []
 }

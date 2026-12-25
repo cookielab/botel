@@ -1936,3 +1936,13 @@ test "VACUUM removes pointer maps only after selecting NONE" {
         assert write_test_script("PRAGMA auto_vacuum=INCREMENTAL; CREATE TABLE t(k); CREATE INDEX i ON t(k); INSERT INTO t VALUES(5); PRAGMA auto_vacuum=NONE; PRAGMA auto_vacuum; VACUUM; PRAGMA auto_vacuum; SELECT k FROM t INDEXED BY i")? == "2\n0\n5\n"
     }
 }
+
+test "ordered covering reads keep rowids and residual filters" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT, ms INTEGER, a TEXT); CREATE INDEX ix ON t(s COLLATE NOCASE,ms DESC,a) WHERE s IS NOT NULL; INSERT INTO t VALUES(3,'hi',3,'x'),(2,'HI',3,'y'),(1,'Hi',1,'x'),(4,NULL,5,'x')")?
+        let sql = "SELECT id,s,ms FROM t WHERE s COLLATE NOCASE='HI' AND ms>0 AND +a='x' ORDER BY ms DESC,id DESC"
+        assert write_test_script(sql)? == "3\thi\t3\n1\tHi\t1\n"
+        assert write_test_script("EXPLAIN QUERY PLAN $sql")? == "1\t0\t0\tSEARCH t USING COVERING INDEX ix (s=? AND ms>?)\n"
+        assert write_test_script("SELECT id FROM t WHERE s IS NULL ORDER BY id")? == "4\n"
+    }
+}

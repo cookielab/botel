@@ -892,8 +892,10 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
 priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
     if index is .Some(ix) {
         let slots = covering_slots(s, t, q, ix)
-        if !slots.is_empty() {
-            scan_covering(mut p, q, ix, slots.view_of(), mut acc, mut out)?
+        let cols = ordered_cover(s, t, q, ix)
+        if !slots.is_empty() || !cols.is_empty() {
+            let mapped = TableRef { cols: cols.view_of(), rowid_alias: t.rowid_alias, root: ix.root }
+            scan_covering(mut p, q, ix, slots.view_of(), mapped, mut acc, mut out)?
             return .Done(index_plan(ix))
         }
     }
