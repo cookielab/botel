@@ -45,8 +45,8 @@ client?.on("beforeOutgoingRequestSpan", (span, { input }) => {
 const { log } = console
 console.log = (...parts: ReadonlyArray<unknown>) => {
 	log(...parts)
-	const [title, where, stack] = parts.map(String)
-	if (stack === undefined || !/^\[[\d:.]+\] (ERROR|FATAL) /.test(title!)) return
-	const [, name = "Error", message = where] = /^(\w+): (.*)/.exec(stack) ?? []
+	const [title, where, stack] = parts
+	if (typeof title !== "string" || typeof stack !== "string" || !/^\[[\d:.]+\] (ERROR|FATAL) /.test(title)) return
+	const [, name = "Error", message = String(where)] = /^(\w+): (.*)/.exec(stack) ?? []
 	Sentry.captureException(Object.assign(new Error(message), { name, stack }), { mechanism: { type: "effect", handled: false }, captureContext: { extra: { where } } })
 }
