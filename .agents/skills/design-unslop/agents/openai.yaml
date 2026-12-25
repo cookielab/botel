@@ -1,4 +1,0 @@
-interface:
-  display_name: "Design Unslop"
-  short_description: "Turn vibecoded, AI-looking UI into a designed interface"
-  default_prompt: "Use $design-unslop on this screen so it stops looking AI-generated."
