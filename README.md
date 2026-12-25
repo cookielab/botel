@@ -4,7 +4,7 @@ A local OpenTelemetry store for development, rewritten from [Motel](https://gith
 
 ## Build and run
 
-You need [Mise](https://mise.jdx.dev), Clang 16 or newer, and Linux (arm64 or x86-64-v3) or macOS 15 on arm64. Linux also needs LLD. Mise installs the rest.
+You need [Mise](https://mise.jdx.dev), Clang 16 or newer, LLD and Linux (arm64 or x86-64-v3). Blood also builds for macOS 15 on arm64, but nobody has tried Botel there. Mise installs the rest.
 
 ```sh
 mise trust
@@ -120,7 +120,7 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 
 | Variable | Default |
 |---|---|
-| `BOTEL_OTEL_BASE_URL` | `http://127.0.0.1:27686` |
+| `BOTEL_OTEL_BASE_URL` | `http://127.0.0.1:27686`. If it isn't set, `BOTEL_OTEL_QUERY_URL` and then `BOTEL_OTEL_COLLECTOR_URL` count, as in Motel |
 | `BOTEL_OTEL_HOST` | The host in the base URL. Must be an IPv4 address or `localhost` |
 | `BOTEL_OTEL_PORT` | The port in the base URL |
 | `BOTEL_OTEL_DB_PATH` | `telemetry.sqlite` in the state directory |

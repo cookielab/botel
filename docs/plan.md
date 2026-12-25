@@ -1,6 +1,6 @@
 # Delivery plan
 
-Merged from two independent plans, by Opus 5.6 and Astra 6.3. It has 24 chunks in merge order, and a few that were added on the way. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
+Merged from two independent plans, by Opus 5.6 and Astra 6.3. It had 24 chunks. Ten were added on the way, so here are 34, by phase. Each chunk is one pull request into `main`, built in the shared checkout after the previous one has merged.
 
 ## Rules for every chunk
 
