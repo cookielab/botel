@@ -1971,3 +1971,10 @@ test "clustered appends and shuffled secondary keys keep leaves dense" {
         assert write_test_script("SELECT page_count < 95 FROM pragma_page_count; PRAGMA integrity_check; SELECT count(*) FROM t INDEXED BY ix WHERE s>='0'")? == "1\nok\n2000\n"
     }
 }
+
+test "incremental vacuum fills earlier root holes after dropping a table and its index" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA auto_vacuum=INCREMENTAL; CREATE TABLE a(x UNIQUE); CREATE TABLE b(y); CREATE INDEX i ON b(y); INSERT INTO b VALUES(42); DROP TABLE a; PRAGMA incremental_vacuum(2)")?
+        assert write_test_script("SELECT rootpage FROM sqlite_schema ORDER BY rootpage; SELECT y FROM b INDEXED BY i; PRAGMA integrity_check")? == "3\n4\n42\nok\n"
+    }
+}
