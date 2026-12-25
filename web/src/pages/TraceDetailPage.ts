@@ -5,7 +5,7 @@ import { Html, HtmlSubscription } from "effect/ui/html"
 import { Tabs } from "effect/ui/kit"
 import { BotelClient, GetTrace, ListTraceErrors, ListTraceLogs } from "../client.ts"
 import { SpanDetail } from "../components/SpanDetail.ts"
-import { clip, ErrorLink, isNotFound, Loaded, LongText, Notice, Refresh, RunningSign, Severity, TextButton, Unhandled } from "../components/shared.ts"
+import { clip, ErrorLink, isNotFound, Loaded, LongText, Notice, PageOrigin, Refresh, RunningSign, Severity, TextButton, Unhandled } from "../components/shared.ts"
 import { outlineOf, serviceColor, Waterfall, WATERFALL_ID } from "../components/Waterfall.ts"
 import type { ErrorEventItem, LogItem, TraceItem } from "../domain.ts"
 import { formatDuration, formatTimestamp } from "../format.ts"
@@ -163,12 +163,24 @@ export const TraceDetailPageNoDeps = Html.component({
 							h.div.class("flex flex-wrap gap-x-4 text-ink-2").children(
 								h.span.class("max-w-48 truncate").children(clip(error.serviceName)),
 								error.culprit !== null && h.span.key("culprit").class("max-w-full truncate font-mono text-xs/5").children(clip(error.culprit)),
+								PageOrigin(h, error),
+								error.spanId !== null && index === undefined && h.span.key("missing").children("Its span was not sent"),
 								index !== undefined
 									&& h.button.key("span").attr("type", "button").class("max-w-full truncate text-left text-teal hover:underline").on("click", TraceDetailMessage.SelectedSpan({ spanId: trace.spans[index]!.spanId })).children(`Span ${clip(trace.spans[index]!.operationName)}`),
 							),
 						)
 					})),
 				)
+		}
+
+		/** For a link to a span that isn't here, such as from an error. */
+		const lost = (spanId: string) => {
+			const own = allErrors.filter((error) => error.spanId === spanId)
+			return h.p.key("lost").attr("role", "status").class("border-y border-line bg-raised px-4 py-2 wrap-anywhere text-ink-2 md:px-6").children(
+				own.length > 0
+					? ["The span of this error was not sent, or not yet: ", ErrorLink(h, own[0]!)]
+					: `This trace has no span ${clip(spanId)}. It was not sent, or not yet.`,
+			)
 		}
 
 		const countsOf = (items: ReadonlyArray<{ readonly spanId: string | null }>) => {
@@ -184,6 +196,7 @@ export const TraceDetailPageNoDeps = Html.component({
 			const hasErrorTab = view === "errors" || allErrors.length > 0 || AsyncResult.isFailure(h.queries.errors)
 			return h.div.class("flex min-h-0 flex-1 flex-col").children(
 				header(trace),
+				selected !== undefined && span === undefined && lost(selected),
 				Tabs(h, {
 					props: { value: view ?? "waterfall", tabs: [{ value: "waterfall" }, { value: "logs" }, ...(hasErrorTab ? [{ value: "errors" }] : [])] },
 					onEmit: { Selected: ({ value }) => TraceDetailMessage.SelectedTab({ value }) },

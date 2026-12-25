@@ -1,6 +1,6 @@
 import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { TestClock } from "effect/testing"
-import { Query } from "effect/ui"
+import { Query, Router } from "effect/ui"
 import { HtmlLocator } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { expect, test } from "vitest"
@@ -64,6 +64,20 @@ test("a trace and its spans lead to their errors, also to one whose span nobody 
 			expect(HtmlLocator.queryAllByRole(play.root.container, "link", { name: "TypeError: failed in e3" })[0]!.attrs!.href).toBe("/errors/g?event=e3")
 			// The span alone has no index.
 			expect(server.asked.filter(({ pathname }) => pathname === "/api/errors/events").map(({ searchParams }) => searchParams.get("traceId"))).toEqual(["t1"])
+		}))
+})
+
+test("a trace says that the span of an error was not sent, and where its errors come from", () => {
+	const page = "http://localhost:5173"
+	const server = fakeServer({ "/api/errors/events": () => Response.json(list([{ ...errorOf("e1", "lost"), pageOrigin: page }, { ...errorOf("e2", "b"), pageOrigin: page }])) })
+	return open("/trace/t1?span=lost", server, (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("status")).toHaveText(/span of this error was not sent.*TypeError: failed in e1/)
+			yield* follow(play, "TypeError: failed in e1")
+			yield* Effect.flatMap(Router.Router, (router) => router.navigate("/trace/t1?span=b&view=errors"))
+			yield* play.expect(HtmlLocator.role("status")).toBeAbsent()
+			yield* play.expect(HtmlLocator.role("complementary", text("Selected span"))).toHaveText(new RegExp(`failed in e2.*From a page of ${page}`))
+			yield* play.expect(HtmlLocator.role("region", text("Errors of the trace"))).toHaveText(new RegExp(`failed in e1.*From a page of ${page}.*Its span was not sent.*failed in e2`))
 		}))
 })
 

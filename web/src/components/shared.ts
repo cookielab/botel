@@ -142,6 +142,10 @@ export const Entries = <M>(h: Html.H<M>, { items, missing }: Limited<Entry>) =>
 		Missing(h, missing, "entries"),
 	)
 
+/** Where a page sent an error from. It can use the name of any service, but not hide this. */
+export const PageOrigin = <M>(h: Html.H<M>, { pageOrigin }: Pick<ErrorEventItem, "pageOrigin">) =>
+	pageOrigin !== null && h.span.key("page").class("block max-w-full truncate text-xs text-ink-3").children(`From a page of ${clip(pageOrigin)}`)
+
 /** Says how many entries of a list the page leaves out. */
 export const Missing = <M>(h: Html.H<M>, count: number, what: string) =>
 	count > 0 && h.p.class("mt-1 text-ink-2").children(`${count.toLocaleString("en-US")} more ${what} are only in the JSON of the event.`)

@@ -3,7 +3,7 @@ import type { ErrorEventItem, LogItem, TraceSpanItem } from "../domain.ts"
 import { formatDuration, formatTimestamp } from "../format.ts"
 import { AppRoute } from "../routes.ts"
 import { serviceColor } from "./Waterfall.ts"
-import { Attributes, clip, ErrorLink, ErrorSign, LongText, RunningSign, SpanLogs } from "./shared.ts"
+import { Attributes, clip, ErrorLink, ErrorSign, LongText, PageOrigin, RunningSign, SpanLogs } from "./shared.ts"
 
 const Section = <M>(h: Html.H<M>, title: string, id: string) =>
 	h.section.attr("aria-labelledby", id).class("border-t border-line px-4 py-3").children(h.h3.id(id).class("mb-2 font-medium").children(title))
@@ -63,6 +63,7 @@ export const SpanDetail = <M>(
 						h.li.key(error.eventId).children(
 							h.p.class("line-clamp-3 wrap-anywhere").children(ErrorLink(h, error)),
 							error.culprit !== null && h.p.class("truncate font-mono text-xs/5 text-ink-2").children(clip(error.culprit)),
+							PageOrigin(h, error),
 						)
 					)),
 				),
