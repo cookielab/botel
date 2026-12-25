@@ -50,7 +50,8 @@ Rejected: a database task fed by channels, as in Motel. It needs a message type 
 ```text
 package.blood  workspace.blood  mise.toml
 src/        package botel
-  main  config  domain  filters  query (the query commands)
+  main  config  domain  filters  series (parameters of a metric over time)
+  query (the query commands)  client (HTTP of the commands and MCP)  instructions
   otlp/       JSON and protobuf decoding, ID normalisation
   store/      schema, ingest, maintenance, queries
   server/     routes, reactor routes, worker
@@ -139,7 +140,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 - `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
 - The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive that `mise run archive` packs, see [2.2](specs/2.2-blood-apps.md).
 
-- The pages of the web app are fixed paths that all answer with `index.html`, and every other unknown path is a 404. Assets come from a list that the server reads at the start, so a request never becomes a path in the file system. A content security policy keeps the page from loading anything from elsewhere.
+- The pages of the web app are fixed paths that all answer with `index.html`, and every other unknown path is a 404. A Botel that observes itself adds one script to it, see [section 9](#9-self-observation). Assets come from a list that the server reads at the start, so a request never becomes a path in the file system. A content security policy keeps the page from loading anything from elsewhere.
 
 Rejected: an OpenAPI renderer in Blood, because the contract already exists in the form the web app needs.
 
@@ -202,12 +203,15 @@ One Mise task, `ci`, runs everything. Forgejo runs it in one job on the `docker`
 
 Off by default, since [2.1](specs/2.1-self-observation.md). The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `log.otlp`. Metrics use our own OTLP encoder, since [3.2b](specs/3.2b-own-metrics.md). A background task sends everything to the configured address, by default Botel itself, through bounded queues that drop when full. The address has no name to look up, because nothing can cancel that when the server stops.
 
+The web app reports its errors, page loads and clicks with the Sentry SDK, since [4.3b](specs/4.3b-own-errors.md), always to the server that it is from. The SDK is a file of its own, `web/src/report.ts`, which only the page of a Botel that observes itself in its own database loads. A header of the app names the page load or click that caused a request, and the span of the request goes below it. A `traceparent` is ignored, because Botel doesn't have the spans of other clients.
+
 What stops loops:
 
 1. Ingest routes, health and maintenance never create spans or logs. Ingest is only counted.
 2. What the web app asks for only to keep a page up to date carries `X-Botel-Refresh` and isn't recorded.
-3. Export requests carry an `X-Botel-Self` header, and those count in no metric. Neither header gives any rights.
+3. Export requests and the reports of the web app carry an `X-Botel-Self` header, and those count in no metric. No header gives any rights.
 4. Metrics are cumulative and go all together, once a minute, and every 10 s only while something is counted. Sending only what has changed would make an idle Botel look like one that has stopped.
 5. Exporter failures go to stderr, never to `std.Log`.
+6. The web app makes spans only for page loads and clicks, so what an open page asks for makes none. It reports at most 20 errors until it is loaded again.
 
 Rejected: writing Botel's own telemetry straight into the store, because it would skip the path every other app uses.
