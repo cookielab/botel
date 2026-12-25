@@ -3,6 +3,11 @@ namespace bsqlite;
 
 priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str, trust: SchemaTrust) -> SchemaEdit fails { Error } {
     let p = Parser { b: sql, toks: tokenize(sql)?, params: [], pos: 0 }
+    if p.consume("ANALYZE") {
+        let _ = p.consume("MAIN")
+        if p.peek().kind != TK_END { fail .Unsupported }
+        return .Analyze
+    }
     if p.word("ALTER") {
         let ad = Ddl { b: sql, at: 0 }
         let _ = ad.accept("ALTER")
@@ -154,6 +159,18 @@ priv fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
     match edit {
         .NoChange => return false,
+        .Analyze => {
+            if cat.schema.table_index("sqlite_stat1") is .None {
+                ss_format_schema(mut s.pager)?
+                let root = ss_new_root(mut s.pager, TreeId { raw: cat.trees.len().to_u32() }, PAGE_LEAF_TABLE)?
+                ss_schema_row(mut s.pager, cat, "table", "sqlite_stat1", "sqlite_stat1", root, STAT1_SQL, mut s.work, mut s.tree)?
+                ss_bump_cookie(mut s.pager)?
+                s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
+            }
+            let .Some(now) = s.catalog else { fail .Corrupt }
+            analyze_tables(mut s.pager, now, mut s.tree)?
+            return true
+        }
         .Delta(_) => fail Error.Corrupt,
         .CreateTable { def, .. } => {
             ss_format_schema(mut s.pager)?
@@ -585,7 +602,7 @@ priv fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scan
         if is_dml(b, t) {
             if access is .Writer { s.pager.err_primary = ABI_BUSY; fail Error.Busy }
         } else if !is_read(b, t) {
-            if tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
+            if tok_is(b, t, "ANALYZE") || tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
                 s.pager.err_primary = ABI_BUSY
                 fail Error.Busy
             }
@@ -624,7 +641,7 @@ priv fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scan
         let tail: Option<InsertTail> = if tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") { scanned } else { .None }
         return dml_statement(mut s, sql, header, mut out, tail)?
     }
-    if tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
+    if tok_is(b, t, "ANALYZE") || tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
         ss_page_access(mut s)
         change_schema(mut s, sql)?
         return ss_state(s.pager)
@@ -650,7 +667,7 @@ priv fn control_needs_exclusive_start(op: Control) -> bool {
 }
 
 priv fn ss_needs_exclusive_start(sql: str, b: [u8], t: Token) -> bool {
-    if is_dml(b, t) || tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
+    if is_dml(b, t) || tok_is(b, t, "ANALYZE") || tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
         return true
     }
     if tok_is(b, t, "VACUUM") || tok_is(b, t, "REINDEX") ||

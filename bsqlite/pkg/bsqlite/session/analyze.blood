@@ -1,0 +1,77 @@
+namespace bsqlite
+
+priv const STAT1_SQL: str = "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
+priv const STAT4_SQL: str = "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)"
+
+/// Adjacent keys in b-tree order share a prefix. Count changes under the
+/// index's own collations, excluding the row locator appended by SQLite.
+priv fn stat_row(mut p: Pager, tree: TreeSpec, width: u64, table: str, index: OwnedVal,
+                 dest: TreeSpec, mut id: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, tree, .Current, .Asc)
+    let d = decode_new()
+    let prev = std.bytes.Bytes.new()
+    let distinct = Vec.filled(width, 0u64)
+    let count = 0u64
+    let at = first(mut p, tree, mut c)?
+    while at is .Some(pos) {
+        check_progress(p.progress)?
+        if width != 0 {
+            let data = payload_at(mut p, tree, c, pos)?
+            load_payload(mut p, .Current, data, mut d.bytes)?
+            let changed = count == 0
+            for i in 0..width {
+                if !changed {
+                    changed = !(compare_record(tree, prev.view_of(), d.bytes.view_of(), (i+1).to_u32(), mut tmp.decode)? is .Equal)
+                }
+                if changed { distinct[i] += 1 }
+            }
+            prev.clear()
+            prev.push_bytes(d.bytes.view_of())
+        }
+        count += 1
+        at = advance(mut p, tree, mut c, mut d)?
+    }
+    if count == 0 { return }
+    let text = std.bytes.Bytes.new()
+    text.push_u64(count)
+    for n in distinct {
+        text.push_byte(' ')
+        text.push_u64(1 + (count - 1) / n)
+    }
+    let vals: Vec<OwnedVal> = [ss_text(table), index.clone(), .Text(own_bytes(text.view_of()))]
+    let rec = std.bytes.Bytes.new()
+    if id == std.i64.MAX { fail .Full }
+    id += 1
+    put_record(vals.view_of(), id, [], mut rec)?
+    change_cell(mut p, dest, .Add(.Rowid(id), rec.view_of()), mut tmp)?
+}
+
+priv fn analyze_tables(mut p: Pager, cat: Catalog, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let .Some(si) = cat.schema.table_index("sqlite_stat1") else { fail .Corrupt }
+    let dest = cat.trees[cat.tables[si].primary.raw]
+    ss_clear_tree(mut p, dest, mut tmp)?
+    // No histogram sampler yet. Do not retain obsolete samples on ANALYZE.
+    if cat.schema.table_index("sqlite_stat4") is .Some(si4) {
+        ss_clear_tree(mut p, cat.trees[cat.tables[si4].primary.raw], mut tmp)?
+    }
+    let id = 0i64
+    for i in 0..cat.tables.len() {
+        let table = cat.schema.tables[i]
+        if ss_prefix_ci(table.name, "sqlite_") { continue }
+        let rules = cat.tables[i]
+        let full = false
+        for tree in rules.secondaries {
+            let spec = cat.trees[tree.raw]
+            let .Secondary(ix) = spec.kind else { fail .Corrupt }
+            let index = cat.schema.indexes[ix.raw]
+            stat_row(mut p, spec, index.layout.arity, table.name, ss_text(index.name), dest, mut id, mut tmp)?
+            if spec.partial is .None { full = true }
+        }
+        let primary = cat.trees[rules.primary.raw]
+        if table.without_rowid {
+            stat_row(mut p, primary, primary.order.len(), table.name, ss_text(table.name), dest, mut id, mut tmp)?
+        } else if !full {
+            stat_row(mut p, primary, 0, table.name, .Null, dest, mut id, mut tmp)?
+        }
+    }
+}
