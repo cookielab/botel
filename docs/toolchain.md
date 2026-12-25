@@ -14,8 +14,16 @@ mise doesn't install Blood's system dependencies: Xcode Command Line Tools on ma
 - **Pin an exact version.** Blood has no backward compatibility before 1.0.
 - **Don't set `toolchain:` in `package.blood` or `workspace.blood`.** If it differs from the mise version, Blood downloads that version into `~/.blood` and runs it instead.
 - **Don't use `blood update`.** It manages `~/.blood`, not the mise install.
-- **Set `BLOOD_QUERY_V2_COLD=1` when a result matters.** After a change that swaps two calls whose names have the same length, 0.0.22 can run the old code and pass its tests ([#2519](https://github.com/anomalyco/blood/issues/2519)). A fresh clone doesn't help, because `~/.cache/blood` keeps the old code too, and after a run with the variable the next one without it uses the old code again. CI starts without any cache of Blood.
-- **Run `blood check` before `blood test`.** With a use after move in a function that many tests reach, `blood test` of 0.0.22 said nothing for 200 s, and then we stopped it. `blood check` named the line after 24 s.
+- **Run `blood check` before `blood test`.** With a use after move in a function that many tests reach, `blood test` of 0.0.23 said nothing for 110 s, and then we stopped it. `blood check` named the line after 20 s.
+
+## Build cache
+
+Blood keeps what it has built in `~/.cache/blood`, or in the folder that `BLOOD_CACHE_DIR` names. A clean `mise run ci` puts 740 MB there: 560 MB in `v1/ws/`, which has a store for every checkout, and 150 MB in `objs/`, which all of them share.
+
+- Blood keeps `objs/` below 10 GiB, or as many as `BLOOD_CACHE_MAX_GB` says. `blood cache prune --max-gb 0` empties it, and takes a third of the store of the checkout that it runs in.
+- **Nothing frees the rest of `v1/ws/`.** Delete the folder of a checkout that is gone. This names the checkout of each: `grep -oH '"physical_path":"[^"]*"' ~/.cache/blood/v1/ws/*/origin`.
+- If others may write to `~/.cache/blood`, Blood says so and uses `/tmp` instead, which can be in memory. Versions before 0.0.23 could create it like that. `chmod go-w ~/.cache/blood` corrects it.
+- Those versions kept their stores in `.blood/` in the checkout. Blood no longer reads them, so they can go.
 
 ## AddressSanitizer
 
