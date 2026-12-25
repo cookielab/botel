@@ -165,6 +165,7 @@ pub enum Checkpoint { Passive, Full, Restart, Truncate }
 @derive(Copy)
 priv struct Settings {
     priv query_only: bool = false,
+    priv vacuum_to_none: bool = false,
     priv journal_limit: i64 = -1,
     priv sync: SyncPolicy = .Default, priv threshold: u64 = 1000, priv fullfsync: bool = false, priv exclusive: bool = false, priv temp_store: u8 = 0 }
 

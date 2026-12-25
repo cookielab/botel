@@ -618,6 +618,9 @@ priv fn bk_compact(mut p: Pager, cat: Catalog, settings: Settings) needs { std.s
     begin(mut p, .Explicit)?
     // A virtual (never written) database gets its real page 1 first.
     materialize_first(mut p)?
+    // VACUUM reads the committed trees and replaces every page. Only the
+    // new image drops the pointer maps after PRAGMA auto_vacuum=NONE.
+    if settings.vacuum_to_none { map_root(mut p, 0)? }
     let old = page_count(p)
     let space = BkSpace { next: 2, old, high: 1 }
     let win = bk_win_new(p, old)
