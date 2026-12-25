@@ -206,10 +206,10 @@ test "fts5: notes schema, ALTER ADD COLUMN with triggers, and trigger sync" {
         // Idempotent re-init on existing v2 schema.
         fts_t_exec(mut db, "CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(body_text, source_tag, content='notes', content_rowid='id')")?
         assert b10e_read_i64(mut db, "PRAGMA user_version")? == 2
-        // Non-ADD ALTER TABLE still refused when triggers exist.
+        // Renames remain unsupported with triggers. Unreferenced columns can be dropped.
         assert (try db.exec("ALTER TABLE notes RENAME TO notes2")) is .Err(.Unsupported)
-        assert (try db.exec("ALTER TABLE notes DROP COLUMN format_ms")) is .Err(.Unsupported)
         assert (try db.exec("ALTER TABLE notes RENAME COLUMN format_ms TO fm")) is .Err(.Unsupported)
+        fts_t_exec(mut db, "ALTER TABLE notes DROP COLUMN format_ms")?
 
         // Insert rows and verify changes() / last_insert_rowid() are not polluted.
         fts_t_exec(mut db, "INSERT INTO notes (created_ms, draft_text, body_text, source_tag, author_name, read_ms, index_ms, word_count) VALUES (100, 'draft1', 'Hello world from Notes', 'org.example.notes', 'm1', 1000, 50, 4)")?
