@@ -1,0 +1,84 @@
+namespace bsqlite
+
+/// Decode every segment. A rank-1 check additionally compares the newest
+/// posting for every (term, rowid) with freshly tokenized content.
+priv fn fts_verify_postings(mut p: Pager, sh: FtsShadows, st: FtsStruct, terms: FtsTerms, compare_content: bool, mut retained: u64, mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    let raw: Vec<FtsRawPosting> = []
+    let segs = fts_newest_first(st)
+    for i in 0..segs.len() {
+        fts_scan_segment(mut p, sh, segs[i], i.to_u32(), b"", true, true, mut retained, mut raw, mut d)?
+    }
+    raw.sort_by(fts_cmp_raw)
+    let keys = terms.ids.keys_view()
+    let order = fts_posting_order(keys, terms.posts.view_of())
+    let next = 0u64
+    for i in 0..raw.len() {
+        let r = raw[i]
+        check_progress(p.progress)?
+        if r.has_pos {
+            let positions: Vec<u64> = []
+            if !fts_decode_poslist(r.poslist.view_of(), .None, false, mut retained, mut positions)? { fail .Corrupt }
+        }
+        if !compare_content || !r.has_pos { continue }
+        if i > 0 && raw[i-1].rowid == r.rowid && raw[i-1].term.view_of().eq(r.term.view_of()) { continue }
+        if next >= order.len() { fail .Corrupt }
+        let idx = order[next].to_u64()
+        let post = terms.posts[idx]
+        let start = if idx == 0 { 0u64 } else { terms.posts[idx-1].end.to_u64() }
+        if post.rowid != r.rowid || !keys[post.term].view_of().eq(r.term.view_of()) ||
+            !r.poslist.view_of().eq(terms.positions.view_of()[start..post.end.to_u64()]) { fail .Corrupt }
+        next += 1
+    }
+    if next != order.len() { fail .Corrupt }
+}
+
+priv fn fts_maintain(mut p: Pager, s: Schema, fi: u64, sh: FtsShadows, cfg: FtsConfig, rebuild: bool, verify: bool, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let ft = s.fts[fi]
+    let ncols = ft.cols.len()
+    let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key) }
+    let retained = 0u64
+    let st = fts_read_struct(mut p, sh, mut tmp.decode)?
+    let compare_content = ft.content is .Normal || (ft.content is .External && verify)
+    if !rebuild && !compare_content {
+        fts_verify_postings(mut p, sh, st, terms, false, mut retained, mut tmp.decode)?
+        return
+    }
+    if ft.content is .Contentless | .ContentlessDelete { fail .Unsupported }
+    let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: p.hash_key }
+    let content = fts_source_relation(mut p, s, env, fi, 0)?
+    retained = content.retained
+    if rebuild {
+        ss_clear_tree(mut p, sh.idx, mut tmp)?
+        ss_clear_tree(mut p, sh.data, mut tmp)?
+        ss_clear_tree(mut p, sh.docsize, mut tmp)?
+        fts_write_struct(mut p, sh, FtsStruct { cookie: st.cookie, n_write: 0, levels: [] }, mut tmp)?
+    }
+    let avg = FtsAvg { n_row: content.rows.len(), sums: Vec.filled(ncols, 0u64) }
+    for row in content.rows {
+        check_progress(p.progress)?
+        let .Int(id) = row.vals[0] else { fail .Corrupt }
+        let lens: Vec<u64> = []
+        let before = terms.posts.len()
+        let bytes = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of()[1..row.vals.len()], ncols, mut terms, mut lens)?
+        charge(mut retained, bytes + (terms.posts.len() - before) * 64)?
+        let sz = std.bytes.Bytes.new()
+        for i in 0..ncols {
+            avg.sums[i] += lens[i]
+            put_varint(mut sz, lens[i])
+        }
+        if rebuild {
+            fts_add_blob(mut p, sh.docsize, id, sz.view_of(), mut tmp)?
+        } else {
+            let .Some(actual) = fts_get_blob(mut p, sh.docsize, id, mut tmp.decode)? else { fail .Corrupt }
+            if !actual.view_of().eq(sz.view_of()) { fail .Corrupt }
+        }
+    }
+    if rebuild {
+        fts_write_avg(mut p, sh, avg, mut tmp)?
+        fts_append_terms(mut p, sh, cfg, terms, mut tmp)?
+    } else {
+        let actual = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+        if actual.n_row != avg.n_row || !actual.sums.view_of().eq(avg.sums.view_of()) { fail .Corrupt }
+        fts_verify_postings(mut p, sh, st, terms, true, mut retained, mut tmp.decode)?
+    }
+}

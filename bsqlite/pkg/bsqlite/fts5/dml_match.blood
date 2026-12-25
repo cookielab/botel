@@ -134,7 +134,7 @@ priv fn fts_insert_row(
 ) -> (i64, u64) needs { std.sys.Fs } fails { Error } {
     let ncols = ft.cols.len()
     let id = if automatic { fts_next_rowid(mut p, sh)? } else { row.id }
-    if fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
+    if !(ft.content is .External) && fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
         fail Error.Constraint
     }
     if sh.content is .Some(cs) && fts_rowid_exists(mut p, cs, id, mut tmp.decode)? {
@@ -161,7 +161,11 @@ priv fn fts_insert_row(
         if sh.content is .Some(cs) {
             fts_add_content_row(mut p, cs, id, row.vals.view_of(), ncols, mut tmp)?
         }
-        fts_add_blob(mut p, sh.docsize, id, sz_buf.view_of(), mut tmp)?
+        if ft.content is .External {
+            fts_put_blob(mut p, sh.docsize, id, sz_buf.view_of(), mut tmp)?
+        } else {
+            fts_add_blob(mut p, sh.docsize, id, sz_buf.view_of(), mut tmp)?
+        }
     }
     (id, bytes)
 }
@@ -183,6 +187,11 @@ priv fn fts_apply_insert(
     let ncols = ft.cols.len()
     let cmd = if ncols < row.vals.len() { row.vals[ncols].clone() } else { OwnedVal.Null }
     if pending.batch && cmd is .Null {
+        // A segment can contain only one posting per term and rowid.
+        if ft.content is .External && !automatic && pending.prior.setup is .Some(old) &&
+            fts_rowid_exists(mut p, old.view().sh.docsize, row.id, mut tmp.decode)? {
+            fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
+        }
         if pending.prior.setup is .None {
             let sh = fts_open_shadows_cat(cat, ft)?
             let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
@@ -216,7 +225,11 @@ priv fn fts_apply_insert(
         }
         .Text(cb) => {
             let cs = std.text.from_utf8_slice(cb.view_of()) ?? ""
-            if name_eq(cs, "merge") || name_eq(cs, "optimize") {
+            if name_eq(cs, "rebuild") || name_eq(cs, "integrity-check") {
+                let verify = ncols + 1 < row.vals.len() && row.vals[ncols + 1] is .Int(1)
+                fts_maintain(mut p, cat.schema, fi, sh, cfg, name_eq(cs, "rebuild"), verify, mut tmp)?
+                0i64
+            } else if name_eq(cs, "merge") || name_eq(cs, "optimize") {
                 let amount = if name_eq(cs, "optimize") { std.i64.MIN } else {
                     if ncols + 1 >= row.vals.len() { fail Error.Sql { at: 0 } }
                     let .Int(v) = row.vals[ncols + 1] else { fail Error.Sql { at: 0 } }
@@ -241,6 +254,7 @@ priv fn fts_apply_insert(
                 if !automatic {
                     let id = row.id
                     if !fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
+                        if ft.content is .External { return 0 }
                         fail Error.Corrupt
                     }
                     let lens: Vec<u64> = Vec.with_capacity(ncols)
@@ -908,17 +922,7 @@ priv fn fts_eval_constraints(
     if empty_all { return fts_empty_match() }
     let st = fts_read_struct(mut p, sh, mut d)?
     if (ft.content is .ContentlessDelete) && !st.is_v2 { fail .Corrupt }
-    let segs: Vec<FtsSeg> = []
-    for lvl in st.levels {
-        let k = lvl.segs.len()
-        while k > 0 {
-            k -= 1
-            let seg = lvl.segs[k]
-            if seg.pgno_first != 0 && seg.pgno_first <= seg.pgno_last {
-                segs.push(seg)
-            }
-        }
-    }
+    let segs = fts_newest_first(st)
     if segs.len() == 0 { return fts_empty_match() }
     if mode is .Rowids && asc_cap is .Some(cap) && constraints.len() == 1 {
         let con = constraints[0]
@@ -1496,4 +1500,19 @@ priv fn fts_collect_and_matches(
         }
         _ => (),
     }
+}
+
+priv fn fts_newest_first(st: FtsStruct) -> Vec<FtsSeg> {
+    let segs: Vec<FtsSeg> = []
+    for lvl in st.levels {
+        let k = lvl.segs.len()
+        while k > 0 {
+            k -= 1
+            let seg = lvl.segs[k]
+            if seg.pgno_first != 0 && seg.pgno_first <= seg.pgno_last {
+                segs.push(seg)
+            }
+        }
+    }
+    segs
 }
