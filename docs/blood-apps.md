@@ -16,7 +16,7 @@ Both need glibc 2.34 or newer, as in Debian 12, Ubuntu 22.04 or RHEL 9. Alpine d
 In the directory with the archive, with its name in the first line:
 
 ```sh
-name=botel-0.1.0-linux-arm64
+name=botel-<version>-linux-<arch>
 mkdir -p ~/.local/share ~/.local/bin
 tar -xzf "$name.tar.gz" -C ~/.local/share
 ln -sfn ~/.local/share/"$name"/botel ~/.local/bin/botel

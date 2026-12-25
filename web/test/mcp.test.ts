@@ -49,7 +49,7 @@ test("the official client lists 26 tools and gets an answer from each", async ()
 	const one = [expect.objectContaining({ traceId: "t1" })]
 	const group = (name: string, count: number) => ({ data: [{ group: name, value: expect.any(Number), count }] })
 	const calls: Record<string, [args: Record<string, unknown>, answer: unknown]> = {
-		status: [{}, { connected: true, url, version: "0.1.0", workdir: process.cwd(), cwdMatch: true, instanceCount: 1, source: "registry" }],
+		status: [{}, { connected: true, url, version: expect.stringMatching(/^\d+\.\d+\.\d+$/), workdir: process.cwd(), cwdMatch: true, instanceCount: 1, source: "registry" }],
 		services: [{}, { data: ["shop"] }],
 		facets: [{ type: "logs", field: "severity" }, { data: [{ value: "WARN", count: 2 }] }],
 		search_traces: [{ operation: "generate", minDurationMs: 0, status: "ok", ...odd, cursor: null }, expect.objectContaining({ data: one })],
