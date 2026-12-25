@@ -70,8 +70,9 @@ priv fn fts_merge_step(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, amount: i64
             if seg.pgno_first != 0 { pages_in += seg.pgno_last + 1 - seg.pgno_first }
         }
     }
-    if (amount < 0 || pages_in <= amount.to_u64()) &&
-        (level == std.u64.MAX || st.levels[level].n_merge == 0) {
+    // A negative request restarts even a paused merge. Its output owns
+    // the consumed prefixes, so keep it ahead of the remaining inputs.
+    if amount < 0 || (pages_in <= amount.to_u64() && st.levels[level].n_merge == 0) {
         let all: Vec<FtsSeg> = []
         let i = st.levels.len()
         while i > 0 {
