@@ -371,12 +371,12 @@ test "fts5: rollback, savepoints, empty docs, extreme rowids, memory, and compac
         fts_t_exec(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)")?
         fts_t_exec(mut db, "CREATE VIRTUAL TABLE ft USING fts5(a, b, content='t', content_rowid='id')")?
 
-        // Delete on empty index fails Corrupt (matching SQLite).
-        assert (try db.exec("INSERT INTO ft(ft, rowid, a, b) VALUES('delete', 1, 'x', '')")) is .Err(.Corrupt)
+        // Missing external rows have no postings to remove.
+        fts_t_exec(mut db, "INSERT INTO ft(ft, rowid, a, b) VALUES('delete', 1, 'x', '')")?
         // Delete with NULL/omitted rowid is a no-op.
         fts_t_exec(mut db, "INSERT INTO ft(ft, a, b) VALUES('delete', 'x', '')")?
         // Unknown command fails Unsupported.
-        assert (try db.exec("INSERT INTO ft(ft) VALUES('rebuild')")) is .Err(.Unsupported)
+        assert (try db.exec("INSERT INTO ft(ft) VALUES('unknown')")) is .Err(.Unsupported)
 
         // Empty-token document does not create a segment.
         fts_t_exec(mut db, "INSERT INTO ft(rowid, a, b) VALUES(1, '   ', NULL)")?
@@ -1049,7 +1049,7 @@ test "fts5: partial-merge output preservation and averages n_row overflow" {
     }
 }
 
-test "fts5: deleting missing or already-deleted rowid on non-empty index fails Corrupt without mutating stats" {
+test "fts5: deleting missing or already-deleted rowid on external index leaves stats unchanged" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/fts_missing_del.db", "/")?
         defer Database.close(move db)
@@ -1063,7 +1063,7 @@ test "fts5: deleting missing or already-deleted rowid on non-empty index fails C
         let segs0 = b10e_read_i64(mut db, "SELECT count(*) FROM ft_data WHERE id > 10")?
         let docs0 = b10e_read_i64(mut db, "SELECT count(*) FROM ft_docsize")?
 
-        assert (try db.exec("INSERT INTO ft(ft, rowid, a, b) VALUES('delete', 99, 'hello', 'one')")) is .Err(.Corrupt)
+        fts_t_exec(mut db, "INSERT INTO ft(ft, rowid, a, b) VALUES('delete', 99, 'hello', 'one')")?
         assert fts_t_str_at(mut db, "SELECT hex(block) FROM ft_data WHERE id = 1", 0, 0u32)? == avg0
         assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_data WHERE id > 10")? == segs0
         assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_docsize")? == docs0
@@ -1075,8 +1075,8 @@ test "fts5: deleting missing or already-deleted rowid on non-empty index fails C
         let segs1 = b10e_read_i64(mut db, "SELECT count(*) FROM ft_data WHERE id > 10")?
         assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_docsize")? == 1
 
-        // Deleting rowid 2 a second time while rowid 1 remains must fail Corrupt untouched.
-        assert (try db.exec("INSERT INTO ft(ft, rowid, a, b) VALUES('delete', 2, 'foo bar', 'two')")) is .Err(.Corrupt)
+        // Deleting rowid 2 a second time while rowid 1 remains leaves it untouched.
+        fts_t_exec(mut db, "INSERT INTO ft(ft, rowid, a, b) VALUES('delete', 2, 'foo bar', 'two')")?
         assert fts_t_str_at(mut db, "SELECT hex(block) FROM ft_data WHERE id = 1", 0, 0u32)? == avg1
         assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_data WHERE id > 10")? == segs1
         assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_docsize")? == 1
@@ -1085,11 +1085,11 @@ test "fts5: deleting missing or already-deleted rowid on non-empty index fails C
         // Remaining row 1 still deletes cleanly and empties the index.
         fts_t_exec(mut db, "INSERT INTO ft(ft, rowid, a, b) VALUES('delete', 1, 'hello world', 'one')")?
         assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_docsize")? == 0
-        assert (try db.exec("INSERT INTO ft(ft, rowid, a, b) VALUES('delete', 1, 'hello world', 'one')")) is .Err(.Corrupt)
+        fts_t_exec(mut db, "INSERT INTO ft(ft, rowid, a, b) VALUES('delete', 1, 'hello world', 'one')")?
     }
 }
 
-test "fts5: duplicate rowid insert fails Constraint and conflict clauses fail Unsupported without corrupting shadow tables" {
+test "fts5: external duplicate rowids, drift detection and rebuild" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/fts_dup_rowid.db", "/")?
         defer Database.close(move db)
@@ -1099,24 +1099,19 @@ test "fts5: duplicate rowid insert fails Constraint and conflict clauses fail Un
         fts_t_exec(mut db, "INSERT INTO ft(rowid, body) VALUES(1, 'alpha beta')")?
 
         let avg0 = fts_t_str_at(mut db, "SELECT hex(block) FROM ft_data WHERE id = 1", 0, 0u32)?
-        let doc0 = fts_t_str_at(mut db, "SELECT hex(sz) FROM ft_docsize WHERE id = 1", 0, 0u32)?
-        let segs0 = b10e_read_i64(mut db, "SELECT count(*) FROM ft_data WHERE id > 10")?
         let docs0 = b10e_read_i64(mut db, "SELECT count(*) FROM ft_docsize")?
-
-        // Duplicate explicit rowid fails Constraint and leaves averages, docsize, and postings untouched.
-        assert (try db.exec("INSERT INTO ft(rowid, body) VALUES(1, 'gamma delta epsilon')")) is .Err(.Constraint)
-        assert fts_t_str_at(mut db, "SELECT hex(block) FROM ft_data WHERE id = 1", 0, 0u32)? == avg0
-        assert fts_t_str_at(mut db, "SELECT hex(sz) FROM ft_docsize WHERE id = 1", 0, 0u32)? == doc0
-        assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_data WHERE id > 10")? == segs0
-        assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_docsize")? == docs0
-        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM ft WHERE ft MATCH 'alpha'", [])?.view_of(), [1])
+        fts_t_exec(mut db, "INSERT INTO ft(rowid, body) VALUES(1, 'gamma delta epsilon'), (2, 'one'), (2, 'two')")?
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_docsize")? == 2
+        for word in ["alpha", "gamma", "one", "two"] {
+            assert fts_t_ids(mut db, "SELECT rowid FROM ft WHERE ft MATCH ?1", [ss_text(word)])?.len() == 1
+        }
+        assert (try db.exec("INSERT INTO ft(ft, rank) VALUES('integrity-check', 1)")) is .Err(.Corrupt)
+        fts_t_exec(mut db, "INSERT INTO ft(ft) VALUES('rebuild')")?
+        fts_t_exec(mut db, "INSERT INTO ft(ft, rank) VALUES('integrity-check', 1)")?
         assert fts_t_ids(mut db, "SELECT rowid FROM ft WHERE ft MATCH 'gamma'", [])?.len() == 0
-
-        // Multi-row insert duplicating a newly inserted rowid in the same statement fails Constraint cleanly.
-        assert (try db.exec("INSERT INTO ft(rowid, body) VALUES(2, 'one'), (2, 'two')")) is .Err(.Constraint)
-        assert fts_t_str_at(mut db, "SELECT hex(block) FROM ft_data WHERE id = 1", 0, 0u32)? == avg0
-        assert b10e_read_i64(mut db, "SELECT count(*) FROM ft_docsize")? == docs0
-        assert fts_t_ids(mut db, "SELECT rowid FROM ft WHERE ft MATCH 'one'", [])?.len() == 0
+        fts_t_exec(mut db, "UPDATE t SET body = 'beta alpha'")?
+        assert (try db.exec("INSERT INTO ft(ft, rank) VALUES('integrity-check', 1)")) is .Err(.Corrupt)
+        fts_t_exec(mut db, "UPDATE t SET body = 'alpha beta'")?
 
         // Conflict clauses are rejected with Unsupported on both direct inserts and triggers.
         assert (try db.exec("INSERT OR IGNORE INTO ft(rowid, body) VALUES(1, 'gamma')")) is .Err(.Unsupported)
