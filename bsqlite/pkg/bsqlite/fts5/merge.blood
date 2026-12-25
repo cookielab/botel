@@ -61,8 +61,9 @@ priv fn fts_merge_step(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, amount: i64
         }
     }
     if amount > 0 && level == std.u64.MAX { return 0 }
-    // Fold eligible levels oldest first so the output can retire delete markers.
-    if level == std.u64.MAX || st.levels[level].n_merge == 0 {
+    // Only a negative request folds the entire index. Rewriting the oldest
+    // level for every new batch can keep a busy writer merging forever.
+    if amount < 0 && (level == std.u64.MAX || st.levels[level].n_merge == 0) {
         let all: Vec<FtsSeg> = []
         let i = st.levels.len()
         while i > 0 {
