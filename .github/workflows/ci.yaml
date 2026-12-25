@@ -64,5 +64,5 @@ jobs:
             bash -c '/botel/tests/archive.sh /botel/build/botel-*.tar.gz'
       - name: Use the image
         run: |
-          docker build -t botel .
+          docker build -f Containerfile -t botel .
           tests/image.sh botel
