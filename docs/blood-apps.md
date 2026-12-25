@@ -32,7 +32,7 @@ To update, install the new archive the same way and run `botel restart`. Then yo
 
 ## Send traces and logs
 
-This is a whole app. It needs Blood 0.0.22, and Clang to build it. Put these three files into an empty directory.
+This is a whole app. It needs Blood 0.0.23, and Clang to build it. Put these three files into an empty directory.
 
 For an app of your own:
 
@@ -107,11 +107,9 @@ pub fn Telemetry.end(telemetry: Telemetry, move span: otel.Span) needs { std.sys
 
 /// Logs with this context belong to the span.
 pub fn log_context(span: otel.Span) -> Option<std.log.SpanContext> {
-    .Some(std.log.SpanContext {
-        trace_id: std.log.TraceId.from_u64s(span.context.trace_id.hi, span.context.trace_id.lo),
-        span_id: std.log.SpanId.from_u64(span.context.span_id.raw),
-        flags: span.context.trace_flags.raw,
-    })
+    let .Some(trace_id) = std.log.TraceId.from_u64s(span.context.trace_id.hi, span.context.trace_id.lo) else { return .None }
+    let .Some(span_id) = std.log.SpanId.from_u64(span.context.span_id.raw) else { return .None }
+    .Some(std.log.SpanContext { trace_id, span_id, flags: span.context.trace_flags.raw })
 }
 
 /// Sends what waits once a second until `stop` is set, and then the rest. Says on stderr that something got lost the first time,

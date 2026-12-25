@@ -39,7 +39,7 @@ test "openapi.json has the server's routes and their parameters" {
             describe("POST", "/v1/metrics", []),
             describe("POST", "/api/{projectId}/envelope/", ["projectId"]),
         ]
-        for endpoint in Api.contract().endpoints {
+        for endpoint in Api.Http.contract().endpoints {
             // Parameters in a path go by the names that `Api` has for them.
             let params = [param.wire_name.replace("_id", "Id") for param in endpoint.params]
             served.push(describe("GET", endpoint.path.replace("_id", "Id"), params))

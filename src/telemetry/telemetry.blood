@@ -162,13 +162,11 @@ pub layer Statements: sql.Db needs { sql.Db, Trace } {
     ..
 }
 
-/// `context` for `std.Log`.
-pub fn log_context(context: otel.SpanContext) -> std.log.SpanContext {
-    std.log.SpanContext {
-        trace_id: std.log.TraceId.from_u64s(context.trace_id.hi, context.trace_id.lo),
-        span_id: std.log.SpanId.from_u64(context.span_id.raw),
-        flags: context.trace_flags.raw,
-    }
+/// `context` for `std.Log`, unless it is invalid.
+pub fn log_context(context: otel.SpanContext) -> Option<std.log.SpanContext> {
+    let .Some(trace_id) = std.log.TraceId.from_u64s(context.trace_id.hi, context.trace_id.lo) else { return .None }
+    let .Some(span_id) = std.log.SpanId.from_u64(context.span_id.raw) else { return .None }
+    .Some(std.log.SpanContext { trace_id, span_id, flags: context.trace_flags.raw })
 }
 
 /// How long the other server may take to accept a connection. The end of a task waits for that.

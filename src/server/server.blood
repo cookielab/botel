@@ -112,7 +112,7 @@ priv fn is_envelope(meta: http.RequestMeta) -> bool { meta.route_id is ENVELOPE_
 /// Registers every route, and answers those that need no database, and unknown paths, on the reactor thread.
 pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, outbox: botel.telemetry.Outbox, trusted_hosts: Vec<str>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let _ = Api.Routes.register(mut b, 0)?
+        let _ = Api.Http.Routes.register(mut b, 0)?
         b.add_with_plan(.Get, "/api/health", HEALTH_ROUTE, .Discard)?
         b.add_with_plan(.Get, "/openapi.json", OPENAPI_ROUTE, .Discard)?
         for i in 0..PAGES.len { b.add_with_plan(.Get, PAGES[i], PAGE_ROUTES + i.to_u32(), .Discard)? }
@@ -203,7 +203,7 @@ priv fn reshape(move response: http.Response) -> http.Response {
 priv const SMALL_READ: u64 = 16_000_000
 
 priv fn query(trace_lookback_minutes: u64, max_bytes: u64, mut req: http.Request) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
-    provide { Api.Live(trace_lookback_minutes, max_bytes), Api.App } { reshape(http.App.handle(mut req)) }
+    provide { Api.Live(trace_lookback_minutes, max_bytes), Api.Http.App } { reshape(http.App.handle(mut req)) }
 }
 
 /// Answers a request that reads the database.
@@ -238,7 +238,7 @@ priv fn observed_answer(outbox: botel.telemetry.Outbox, meta: http.RequestMeta, 
     let failed = problem(response)
     if failed is .Some(message) {
         // The span of a refresh has no name.
-        std.Log.log(.Error, "botel", "${http.method_name(req.head.method)} ${req.pattern} answered ${response.status}: $message", [], .Some(botel.telemetry.log_context(span.context)))
+        std.Log.log(.Error, "botel", "${http.method_name(req.head.method)} ${req.pattern} answered ${response.status}: $message", [], botel.telemetry.log_context(span.context))
     }
     if span.is_recording() { outbox.end_request(move span, response.status, failed) }
     response

@@ -2,7 +2,7 @@ namespace botel.server
 
 /// The routes that read the database. They run on worker threads.
 @derive(http.Api)
-@http.api(prefix: "/")
+@http.Api(prefix: "/")
 pub service Api {
     @http.get(path: "/api/services", body_plan: .Worker)
     fn services() -> http.Response
