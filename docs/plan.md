@@ -9,7 +9,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It had 24 chunks. 
 - Run the built binary end to end and put the commands and output in the pull request. UI changes include screenshots.
 - Ported tests keep Motel's names. `docs/parity.md` accounts for all 192 upstream declarations: ported, adapted or dropped with a reason.
 - Tests are never skipped because a tool is missing. A missing tool fails CI.
-- The Forgejo `docker` runner is amd64, so CI covers amd64. The build machine covers arm64: the author runs all gates there before pushing.
+- CI runs on amd64. The build machine covers arm64: the author runs all gates there before pushing.
 - Two reviewers, Opus 5.6 and Astra 6.3, at most five rounds. Merge by fast-forward when CI is green and no valid finding is open.
 - Routes, commands and navigation appear only when they work.
 

@@ -197,7 +197,7 @@ Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is d
 | End to end | The built binary with OpenTelemetry JS, Sentry SDKs and an MCP client, and in a pseudo-terminal | Vitest in `web/` |
 | Browser | Real pages served by the binary | Playwright |
 
-One Mise task, `ci`, runs everything. Forgejo runs it in one job on the `docker` runner, which is amd64. That job also packs the archive, and a second one uses it in a container without a compiler or Node.js. The author runs the same task on arm64 before pushing. Caches are keyed by architecture, tool versions and lockfiles. Split the job when it becomes too slow.
+One Mise task, `ci`, runs everything. GitHub Actions runs it in one job on amd64. That job also packs the archive, and a second one uses it in a container without a compiler or Node.js. The author runs the same task on arm64 before pushing. Caches are keyed by architecture, tool versions and lockfiles. Split the job when it becomes too slow.
 
 ## 9. Self-observation
 
