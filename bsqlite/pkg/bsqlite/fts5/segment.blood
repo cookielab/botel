@@ -1006,14 +1006,28 @@ priv fn fts_stream_merge(
     pb.pgno - 1
 }
 
-priv fn fts_maybe_compact(mut p: Pager, sh: FtsShadows, pgsz: u64, mut st: FtsStruct, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+priv fn fts_maybe_compact(mut p: Pager, sh: FtsShadows, pgsz: u64, deleting: bool, mut st: FtsStruct, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    // When a small index is due for compaction, include older leaves in
+    // the same pass. Repeated long tokens otherwise occupy overflow pages
+    // on every level. Keep deletes local so retention can control the
+    // work of removing older postings with its manual merge budget.
+    let fanin = if st.is_v2 { FTS_MERGE_FANIN } else { 4u64 }
+    if !deleting && !st.is_v2 && st.levels.len() > 1 && st.levels[0].segs.len() >= fanin &&
+        fts_input_pages(st) <= FTS_MERGE_FANIN {
+        let idle = for level in st.levels { if level.n_merge != 0 { break false } } else { true }
+        if idle {
+            let all = fts_oldest_first(st)
+            fanin = all.len()
+            st.levels = [FtsLevel { n_merge: 0, segs: move all }]
+        }
+    }
     let lvl: u64 = 0
     while lvl < st.levels.len() {
         let nm = st.levels[lvl].n_merge
         let ns = st.levels[lvl].segs.len()
         let has_out = lvl > 0 && st.levels[lvl - 1].n_merge > 0
         let avail = if has_out && ns > 0 { ns - 1 } else { ns }
-        if (has_out && ns == 0) || avail <= nm || avail - nm < FTS_MERGE_FANIN {
+        if (has_out && ns == 0) || avail <= nm || avail - nm < fanin {
             lvl += 1
             continue
         }
@@ -1021,7 +1035,7 @@ priv fn fts_maybe_compact(mut p: Pager, sh: FtsShadows, pgsz: u64, mut st: FtsSt
             lvl += 1
             continue
         }
-        let end = nm + FTS_MERGE_FANIN
+        let end = nm + fanin
         let drop_tomb = nm == 0 && lvl + 1 == st.levels.len()
         let new_id = fts_next_segid(st)?
         let progress = MergeProgress {}
@@ -1094,7 +1108,7 @@ priv fn fts_append_terms(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, terms: Ft
     }
     st.levels[0].segs.push(seg)
     st.n_write = st.n_write.wrapping_add(pg_last)
-    fts_maybe_compact(mut p, sh, cfg.pgsz, mut st, mut tmp)?
+    fts_maybe_compact(mut p, sh, cfg.pgsz, terms.delete, mut st, mut tmp)?
     let total: u64 = 0
     for lvl in st.levels { total += lvl.segs.len() }
     if total > FTS_MAX_SEGMENTS { fail Error.Full }
