@@ -200,6 +200,10 @@ test("requests reach a route only from its own pages, programs and hosts that ar
 		// Who may send errors.
 		...["http://localhost:3000", "https://shop.localhost", "http://127.0.0.1:1", "http://10.0.0.7", "http://172.16.0.1", "http://192.168.1.5:80", "http://169.254.0.1", "http://[::1]:3000", "https://shop.test", "http://devbox:8080"].map((Origin) => [200, "POST", envelopes, { Origin }] as const),
 		...["https://evil.example", "null", "", "http://8.8.8.8", "http://172.32.0.1", "http://192.169.0.1", "http://localhost.evil.example", "http://10.evil.example", "http://shop.test.evil.example", "http://[2001:db8::1]"].map((Origin) => [403, "POST", envelopes, { Origin }] as const),
+		// The web app itself, also under a public address. One under a name that somebody points here isn't it.
+		[200, "POST", envelopes, { Host: `8.8.8.8:${port}`, Origin: `http://8.8.8.8:${port}` }], [200, "POST", envelopes, { Host: "8.8.8.8", Origin: "https://8.8.8.8", "Sec-Fetch-Site": "same-origin" }],
+		[403, "POST", envelopes, { Host: `8.8.8.8:${port}`, Origin: "http://8.8.8.8" }], [403, "POST", envelopes, { Host: "8.8.8.8", Origin: "http://8.8.8.8", "Sec-Fetch-Site": "same-site" }],
+		[403, "POST", envelopes, { Host: "evil.example", Origin: "http://evil.example" }], [403, "POST", envelopes, { Host: "evil.example", Origin: "http://evil.example", "Sec-Fetch-Site": "same-origin" }],
 		[204, "OPTIONS", envelopes, { Origin: "http://localhost:3000" }], [403, "OPTIONS", envelopes, { Origin: "http://evil.example" }], [405, "GET", envelopes, {}], [405, "OPTIONS", services, {}],
 	]
 	const wrong: Array<unknown> = []

@@ -61,13 +61,17 @@ priv fn is_foreign(req: http.Request) -> bool {
     }
 }
 
+/// Whether the web app itself has sent the request, under an address or a name that is known. The page of a name that somebody has
+/// pointed here has the same origin too.
+priv fn is_own(req: http.Request, trusted: Vec<str>) -> bool { !is_foreign(req) && is_known_host(req, trusted) }
+
 /// Why the request may not reach its route, or `.None` if it may.
 priv fn refusal(meta: http.RequestMeta, req: http.Request, trusted: Vec<str>) -> Option<str> {
     let origin = req.header("origin")
     if is_envelope(meta) {
         // Every browser sends the origin with a `POST`, and programs don't.
         return match origin {
-            .Some(page) if !may_report(page, trusted) => .Some("pages of this host may not send anything. If it is yours, add its name to BOTEL_TRUSTED_HOSTS"),
+            .Some(page) if !may_report(page, trusted) && !is_own(req, trusted) => .Some("pages of this host may not send anything. If it is yours, add its name to BOTEL_TRUSTED_HOSTS"),
             _ => .None,
         }
     }
