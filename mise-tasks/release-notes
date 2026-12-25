@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+#MISE description="Print the notes of a release that has no tag yet: mise run release-notes 1.2.3"
+set -euo pipefail
+version="$1"
+
+# section <title> <pattern>: the commits since the last tag whose type matches.
+section() {
+  local lines
+  lines="$(git log --no-merges --format='%s (%h)' "$previous..HEAD" | grep -E "^($2): " | sed -E 's/^[a-z]+(\(([^)]*)\))?!?: /\2: /; s/^: //; s/^/- /')" || return 0
+  printf '## %s\n\n%s\n\n' "$1" "$lines"
+}
+
+if previous="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null)"; then
+  section "Breaking changes" '[a-z]+(\([^)]*\))?!'
+  section "New" 'feat(\([^)]*\))?'
+  section "Fixed" 'fix(\([^)]*\))?'
+  section "Faster" 'perf(\([^)]*\))?'
+else
+  printf 'The first release. The [README](https://github.com/cookielab/botel/blob/v%s/README.md) says what Botel can do.\n\n' "$version"
+fi
+cat <<END
+## Images
+
+For amd64 and arm64:
+
+- \`cookielab/botel:$version\`
+- \`public.ecr.aws/cookielab/botel:$version\`
+- \`ghcr.io/cookielab/botel:$version\`
+END

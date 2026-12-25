@@ -64,6 +64,20 @@ git archive HEAD | docker run -i --rm -v "$(command -v mise)":/usr/local/bin/mis
 docker run --rm -v "$PWD":/botel:ro debian:trixie-slim bash -c '/botel/tests/archive.sh /botel/build/botel-*.tar.gz'
 ```
 
+## Release
+
+1. Raise `VERSION` in `src/server/server.blood` and wait until CI has passed on `main`.
+2. Read what `mise run release-notes <version>` prints.
+3. Run the workflow [Release](https://github.com/cookielab/botel/actions/workflows/release.yaml) on `main`, there or with `gh workflow run release.yaml`.
+
+It builds and uses the archive and the image on both architectures, pushes the image to Docker Hub, Amazon ECR Public and GitHub, and then creates the tag and the release. If it fails, run it again. [The spec](specs/5.1-releases.md) says more. The names of the secrets are `DOCKERHUB_USERNAME`, `DOCKERHUB_PASSWORD` and `AWS_ROLE_ARN`.
+
+`tests/image.sh` uses an image that `docker build -t botel .` has made from the archive in `build/`:
+
+```sh
+tests/image.sh botel
+```
+
 ## Upgrade
 
 Change the version in `mise.toml`, then run:
