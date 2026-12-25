@@ -1893,3 +1893,9 @@ test "transaction: savepoint rollback preserves WRITE txn_state across memory, D
         check_savepoint_txn_state(b"/wal_txn.db", true)?
     }
 }
+
+test "VALUES subqueries retain their own source and see the pre-insert table" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT); INSERT INTO t VALUES((SELECT 1),'x') RETURNING id; INSERT INTO t VALUES((SELECT 3),'y') RETURNING id; INSERT INTO t VALUES((SELECT max(coalesce(max(id),0),0)+1 FROM t),'z') RETURNING id")? == "1\n3\n4\n"
+    }
+}
