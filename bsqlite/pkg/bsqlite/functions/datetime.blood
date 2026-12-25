@@ -284,9 +284,14 @@ priv fn dt_parse_shift_hms(b: [u8], from: u64) -> Option<i64> {
     .Some((h * 3600 + mi * 60 + se) * 1000 + ml)
 }
 
+priv fn dt_subsec(s: [u8]) -> bool {
+    dt_eq_ci(s, "subsec") || dt_eq_ci(s, "subsecond")
+}
+
 priv fn dt_parse_iso_bytes(b0: [u8], now_ms: i64) -> Option<DtState> {
     let b: [u8] = b0
     if b.len == 0 { return .None }
+    if dt_subsec(b) { return .Some(DtState { ms: now_ms, zone: .Utc, subsec: true }) }
     if dt_eq_ci(b, "now") { return .Some(DtState { ms: now_ms, zone: .Utc }) }
     let pos: u64 = 0
     let year: i64 = 0
@@ -447,7 +452,7 @@ priv fn dt_apply_modifier(st: DtState, zone_offset_s: i64, mod: str) -> Option<D
     if dt_try_shift_hms(st.ms, s) is .Some(next) {
         return .Some(st.advance(next, 0))
     }
-    if dt_eq_ci(s, "subsec") {
+    if dt_subsec(s) {
         let next = st
         next.subsec = true
         return .Some(next)
@@ -610,11 +615,12 @@ priv fn dt_parse_input(v: Val, buf: Buf, now_ms: i64, mode: DateInput) -> Option
 
 priv fn dt_is_now_val(v: Val, buf: Buf) -> bool {
     if v is .Null || is_num(v) { return false }
-    dt_eq_ci(until_nul(val_bytes(v, buf)), "now")
+    let text = until_nul(val_bytes(v, buf))
+    dt_eq_ci(text, "now") || dt_subsec(text)
 }
 
 priv fn nondeterministic_modifier(s: [u8]) -> bool {
-    dt_eq_ci(s, "localtime") || dt_eq_ci(s, "utc") || dt_eq_ci(s, "subsec")
+    dt_eq_ci(s, "localtime") || dt_eq_ci(s, "utc") || dt_subsec(s)
 }
 
 priv fn dt_parse_args(q: Query, row: RowView, args: [ExprId], first: u64, mut tmp: std.bytes.Bytes, now_ms: i64, zone_offset_s: i64) -> Option<(i64, bool)> fails { Error } {
