@@ -107,13 +107,19 @@ priv fn list_params(bounds: server.ListBounds, filters: [(str, str)]) -> server.
     server.list_params(bounds, filter_value(filters, "limit"), filter_value(filters, "lookback"), .None) catch { server.BadParameter { message } => fail BadFilter { message } }
 }
 
-/// The filters of a command for errors, which have no attributes. A service comes before them.
-priv fn error_filters(args: [str], names: Vec<str>) -> Vec<(str, str)> fails { BadFilter } {
-    for i in 0..args.len() {
-        if is_filter(args[i]) { fail BadFilter { message: "${std.json.encode(args[i])} is not a filter here, because errors have no attributes" } }
-        if i > 0 && filter_name(args[i]) is .None { fail BadFilter { message: "${std.json.encode(args[i])} is no filter. The name of a service comes first" } }
+/// The named filters of a command that takes a service before them. Fails for a text after the first, or the answer would have all
+/// services.
+priv fn filters_after_service(args: [str], names: Vec<str>) -> Vec<(str, str)> fails { BadFilter } {
+    for i in 1..args.len() {
+        if !is_filter(args[i]) && filter_name(args[i]) is .None { fail BadFilter { message: "${std.json.encode(args[i])} is no filter. The name of a service comes first" } }
     }
     named_filters(args, names)?
+}
+
+/// The same for errors, which have no attributes.
+priv fn error_filters(args: [str], names: Vec<str>) -> Vec<(str, str)> fails { BadFilter } {
+    for arg in args { if is_filter(arg) { fail BadFilter { message: "${std.json.encode(arg)} is not a filter here, because errors have no attributes" } } }
+    filters_after_service(args, names)?
 }
 
 /// Answers `command` as JSON from the open database.
@@ -187,12 +193,12 @@ priv fn answer(command: Command, config: Config) -> str needs { sql.Db, std.sys.
         },
         .Metrics { service } => std.json.encode(store.list_metrics(since_ms, if service == .Some("") { .None } else { only_service(service)? }, .None, store.MAX_METRICS)?),
         .MetricAttributes { name, filters } => {
-            let named = named_filters(filters, ["key", "lookback", "limit"])?
+            let named = filters_after_service(filters, ["key", "lookback", "limit"])?
             let params = list_params(server.ATTRIBUTE_LIST, named)?
             std.json.encode(store.metric_attributes(name, leading(filters), filter_value(named, "key"), exact_filters(filters_from_args(filters)?)?, params.since(now), params.limit)?)
         },
         .MetricSeries { name, filters } => {
-            let named = named_filters(filters, ["groupBy", "step", "lookback", "limit"])?
+            let named = filters_after_service(filters, ["groupBy", "step", "lookback", "limit"])?
             let params = list_params(server.SERIES_LIST, named)?
             let request = SeriesRequest {
                 name: name.clone(),
