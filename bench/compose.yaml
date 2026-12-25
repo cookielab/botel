@@ -1,0 +1,46 @@
+services:
+  botel:
+    image: ubuntu:26.04
+    cpuset: ${BENCH_CPUSET:-}
+    command: /opt/botel/botel server
+    user: "1000:1000"
+    environment:
+      BOTEL_OTEL_HOST: 0.0.0.0
+      BOTEL_RUNTIME_DIR: /tmp/botel
+    volumes:
+      - ../build/botel:/opt/botel/botel:ro
+      - ../build/web:/opt/botel/web:ro
+    ports: ["127.0.0.1::27686"]
+
+  motel:
+    image: oven/bun:1.5.0
+    cpuset: ${BENCH_CPUSET:-}
+    command: bun /app/node_modules/@kitlangton/motel/src/motel.ts server
+    working_dir: /app
+    environment:
+      MOTEL_OTEL_HOST: 0.0.0.0
+      MOTEL_RUNTIME_DIR: /tmp/motel
+    volumes:
+      - ../build/bench-motel/node_modules:/app/node_modules:ro
+    ports: ["127.0.0.1::27686"]
+
+  lgtm:
+    image: grafana/otel-lgtm:0.44.0
+    cpuset: ${BENCH_CPUSET:-}
+    environment:
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    ports: ["127.0.0.1::4318", "127.0.0.1::3100", "127.0.0.1::3200", "127.0.0.1::13133"]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    cpuset: ${BENCH_CPUSET:-}
+    ports: ["127.0.0.1::4318", "127.0.0.1::16686"]
+
+  openobserve:
+    image: openobserve/openobserve:v1.3.0
+    cpuset: ${BENCH_CPUSET:-}
+    environment:
+      ZO_ROOT_USER_EMAIL: bench@example.com
+      ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD:?}
+      ZO_TELEMETRY: "false"
+    ports: ["127.0.0.1::5080"]

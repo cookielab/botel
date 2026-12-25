@@ -240,6 +240,7 @@ Self-observation records request URLs, including trace IDs and search text. If `
 - `pnpm dev` in `web/` runs the frontend dev server against the Botel instance at `BOTEL_URL`, defaulting to `http://127.0.0.1:27686`.
 - `mise run bench` benchmarks ingest and search and tests retention over 100 rounds.
 - `mise run bench-motel` compares Botel and Motel over HTTP. See the [results and workload](docs/bench-motel.md).
+- `mise run bench-stacks` compares Botel, Motel, Grafana LGTM, Jaeger and OpenObserve using Docker Compose on Linux. See the [results and workload](docs/bench-stacks.md).
 - `mise run archive` builds a portable archive for machines without a compiler. Archives must be [built on Debian 13](docs/toolchain.md#archive).
 
 See [docs/architecture.md](docs/architecture.md) for system design and [docs/toolchain.md](docs/toolchain.md) for toolchain, sanitizer, and release details.
