@@ -297,6 +297,15 @@ priv fn read_asset(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs
     try { std.sys.Fs.read_text(std.path.join(std.path.parent(std.sys.Process.self_path()?)?, "web/$name"))? }.ok()
 }
 
+/// `page` with the script that reports the errors and page loads of the web app to this server, before the app itself. Without one in
+/// `files` it stays as it is.
+priv fn with_report(page: str, files: std.Map<str, Vec<u8>>) -> str {
+    for name in files.keys() {
+        if name.starts_with("report-") && name.ends_with(".js") { return page.replace("<title>", "<script type=\"module\" src=\"/assets/$name\"></script>\n\t\t<title>") }
+    }
+    page.clone()
+}
+
 /// The files in `web/assets` beside the executable by name.
 priv fn read_files() -> std.Map<str, Vec<u8>> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
     let dir = std.path.join(std.path.parent(std.sys.Process.self_path()?)?, "web/assets")
@@ -485,9 +494,12 @@ pub fn serve(move config: botel.Config)
         telemetry_url: if config.observes_itself { .Some(config.export_endpoint.clone() ?? botel.address(config.host, handle.port())) } else { .None },
         instance_id: config.instance_id.clone(),
     }
+    let (index, files) = (read_asset("index.html"), read_files() ?? std.Map.new())
+    // A page can send only to the server that it is from, so it doesn't report to another one.
+    let reports = config.observes_itself && config.export_endpoint is .None
     let assets = Assets {
-        index: read_asset("index.html"),
-        files: read_files() ?? std.Map.new(),
+        index: if reports && index is .Some(page) { .Some(with_report(page, files)) } else { index },
+        files,
         openapi: read_asset("openapi.json"),
         debug: read_asset("debug.md"),
         effect: read_asset("effect.md"),

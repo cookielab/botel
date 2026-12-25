@@ -9,6 +9,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@sentry/browser": "11.29.0",
     "effect": "4.2.1"
   },
   "devDependencies": {
@@ -28,7 +29,6 @@
     "@opentelemetry/sdk-logs": "3.2.0",
     "@opentelemetry/sdk-metrics": "3.2.0",
     "@opentelemetry/sdk-trace": "3.2.0",
-    "@sentry/browser": "11.29.0",
     "@sentry/browser-10": "npm:@sentry/browser@10.78.2",
     "@sentry/node": "11.29.0",
     "@tailwindcss/vite": "4.3.5",

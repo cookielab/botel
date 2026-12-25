@@ -1,0 +1,41 @@
+/** Reports the errors, page loads and clicks of the web app to the Botel that serves it. The page loads this before the app, and only if Botel observes itself. */
+import * as Sentry from "@sentry/browser"
+
+/** An app that fails in a loop says so this often until it is loaded again. */
+const MOST_ERRORS = 20
+let errorCount = 0
+
+const client = Sentry.init({
+	dsn: `${location.protocol}//botel_web@${location.host}/1`,
+	// Reports about reports count in no metric of Botel.
+	transportOptions: { headers: { "x-botel-self": "1" } },
+	sendClientReports: false,
+	tracesSampleRate: 1,
+	// Without a page load or click there is no span then, so what a page asks for again and again makes none.
+	traceLifecycle: "static",
+	tracePropagationTargets: [],
+	integrations: (defaults) => [
+		...defaults.filter(({ name }) => name !== "BrowserSession"),
+		// Every trace and error that somebody opens would have a name of its own.
+		Sentry.browserTracingIntegration({ enableInp: false, beforeStartSpan: (span) => ({ ...span, name: span.name.replace(/^(\/\w+)\/.+/, `${span.op} $1/{id}`) }) }),
+	],
+	beforeSend: (event) => (++errorCount > MOST_ERRORS ? null : event),
+	// The server records its requests itself.
+	beforeSendTransaction: (event) => ({ ...event, spans: event.spans?.filter(({ op }) => op !== "http.client") ?? [] }),
+})
+
+// Botel's span of a request goes below the page load or click that caused it.
+client?.on("beforeOutgoingRequestSpan", (_, { input }) => {
+	const page = Sentry.getActiveSpan()?.spanContext()
+	if (page && Array.isArray(input)) input[1] = { ...input[1], headers: { ...input[1]?.headers, "x-botel-page-span": `00-${page.traceId}-${page.spanId}-01` } }
+})
+
+// Effect UI catches what fails in a view, and logs `[time] ERROR (#1):`, where that was, and the stack as a text.
+const { log } = console
+console.log = (...parts: ReadonlyArray<unknown>) => {
+	log(...parts)
+	const [title, where, stack] = parts.map(String)
+	if (stack === undefined || !/^\[[\d:.]+\] (ERROR|FATAL) /.test(title!)) return
+	const [, name = "Error", message = where] = /^(\w+): (.*)/.exec(stack) ?? []
+	Sentry.captureException(Object.assign(new Error(message), { name, stack }), { mechanism: { type: "effect", handled: false }, captureContext: { extra: { where } } })
+}

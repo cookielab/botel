@@ -1,15 +1,17 @@
+import { readFileSync } from "node:fs"
 import { request } from "node:http"
+import { dirname, join } from "node:path"
 import { expect, test } from "vitest"
-import { startBotel, temporaryDatabase } from "./botel.ts"
+import { binary, startBotel, temporaryDatabase } from "./botel.ts"
 
 /** Asks for exactly this path. `fetch` would resolve the dots in it. */
 const get = (url: string, path: string) =>
-	new Promise<{ status: number; type: string; cache: string; body: string }>((answered, failed) => {
+	new Promise<{ status: number; type: string; cache: string; policy: unknown; body: string }>((answered, failed) => {
 		const { hostname, port } = new URL(url)
 		request({ hostname, port, path }, (response) => {
 			let body = ""
 			response.setEncoding("utf8").on("data", (text: string) => (body += text)).on("end", () =>
-				answered({ status: response.statusCode!, type: response.headers["content-type"] ?? "", cache: response.headers["cache-control"] ?? "", body }))
+				answered({ status: response.statusCode!, type: response.headers["content-type"] ?? "", cache: response.headers["cache-control"] ?? "", policy: response.headers["content-security-policy"], body }))
 		}).on("error", failed).end()
 	})
 
@@ -36,4 +38,19 @@ test("no other path gets the app or a file outside the assets", async () => {
 		expect([path, status === 404 || status === 400, type.startsWith("text/html")]).toEqual([path, true, false])
 	}
 	expect((await get(url, "/openapi.json")).type).toBe("application/json")
+})
+
+test("only a Botel that records itself in its own database makes its pages report to it, before anything else runs", async () => {
+	const index = readFileSync(join(dirname(binary), "web/index.html"), "utf8")
+	const other = { BOTEL_OTEL_ENABLED: "1", BOTEL_OTEL_EXPORTER_ENDPOINT: "http://127.0.0.1:9" }
+	const [off, elsewhere, on] = await Promise.all([{}, other, { BOTEL_OTEL_ENABLED: "1" }].map(async (settings) => {
+		const { url } = await startBotel(temporaryDatabase(), settings)
+		return get(url, "/errors")
+	}))
+	expect([off!.body, elsewhere!.body]).toEqual([index, index])
+	const [report, app] = on!.body.match(/<script.*<\/script>/g)!
+	expect(report).toMatch(/^<script type="module" src="\/assets\/report-[\w-]+\.js"><\/script>$/)
+	expect(on!.body.replace(`${report}\n\t\t`, "")).toBe(index)
+	expect(index).toContain(app)
+	expect(on!.policy).toBe(off!.policy)
 })

@@ -27,13 +27,17 @@ blood="$(mise where github:anomalyco/blood)"
 cp "$blood"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$root/licenses/blood/"
 cp web/node_modules/effect/{LICENSE,THIRD_PARTY_NOTICES.md} "$root/licenses/effect/"
 cp web/node_modules/tailwindcss/LICENSE "$root/licenses/tailwindcss/"
+for part in browser browser-utils conventions core; do
+  mkdir "$root/licenses/sentry-$part"
+  cp "web/node_modules/@sentry/browser/../$part/LICENSE" "$root/licenses/sentry-$part/"
+done
 for font in web/node_modules/@fontsource/*; do
   mkdir "$root/licenses/${font##*/}"
   cp "$font/LICENSE" "$root/licenses/${font##*/}/"
 done
 cat >"$root/licenses/README.md" <<END
 Botel contains the standard library and packages of Blood, and SQLite, which is in the public domain. The web app contains
-Effect, styles from Tailwind CSS and the IBM Plex fonts.
+Effect, Sentry's SDK for browsers, styles from Tailwind CSS and the IBM Plex fonts.
 END
 
 if grep -raF -e "$PWD/" -e "$HOME/" "$root" >&2; then
