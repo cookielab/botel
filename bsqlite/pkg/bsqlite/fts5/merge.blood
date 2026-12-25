@@ -61,9 +61,17 @@ priv fn fts_merge_step(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, amount: i64
         }
     }
     if amount > 0 && level == std.u64.MAX { return 0 }
-    // Only a negative request folds the entire index. Rewriting the oldest
-    // level for every new batch can keep a busy writer merging forever.
-    if amount < 0 && (level == std.u64.MAX || st.levels[level].n_merge == 0) {
+    // Rewriting the oldest level for every fresh batch can keep a busy
+    // writer merging forever. Include it only for a full merge or when
+    // all input leaves fit within this call, so old tombstones can retire.
+    let pages_in = 0u64
+    for l in st.levels {
+        for seg in l.segs {
+            if seg.pgno_first != 0 { pages_in += seg.pgno_last + 1 - seg.pgno_first }
+        }
+    }
+    if (amount < 0 || pages_in <= amount.to_u64()) &&
+        (level == std.u64.MAX || st.levels[level].n_merge == 0) {
         let all: Vec<FtsSeg> = []
         let i = st.levels.len()
         while i > 0 {
