@@ -41,6 +41,26 @@ priv struct MergeProgress {
     priv remaining: Vec<u64> = [],
 }
 
+priv fn fts_input_pages(st: FtsStruct) -> u64 {
+    let pages_in = 0u64
+    for l in st.levels {
+        for seg in l.segs {
+            if seg.pgno_first != 0 { pages_in += seg.pgno_last + 1 - seg.pgno_first }
+        }
+    }
+    pages_in
+}
+
+priv fn fts_oldest_first(st: FtsStruct) -> Vec<FtsSeg> {
+    let all: Vec<FtsSeg> = []
+    let i = st.levels.len()
+    while i > 0 {
+        i -= 1
+        for seg in st.levels[i].segs { all.push(seg) }
+    }
+    all
+}
+
 priv fn fts_merge_step(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, amount: i64,
                          mut tmp: TreeWork) -> u64 needs { std.sys.Fs } fails { Error } {
     if amount == 0 { return 0 }
@@ -64,21 +84,10 @@ priv fn fts_merge_step(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, amount: i64
     // Rewriting the oldest level for every fresh batch can keep a busy
     // writer merging forever. Include it only for a full merge or when
     // all input leaves fit within this call, so old tombstones can retire.
-    let pages_in = 0u64
-    for l in st.levels {
-        for seg in l.segs {
-            if seg.pgno_first != 0 { pages_in += seg.pgno_last + 1 - seg.pgno_first }
-        }
-    }
     // A negative request restarts even a paused merge. Its output owns
     // the consumed prefixes, so keep it ahead of the remaining inputs.
-    if amount < 0 || (pages_in <= amount.to_u64() && st.levels[level].n_merge == 0) {
-        let all: Vec<FtsSeg> = []
-        let i = st.levels.len()
-        while i > 0 {
-            i -= 1
-            for seg in st.levels[i].segs { all.push(seg) }
-        }
+    if amount < 0 || (fts_input_pages(st) <= amount.to_u64() && st.levels[level].n_merge == 0) {
+        let all = fts_oldest_first(st)
         if all.len() < 2 { return 0 }
         level = 0
         count = all.len()

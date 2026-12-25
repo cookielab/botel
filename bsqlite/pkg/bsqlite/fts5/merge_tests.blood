@@ -63,3 +63,16 @@ test "negative FTS5 merge restarts with deletes added during a paused merge" {
         assert b10e_read_i64(mut db, "SELECT count(*) FROM f_data")? <= 4
     }
 }
+
+test "small FTS5 indexes consolidate repeated overflow terms" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/long.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE VIRTUAL TABLE f USING fts5(b)")?
+        let term = "x".repeat(20000)
+        for i in 1..=20 { let _ = db.exec("INSERT INTO f(rowid,b) VALUES($i,'$term')")? }
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f_data WHERE length(block)>20000")? == 1
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH '$term'")? == 20
+        let _ = db.exec("INSERT INTO f(f) VALUES('integrity-check')")?
+    }
+}
