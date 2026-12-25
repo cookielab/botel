@@ -1899,3 +1899,9 @@ test "VALUES subqueries retain their own source and see the pre-insert table" {
         assert write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT); INSERT INTO t VALUES((SELECT 1),'x') RETURNING id; INSERT INTO t VALUES((SELECT 3),'y') RETURNING id; INSERT INTO t VALUES((SELECT max(coalesce(max(id),0),0)+1 FROM t),'z') RETURNING id")? == "1\n3\n4\n"
     }
 }
+
+test "subsec as the time argument reads the statement clock" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("SELECT typeof(unixepoch('subsec')), unixepoch('SUBSECOND') = unixepoch('now','subsec')")? == "real\t1\n"
+    }
+}
