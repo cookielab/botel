@@ -30,3 +30,19 @@ test "FTS5 merges resume across connections and stop changing an idle index" {
         assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'word1'")? == 0
     }
 }
+
+test "FTS5 small positive merges leave the old consolidated segment in place" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/merge.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE VIRTUAL TABLE f USING fts5(b); INSERT INTO f(f,rank) VALUES('usermerge',2),('pgsz',128)")?
+        for i in 1..81 { let _ = db.exec("INSERT INTO f VALUES('old token$i')")? }
+        let _ = db.exec("INSERT INTO f(f) VALUES('optimize')")?
+        let _ = db.exec("INSERT INTO f VALUES('new'); INSERT INTO f VALUES('new')")?
+        let before = db.total_changes()
+        let _ = db.exec("INSERT INTO f(f,rank) VALUES('merge',2)")?
+        assert db.total_changes() - before == 3
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'old'")? == 80
+        let _ = db.exec("INSERT INTO f(f) VALUES('integrity-check')")?
+    }
+}
