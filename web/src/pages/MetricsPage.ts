@@ -28,7 +28,7 @@ const MetricsPageMessage = UiSchema.TaggedEnum({
 /** Where the focus goes when the link that had it goes away with its filter or chart. */
 const FilterSelect = Html.ref("MetricsPage.filter", "select")
 
-export const MetricsPageNoDeps = Html.component({
+const MetricsPageNoDeps = Html.component({
 	name: "MetricsPage",
 	props: Schema.Struct({ route: AppRoute.subset(["Metrics"]) }),
 	model: Schema.Struct({

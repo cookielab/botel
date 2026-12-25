@@ -11,7 +11,7 @@ export const RANGES = {
 	"1d": { label: "24 hours", step: "15m", refresh: "1 minute" },
 	"7d": { label: "7 days", step: "2h", refresh: "5 minutes" },
 } as const
-export type Range = keyof typeof RANGES
+type Range = keyof typeof RANGES
 export const DEFAULT_RANGE: Range = "1h"
 export const RANGE_NAMES = Object.keys(RANGES) as ReadonlyArray<Range>
 
@@ -248,7 +248,7 @@ export const formatStep = (seconds: number) => {
 
 // --- Axes
 
-export interface Axis {
+interface Axis {
 	readonly low: number
 	readonly high: number
 	/** From bottom to top, evenly spaced. The first is `low` and the last `high`. */

@@ -21,7 +21,7 @@ const AiCallsPageMessage = UiSchema.TaggedEnum({
 /** What the two integrations of the AI SDK name the call of a tool. */
 const isToolCall = ({ operation }: AiCallSummary) => operation === "toolCall" || operation === "execute_tool"
 
-export const AiCallsPageNoDeps = Html.component({
+const AiCallsPageNoDeps = Html.component({
 	name: "AiCallsPage",
 	props: Schema.Struct({ route: AppRoute.subset(["AiCalls"]) }),
 	/** The time, for how long ago each call started. 0 until the first tick. */

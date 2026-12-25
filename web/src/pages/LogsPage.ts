@@ -38,7 +38,7 @@ const rounds = ([at, pause]: readonly [at: number | null, pause: number]) =>
 
 const SEVERITIES = ["FATAL", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
 
-export const LogsPageNoDeps = Html.component({
+const LogsPageNoDeps = Html.component({
 	name: "LogsPage",
 	props: Schema.Struct({ route: AppRoute.subset(["Logs"]) }),
 	model: Schema.Struct({

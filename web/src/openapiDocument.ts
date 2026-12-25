@@ -51,7 +51,7 @@ export const descriptionOf = (schema: JsonSchema): string | undefined =>
 	schema.description ?? schema.allOf?.find((part) => part.description !== undefined)?.description
 
 /** The name of the schema that a reference points at. */
-export const referenceOf = (schema: JsonSchema) => schema.$ref?.split("/").at(-1)
+const referenceOf = (schema: JsonSchema) => schema.$ref?.split("/").at(-1)
 
 /** Effect's schema for a number also allows these three as text, which no answer has. */
 const isOddNumber = (schema: JsonSchema) => schema.enum?.includes("NaN") === true

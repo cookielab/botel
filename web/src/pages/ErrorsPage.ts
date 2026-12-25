@@ -20,7 +20,7 @@ const RANGES = [
 /** What the SDKs call an error. Anything else is a message that somebody sent on purpose. */
 export const isError = (level: string) => level === "error" || level === "fatal"
 
-export const ErrorsPageNoDeps = Html.component({
+const ErrorsPageNoDeps = Html.component({
 	name: "ErrorsPage",
 	props: Schema.Struct({ route: AppRoute.subset(["Errors"]) }),
 	/** The time, for how long ago each error came. 0 until the first tick. */

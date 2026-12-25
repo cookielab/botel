@@ -9,7 +9,7 @@ const DocsPageMessage = UiSchema.TaggedEnum({ ClickedRetry: {} })
 
 const schemaId = (name: string) => `schema-${name}`
 
-export const DocsPageNoDeps = Html.component({
+const DocsPageNoDeps = Html.component({
 	name: "DocsPage",
 	model: Schema.Struct({}),
 	message: DocsPageMessage,

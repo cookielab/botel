@@ -79,7 +79,7 @@ const formatTick = (ms: number, step: number, end: number) => {
 	return `${(ms / size).toFixed(Math.max(0, -Math.floor(Math.log10(step / size) + 1e-9)))}${unit}`
 }
 
-export interface Tick {
+interface Tick {
 	/** Where it is in the view, from 0 to 1. */
 	readonly at: number
 	/** Only one mark in ten has one. */

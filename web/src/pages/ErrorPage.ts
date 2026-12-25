@@ -85,7 +85,7 @@ const partsOf = (event: ErrorDetail["event"]): ReadonlyArray<Part> => {
 
 const timeOf = (time: Date) => `${formatDay(time)}, ${formatTimestamp(time)}`
 
-export const ErrorPageNoDeps = Html.component({
+const ErrorPageNoDeps = Html.component({
 	name: "ErrorPage",
 	props: Schema.Struct({ route: AppRoute.subset(["ErrorGroup"]) }),
 	model: Schema.Struct({

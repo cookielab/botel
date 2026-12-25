@@ -24,7 +24,7 @@ const MetricChartMessage = UiSchema.TaggedEnum({
 })
 
 /** The page adds a filter for this group. */
-export const MetricChartEvents = UiSchema.TaggedEnum({ ChoseGroup: { group: Schema.String } })
+const MetricChartEvents = UiSchema.TaggedEnum({ ChoseGroup: { group: Schema.String } })
 
 /** Follows the pointer. Its events say where it is in the window, and only the page knows where the plot is. */
 const TrackPointer = Mount.makeStream("TrackPointer", {}, (node: HTMLElement) =>

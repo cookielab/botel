@@ -7,13 +7,13 @@ const DateFromString = Schema.DateFromString
 export const TraceSpanStatus = Schema.Literals(["ok", "error"])
 export type TraceSpanStatus = typeof TraceSpanStatus.Type
 
-export const TraceSpanEvent = Schema.Struct({
+const TraceSpanEvent = Schema.Struct({
 	name: Schema.String.pipe(Schema.annotateKey({ description: "Event name" })),
 	timestamp: DateFromString.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp" })),
 	attributes: StringRecord.pipe(Schema.annotateKey({ description: "Key-value attributes attached to the event" })),
 }).annotate({ identifier: "TraceSpanEvent" })
 
-export type TraceSpanEvent = typeof TraceSpanEvent.Type
+type TraceSpanEvent = typeof TraceSpanEvent.Type
 
 export const TraceSpanItem = Schema.Struct({
 	spanId: Schema.String,
@@ -147,12 +147,12 @@ export const MetricStats = Schema.Struct(metricStats).annotate({ identifier: "Me
 
 export type MetricStats = typeof MetricStats.Type
 
-export const MetricPoint = Schema.Struct({
+const MetricPoint = Schema.Struct({
 	time: Schema.String.pipe(Schema.annotateKey({ description: "ISO 8601 timestamp of the start of the step" })),
 	...metricStats,
 }).annotate({ identifier: "MetricPoint" })
 
-export type MetricPoint = typeof MetricPoint.Type
+type MetricPoint = typeof MetricPoint.Type
 
 export const MetricGroup = Schema.Struct({
 	group: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "The value of the attribute, or null if the series don't have it or groupBy is absent" })),
@@ -175,7 +175,7 @@ export const MetricSeriesItem = Schema.Struct({
 
 export type MetricSeriesItem = typeof MetricSeriesItem.Type
 
-export const AiUsage = Schema.Struct({
+const AiUsage = Schema.Struct({
 	inputTokens: Schema.NullOr(Schema.Number),
 	outputTokens: Schema.NullOr(Schema.Number),
 	totalTokens: Schema.NullOr(Schema.Number),
@@ -183,7 +183,7 @@ export const AiUsage = Schema.Struct({
 	reasoningTokens: Schema.NullOr(Schema.Number),
 }).annotate({ identifier: "AiUsage" })
 
-export type AiUsage = typeof AiUsage.Type
+type AiUsage = typeof AiUsage.Type
 
 export const AiCallSummary = Schema.Struct({
 	traceId: Schema.String,

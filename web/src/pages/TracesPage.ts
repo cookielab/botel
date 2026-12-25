@@ -22,7 +22,7 @@ const scaleOf = (traces: ReadonlyArray<TraceSummaryItem>) => {
 }
 const SCALE_LABELS = ["1ms", "10ms", "0.1s", "1s", "10s", "100s"]
 
-export const TracesPageNoDeps = Html.component({
+const TracesPageNoDeps = Html.component({
 	name: "TracesPage",
 	props: Schema.Struct({ route: AppRoute.subset(["Traces"]) }),
 	/** The time, for how long ago each trace started. 0 until the first tick. */

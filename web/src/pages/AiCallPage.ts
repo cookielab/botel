@@ -17,7 +17,7 @@ const TOOL_CALLS = 20
 
 const nameOf = ({ functionId, operation }: AiCallDetail) => clip(functionId ?? operation)
 
-export const AiCallPageNoDeps = Html.component({
+const AiCallPageNoDeps = Html.component({
 	name: "AiCallPage",
 	props: Schema.Struct({ route: AppRoute.subset(["AiCall"]) }),
 	model: Schema.Struct({}),

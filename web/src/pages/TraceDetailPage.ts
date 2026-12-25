@@ -20,9 +20,9 @@ const TraceDetailMessage = UiSchema.TaggedEnum({
 })
 
 /** Gives the keys back to the waterfall when the button that had the focus goes. */
-export const FocusWaterfall = Command.make("FocusWaterfall", {}, () => Effect.sync(() => globalThis.document?.getElementById(WATERFALL_ID)?.focus()))
+const FocusWaterfall = Command.make("FocusWaterfall", {}, () => Effect.sync(() => globalThis.document?.getElementById(WATERFALL_ID)?.focus()))
 
-export const TraceDetailPageNoDeps = Html.component({
+const TraceDetailPageNoDeps = Html.component({
 	name: "TraceDetailPage",
 	props: Schema.Struct({ route: AppRoute.subset(["Trace"]) }),
 	model: Schema.Struct({}),
