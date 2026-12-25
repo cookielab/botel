@@ -247,13 +247,23 @@ priv fn bench_retention() needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.TestC
     run_rounds(dir.join("t.sqlite")?)?
 }
 
-pub fn main() fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, botel.store.TooLarge, Broken } {
+pub fn main() -> u8 fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, botel.store.TooLarge } {
     provide { std.sys.Host, sqlite.Sys } {
-        bench_ingest("ingest_logs", .Logs)?
-        bench_ingest("ingest_traces", .Traces)?
-        bench_ingest("ingest_metrics", .Metrics)?
-        bench_search()?
-        // Its days pass at once.
-        provide { std.sys.Clock.Test } { bench_retention()? }
+        try {
+            bench_ingest("ingest_logs", .Logs)?
+            bench_ingest("ingest_traces", .Traces)?
+            bench_ingest("ingest_metrics", .Metrics)?
+            bench_search()?
+            // Its days pass at once.
+            provide { std.sys.Clock.Test } { bench_retention()? }
+            0
+        } catch {
+            // Of an error that `main` fails with, Blood prints only the type.
+            Broken { what } => {
+                std.sys.Stdio.eprintln("bench: $what")
+                1
+            },
+            error => fail error,
+        }
     }
 }
