@@ -46,7 +46,7 @@ Researched 2026-12-22 against Blood 0.0.19 (`anomalyco/blood` at `dd1c870d`, rel
 
 ## What `bsqlite` cannot do that Motel does
 
-These results led to the choice of the SQLite C library.
+These results led to the choice of the SQLite C library. [bsqlite-gaps.md](bsqlite-gaps.md) has what Botel itself still misses on Blood 0.0.23, as a brief for work on Blood; `json_each` and `temp_store = FILE` work there now.
 
 Each construct was run through `apps/bsqlite` built from the checkout.
 
