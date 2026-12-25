@@ -3,7 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { expect, test } from "vitest"
 import { startBotel, temporaryDatabase } from "./botel.ts"
 import { openPage, send } from "./browser.ts"
-import { groupsOf } from "./sentry.ts"
+import { errorsOf, groupsOf } from "./sentry.ts"
 
 const ON = { BOTEL_OTEL_ENABLED: "1" }
 
@@ -30,6 +30,8 @@ test("an error in the web app is on the page of errors, and leads to its page lo
 	await expect.poll(() => groupsOf(botel), { timeout: 15_000 }).toMatchObject([{ serviceName: "botel_web", type: "TypeError", value: "no such clock", unhandledCount: 1, pageOrigin: botel.url }])
 	const trace = await traceOf(botel.url, "pageload /logs", 2)
 	await broken.close()
+	const { version } = (await (await fetch(`${botel.url}/api/health`)).json()) as { version: string }
+	expect(await errorsOf(botel)).toMatchObject([{ release: `botel@${version}`, environment: null }])
 	// Each request is there once, as the server saw it, and with its statements.
 	expect(trace.filter((span) => span.includes("GET /api/")).sort()).toEqual(["1 botel GET /api/logs", "1 botel GET /api/services"])
 	expect(trace).toContain("2 botel SELECT logs")

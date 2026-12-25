@@ -5,11 +5,16 @@ import * as Sentry from "@sentry/browser"
 const MOST_ERRORS = 20
 let errorCount = 0
 
+/** The SDK says `production` if nobody names an environment, and Botel knows none. */
+const known = <E extends { environment?: string }>({ environment: _, ...event }: E) => event
+
 /** What the page asks for again to stay up to date. Botel doesn't record it. */
 const REFRESH = "botel.refresh"
 
 const client = Sentry.init({
 	dsn: `${location.protocol}//botel_web@${location.host}/1`,
+	// The server adds its version to the address of this file.
+	release: `botel@${new URL(import.meta.url).searchParams.get("version")}`,
 	// Reports about reports count in no metric of Botel.
 	transportOptions: { headers: { "x-botel-self": "1" } },
 	sendClientReports: false,
@@ -23,13 +28,13 @@ const client = Sentry.init({
 		// would be in the trace of the page before.
 		Sentry.browserTracingIntegration({ enableInp: false, detectRedirects: false, beforeStartSpan: (span) => ({ ...span, name: span.name.replace(/^(\/\w+)\/.+/, `${span.op} $1/{id}`) }) }),
 	],
-	beforeSend: (event) => (++errorCount > MOST_ERRORS ? null : event),
+	beforeSend: (event) => (++errorCount > MOST_ERRORS ? null : known(event)),
 	beforeSendTransaction: (event) => {
 		const spans = event.spans ?? []
 		// The selected span is in the address, so each key in a waterfall is a navigation.
 		if (event.contexts?.trace?.op === "navigation" && !spans.some(({ op, data }) => op === "http.client" && !data[REFRESH])) return null
 		// The server records its requests itself, and the steps of a connection to this machine say nothing.
-		return { ...event, spans: spans.filter(({ op }) => op !== "http.client" && !op?.startsWith("browser.")) }
+		return { ...known(event), spans: spans.filter(({ op }) => op !== "http.client" && !op?.startsWith("browser.")) }
 	},
 })
 

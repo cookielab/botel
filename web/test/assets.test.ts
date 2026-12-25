@@ -49,7 +49,7 @@ test("only a Botel that records itself in its own database makes its pages repor
 	}))
 	expect([off!.body, elsewhere!.body]).toEqual([index, index])
 	const [report, app] = on!.body.match(/<script.*<\/script>/g)!
-	expect(report).toMatch(/^<script type="module" src="\/assets\/report-[\w-]+\.js"><\/script>$/)
+	expect(report).toMatch(/^<script type="module" src="\/assets\/report-[\w-]+\.js\?version=[\d.]+"><\/script>$/)
 	expect(on!.body.replace(`${report}\n\t\t`, "")).toBe(index)
 	expect(index).toContain(app)
 	expect(on!.policy).toBe(off!.policy)

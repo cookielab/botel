@@ -304,7 +304,7 @@ priv fn read_asset(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs
 /// `files` it stays as it is.
 priv fn with_report(page: str, files: std.Map<str, Vec<u8>>) -> str {
     for name in files.keys() {
-        if name.starts_with("report-") && name.ends_with(".js") { return page.replace("<title>", "<script type=\"module\" src=\"/assets/$name\"></script>\n\t\t<title>") }
+        if name.starts_with("report-") && name.ends_with(".js") { return page.replace("<title>", "<script type=\"module\" src=\"/assets/$name?version=$VERSION\"></script>\n\t\t<title>") }
     }
     page.clone()
 }
