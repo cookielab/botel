@@ -28,8 +28,8 @@ const client = Sentry.init({
 		const spans = event.spans ?? []
 		// The selected span is in the address, so each key in a waterfall is a navigation.
 		if (event.contexts?.trace?.op === "navigation" && !spans.some(({ op, data }) => op === "http.client" && !data[REFRESH])) return null
-		// The server records its requests itself.
-		return { ...event, spans: spans.filter(({ op }) => op !== "http.client") }
+		// The server records its requests itself, and the steps of a connection to this machine say nothing.
+		return { ...event, spans: spans.filter(({ op }) => op !== "http.client" && !op?.startsWith("browser.")) }
 	},
 })
 
