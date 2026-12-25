@@ -330,7 +330,7 @@ priv fn abort_pager_keep_read(mut s: Session) needs { std.sys.Fs } fails { Error
 
 priv fn is_read_only_pragma(op: PragmaOp) -> bool {
     op is .JournalMode | .Synchronous | .WalAutocheckpoint | .PageSize |
-        .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
+        .AutoVacuum | .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
         .ApplicationId | .Encoding | .ForeignKeys | .DeferForeignKeys |
         .RecursiveTriggers | .ForeignKeyCheck | .ForeignKeyCheckTable |
         .ForeignKeyList | .CacheSize | .TableInfo | .TableXInfo |

@@ -76,6 +76,41 @@ priv fn allocate_page(mut p: Pager, use_as: PageUse) -> Detached needs { std.sys
     require_edit(p)?
     errdefer { p.phase = .Poisoned }
     materialize_first(mut p)?
+    let g = p.pool.geometry
+    let h = current_head(p)
+    if h.rest.incremental == 0 { return allocate_unmapped(mut p, use_as)? }
+    let id = if use_as is .Root {
+        // Keep roots in the prefix reserved by SQLite, moving an existing
+        // non-root occupant before reusing its page for the new root.
+        let n = next_page(g, h.rest.largest_root.to_u64())
+        if map_page(g, n) == n { n = next_page(g, n) }
+        if n <= page_count(p) {
+            map_dirty(mut p)?
+            let root = PageId { raw: n.to_u32() }
+            let (kind, parent) = map_get(mut p, root)?
+            if kind == PTR_FREE { take_free_page(mut p, root)? }
+            else {
+                let dst = sp_grant(mut p, .FreeTrunk)?
+                move_mapped_page(mut p, root, dst, kind, parent)?
+            }
+            sp_write(mut p, root, .Reuse, .Fill(0, 0, 0))?
+            root
+        } else { extend_mapped(mut p)? }
+    } else {
+        let Detached { page, use_as: _ } = move allocate_unmapped(mut p, use_as)?
+        page
+    }
+    let kind = match use_as {
+        .Root(_) => { map_root(mut p, id.raw)?; PTR_ROOT },
+        .Node(_) => PTR_CHILD,
+        .Overflow(_) => PTR_FIRST,
+        .FreeTrunk => PTR_FREE,
+    }
+    map_put(mut p, id, kind, 0)?
+    Detached { page: id, use_as }
+}
+
+priv fn allocate_unmapped(mut p: Pager, use_as: PageUse) -> Detached needs { std.sys.Fs } fails { Error } {
     let h = header(p)
     let g = p.pool.geometry
     if h.freelist_trunk != 0 {
@@ -100,9 +135,19 @@ priv fn allocate_page(mut p: Pager, use_as: PageUse) -> Detached needs { std.sys
         return Detached { page: trunk, use_as }
     }
     if h.freelist_pages != 0 { fail Error.Corrupt }
-    let id = page_id(g, next_page(g, page_count(p)), MAX_DB_PAGES)?
+    Detached { page: extend_mapped(mut p)?, use_as }
+}
+
+priv fn extend_mapped(mut p: Pager) -> PageId needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let n = next_page(g, page_count(p))
+    if current_head(p).rest.incremental != 0 && map_page(g, n) == n {
+        sp_write(mut p, page_id(g, n, MAX_DB_PAGES)?, .Extend, .Fill(0, 0, 0))?
+        n = next_page(g, n)
+    }
+    let id = page_id(g, n, MAX_DB_PAGES)?
     sp_write(mut p, id, .Extend, .Fill(0, 0, 0))?
-    Detached { page: id, use_as }
+    id
 }
 
 /// The write right for a granted page; the grant itself stays outstanding.
@@ -137,6 +182,7 @@ priv fn free_page(mut p: Pager, move page: Detached) needs { std.sys.Fs } fails 
     errdefer { p.phase = .Poisoned }
     require_edit(p)?
     let _ = sp_ref(p, id.raw)?
+    if current_head(p).rest.incremental != 0 { map_freed(mut p, id)? }
     let h = header(p)
     let g = p.pool.geometry
     if h.freelist_pages == std.u32.MAX { fail Error.Corrupt }

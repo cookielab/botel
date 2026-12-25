@@ -101,7 +101,7 @@ pub fn Database.open_writer_trusted_with_key(path: str, scratch: str, key: std.c
 ///
 /// Still validates paths and scratch (rejecting embedded NUL bytes), header,
 /// page size, read-only permissions, format versions (rejecting
-/// `largest_root != 0`, `incremental != 0`, and `write_version != read_version`),
+/// full auto-vacuum, inconsistent auto-vacuum flags, and `write_version != read_version`),
 /// file lease, non-snapshot/wrong-lease/live-edit guards, and catalog/schema.
 /// Skips the full-database B-tree and freelist walk and treats secondary
 /// indexes as consistent with their tables (enabling index-only `COUNT(*)` and

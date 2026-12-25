@@ -127,7 +127,7 @@ priv fn prove_free(mut p: Pager, mut a: Admission) needs { std.sys.Fs } fails { 
 
 /// Header-and-lease-only writer admission for caller-vouched local databases.
 /// Rejects non-snapshot/wrong-lease/live-edit states with `Error.Corrupt` and
-/// `largest_root != 0`, `incremental != 0`, or `write_version != read_version`
+/// full auto-vacuum, inconsistent auto-vacuum flags, or `write_version != read_version`
 /// with `Error.Unsupported`, then verifies the lease and seals `p.proof`
 /// without walking every B-tree and freelist page. Callers still load and
 /// validate the catalog via `ss_writer_catalog`. Never call on untrusted files;
@@ -138,7 +138,8 @@ priv fn admit_writer_trusted(mut p: Pager, mut facts: Evidence) needs { std.sys.
     p.observed.admissions += 1
     facts = empty_evidence()
     let head = p.snap.head
-    if head.rest.largest_root != 0 || head.rest.incremental != 0 ||
+    if (head.rest.largest_root != 0) != (head.rest.incremental != 0) ||
+        head.rest.largest_root.to_u64() > page_count(p) ||
         head.header.write_version != head.header.read_version { fail Error.Unsupported }
     check_lease(p)?
     facts.trusted = true
@@ -154,7 +155,8 @@ priv fn admit_writer_with_key(mut p: Pager, mut facts: Evidence, hash_key: std.c
     p.observed.admissions += 1
     facts = empty_evidence()
     let head = p.snap.head
-    if head.rest.largest_root != 0 || head.rest.incremental != 0 ||
+    if (head.rest.largest_root != 0) != (head.rest.incremental != 0) ||
+        head.rest.largest_root.to_u64() > page_count(p) ||
         head.header.write_version != head.header.read_version { fail Error.Unsupported }
     p.io.proof_run = .None
     p.proof = .Checking
@@ -194,6 +196,15 @@ priv fn admit_snapshot_with_key(mut p: Pager, mut a: Admission, mut facts: Evide
             let spec = cat.trees[tree.raw]
             let index = secondary_sink(spec, t, rules)
             proof_walk(mut p, mut a, spec, mut index)?
+        }
+    }
+    if current_head(p).rest.incremental != 0 {
+        let g = p.pool.geometry
+        let n = 2u64
+        while n <= page_count(p) {
+            let at = if n == lock_page(g) { n + 1 } else { n }
+            if at <= page_count(p) { claim(mut p.work, mut a.claims, PageId { raw: at.to_u32() })? }
+            n += g.usable / 5 + 1
         }
     }
     prove_free(mut p, mut a)?

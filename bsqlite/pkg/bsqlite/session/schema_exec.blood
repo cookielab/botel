@@ -644,7 +644,7 @@ priv fn control_needs_exclusive_start(op: Control) -> bool {
         .Vacuum | .Reindex(_) => true,
         .Begin(mode) => mode is .Immediate || mode is .Exclusive,
         .Pragma(req) => req is .SetJournalMode(_) | .SetLockingMode(true) |
-            .SetUserVersion(_) | .SetApplicationId(_),
+            .SetAutoVacuum(_) | .IncrementalVacuum(_) | .SetUserVersion(_) | .SetApplicationId(_),
         _ => false,
     }
 }
@@ -667,8 +667,8 @@ priv fn ss_needs_exclusive_start(sql: str, b: [u8], t: Token) -> bool {
 /// other transaction controls read no page.
 priv fn ss_reads_pages(op: Control, b: [u8], t: Token) -> bool {
     match op {
-        .Pragma(request) => request is .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
-            .SetUserVersion | .ApplicationId | .SetApplicationId | .WalCheckpoint |
+        .Pragma(request) => request is .AutoVacuum | .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
+            .SetAutoVacuum | .IncrementalVacuum | .SetUserVersion | .ApplicationId | .SetApplicationId | .WalCheckpoint |
             .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList |
             .TableInfo(_) | .TableXInfo(_) | .IndexList(_) | .IndexInfo(_) | .IndexXInfo(_) |
             .IntegrityCheck,
