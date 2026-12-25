@@ -46,3 +46,20 @@ test "FTS5 small positive merges leave the old consolidated segment in place" {
         let _ = db.exec("INSERT INTO f(f) VALUES('integrity-check')")?
     }
 }
+
+test "negative FTS5 merge restarts with deletes added during a paused merge" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/merge.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE VIRTUAL TABLE f USING fts5(b); INSERT INTO f(f,rank) VALUES('pgsz',64)")?
+        for i in 1..81 { let _ = db.exec("INSERT INTO f VALUES('old token$i')")? }
+        let _ = db.exec("INSERT INTO f(f,rank) VALUES('merge',-1); DELETE FROM f WHERE rowid<80; INSERT INTO f(f,rank) VALUES('merge',-2)")?
+        for _ in 0..50 {
+            let before = db.total_changes()
+            let _ = db.exec("INSERT INTO f(f,rank) VALUES('merge',2)")?
+            if db.total_changes() - before < 2 { break }
+        }
+        let _ = db.exec("INSERT INTO f(f) VALUES('integrity-check')")?
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f_data")? <= 4
+    }
+}
