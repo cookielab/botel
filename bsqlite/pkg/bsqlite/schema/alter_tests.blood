@@ -151,11 +151,9 @@ test "DROP COLUMN validates trigger guards and bodies and RENAME fails closed wi
             let db = Database.open_writer("/db-trig-drop", "")?
             defer Database.close(move db)
             let _ = db.exec("CREATE TABLE t(a INT, b INT, c INT, d INT); CREATE TABLE other(x INT); CREATE TABLE t_sel(a INT, b INT); CREATE TABLE log(x INT); CREATE TRIGGER tr_new AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.a); END; CREATE TRIGGER tr_when AFTER DELETE ON t WHEN OLD.b > 0 BEGIN INSERT INTO log VALUES(1); END; CREATE TRIGGER tr_sel AFTER INSERT ON other BEGIN INSERT INTO log SELECT a FROM t_sel; END")?
-            // schema_edit still conservatively refuses non-ADD ALTER TABLE with triggers.
-            assert (try db.exec("ALTER TABLE t DROP COLUMN c")) is .Err(.Unsupported)
             let before = db.session.layout
             let old = std.sys.Fs.read("/db-trig-drop")?
-            assert (try run_alter_direct(mut db, "ALTER TABLE t DROP COLUMN a")) is .Err(.NotFound)
+            assert (try db.exec("ALTER TABLE t DROP COLUMN a")) is .Err(.NotFound)
             assert (try run_alter_direct(mut db, "ALTER TABLE t DROP COLUMN b")) is .Err(.NotFound)
             assert (try run_alter_direct(mut db, "ALTER TABLE t_sel DROP COLUMN a")) is .Err(.NotFound)
             assert (try run_alter_direct(mut db, "ALTER TABLE t RENAME COLUMN a TO a2")) is .Err(.Unsupported)
@@ -163,7 +161,7 @@ test "DROP COLUMN validates trigger guards and bodies and RENAME fails closed wi
             assert db.session.layout == before
             let current = std.sys.Fs.read("/db-trig-drop")?
             assert std.slice.eq(old.view_of(), current.view_of())
-            run_alter_direct(mut db, "ALTER TABLE t DROP COLUMN c")?
+            let _ = db.exec("ALTER TABLE t DROP COLUMN c")?
             run_alter_direct(mut db, "ALTER TABLE t_sel DROP COLUMN b")?
             let _ = db.exec("INSERT INTO t(a, b, d) VALUES(11, 22, 33); DELETE FROM t WHERE a = 11")?
             assert connection_int(mut db, "SELECT sum(x) FROM log")? == 12
