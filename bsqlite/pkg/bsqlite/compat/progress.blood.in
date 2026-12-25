@@ -1,0 +1,17 @@
+namespace bsqlite
+
+pub shareable extern service ProgressBridge {
+    fn poll(ctx: u64) -> i32 = "bsqlite_poll_progress"
+}
+
+@inline
+priv fn check_progress(progress: u64) needs { ProgressBridge, std.sys.Fs } fails { Error } {
+    if progress != 0 && ProgressBridge.poll(progress) != 0 { fail Error.Interrupted }
+}
+
+pub fn c_bs_progress(handle: u64, ctx: u64) -> i32 {
+    let c = match claim_db(handle) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    c.data[0].db.session.pager.progress = ctx
+    ABI_OK
+}

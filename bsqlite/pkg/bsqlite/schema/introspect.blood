@@ -82,7 +82,7 @@ priv fn table_def_for_with_key(t: Table, hash_key: std.crypto.SipKey) -> Option<
         Error.Busy => .None,
         Error.Constraint => .None,
         Error.Mismatch => .None,
-        Error.Transaction => .None,
+        Error.Interrupted | Error.Transaction => .None,
     }
 }
 
@@ -139,7 +139,7 @@ priv fn view_type_overrides(cat: Catalog, view: CommonTable, count: u64) -> Vec<
         Error.Busy => return [],
         Error.Constraint => return [],
         Error.Mismatch => return [],
-        Error.Transaction => return [],
+        Error.Interrupted | Error.Transaction => return [],
     }
     if q.arms.len() != 0 || q.sources.len() != 1 { return [] }
     let src = q.sources[0]

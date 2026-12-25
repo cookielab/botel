@@ -629,3 +629,18 @@ priv fn project(q: Query, row: RowView, ordinal: u64, mut tmp: std.bytes.Bytes, 
     }
     if !loses { admit(q, mut r, move out)? }
 }
+
+/// The radix implementation includes non-interruptible library sorts.
+/// With cancellation enabled use the same total order in a fallible sort.
+priv fn sort_with_progress(progress: u64, q: Query, mut rows: Vec<OutRow>) needs { std.sys.Fs } fails { Error } {
+    let aliases: Vec<i64> = []
+    let colls: Vec<Collation> = []
+    resolve_order_terms(q, mut aliases, mut colls)
+    let order = q.order.view_of()
+    let alias = aliases.view_of()
+    let coll = colls.view_of()
+    rows.sort_by(|a: OutRow, b: OutRow| -> Ordering {
+        check_progress(progress)?
+        order_cmp_cached(order, alias, coll, a, b)
+    })?
+}

@@ -254,6 +254,7 @@ priv struct ProofWork {
 priv struct IdleAppend { pub gen: Epoch, pub frames: u32, pub index: u64 }
 
 pub struct Pager {
+    priv progress: u64 = 0,
     // Only a stepped execution must cap every fully owned record. The
     // legacy streaming interfaces can still visit larger payloads.
     priv stepped: bool = false,

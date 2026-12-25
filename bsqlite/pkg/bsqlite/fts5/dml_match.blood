@@ -536,6 +536,7 @@ priv fn fts_lookup_token(
     let prev_term: Vec<u8> = []
     let prev_rowid: i64 = 0
     for r in move raw {
+        check_progress(p.progress)?
         let same_key = has_prev && r.rowid == prev_rowid &&
             (std.slice.cmp<u8>(r.term.view_of(), prev_term.view_of()) is .Equal)
         if same_key { continue }

@@ -696,6 +696,7 @@ priv fn fts_sc_next(
     mut d: Decode,
 ) needs { std.sys.Fs } fails { Error } {
     loop {
+        check_progress(p.progress)?
         if sc.done { return }
         if sc.in_term {
             if fts_dr_ensure(mut p, sh, mut sc.dr, mut d)? {

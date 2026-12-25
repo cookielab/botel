@@ -14,6 +14,7 @@ pub enum Error {
     Ambiguous,
     IntegerOverflow,
     ResourceLimit,
+    Interrupted,
     Full,
     BrokenPipe,
     Busy,
@@ -92,6 +93,7 @@ pub fn error_text(e: Error) -> str {
         .Ambiguous => "ambiguous column name"
         .IntegerOverflow => "integer overflow"
         .ResourceLimit => "query exceeds resource limit"
+        .Interrupted => "interrupted"
         .Full => "database or disk is full"
         .Busy => "database is locked"
         .Constraint => "constraint failed"

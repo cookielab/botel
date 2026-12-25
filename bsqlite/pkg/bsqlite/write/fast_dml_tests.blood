@@ -2110,6 +2110,7 @@ priv fn fd_bs_err_tag(e: Error) -> u8 {
         .Constraint => 24,
         .Mismatch => 25,
         .Transaction => 26,
+        .Interrupted => 9,
     }
 }
 

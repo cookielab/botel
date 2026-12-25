@@ -1086,6 +1086,7 @@ priv fn count_leaf_local_only(page: [u8], u: u64, first: u64, content: u64, star
 }
 
 priv fn resident_range_sum(mut s: Session, rs: FastRangeSum, values: [OwnedVal], mut out_val: OwnedVal) -> ResidentStep {
+    if s.pager.progress != 0 { return .NeedFs }
     let .Some(cat) = s.catalog else { return .NeedFs }
     if s.pager.edits.heads.count != 0 { return .NeedFs }
     if !point_root_current(s.pager, cat.schema, rs.root, rs.table) { return .NeedFs }

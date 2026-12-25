@@ -604,6 +604,7 @@ priv fn next_release_exhausted(mut c: IndexCursor) {
 }
 
 fn IndexCursor.next(mut c: IndexCursor, mut p: Pager, lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    check_progress(p.progress)?
     if c.exhausted {
         let d = c.exhaust_depth
         if d > 0 && c.frames.len() == d && c.frames[d - 1].pgno == c.exhaust_pgno && c.frames[d - 1].at == c.exhaust_at && !c.frames[d - 1].child_next {
@@ -658,6 +659,7 @@ priv fn IndexCursor.pop_top(mut c: IndexCursor, top: u64) fails { Error } {
 /// callers must pass a fresh cursor opened with `seek = .None` (ignores
 /// `c.exhausted` and `c.seek_mode`).
 priv fn IndexCursor.prev(mut c: IndexCursor, mut p: Pager, plan: IndexPlan, lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    check_progress(p.progress)?
     loop {
         if c.next_page is .Some(pgno) {
             if c.frames.len() == 0 { c.has_seek = true }

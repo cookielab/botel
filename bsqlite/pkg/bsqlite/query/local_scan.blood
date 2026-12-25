@@ -31,6 +31,7 @@ priv enum ScanCell { Row(i64, [u8]), Skip, Spilled }
 /// rather than copied. Page 1's live header overlay covers only the 100-byte
 /// file header, which no b-tree parser reads.
 priv fn next_leaf(mut c: TableCursor, mut p: Pager) -> Option<ScanLeaf> needs { std.sys.Fs } fails { Error } {
+    check_progress(p.progress)?
     if c.range.lo > c.range.hi { return .None }
     let u = usable(p)
     while (try c.pending.pop()).ok() is .Some(node) {

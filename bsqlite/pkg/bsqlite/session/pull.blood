@@ -368,7 +368,7 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
         let rel: Relation = relation()
         let (plan, built_cache) = run_cached_join(mut s.pager, mut jp, schema, mut acc, mut sink)?
         let t: TableRef = TableRef { cols: jp.cols.view_of(), rowid_alias: .None, root: 0 }
-        result = finish(jp.query, t, plan, Run { destination: .Typed, pull: true }, move acc, mut rel, mut sink)?
+        result = finish(s.pager.progress, jp.query, t, plan, Run { destination: .Typed, pull: true }, move acc, mut rel, mut sink)?
         if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
         if rel.ordered.pos < rel.ordered.end || rel.rows.len() > 0 {
             let read = read_cursor(s.pager, schema, empty_query(), move rel)?

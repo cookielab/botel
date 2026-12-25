@@ -189,6 +189,9 @@ else
         BLOOD_HEADER="$INC/blood_sqlite.h"
     fi
 
+    if command -v mise >/dev/null 2>&1 && [ "$BLOOD" = blood ]; then BLOOD=$(mise which blood || echo blood); fi
+    sh "$SCRIPT_DIR/stage.sh" "$ROOT" "$TMP/workspace"
+    ROOT="$TMP/workspace"
     echo "build.sh: emitting IR ($BLOOD)"
     (
         cd "$ROOT"

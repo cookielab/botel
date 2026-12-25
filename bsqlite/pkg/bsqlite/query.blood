@@ -162,13 +162,14 @@ priv fn describe_values(q: Query, merge_runs: bool, mut rel: Relation) -> u64 {
     last_meta
 }
 
-priv fn finish(q: Query, t: TableRef, plan: Plan, mode: Run, move acc: Acc, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+priv fn finish(progress: u64, q: Query, t: TableRef, plan: Plan, mode: Run, move acc: Acc, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     if q.stream { return Outcome { plan, rows: acc.visible, peak_rows: 0 } }
     if q.has_agg { finish_groups(q, t, mut acc.buckets, mut acc.results)? }
     if has_win(q) { finish_windows(q, t, mut acc.tmp, mut acc.results)? }
     let peak: u64 = acc.buckets.groups.len() + acc.results.peak
     if q.order.len() > 0 {
-        sort_results(q, mut acc.results.rows)?
+        if progress == 0 { sort_results(q, mut acc.results.rows)? }
+        else { sort_with_progress(progress, q, mut acc.results.rows)? }
     }
     let retained = acc.results.retained
     let skipped = acc.results.skipped
@@ -571,7 +572,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
         Plan.NoTable
     }
-    finish(q, t, plan, mode, move acc, mut rel, mut out)?
+    finish(p.progress, q, t, plan, mode, move acc, mut rel, mut out)?
 }
 
 priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
