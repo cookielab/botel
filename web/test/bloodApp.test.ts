@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { once } from "node:events"
 import { type AddressInfo, createServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -11,14 +11,18 @@ import { startBotel, temporaryDatabase } from "./botel.ts"
 
 const run = Effect.runPromise
 const guide = readFileSync(resolve(import.meta.dirname, "../../docs/blood-apps.md"), "utf8")
-const app = mkdtempSync(join(tmpdir(), "botel-blood-app-"))
-afterAll(() => rmSync(app, { recursive: true, force: true }))
+const directory = mkdtempSync(join(tmpdir(), "botel-blood-app-"))
+const app = join(directory, "app")
+mkdirSync(app)
+afterAll(() => rmSync(directory, { recursive: true, force: true }))
 
 beforeAll(() => {
 	const files = new Map([...guide.matchAll(/^`(\w+\.blood)`[^\n]*\n\n```blood\n(.*?)^```$/gms)].map(([, name, text]) => [name!, text!]))
 	expect([...files.keys()]).toEqual(["package.blood", "telemetry.blood", "main.blood"])
 	for (const [name, text] of files) writeFileSync(join(app, name), text)
-	const blood = (...args: Array<string>) => execFileSync("blood", args, { cwd: app, stdio: ["ignore", "pipe", "pipe"] })
+	// Blood would leave the store of this directory in its cache.
+	const env = { ...process.env, BLOOD_DB: join(directory, "store") }
+	const blood = (...args: Array<string>) => execFileSync("blood", args, { cwd: app, env, stdio: ["ignore", "pipe", "pipe"] })
 	blood("pkg", "lock", "--offline")
 	blood("build", "-o", "./shop")
 	// The same app with as many more orders as its argument says.
