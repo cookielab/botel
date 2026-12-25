@@ -5,7 +5,7 @@ import { AsyncResult as Result } from "effect/reactivity"
 import { Command, type View } from "effect/ui"
 import type { Html } from "effect/ui/html"
 import { GetAiCall, GetError, GetErrorGroup, GetErrorLinks, GetMetricSeries, GetOpenApi, GetTrace, ListAiCalls, ListAiGroups, ListErrorGroups, ListGroupErrors, ListLogs, ListMetricAttributes, ListMetrics, ListServices, ListTraceErrors, ListTraceLogs, ListTraces } from "../client.ts"
-import type { ErrorEventItem, LogItem } from "../domain.ts"
+import type { AiCallSummary, ErrorEventItem, LogItem } from "../domain.ts"
 import type { Entry, Limited } from "../errors.ts"
 import { formatTimestamp } from "../format.ts"
 import { AppRoute } from "../routes.ts"
@@ -21,6 +21,9 @@ export class Refresh extends Command.Service<Refresh>()("Refresh", {
 }) {
 	static readonly layer = this.toLayer(() => Effect.void)
 }
+
+/** What the two integrations of the AI SDK name the call of a tool. */
+export const isToolCall = ({ operation }: Pick<AiCallSummary, "operation">) => operation === "toolCall" || operation === "execute_tool"
 
 export const TextButton = <M>(h: Html.H<M>) =>
 	h.button.attr("type", "button").class("rounded border border-line bg-panel px-2.5 py-1 text-ink-2 hover:bg-raised hover:text-ink")

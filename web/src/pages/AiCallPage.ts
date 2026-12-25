@@ -4,7 +4,7 @@ import { Component, Head, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, GetAiCall } from "../client.ts"
 import { Conversation } from "../components/Conversation.ts"
-import { clip, ErrorSign, isNotFound, Loaded, Notice, Refresh, SpanLogs, TextButton } from "../components/shared.ts"
+import { clip, ErrorSign, isNotFound, isToolCall, Loaded, Notice, Refresh, SpanLogs, TextButton } from "../components/shared.ts"
 import type { AiCallDetail, AiToolCall } from "../domain.ts"
 import { formatDay, formatDuration, formatTimestamp, plural } from "../format.ts"
 import { messagesOf, Part } from "../messages.ts"
@@ -78,7 +78,7 @@ const AiCallPageNoDeps = Html.component({
 					id: "prompt",
 					title: "Prompt",
 					label: `Prompt (${messages.length})`,
-					content: messages.length > 0 ? Conversation(h, messages) : h.p.class("text-ink-2").children("The call has none stored. The AI SDK leaves it out if recordInputs is off."),
+					content: messages.length > 0 ? Conversation(h, messages) : h.p.class("text-ink-2").children(isToolCall(call) ? "This is the call of a tool. Its span in the trace has the arguments, if they were recorded." : "The call has none stored. The AI SDK leaves it out if recordInputs is off."),
 				},
 				{
 					id: "response",
@@ -87,7 +87,7 @@ const AiCallPageNoDeps = Html.component({
 					content: call.responseText !== null && call.responseText !== ""
 						? Conversation(h, [{ role: "assistant", parts: [Part.Text({ text: call.responseText })] }])
 						: h.p.class("text-ink-2").children(
-							call.status === "error" ? "The call failed. Its span in the trace has the error." : call.toolCalls.length > 0 ? "No text, only the tool calls below." : "The call has no text stored. It may still run, or recordOutputs is off.",
+							call.status === "error" ? "The call failed. Its span in the trace has the error." : isToolCall(call) ? "Its span in the trace has the result, if it was recorded." : call.toolCalls.length > 0 ? "No text, only the tool calls below." : "The call has no text stored. It may still run, or recordOutputs is off.",
 						),
 				},
 				call.toolCalls.length > 0 && {

@@ -4,7 +4,7 @@ import { Command, Component, Head, Router, Subscription, UiSchema } from "effect
 import { Html } from "effect/ui/html"
 import { BotelClient, ListAiCalls, ListAiGroups, ListServices } from "../client.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
-import { clip, ErrorSign, Loaded, Notice, Refresh, TextButton, visible } from "../components/shared.ts"
+import { clip, ErrorSign, isToolCall, Loaded, Notice, Refresh, TextButton, visible } from "../components/shared.ts"
 import type { AiCallSummary, StatsItem } from "../domain.ts"
 import { formatDuration, formatRelativeTime, formatTimestamp, plural } from "../format.ts"
 import { previewOf } from "../messages.ts"
@@ -17,9 +17,6 @@ const AiCallsPageMessage = UiSchema.TaggedEnum({
 	ClickedRefresh: {},
 	Ticked: { now: Schema.Number },
 })
-
-/** What the two integrations of the AI SDK name the call of a tool. */
-const isToolCall = ({ operation }: AiCallSummary) => operation === "toolCall" || operation === "execute_tool"
 
 const AiCallsPageNoDeps = Html.component({
 	name: "AiCallsPage",

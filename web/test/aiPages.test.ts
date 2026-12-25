@@ -114,6 +114,13 @@ test.for([
 		Effect.sync(() => expect(namesOf(play, "link", /Read the AI call/)).toHaveLength(links)))
 })
 
+test("a tool call says that its span has the arguments and the result", () =>
+	open("/ai/boat", fakeServer({ "/api/ai/calls/boat": () => Response.json(detail({ operation: "execute_tool", responseText: null })) }), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("region", text("Prompt"))).toHaveText(/span in the trace has the arguments/)
+			yield* play.expect(HtmlLocator.role("region", text("Response"))).toHaveText(/span in the trace has the result/)
+		})))
+
 test("a call that runs is asked for until it ends, also after a failed read", () => {
 	const running = detail({ durationMs: 0, finishReason: null, responseText: null })
 	const answers = [() => Response.json(running), () => new Response("", { status: 400 }), () => Response.json(detail())]
