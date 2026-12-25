@@ -573,6 +573,19 @@ priv fn ss_prefix_ci(b: [u8], word: str) -> bool {
     true
 }
 
+/// Subqueries need the read engine and retain their SQL in the program.
+priv fn streaming_values(b: [u8], source: Token, stop: u64) -> bool {
+    if !tok_is(b, source, "VALUES") { return false }
+    let at = tok_after(source)
+    while at < stop {
+        let t = lex_at(b, at)
+        if t.kind == TK_END || t.kind == TK_BAD { break }
+        if tok_is(b, t, "SELECT") || tok_is(b, t, "WITH") || tok_is(b, t, "VALUES") { return false }
+        at = tok_after(t)
+    }
+    true
+}
+
 /// The VALUES skeleton is the header through VALUES plus the conflict/RETURNING
 /// tail: run_sql_dml reads every tuple from the current SQL, never the cache.
 priv fn ss_write_insert_key(b: [u8], mut key: std.bytes.Bytes) -> bool {
@@ -584,7 +597,7 @@ priv fn ss_write_insert_key(b: [u8], mut key: std.bytes.Bytes) -> bool {
     if extent.end != b.len || ret < tok_after(source) { return false }
     key.clear()
     key.push_byte(SS_INSERT)
-    if !tok_is(b, source, "VALUES") {
+    if !streaming_values(b, source, ret) {
         key.push_bytes(b)
         return true
     }
@@ -655,7 +668,7 @@ priv fn compile_insert(b: [u8], cat: Catalog, scanned: Option<InsertTail>, slots
             fail Error.Sql { at: next.off }
         }
         .Defaults
-    } else if tok_is(b, source, "VALUES") {
+    } else if streaming_values(b, source, stop) {
         if slots is .Some(src) {
             tuples = plan_values(b[0..stop], tok_after(source), targets.len(), src.uses, true)?
         }
