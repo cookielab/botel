@@ -17,6 +17,18 @@ The first build compiles SQLite, which takes about a minute. The link is for the
 
 `botel start` runs one server in the background for all projects on the machine and returns once it stores telemetry. If it already runs, `start` only says so. If it runs at another address than the settings want, `start` fails, and `botel restart` moves it. `botel status` describes it, `botel stop` stops it and `botel restart` does both. They print JSON, except that `botel restart` opens the terminal interface if it has a terminal. `botel server` runs in the foreground instead, until Ctrl-C. The other commands don't start a second server beside it and don't stop it.
 
+### In a container
+
+The image for amd64 and arm64 is `cookielab/botel`, `public.ecr.aws/cookielab/botel` or `ghcr.io/cookielab/botel`, with [the version of a release](https://github.com/cookielab/botel/releases) as its tag:
+
+```sh
+docker run -d --name botel -p 127.0.0.1:27686:27686 -v botel:/data cookielab/botel:0.0.1
+docker exec botel botel services
+claude mcp add --scope user botel -- docker exec -i botel botel mcp
+```
+
+Botel has no login, so whoever reaches the port can read everything. That is why `127.0.0.1` is in front of it. Other containers in the same network send to `http://botel:27686`. To read from it under that name too, the server needs `-e BOTEL_TRUSTED_HOSTS=botel`. The terminal interface doesn't run beside this server, as with any `botel server`.
+
 ### Send telemetry
 
 Point your OpenTelemetry exporters for OTLP over HTTP, with JSON or protobuf, at `http://127.0.0.1:27686/v1/traces`, `/v1/logs` and `/v1/metrics`. Most SDKs do that with two variables:
