@@ -235,7 +235,7 @@ priv fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.
                 }
             }
             ss_drop_rows(mut s.pager, cat, names.view_of(), mut s.tree)?
-            for tree in trees { ss_drop_tree(mut s.pager, cat.trees[tree.raw], mut s.tree)? }
+            ss_drop_trees(mut s.pager, cat, trees.view_of(), mut s.tree)?
         }
     }
     ss_bump_cookie(mut s.pager)?

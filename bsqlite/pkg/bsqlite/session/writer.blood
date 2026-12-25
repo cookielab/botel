@@ -840,10 +840,48 @@ priv fn ss_clear_tree(mut p: Pager, spec: TreeSpec, mut tmp: TreeWork) needs { s
     }
 }
 
-priv fn ss_drop_tree(mut p: Pager, spec: TreeSpec, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    ss_clear_tree(mut p, spec, mut tmp)?
-    if spec.root.raw < 2 { fail Error.Corrupt }
-    free_page(mut p, sp_detach(spec.root, .Root(spec.id)))?
+/// SQLite allocates the next root immediately after the largest one.
+/// Keep that prefix dense, even when a DROP removes several shadow trees.
+/// Clear every tree before freeing roots so balancing cannot reuse a hole.
+priv fn ss_drop_trees(mut p: Pager, cat: Catalog, trees: [TreeId], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let roots: Vec<u32> = []
+    for tree in trees {
+        let spec = cat.trees[tree.raw]
+        if spec.root.raw < 2 { fail Error.Corrupt }
+        ss_clear_tree(mut p, spec, mut tmp)?
+        roots.push(spec.root.raw)
+    }
+    for tree in trees {
+        free_page(mut p, sp_detach(cat.trees[tree.raw].root, .Root(tree)))?
+    }
+    if current_head(p).rest.incremental == 0 { return }
+    roots.sort()
+    let edits: Vec<LineEdit> = []
+    let lines = catalog_lines(cat)?
+    for hole in roots {
+        let last = current_head(p).rest.largest_root
+        if hole >= last { break }
+        let src = PageId { raw: last }
+        let dst = PageId { raw: hole }
+        if map_get(mut p, src)? != (PTR_ROOT, 0u32) || map_get(mut p, dst)? != (PTR_FREE, 0u32) { fail .Corrupt }
+        let tree = for spec in cat.trees {
+            if spec.root == src { break spec.id }
+        } else { fail .Corrupt }
+        let line = for entry in lines {
+            if entry.root == last { break entry.clone() }
+        } else { fail .Corrupt }
+        line.root = hole
+        let id = line.id
+        edits.push(.Replace(id, move line))
+        take_free_page(mut p, dst)?
+        let ticket = fetch(mut p, src, .Current, .Seek)?
+        let bytes = page_view(p, ticket)?[0..usable(p)].to_vec()
+        overwrite_usable(mut p, dst, bytes.view_of())?
+        map_put(mut p, dst, PTR_ROOT, 0)?
+        map_children(mut p, dst, PTR_ROOT)?
+        free_page(mut p, sp_detach(src, .Root(tree)))?
+    }
+    edit_catalog_rows(mut p, edits.view_of(), mut tmp)?
 }
 
 /// Every column value of one stored primary record, indexed by column.
