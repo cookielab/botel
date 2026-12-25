@@ -11,5 +11,5 @@
     "types": ["node", "vite/client"],
     "exactOptionalPropertyTypes": true
   },
-  "include": ["src", "test", "vite.config.ts", "../skills"]
+  "include": ["src", "test", "vite.config.ts", "../skills", "../bench/motel.mts"]
 }

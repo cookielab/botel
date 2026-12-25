@@ -48,6 +48,17 @@ description = "Measure ingest and search, and check that a hundred rounds of ret
 depends = ["packages", "sqlite"]
 run = ["mkdir -p build", "blood build bench.main -o build/bench", "build/bench"]
 
+[tasks.bench-motel]
+description = "Compare Botel and Motel ingest and search over HTTP"
+depends = ["build"]
+tools = { bun = "1.5.0" }
+# Match Motel's bun.lock. Newer Effect releases break its Bun adapter.
+run = """
+npm exec --yes --ignore-scripts --package=@kitlangton/motel@0.2.8 \
+  --package=effect@4.0.0-beta.90 --package=@effect/platform-node-shared@4.0.0-beta.90 \
+  -- node bench/motel.mts
+"""
+
 [tasks.ci]
 description = "Run every gate"
 depends = ["packages", "sqlite", "assets"]
