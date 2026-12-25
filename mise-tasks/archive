@@ -17,7 +17,7 @@ fi
 
 name="botel-$("$stage/botel" --version)-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 root="$stage/$name"
-mkdir -p "$root/skills" "$root/licenses"/{blood,effect,tailwindcss}
+mkdir -p "$root/skills" "$root/licenses"/{blood,effect,tailwindcss,web-vitals}
 mv "$stage/botel" "$root/"
 cp -r build/web "$root/"
 cp -r skills/botel-debug "$root/skills/"
@@ -31,13 +31,15 @@ for part in browser browser-utils conventions core; do
   mkdir "$root/licenses/sentry-$part"
   cp "web/node_modules/@sentry/browser/../$part/LICENSE" "$root/licenses/sentry-$part/"
 done
+cp web/node_modules/@sentry/browser/../browser-utils/../../web-vitals/LICENSE "$root/licenses/web-vitals/"
 for font in web/node_modules/@fontsource/*; do
   mkdir "$root/licenses/${font##*/}"
   cp "$font/LICENSE" "$root/licenses/${font##*/}/"
 done
 cat >"$root/licenses/README.md" <<END
 Botel contains the standard library and packages of Blood, and SQLite, which is in the public domain. The web app contains
-Effect, Sentry's SDK for browsers, styles from Tailwind CSS and the IBM Plex fonts.
+Effect, Sentry's SDK for browsers, styles from Tailwind CSS and the IBM Plex fonts. The SDK contains Google's web-vitals, also in a
+changed form, under the Apache License 2.0, and a part of escape-string-regexp, Copyright (c) Sindre Sorhus, under the MIT License.
 END
 
 if grep -raF -e "$PWD/" -e "$HOME/" "$root" >&2; then
