@@ -1,0 +1,131 @@
+namespace bsqlite
+
+// SQLite checkpoints merges between terms. Re-encode the first surviving
+// term in full because its prefix may refer to a discarded predecessor.
+priv fn fts_trim_input(mut p: Pager, sh: FtsShadows, sc: FtsSegCursor,
+                       mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let page = fts_load_leaf(mut p, sh, sc.dr.segid, sc.start_pg, mut tmp.decode)?
+    if sc.ti >= page.offs.len() { fail Error.Corrupt }
+    let off = page.offs[sc.ti]
+    let b = page.bytes.view_of()
+    if sc.ti > 0 { let (_, pos) = varint(b, off)?; off = pos }
+    let (suffix, at) = varint(b, off)?
+    if at > page.sz || suffix > page.sz - at { fail Error.Corrupt }
+    let doc = at + suffix
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(0)
+    put_varint(mut buf, sc.cur_term.len())
+    buf.push_bytes(sc.cur_term.view_of())
+    let prefix = buf.len()
+    buf.push_bytes(b[doc..page.sz])
+    if buf.len() > 65535 { fail Error.ResourceLimit }
+    buf.set(2, (buf.len() >> 8u64).to_u8())
+    buf.set(3, (buf.len() & 255u64).to_u8())
+    put_varint(mut buf, 4)
+    let prev = 4u64
+    for i in (sc.ti + 1)..page.offs.len() {
+        if page.offs[i] < doc { fail Error.Corrupt }
+        let next = prefix + page.offs[i] - doc
+        put_varint(mut buf, next - prev)
+        prev = next
+    }
+    let base = sc.dr.segid << 37u64
+    let key = (base + sc.start_pg).to_i64()
+    fts_del_data_range(mut p, sh.data, (base + 1).to_i64(), key, mut tmp)?
+    fts_put_blob(mut p, sh.data, key, buf.view_of(), mut tmp)?
+}
+
+priv struct MergeProgress {
+    priv first: u64 = 1,
+    priv budget: u64 = std.u64.MAX,
+    priv remaining: Vec<u64> = [],
+}
+
+priv fn fts_merge_step(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, amount: i64,
+                         mut tmp: TreeWork) -> u64 needs { std.sys.Fs } fails { Error } {
+    if amount == 0 { return 0 }
+    let st = fts_read_struct(mut p, sh, mut tmp.decode)?
+    if st.is_v2 { fail Error.Unsupported }
+    let level = std.u64.MAX
+    let count = 0u64
+    for i in 0..st.levels.len() {
+        let l = st.levels[i]
+        if l.n_merge > 0 {
+            level = i
+            count = l.n_merge
+            break
+        }
+        if l.segs.len() >= cfg.usermerge && l.segs.len() > count {
+            level = i
+            count = l.segs.len()
+        }
+    }
+    if amount > 0 && level == std.u64.MAX { return 0 }
+    // Fold eligible levels oldest first so the output can retire delete markers.
+    if level == std.u64.MAX || st.levels[level].n_merge == 0 {
+        let all: Vec<FtsSeg> = []
+        let i = st.levels.len()
+        while i > 0 {
+            i -= 1
+            for seg in st.levels[i].segs { all.push(seg) }
+        }
+        if all.len() < 2 { return 0 }
+        level = 0
+        count = all.len()
+        st.levels = [FtsLevel { n_merge: 0, segs: move all }]
+    }
+    if level == std.u64.MAX { return 0 }
+    if level + 1 == st.levels.len() {
+        if st.levels.len() >= 64 { fail Error.ResourceLimit }
+        st.levels.push(FtsLevel { n_merge: 0, segs: [] })
+    }
+    let resume = st.levels[level].n_merge > 0
+    let nout = st.levels[level + 1].segs.len()
+    let output = if resume {
+        if nout == 0 { fail Error.Corrupt }
+        st.levels[level + 1].segs[nout - 1]
+    } else { FtsSeg { segid: fts_next_segid(st)?, pgno_first: 1, pgno_last: 0 } }
+    let oldest = st.levels.len() == level + 2 && nout == (if resume { 1u64 } else { 0u64 })
+    let budget = if amount == std.i64.MIN { std.u64.MAX } else if amount < 0 { (-amount).to_u64() } else { amount.to_u64() }
+    let progress = MergeProgress { first: output.pgno_last + 1, budget }
+    output.pgno_last = fts_stream_merge(mut p, sh, output.segid, cfg.pgsz,
+        st.levels[level].segs.view_of()[0..count], oldest, mut progress, mut tmp)?
+    let pages = output.pgno_last + 1 - progress.first
+    if resume { st.levels[level + 1].segs[nout - 1] = output }
+    else if output.pgno_last > 0 { st.levels[level + 1].segs.push(output) }
+    if progress.remaining.is_empty() {
+        for i in 0..count { fts_del_seg_data(mut p, sh, st.levels[level].segs[i], mut tmp)? }
+        let n = st.levels[level].segs.len()
+        st.levels[level].segs = st.levels[level].segs.slice(count, n)
+        st.levels[level].n_merge = 0
+    } else {
+        st.levels[level].n_merge = count
+        for i in 0..count {
+            let first = progress.remaining[i]
+            st.levels[level].segs[i].pgno_first = first
+            if first == 0 { st.levels[level].segs[i].pgno_last = 0 }
+        }
+    }
+    while !st.levels.is_empty() && st.levels[st.levels.len() - 1].segs.is_empty() {
+        st.levels.truncate(st.levels.len() - 1)
+    }
+    fts_write_struct(mut p, sh, st, mut tmp)?
+    // Count at least the structure record and each output leaf.
+    pages + 1
+}
+
+priv fn fts_manual_merge(mut p: Pager, sh: FtsShadows, cfg: FtsConfig, amount: i64,
+                         mut tmp: TreeWork) -> u64 needs { std.sys.Fs } fails { Error } {
+    let changes = 0u64
+    let remaining = amount
+    loop {
+        let work = fts_merge_step(mut p, sh, cfg, remaining, mut tmp)?
+        changes += work
+        if work == 0 { break }
+        if amount == std.i64.MIN { continue }
+        let limit = if amount < 0 { (-amount).to_u64() } else { amount.to_u64() }
+        if changes >= limit { break }
+        remaining = (limit - changes).to_i64()
+    }
+    changes
+}

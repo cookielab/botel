@@ -113,6 +113,7 @@ priv struct FtsConfig {
     version: i64,
     pgsz: u64,
     has_version: bool,
+    usermerge: u64 = 4,
 }
 
 @derive(Copy)
