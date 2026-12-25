@@ -38,7 +38,9 @@ const setUp = async () => {
 /** Runs a shell script in a pseudo-terminal, behind an emulator that shows its screen and answers its questions. */
 const openTerminal = (script: string, database: string, settings: Record<string, string>) => {
 	const terminal = new xterm.Terminal({ cols: 100, rows: 16, allowProposedApi: true })
-	const child = spawn("script", ["-qfec", `stty cols 100 rows 16; ulimit -c 0; ${script}`, "/dev/null"], {
+	// With a limit of 1 byte for core dumps, Linux makes none. With 0 it still gives them to a program such as systemd-coredump, and
+	// a crashed process stays until that has read all its memory.
+	const child = spawn("script", ["-qfec", `stty cols 100 rows 16; prlimit --pid $$ --core=1; ${script}`, "/dev/null"], {
 		env: { ...environment(database, settings), SHELL: "/bin/bash" },
 		stdio: ["pipe", "pipe", "inherit"],
 	})
