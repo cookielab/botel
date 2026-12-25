@@ -1725,9 +1725,12 @@ test "fts5: review fixes (rd0 leading diacritics, real rowid bounds, hidden col 
         assert fts_t_row_count(mut db, "SELECT tag FROM log_sh WHERE tag = 'upd'")? == 1
         assert fts_t_row_count(mut db, "SELECT tag FROM log_sh WHERE tag = 'upd_cte'")? == 1
 
-        // Decorrelated v.x = new.x inside u_sh AS new must fail closed (Unsupported), never bind to u_sh.x.
+        // The nested reference resolves to the trigger row, even across AS new.
         fts_t_exec(mut db, "CREATE TRIGGER tr_sh_dec AFTER INSERT ON t_sh BEGIN DELETE FROM log_sh WHERE EXISTS (SELECT 1 FROM u_sh AS new WHERE EXISTS (SELECT 1 FROM u_sh AS v WHERE v.x = new.x)); END")?
-        assert (try db.exec("INSERT INTO t_sh VALUES (2, 999, 7)")) is .Err(.Unsupported)
+        fts_t_exec(mut db, "INSERT INTO log_sh VALUES ('sentinel'); INSERT INTO t_sh VALUES (2, 999, 7)")?
+        assert fts_t_row_count(mut db, "SELECT tag FROM log_sh WHERE tag = 'sentinel'")? == 1
+        fts_t_exec(mut db, "INSERT INTO t_sh VALUES (3, 10, 7)")?
+        assert fts_t_row_count(mut db, "SELECT tag FROM log_sh WHERE tag = 'sentinel'")? == 0
         fts_t_exec(mut db, "DROP TRIGGER tr_sh_dec")?
 
         // Shared 128-statement cap across sibling WHEN subqueries.
@@ -1742,13 +1745,14 @@ test "fts5: review fixes (rd0 leading diacritics, real rowid bounds, hidden col 
         many_when.push(" BEGIN SELECT 1; END")
         assert (try db.exec(many_when)) is .Err(.ResourceLimit)
 
-        // Round 4: lift_projection early return on shadowed trigger qualifier must still reject
-        // unqualified outer references (including quoted "true"/"false" columns and HAVING aliases).
+        // The enclosing column named true shadows the Boolean literal.
+        // A correlated HAVING alias still fails closed.
         fts_t_exec(mut db, "CREATE TABLE u_truth(\"true\" INT, x INT); INSERT INTO u_truth VALUES (0, 1);")?
         fts_t_exec(mut db, "CREATE TABLE t_r4(x INT);")?
         fts_t_exec(mut db, "CREATE TABLE log_r4(tag TEXT);")?
         fts_t_exec(mut db, "CREATE TRIGGER tr_truth AFTER INSERT ON t_r4 WHEN EXISTS (SELECT 1 FROM u_truth AS new WHERE (SELECT new.x WHERE true) = 999) BEGIN INSERT INTO log_r4 VALUES ('bad'); END")?
-        assert (try db.exec("INSERT INTO t_r4 VALUES (999)")) is .Err(.Unsupported)
+        fts_t_exec(mut db, "INSERT INTO t_r4 VALUES (999)")?
+        assert fts_t_row_count(mut db, "SELECT tag FROM log_r4 WHERE tag = 'bad'")? == 0
         fts_t_exec(mut db, "DROP TRIGGER tr_truth")?
         fts_t_exec(mut db, "CREATE TRIGGER tr_r4_alias AFTER INSERT ON t_r4 WHEN EXISTS (SELECT 1 AS a FROM u_truth AS new GROUP BY x HAVING (SELECT new.x WHERE a = 1) = 999) BEGIN INSERT INTO log_r4 VALUES ('bad'); END")?
         assert (try db.exec("INSERT INTO t_r4 VALUES (999)")) is .Err(.Unsupported)
