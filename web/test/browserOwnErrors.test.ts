@@ -39,7 +39,7 @@ test("an error in the web app is on the page of errors, and leads to its page lo
 	await page.getByRole("link", { name: /TypeError/ }).click()
 	await page.getByText("no such clock").first().waitFor()
 	await page.getByRole("link", { name: "Show in the trace" }).click()
-	await page.getByRole("heading", { name: "pageload /logs" }).waitFor()
+	await page.getByRole("heading", { name: "pageload /logs", level: 1 }).waitFor()
 	expect(errors).toEqual([])
 	// A click is a trace too. Its name has no ID, or each trace that somebody opens would have one of its own.
 	expect((await traceOf(botel.url, "navigation /trace/{id}", 3)).filter((span) => span.includes("GET /api/traces/{trace_id}"))).toHaveLength(2)
