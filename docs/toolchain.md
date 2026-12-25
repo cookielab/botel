@@ -7,6 +7,8 @@ mise install
 mise exec -- blood --version
 ```
 
+mise has to be 2026.12.17 or newer, because older versions don't know the name `blood`.
+
 mise doesn't install Blood's system dependencies: Xcode Command Line Tools on macOS, or Clang 16+, LLD and glibc 2.27+ on Linux. Without LLD, Blood falls back to GNU `ld`. With 0.0.19 that failed to link the SQLite test on amd64. 0.0.20 has a fix for it, which we haven't tried there.
 
 ## Rules
@@ -86,7 +88,7 @@ Change the version in `mise.toml`, then run:
 mise lock
 mise install
 mise exec -- blood pkg lock
-blood="$(mise where github:anomalyco/blood)"
+blood="$(mise where blood)"
 rsync -a --delete --exclude='*.sig' "$blood/share/skill/" "$blood/LICENSE" .agents/skills/blood/
 perl -pi -e '$_ .= "metadata:\n  source: https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md\n" if /^description:/' .agents/skills/blood/SKILL.md
 ```
