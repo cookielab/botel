@@ -18,9 +18,9 @@ runs:
     - name: Install Mise
       shell: bash
       env:
-        MISE_VERSION: 2026.12.7
-        MISE_SHA256_X64: a2d323c21b4e5386fe556aef130f2268620ad0a2fc4c7aff664e4275868a749f
-        MISE_SHA256_ARM64: 98442d0a565fbd25a8e1393e9a830c8f118215210713065668109bada9e507a4
+        MISE_VERSION: 2026.12.17
+        MISE_SHA256_X64: 1329f4460fb0b3cb086a9ed41d638bc962061e2830371bbc2d3e2e9828c12da6
+        MISE_SHA256_ARM64: c7d8159bbfa8539d91153066784d19de8f7c204f870dd2ad11f1bb12590dfb6a
       run: |
         case "$RUNNER_ARCH" in
           X64) arch=x64 sha256="$MISE_SHA256_X64" ;;
