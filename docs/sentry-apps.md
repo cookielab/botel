@@ -46,7 +46,7 @@ Sentry.init({
 
 for (const button of document.querySelectorAll("button")) {
   button.onclick = () =>
-    Sentry.startSpan({ name: "buy", op: "ui.action" }, async () => {
+    Sentry.startSpan({ name: "buy", op: "ui.action", attributes: { amount: Number(button.value) } }, async () => {
       const answer = await fetch(`${service}/orders?amount=${button.value}`, { method: "POST" })
       // Nobody catches this, so the SDK reports it.
       if (!answer.ok) throw new Error(`no receipt for the order of ${button.value}`)
@@ -110,7 +110,7 @@ Open <http://localhost:5173> and click both buttons. The SDKs send within about 
 
 ## Look at it
 
-**In the browser**, open <http://127.0.0.1:27686/errors>. There are two errors: "no receipt" from the page and "card declined" from the service. Open the second one. It shows the line in `service.mjs`, and **Show in the trace** leads to the click in the page that caused it.
+**In the browser**, open <http://127.0.0.1:27686/errors>. There are two errors: "no receipt" from the page and "card declined" from the service. Open the second one. It shows the line in `service.mjs`, and **Show in the trace** opens its span `charge card`. A few rows above is the span `buy`, which is the click in the page that caused it.
 
 **On the command line**, the answers are JSON:
 
@@ -127,11 +127,11 @@ botel trace <trace-id>
 
 ## In your own app
 
-- **The page needs all four lines** of `Sentry.init` above. Without `browserTracingIntegration` it sends errors, but no trace.
+- **The page needs all four options** of `Sentry.init` above. Without `browserTracingIntegration` it sends errors, but no trace.
 - **A service on another origin has to allow `sentry-trace` and `baggage`**, as above. Otherwise the browser blocks the request itself. Name in `tracePropagationTargets` only services that do.
 - **A service with OpenTelemetry** reads `traceparent`. Add `propagateTraceparent: true` to the `Sentry.init` of whoever calls it, and `traceparent` to the headers that it allows. It sends its own spans to `http://127.0.0.1:27686/v1/traces`. The other way round, `@sentry/node` reads only `sentry-trace`, so a caller with OpenTelemetry begins another trace there.
-- **Logs** need `enableLogs: true` in version 10 and 11 and are sent with `Sentry.logger.info("...")`. `Sentry.metrics.count("orders", 1)` sends a metric.
-- **A name that a DSN can't have**, such as `web-shop`, goes into tags for errors and transactions, and into attributes for the rest: `initialScope: { tags: { "service.name": "web-shop" }, attributes: { "service.name": "web-shop" } }`.
+- **Logs** need the option `enableLogs: true` and are sent with `Sentry.logger.info("...")`. One that is written while a request is handled belongs to its trace. The page of the trace shows it under **Logs**, and so does `botel trace-logs <trace-id>`. `Sentry.metrics.count("orders", 1)` sends a metric.
+- **A name that a DSN can't have**, such as `web-shop`, is another option. It wins over the one in the DSN, which stays as it is. Tags are for errors and transactions, and attributes for the rest: `initialScope: { tags: { "service.name": "web-shop" }, attributes: { "service.name": "web-shop" } }`.
 - **A short script** has to call `await Sentry.close()` at its end, or what waits is lost.
 - **SDKs for other languages** take the same DSN. We have tested the one for Python.
 - **Use it only in development.** Read the DSN from the environment, so that production keeps its own.
@@ -143,7 +143,7 @@ botel trace <trace-id>
 
 | SDK | By default | With the settings below |
 |---|---|---|
-| `@sentry/browser` 11 | The address with its query, the user agent | Nothing of that |
+| `@sentry/browser` 11 | The address with its query, the user agent | The user agent, on the spans of web vitals such as `Largest contentful paint` |
 | `@sentry/browser` 10 | The same | The user agent |
 | `@sentry/node` 11 | Cookies and all other headers, the address with its query, the IP address of the caller, the user agent, the name of the machine | The user agent |
 | `@sentry/node` 10 | The same and the body of the request. A cookie named `sid` was not hidden | The body, the IP address, the user agent |
@@ -152,19 +152,28 @@ botel trace <trace-id>
 
 The body was JSON, and Python sent it with Flask. Otherwise the SDKs hide what looks like a password or a token, by its name only. Error messages, breadcrumbs, and what the app sets itself, such as with `setUser`, are always sent.
 
+Add these to the options that you have:
+
 ```js
-// serverName replaces the name of the machine in @sentry/node.
-Sentry.init({ dsn, serverName: "dev", dataCollection: { userInfo: false, cookies: false, httpHeaders: false, urlQueryParams: false, httpBodies: [], stackFrameVariables: false } })
+Sentry.init({
+  // ...
+  dataCollection: { userInfo: false, cookies: false, httpHeaders: false, urlQueryParams: false, httpBodies: [], stackFrameVariables: false },
+  // Only for @sentry/node: replaces the name of the machine.
+  serverName: "dev",
+})
 ```
 
 ```python
 from sentry_sdk.integrations.argv import ArgvIntegration
 off = {"mode": "off"}
 sentry_sdk.init(
-    dsn=dsn, server_name="dev", disabled_integrations=[ArgvIntegration()],
+    # ...
+    server_name="dev", disabled_integrations=[ArgvIntegration()],
     data_collection={"user_info": False, "cookies": off, "http_headers": {"request": off}, "url_query_params": off, "http_bodies": [], "stack_frame_variables": False},
 )
 ```
+
+To see all that an error has, run `botel whole-error <event-id>`. Look at the attributes of the spans too, with `botel trace <trace-id>`.
 
 ## If something is missing
 
