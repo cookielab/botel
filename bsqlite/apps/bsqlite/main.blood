@@ -80,10 +80,11 @@ priv fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sy
         std.sys.Stdio.eprintln("bsqlite: ${bsqlite.error_text(bsqlite.Error.Usage)}")
         return 2
     }
-    let res: bsqlite.Outcome = bsqlite.execute_script_stdio(c.db, sql, c.header == 1, std.sys.temp_dir())?
+    let (res, index) = bsqlite.execute_script_plan(c.db, sql, c.header == 1, std.sys.temp_dir())?
     if c.plan == 1 && (!(res.plan is .NoTable) || res.ran) {
         // `eprintln` writes the newline: the text must not carry a second one
-        std.sys.Stdio.eprintln("plan: ${bsqlite.plan_text(res.plan)}")
+        let suffix = if index.len == 0 { "" } else { " ($index)" }
+        std.sys.Stdio.eprintln("plan: ${bsqlite.plan_text(res.plan)}$suffix")
     }
     0
 }

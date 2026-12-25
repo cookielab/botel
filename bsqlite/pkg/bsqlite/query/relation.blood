@@ -18,6 +18,8 @@ priv enum TempDescEntry { Off, Uncached(bool), Cached(SavedCte) }
 /// Scope slots hold one materialization per CTE. Multiple references bind
 /// distinct source numbers and can borrow the same rows.
 priv struct Scope {
+    priv explaining: bool = false,
+    priv steps: Vec<str> = [],
     priv tables: Vec<Relation>,
     priv bindings: Vec<CteBinding> = [],
     priv visible: Option<CteId> = .None,

@@ -135,6 +135,7 @@ priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output)
             s.facts.current = .Unavailable
         }
         .Pragma(request) => pragma_control(mut s, request, header, mut out)?
+        .Explain(sql) => explain_read(mut s, sql, header, mut out)?
         .Schema(sql) => change_schema(mut s, sql)?
         .Vacuum => {
             require_writer(mut s)?

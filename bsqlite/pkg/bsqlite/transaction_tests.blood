@@ -1912,3 +1912,12 @@ test "ANALYZE refreshes prefix counts using index collations" {
         assert write_test_script("INSERT INTO t VALUES('a',1); ANALYZE; SELECT stat FROM sqlite_stat1 WHERE idx='ix'")? == "4 2 2\n"
     }
 }
+
+test "EXPLAIN QUERY PLAN describes symbolic bounds without executing statements" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE a(id INTEGER PRIMARY KEY, k TEXT, v TEXT); CREATE INDEX i ON a(k, substr(v,1,64)); INSERT INTO a VALUES(1,'m','x')")?
+        assert write_test_script("EXPLAIN QUERY PLAN SELECT id FROM a WHERE k='m' AND substr(v,1,64)='x'")? == "1\t0\t0\tSEARCH a USING COVERING INDEX i (k=? AND <expr>=?)\n"
+        assert write_test_script("EXPLAIN QUERY PLAN SELECT * FROM a WHERE k=?")? == "1\t0\t0\tSEARCH a USING INDEX i (k=?)\n"
+        assert write_test_script("EXPLAIN QUERY PLAN DELETE FROM a; SELECT count(*) FROM a")? == "1\t0\t0\tSCAN a\n1\n"
+    }
+}

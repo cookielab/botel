@@ -352,6 +352,13 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         trim_index_order(s, q, t, ix, probe_budget(p)) is .None {
         index = .None
     }
+    if mode.depth == 0 && index is .Some(ix) { out.index_root = ix.root }
+    if env.explaining {
+        let steps: Vec<str> = []
+        explain_sources(s, q, t, index, mut steps)
+        for step in move std.mem.take(mut env.steps) { steps.push(move step) }
+        env.steps = move steps
+    }
     let last_vr: u64 = q.value_rows.len()
     let tail_row: u64 = 0
     if mode.destination is .Typed {

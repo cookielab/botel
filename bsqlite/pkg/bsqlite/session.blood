@@ -126,7 +126,7 @@ priv struct Session {
 priv enum BeginMode { Deferred, Immediate, Exclusive }
 priv enum Control {
     Begin(BeginMode), Commit, Rollback, Save(str), Release(str), RollbackTo(str),
-    Pragma(PragmaOp), Schema(str), Vacuum, Reindex(Option<str>),
+    Pragma(PragmaOp), Explain(str), Schema(str), Vacuum, Reindex(Option<str>),
 }
 @derive(Copy, Eq)
 priv enum SearchProof { Primary, Complete(TreeId), Bounded(TreeId, u64) }
