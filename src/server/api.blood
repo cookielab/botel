@@ -91,6 +91,9 @@ pub service Api {
     @http.get(path: "/api/errors/events/{event_id}", body_plan: .Worker)
     fn error_event(event_id: str) -> http.Response
 
+    @http.get(path: "/api/errors/events/{event_id}/brief", body_plan: .Worker)
+    fn error_brief(event_id: str) -> http.Response
+
     @http.get(path: "/api/ai/calls", body_plan: .Worker)
     @http.query_params(service, trace_id: "traceId", session_id: "sessionId", function_id: "functionId", provider, model, operation, status, min_duration: "minDurationMs", text, lookback, limit)
     fn ai_calls(service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, text: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response
@@ -272,10 +275,10 @@ priv fn get_span(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.F
     }
 }
 
-priv fn get_error(event_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, botel.telemetry.Trace } {
+priv fn get_error(event_id: str, is_brief: bool, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, botel.telemetry.Trace } {
     try {
         match provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.find_error(event_id, max_bytes)? } {
-            .Some(data) => http.Response.json(200, Data { data }),
+            .Some(data) => if is_brief { http.Response.json(200, Data { data: botel.sentry.brief(data) }) } else { http.Response.json(200, Data { data }) },
             .None => failure(404, "Error not found"),
         }
     } catch {
@@ -486,7 +489,8 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             error => database_failure(error),
         }
     }
-    fn error_event(event_id: str) -> http.Response { get_error(event_id, max_bytes) }
+    fn error_event(event_id: str) -> http.Response { get_error(event_id, false, max_bytes) }
+    fn error_brief(event_id: str) -> http.Response { get_error(event_id, true, max_bytes) }
     fn ai_calls(service: Option<str>, trace_id: Option<str>, session_id: Option<str>, function_id: Option<str>, provider: Option<str>, model: Option<str>, operation: Option<str>, status: Option<str>, min_duration: Option<str>, text: Option<str>, lookback: Option<str>, limit: Option<str>) -> http.Response {
         try {
             let params = list_params(AI_LIST, limit, lookback, .None)?

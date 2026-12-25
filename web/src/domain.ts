@@ -302,3 +302,33 @@ export const ErrorDetail = Schema.Struct({
 }).annotate({ identifier: "ErrorDetail" })
 
 export type ErrorDetail = typeof ErrorDetail.Type
+
+const cutPart = (description: string) => Schema.Unknown.pipe(Schema.annotateKey({ description }))
+
+export const ErrorBrief = Schema.Struct({
+	...eventFields,
+	...errorLinks,
+	transaction: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "Name of the request or page in which it happened" })),
+	message: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "What was said besides the exception" })),
+	exceptions: Schema.Array(Schema.Struct({
+		type: Schema.NullOr(Schema.String),
+		value: Schema.NullOr(Schema.String).pipe(Schema.annotateKey({ description: "The first 2,000 bytes" })),
+		source: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "How the one before has it, such as cause" })),
+		handled: Schema.optionalKey(Schema.Boolean),
+		frames: Schema.Array(Schema.Struct({
+			at: Schema.String.pipe(Schema.annotateKey({ description: "function (file:line:column), or an address in memory" })),
+			isApp: Schema.Boolean.pipe(Schema.annotateKey({ description: "Whether it is code of the application and not of a library" })),
+			source: Schema.optionalKey(Schema.String).pipe(Schema.annotateKey({ description: "Lines around the one that ran, which has a >" })),
+			variables: Schema.optionalKey(Schema.Unknown),
+		})).pipe(Schema.annotateKey({ description: "From where it was thrown outwards. At most 20 of the application and 10 others" })),
+	})).pipe(Schema.annotateKey({ description: "The one that was reported, then its causes. A message is one without a type" })),
+	breadcrumbs: cutPart("What happened before, at most the last 20, the oldest first"),
+	request: cutPart("As sent, with long texts and lists cut, as the next ones"),
+	user: cutPart("As sent"),
+	tags: cutPart("As sent"),
+	contexts: cutPart("As sent"),
+	extra: cutPart("As sent"),
+	leftOut: Schema.Array(Schema.String).pipe(Schema.annotateKey({ description: "What was cut or is missing here. /api/errors/events/{eventId} has it" })),
+}).annotate({ identifier: "ErrorBrief" })
+
+export type ErrorBrief = typeof ErrorBrief.Type

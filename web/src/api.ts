@@ -1,6 +1,6 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
-import { AiCallDetail, AiCallSummary, ErrorDetail, ErrorEventItem, ErrorGroupItem, FacetItem, LogItem, MetricAttributeItem, MetricItem, MetricSeriesItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
+import { AiCallDetail, AiCallSummary, ErrorBrief, ErrorDetail, ErrorEventItem, ErrorGroupItem, FacetItem, LogItem, MetricAttributeItem, MetricItem, MetricSeriesItem, SpanItem, StatsItem, TraceItem, TraceSpanStatus, TraceSummaryItem } from "./domain.ts"
 
 const ErrorResponse = Schema.Struct({ error: Schema.String })
 const NotFound = ErrorResponse.pipe(HttpApiSchema.status(404))
@@ -58,6 +58,7 @@ const MetricSeriesList = Schema.Struct({
 const ErrorGroupList = Schema.Struct({ data: Schema.Array(ErrorGroupItem), meta: Meta })
 const ErrorEventList = Schema.Struct({ data: Schema.Array(ErrorEventItem), meta: Meta })
 const ErrorResponseItem = Schema.Struct({ data: ErrorDetail })
+const ErrorBriefResponse = Schema.Struct({ data: ErrorBrief })
 const ReceivedEnvelope = Schema.Struct({ id: Schema.optionalKey(Schema.String) })
 const AiCallList = Schema.Struct({ data: Schema.Array(AiCallSummary), meta: Meta })
 const AiCallDetailResponse = Schema.Struct({ data: AiCallDetail })
@@ -474,6 +475,16 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 				})
 					.annotate(OpenApi.Summary, "Get a single error")
 					.annotate(OpenApi.Description, "Returns an error with the whole event as it was sent. Returns 404 if the ID is not found or has expired."),
+
+				HttpApiEndpoint.get("errorBrief", "/api/errors/events/:eventId/brief", {
+					params: {
+						eventId: Schema.String.pipe(Schema.annotateKey({ description: "ID of the error, 32 hex characters" })),
+					},
+					success: ErrorBriefResponse,
+					error: [BadRequest, NotFound, TooLarge],
+				})
+					.annotate(OpenApi.Summary, "Get what matters of an error")
+					.annotate(OpenApi.Description, "Returns an error in at most about 50 KB: its exceptions with their causes, frames from where they were thrown, source lines and variables, the last breadcrumbs, request, user, tags, contexts and extra. leftOut says what was cut."),
 
 				HttpApiEndpoint.get("docs", "/api/docs", { success: DocIndex })
 					.annotate(OpenApi.Summary, "List available documentation")

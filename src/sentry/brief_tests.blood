@@ -1,0 +1,60 @@
+namespace botel.sentry
+
+/// The brief of an event with these fields.
+priv fn brief_of(fields: str, value: Option<str> = .None) -> botel.ErrorBrief {
+    let error = botel.ErrorEvent { event_id: "e", group_id: "g", service_name: "shop", timestamp: "", level: "error", type: .None, value: value.clone(), culprit: .None, handled: .None, environment: .None, release: .None, trace_id: .None, span_id: .None, page_origin: .None }
+    brief(botel.ErrorDetail { error, links: botel.ErrorLinks { newer_event_id: .None, older_event_id: .None, is_trace_stored: false }, event: "{$fields}" })
+}
+
+test "the brief has the exceptions from the outermost to its cause, with their frames from where they were thrown" {
+    provide { std.sys.Host } {
+        let library = "{\"filename\":\"node:net\",\"function\":\"connect\",\"lineno\":9,\"in_app\":false}"
+        let detailed = ",\"pre_context\":[\"1\",\"2\",\"3\",\"4\"],\"context_line\":\"throw x\",\"post_context\":[\"6\"],\"vars\":{\"user\":{\"id\":\"7\"}}"
+        let cause = "{\"type\":\"Refused\",\"value\":\"no db\",\"mechanism\":{\"source\":\"cause\",\"handled\":true},\"stacktrace\":{\"frames\":[${frame("/a.js", "load", 7)},$library]}}"
+        let found = brief_of("\"exception\":{\"values\":[$cause,${exception("TypeError", "no user", "${frame("http://localhost/b.js?t=1", "main", 1)},${frame("/a.js", "show", 5, detailed)}")}]}")
+        assert found.exceptions == "[{\"type\":\"TypeError\",\"value\":\"no user\",\"frames\":[{\"at\":\"show (/a.js:5:3)\",\"isApp\":true,\"source\":\"  2\\n  3\\n  4\\n> throw x\\n  6\",\"variables\":{\"user\":{\"id\":\"7\"}}},{\"at\":\"main (/b.js:1:3)\",\"isApp\":true}]},{\"type\":\"Refused\",\"value\":\"no db\",\"source\":\"cause\",\"handled\":true,\"frames\":[{\"at\":\"connect (node:net:9)\",\"isApp\":false},{\"at\":\"load (/a.js:7:3)\",\"isApp\":true}]}]"
+        assert found.left_out.is_empty() && found.request == "null" && found.breadcrumbs == "null"
+    }
+}
+
+test "messages, thread stacks, crashes with only addresses and minified lines are readable" {
+    provide { std.sys.Host } {
+        // As Python sends a message.
+        let stack = "{\"stacktrace\":{\"frames\":[{\"filename\":\"app.py\",\"function\":\"<module>\",\"lineno\":3}]}"
+        let message = brief_of("\"message\":\"queue is long\",\"threads\":{\"values\":[{\"id\":1},$stack,\"current\":true}]}")
+        assert message.exceptions == "[{\"type\":null,\"value\":\"queue is long\",\"frames\":[{\"at\":\"<module> (app.py:3)\",\"isApp\":true}]}]"
+        let crash = brief_of("\"exception\":{\"values\":[{\"type\":\"SIGSEGV\"}]},\"threads\":{\"values\":[$stack,\"current\":true},{\"crashed\":true,\"stacktrace\":{\"frames\":[{\"instruction_addr\":\"0x1f\",\"package\":\"/usr/lib/libc.so\"}]}}]}")
+        assert crash.exceptions == "[{\"type\":\"SIGSEGV\",\"value\":null,\"frames\":[{\"at\":\"0x1f in /usr/lib/libc.so\",\"isApp\":true}]}]"
+        // A library that knows its functions, but no files.
+        assert brief_of("\"exception\":[{\"stacktrace\":{\"frames\":[{\"function\":\"main\",\"package\":\"Shop\"}]}}]").exceptions.contains("\"at\":\"main in Shop\"")
+        // What was said beside an exception isn't lost, and what the exception says already isn't repeated.
+        let both = "\"message\":\"while paying\",\"threads\":{},\"exception\":[{\"type\":\"E\",\"value\":\"no\"}]"
+        assert brief_of(both, .Some("no")).message == .Some("while paying") && brief_of(both, .Some("while paying")).message is .None
+        assert brief_of(both, .Some("no")).left_out == ["threads"]
+        // The column is in the middle of a long line of two-byte letters.
+        let minified = brief_of("\"exception\":[${exception("E", "", "{\"filename\":\"/m.js\",\"lineno\":1,\"colno\":5001,\"context_line\":\"${"é".repeat(2500)}HERE${"é".repeat(2500)}\"}")}]")
+        assert minified.exceptions.contains("éHEREé") && minified.exceptions.len() < 400
+    }
+}
+
+test "the brief of a huge or odd event stays small and says what is missing" {
+    provide { std.sys.Host } {
+        let frames = std.text.join([ frame("/a.js", "f$i", i, ",\"context_line\":\"${"\\u0001".repeat(400)}\",\"vars\":{\"x\":\"${"y".repeat(400)}\"}") for i in 0..1000 ], ",")
+        let list = std.text.join([ "{\"message\":\"${"z".repeat(500)} $i\",\"data\":[[[[[[[1]]]]]]]}" for i in 0..1000 ], ",")
+        let long = "\"${"m".repeat(1_000_000)}\""
+        let one = "{\"type\":$long,\"value\":$long,\"stacktrace\":{\"frames\":[$frames]}}"
+        let huge = brief_of("\"exception\":{\"values\":[$one,$one,$one,$one,$one,$one,$one]},\"breadcrumbs\":[$list],\"tags\":{$long:$long},\"extra\":{\"n\":${"9".repeat(100_000)},\"list\":[$list]},\"user\":$long,\"contexts\":{\"a\":[$list]},\"request\":{\"data\":$long},\"modules\":{\"a\":\"1\"},\"transaction\":$long")
+        let size = std.json.encode(huge).len()
+        assert size > 20_000 && size < 60_000
+        let missing = std.text.join(huge.left_out, ", ")
+        for part in ["2 causes", " frames of exceptions[0]", " earlier breadcrumbs", "parts of extra", "parts of tags", "parts of user", "parts of contexts", "parts of request", "modules"] { assert missing.contains(part) }
+        // The last breadcrumb is the closest to the error.
+        assert huge.breadcrumbs.contains("(504 bytes)")
+        // Every field can be of any type.
+        for value in ["1", "\"x\"", "[]", "{}", "[1]", "[[1]]", "[null]", "{\"values\":1}", "{\"values\":[1,\"a\",{\"stacktrace\":{\"frames\":[1,null]}}]}", "{\"values\":[{\"stacktrace\":[],\"mechanism\":3}]}"] {
+            let fields: Vec<str> = [ "\"$name\":$value" for name in ["exception", "breadcrumbs", "threads", "stacktrace", "request", "user", "tags", "contexts", "extra", "message", "transaction", "odd"] ]
+            let odd = brief_of(std.text.join(fields, ","))
+            assert (try std.json.decode<std.json.Value>(std.json.encode(odd))).is_ok()
+        }
+    }
+}

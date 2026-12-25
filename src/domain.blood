@@ -255,6 +255,27 @@ pub struct ErrorDetail {
     @std.Json(raw: true) pub event: str,
 }
 
+/// What matters of an error, short enough for an agent. The parts are JSON, or `null` if the event doesn't have them.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ErrorBrief {
+    @std.Json(flatten: true) pub error: ErrorEvent,
+    @std.Json(flatten: true) pub links: ErrorLinks,
+    /// The name of the request or page in which it happened.
+    pub transaction: Option<str>,
+    /// What was said besides the exception.
+    pub message: Option<str>,
+    @std.Json(raw: true) pub exceptions: str,
+    @std.Json(raw: true) pub breadcrumbs: str,
+    @std.Json(raw: true) pub request: str,
+    @std.Json(raw: true) pub user: str,
+    @std.Json(raw: true) pub tags: str,
+    @std.Json(raw: true) pub contexts: str,
+    @std.Json(raw: true) pub extra: str,
+    /// What was cut or is missing.
+    pub left_out: Vec<str>,
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct AiUsage {

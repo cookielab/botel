@@ -1,0 +1,328 @@
+namespace botel.sentry
+
+// What matters of an error, for agents. An event can have megabytes, and an answer is read as a whole. The spec of 4.3 has the
+// limits.
+
+priv const MAX_EXCEPTIONS: u64 = 5
+/// Of the application, and of libraries.
+priv const MAX_APP_FRAMES: u64 = 20
+priv const MAX_OTHER_FRAMES: u64 = 10
+/// How many frames of the application have their source and their variables.
+priv const DETAILED_FRAMES: u64 = 5
+priv const MAX_CRUMBS: u64 = 20
+/// The bytes of all exceptions together. Each one gets the same part.
+priv const STACK_ROOM: u64 = 24_000
+priv const MAX_MESSAGE: u64 = 2000
+priv const MAX_SHORT_TEXT: u64 = 300
+/// The bytes of a source line, around the column.
+priv const MAX_LINE: u64 = 200
+
+/// How many bytes a part may still take.
+priv struct Space {
+    bytes: u64,
+    is_cut: bool = false,
+}
+
+/// Whether there is room for `text`, which then takes it.
+priv fn Space.take(mut space: Space, text: str) -> bool {
+    // With its quotes and a comma.
+    let bytes = std.json.str_encoded_len(text) + 4
+    if bytes > space.bytes {
+        space.is_cut = true
+        return false
+    }
+    space.bytes -= bytes
+    true
+}
+
+/// The first `max` bytes of `text`, and how many there are if that isn't all.
+priv fn Space.cut(mut space: Space, text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    space.is_cut = true
+    "${text[..std.text.floor_char_boundary(text, max)]}… (${text.len()} bytes)"
+}
+
+priv fn Space.cut_some(mut space: Space, text: Option<str>, max: u64) -> Option<str> { if text is .Some(found) { .Some(space.cut(found, max)) } else { .None } }
+
+/// The JSON of a value.
+priv fn json_of(value: std.json.Cursor) -> str { std.text.from_utf8_slice(value.raw() ?? []) ?? "null" }
+
+/// Writes a value with short texts and few entries, as long as there is space.
+priv fn write_short(mut w: std.json.Writer, value: std.json.Cursor, depth: u64, mut space: Space) {
+    match value.kind() ?? .Null {
+        .Str => {
+            let text = space.cut(value.as_str() ?? "", MAX_SHORT_TEXT)
+            w.str(if space.take(text) { text } else { "…" })
+        },
+        .Object => {
+            w.begin_object()
+            let (fields, count): (std.json.Cursor, u64) = (value, 0)
+            while (fields.next_field() ?? .None) is .Some(field) {
+                let key = space.cut(field.key_str() ?? "", MAX_SHORT_TEXT)
+                if count == 30 || depth == 0 || !space.take(key) {
+                    space.is_cut = true
+                    break
+                }
+                w.key(key)
+                write_short(mut w, field.value, depth - 1, mut space)
+                count += 1
+            }
+            w.end_object()
+        },
+        .Array => {
+            w.begin_array()
+            let (items, count): (std.json.Cursor, u64) = (value, 0)
+            while next(mut items) is .Some(item) {
+                if count == 10 || depth == 0 || space.bytes < 8 {
+                    space.is_cut = true
+                    break
+                }
+                write_short(mut w, item, depth - 1, mut space)
+                count += 1
+            }
+            w.end_array()
+        },
+        // A number can have a million digits.
+        _ => {
+            let raw = json_of(value)
+            if raw.len() > 40 || !space.take(raw) {
+                space.is_cut = true
+                w.null()
+            } else {
+                w.raw(raw) ?? w.null()
+            }
+        },
+    }
+}
+
+/// The field `name` of the event in at most `bytes`, or `null`.
+priv fn part(event: std.json.Cursor, name: str, bytes: u64, mut left_out: Vec<str>) -> str {
+    let .Some(value) = field(event, name) else { return "null" }
+    let (w, space) = (std.json.Writer.new(), Space { bytes })
+    write_short(mut w, value, 6, mut space)
+    if space.is_cut { left_out.push("parts of $name") }
+    w.finish()
+}
+
+/// A source line, or its part around the column if it is long, as in minified code.
+priv fn source_line(line: str, column: u64) -> str {
+    if line.len() <= MAX_LINE { return line.clone() }
+    let middle = std.num.min(column, line.len())
+    let start = std.text.floor_char_boundary(line, if middle > MAX_LINE / 2 { middle - MAX_LINE / 2 } else { 0 })
+    let end = std.text.floor_char_boundary(line, std.num.min(start + MAX_LINE, line.len()))
+    "…${line[start..end]}…"
+}
+
+/// The lines around the one that failed, which has a `>`.
+priv fn source(frame: std.json.Cursor) -> Option<str> {
+    let failed = text(frame, "context_line")?
+    let column = (try frame.u64_or("colno", 0)).ok() ?? 0
+    let lines: Vec<str> = []
+    if field(frame, "pre_context") is .Some(found) {
+        for line in last_items(found, 3).0 { lines.push("  ${source_line(std.json.Cursor.new(line).as_str() ?? "", 0)}") }
+        lines.reverse()
+    }
+    lines.push("> ${source_line(failed, column)}")
+    if field(frame, "post_context") is .Some(found) {
+        let (list, count): (std.json.Cursor, u64) = (found, 0)
+        while count < 3 && next(mut list) is .Some(line) {
+            lines.push("  ${source_line(line.as_str() ?? "", 0)}")
+            count += 1
+        }
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+/// A frame as `function (file:line:column)`. One of a crash has a library instead, and often only its address in memory.
+priv fn frame_place(frame: std.json.Cursor) -> str {
+    let has_file = text(frame, "filename") is .Some(_) || text(frame, "module") is .Some(_)
+    if has_file && describe(frame) is .Some(place) {
+        let column = (try frame.opt_u64("colno")).ok() ?? .None
+        if column is .Some(c) && place.ends_with(")") { return "${place[..place.len() - 1]}:$c)" }
+        return if column is .Some(c) { "$place:$c" } else { place }
+    }
+    let package = text(frame, "package") ?? "an unknown library"
+    "${text(frame, "function") ?? text(frame, "instruction_addr") ?? "unknown address"} in $package"
+}
+
+/// Whether the frame is of the application. If no frame says so, those count that don't say anything.
+priv fn is_own(frame: std.json.Cursor, needs_app: bool) -> bool { is_app(frame) == .Some(true) || !needs_app && is_app(frame) is .None }
+
+/// Writes the frames from where the exception was thrown, which is the last one of the event. Returns how many are missing.
+priv fn write_frames(mut w: std.json.Writer, frames: std.json.Cursor, mut space: Space) -> u64 {
+    let needs_app = has_app(frames)
+    let (own, other): (u64, u64) = (0, 0)
+    let list = frames
+    while next(mut list) is .Some(frame) { if is_own(frame, needs_app) { own += 1 } else { other += 1 } }
+    let missing = own - std.num.min(own, MAX_APP_FRAMES) + other - std.num.min(other, MAX_OTHER_FRAMES)
+    // Whether each is of the application, and its JSON.
+    let kept: Vec<(bool, str)> = []
+    list = frames
+    while next(mut list) is .Some(frame) {
+        let is_app = is_own(frame, needs_app)
+        if is_app { own -= 1 } else { other -= 1 }
+        if (if is_app { own < MAX_APP_FRAMES } else { other < MAX_OTHER_FRAMES }) { kept.push((is_app, json_of(frame))) }
+    }
+    let detailed: u64 = 0
+    for i in 0..kept.len() {
+        let (is_app, raw) = kept[kept.len() - 1 - i]
+        let frame = std.json.Cursor.new(raw)
+        let place = space.cut(frame_place(frame), MAX_SHORT_TEXT)
+        if !space.take(place) {
+            missing += kept.len() - i
+            break
+        }
+        w.begin_object()
+        w.field_str("at", place)
+        w.field_bool("isApp", is_app)
+        if is_app && detailed < DETAILED_FRAMES {
+            detailed += 1
+            if source(frame) is .Some(lines) && space.take(lines) { w.field_str("source", lines) }
+            if field(frame, "vars") is .Some(variables) {
+                w.key("variables")
+                write_short(mut w, variables, 4, mut space)
+            }
+        }
+        w.end_object()
+    }
+    missing
+}
+
+/// The frames of a message as JSON, or of an exception that has none: that of the thread that crashed, or else of the current one.
+priv fn thread_frames(event: std.json.Cursor) -> Option<str> {
+    if field(event, "stacktrace") is .Some(stack) && field(stack, "frames") is .Some(frames) { return .Some(json_of(frames)) }
+    let threads = field(event, "threads")?
+    if field(threads, "values") is .Some(values) { threads = values }
+    for flag in ["crashed", "current"] {
+        let list = threads
+        while next(mut list) is .Some(thread) {
+            if (try thread.opt_bool(flag)).ok() == .Some(.Some(true)) && field(thread, "stacktrace") is .Some(stack) && field(stack, "frames") is .Some(frames) { return .Some(json_of(frames)) }
+        }
+    }
+    .None
+}
+
+/// The last `max` items of a list as JSON, the last one first, and how many come before them.
+priv fn last_items(items: std.json.Cursor, max: u64) -> (Vec<str>, u64) {
+    let count: u64 = 0
+    let list = items
+    while next(mut list) is .Some(_) { count += 1 }
+    let kept: Vec<str> = []
+    let (skipped, at): (u64, u64) = (count - std.num.min(count, max), 0)
+    list = items
+    while next(mut list) is .Some(item) {
+        at += 1
+        if at > skipped { kept.push(json_of(item)) }
+    }
+    kept.reverse()
+    (kept, skipped)
+}
+
+/// The exceptions from the outermost one to its causes. A message counts as one without a type.
+priv fn exceptions_of(event: std.json.Cursor, mut left_out: Vec<str>) -> str {
+    let found = field(event, "exception")
+    if found is .Some(object) && field(object, "values") is .Some(values) { found = .Some(values) }
+    let (kept, skipped) = last_items(found ?? std.json.Cursor.new("[]"), MAX_EXCEPTIONS)
+    if kept.is_empty() { kept.push("{}") }
+    if skipped > 0 { left_out.push("$skipped causes") }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..kept.len() {
+        let exception = std.json.Cursor.new(kept[i])
+        let space = Space { bytes: STACK_ROOM / kept.len() }
+        w.begin_object()
+        w.field("type", space.cut_some(text(exception, "type"), MAX_SHORT_TEXT))
+        let value = text(exception, "value")
+        if value is .None && i == 0 { value = message(event, false) }
+        w.field("value", space.cut_some(value, MAX_MESSAGE))
+        if field(exception, "mechanism") is .Some(mechanism) {
+            w.field_opt("source", space.cut_some(text(mechanism, "source"), MAX_SHORT_TEXT))
+            w.field_opt("handled", (try mechanism.opt_bool("handled")).ok() ?? .None)
+        }
+        let frames: Option<str> = .None
+        if field(exception, "stacktrace") is .Some(stack) && field(stack, "frames") is .Some(list) { frames = .Some(json_of(list)) }
+        if frames is .None && i == 0 { frames = thread_frames(event) }
+        w.key("frames")
+        w.begin_array()
+        let missing = if frames is .Some(list) { write_frames(mut w, std.json.Cursor.new(list), mut space) } else { 0 }
+        w.end_array()
+        w.end_object()
+        if missing > 0 { left_out.push("$missing frames of exceptions[$i]") }
+        if space.is_cut { left_out.push("parts of exceptions[$i]") }
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// The last breadcrumbs, the oldest of them first.
+priv fn breadcrumbs_of(event: std.json.Cursor, mut left_out: Vec<str>) -> str {
+    let .Some(found) = field(event, "breadcrumbs") else { return "null" }
+    if field(found, "values") is .Some(values) { found = values }
+    let (kept, skipped) = last_items(found, MAX_CRUMBS)
+    // The last one matters most, so it gets its room first.
+    let space = Space { bytes: 6000 }
+    let written: Vec<str> = []
+    for raw in kept {
+        let crumb = std.json.Cursor.new(raw)
+        if space.bytes < 100 {
+            skipped += kept.len() - written.len()
+            break
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if time_ms(crumb, "timestamp") is .Some(ms) { w.field_str("time", botel.iso_timestamp(ms)) }
+        for name in ["type", "category", "level", "message", "data"] {
+            if field(crumb, name) is .Some(value) {
+                w.key(name)
+                write_short(mut w, value, 3, mut space)
+            }
+        }
+        w.end_object()
+        written.push(w.finish())
+    }
+    written.reverse()
+    if skipped > 0 { left_out.push("$skipped earlier breadcrumbs") }
+    if space.is_cut { left_out.push("parts of breadcrumbs") }
+    "[${std.text.join(written, ",")}]"
+}
+
+/// What the brief has, or what the fields of the error say already.
+priv const SHOWN: [str; 15] = [
+    "event_id", "timestamp", "level", "environment", "release", "transaction", "exception", "message", "logentry", "breadcrumbs", "request", "user", "tags", "contexts", "extra",
+]
+
+/// The message of an event, if it says something else than its exception.
+priv fn message_beside(event: std.json.Cursor, value: Option<str>) -> Option<str> {
+    let said = message(event, false)?
+    // The list has the first bytes of it.
+    if said.starts_with(value ?? "") && value is .Some(_) { return .None }
+    let space = Space { bytes: MAX_MESSAGE }
+    .Some(space.cut(said, MAX_MESSAGE))
+}
+
+/// The error without what an agent rarely needs, and what that is.
+pub fn brief(move detail: botel.ErrorDetail) -> botel.ErrorBrief {
+    let event = std.json.Cursor.new(detail.event)
+    let left_out: Vec<str> = []
+    let result = botel.ErrorBrief {
+        transaction: if text(event, "transaction") is .Some(name) { .Some(name[..std.text.floor_char_boundary(name, MAX_SHORT_TEXT)].clone()) } else { .None },
+        message: message_beside(event, detail.error.value),
+        exceptions: exceptions_of(event, mut left_out),
+        breadcrumbs: breadcrumbs_of(event, mut left_out),
+        request: part(event, "request", 3000, mut left_out),
+        user: part(event, "user", 1000, mut left_out),
+        tags: part(event, "tags", 2000, mut left_out),
+        contexts: part(event, "contexts", 4000, mut left_out),
+        extra: part(event, "extra", 4000, mut left_out),
+        left_out: [],
+        error: detail.error.clone(),
+        links: detail.links.clone(),
+    }
+    let fields = event
+    while left_out.len() < 40 && (fields.next_field() ?? .None) is .Some(field) {
+        let name = field.key_str() ?? ""
+        if !SHOWN.to_vec().contains(name) { left_out.push(name[..std.text.floor_char_boundary(name, 100)].clone()) }
+    }
+    result.left_out = left_out
+    result
+}
