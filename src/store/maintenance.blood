@@ -118,7 +118,8 @@ priv fn trace_bytes(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
     ".scalar<i64>()?
 }
 
-/// Adds to the count of what was deleted since the full-text indexes were last compacted.
+/// Adds to the count of all that was deleted, which only grows. `compacted_bytes` says up to where the full-text indexes were
+/// compacted, and is missing before the first time. So a database from before there was one is right too.
 priv fn count_deleted(tx: sql.Tx, bytes: i64) needs { sql.Db } fails { sql.Error } {
     let _ = tx.exec(sql"INSERT INTO maintenance VALUES ('uncompacted_bytes', $bytes) ON CONFLICT(key) DO UPDATE SET value = value + excluded.value")?
 }
@@ -389,17 +390,28 @@ priv fn evict_excess_errors(retention: Retention) -> bool needs { sql.Db } fails
     delete_errors(sql"page_bytes = 0", std.num.min(std.num.min(excess, over), STEP_BYTES))?
 }
 
+/// What pages have sent takes.
+priv fn page_bytes_now() -> i64 needs { sql.Db } fails { sql.Error } {
+    metric_bytes_now()?.page_bytes + sql"
+        SELECT (SELECT coalesce(sum(page_bytes), 0) FROM trace_summaries WHERE page_bytes > 0)
+            + (SELECT coalesce(sum(page_bytes), 0) FROM logs WHERE page_bytes > 0)
+            + (SELECT coalesce(sum(page_bytes), 0) FROM error_events WHERE page_bytes > 0)
+    ".scalar<i64>()?
+}
+
+/// Whether anything has to be done before services lose something: pages lose their data, or the full-text indexes have to be
+/// compacted, which the next round begins with. Requests of pages delete too, at any moment, and services would pay for the entries
+/// that this leaves. Without data of pages, asking at the beginning of a round is enough.
+priv fn pages_go_first(retention: Retention, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    evict_pages(retention, now_ms)? || needs_compacting(retention)? && page_bytes_now()? > 0
+}
+
 /// While the database is too large, what pages have sent goes before all else until it has its part. The oldest goes first, whatever
 /// it is. Rows of services never go here, except for spans in a trace of a page.
 priv fn evict_pages(retention: Retention, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    let bytes = metric_bytes_now()?.page_bytes + sql"
-        SELECT (SELECT coalesce(sum(page_bytes), 0) FROM trace_summaries WHERE page_bytes > 0)
-            + (SELECT coalesce(sum(page_bytes), 0) FROM logs WHERE page_bytes > 0)
-            + (SELECT coalesce(sum(page_bytes), 0) FROM error_events WHERE page_bytes > 0)
-    ".scalar<i64>()?
-    let over = bytes - retention.max_size_mb.to_i64() * 1024 * 1024 / PAGES_PART
+    let over = page_bytes_now()? - retention.max_size_mb.to_i64() * 1024 * 1024 / PAGES_PART
     if over <= 0 { return false }
     let max_bytes = std.num.min(std.num.min(excess, over), STEP_BYTES)
     let latest = now_ms + MAX_AHEAD_MS
@@ -494,8 +506,9 @@ priv fn evict_errors(retention: Retention) -> bool needs { sql.Db } fails { sql.
 @derive(Copy)
 priv enum Step { ExpireTraces, ExpireLogs, ExpirePoints, ExpireErrors, EvictPages, EvictExcess, EvictTraces, EvictLogs, EvictPoints, EvictErrors }
 
-/// Runs `step` once. Returns whether it deleted anything. All that it reads and deletes is one transaction, because another
-/// server on the same file could store or delete the same rows in between. The transactions inside are savepoints of it.
+/// Runs `step` once. Returns whether it deleted anything, or the full-text indexes have to be compacted before it can. All that it
+/// reads and deletes is one transaction, because another server on the same file could store or delete the same rows in between. The
+/// transactions inside are savepoints of it.
 priv fn run_step(step: Step, retention: Retention, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let cutoff_ms = now_ms - retention.max_age_hours.to_i64() * 3_600_000
     sql.tx_write { mut tx =>
@@ -506,12 +519,12 @@ priv fn run_step(step: Step, retention: Retention, now_ms: i64) -> bool needs { 
                 .ExpirePoints => expire_points(cutoff_ms)? || delete_ended_series(std.i64.MIN)? || delete_ahead_series(period_of(now_ms + MAX_AHEAD_MS))? || end_future_series()?,
                 .ExpireErrors => expire_errors(cutoff_ms)?,
                 .EvictPages => evict_pages(retention, now_ms)?,
-                .EvictExcess => evict_pages(retention, now_ms)? || evict_future(retention, now_ms)? || evict_excess_points(retention)? || evict_excess_errors(retention)?,
+                .EvictExcess => pages_go_first(retention, now_ms)? || evict_future(retention, now_ms)? || evict_excess_points(retention)? || evict_excess_errors(retention)?,
                 // A page can have sent something since the last step.
-                .EvictTraces => evict_pages(retention, now_ms)? || evict_traces(retention)?,
-                .EvictLogs => evict_pages(retention, now_ms)? || evict_logs(retention)?,
-                .EvictPoints => evict_pages(retention, now_ms)? || evict_points(retention)?,
-                .EvictErrors => evict_pages(retention, now_ms)? || evict_errors(retention)?,
+                .EvictTraces => pages_go_first(retention, now_ms)? || evict_traces(retention)?,
+                .EvictLogs => pages_go_first(retention, now_ms)? || evict_logs(retention)?,
+                .EvictPoints => pages_go_first(retention, now_ms)? || evict_points(retention)?,
+                .EvictErrors => pages_go_first(retention, now_ms)? || evict_errors(retention)?,
             }
         }
     }?
@@ -559,7 +572,7 @@ priv fn merge_indexes(budget: i64) -> bool needs { sql.Db } fails { sql.Error } 
 
 /// Whether enough was deleted to compact the full-text indexes. That writes them anew, so it has to be worth it.
 priv fn needs_compacting(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
-    let deleted = sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'uncompacted_bytes'".scalar_opt<i64>()? ?? 0
+    let deleted = uncompacted_bytes()?
     let excess = excess(retention)?
     // A deleted row leaves its old entries and a mark for each, together up to about twice what was counted. Below a
     // third of the excess, compacting would not free enough, and rows have to go anyway.
@@ -567,8 +580,21 @@ priv fn needs_compacting(retention: Retention) -> bool needs { sql.Db } fails { 
     deleted >= if excess == 0 { MAX_UNCOMPACTED } else { std.num.min(worth, MAX_UNCOMPACTED) }
 }
 
-priv fn reset_deleted() needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM maintenance WHERE key = 'uncompacted_bytes'".exec()?
+priv fn deleted_bytes() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'uncompacted_bytes'".scalar_opt<i64>()? ?? 0
+}
+
+priv fn uncompacted_bytes() -> i64 needs { sql.Db } fails { sql.Error } {
+    deleted_bytes()? - (sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'compacted_bytes'".scalar_opt<i64>()? ?? 0)
+}
+
+/// Notes that the entries of the first `deleted` bytes are gone. What was deleted while that took still counts, and two servers that
+/// compact at once note the same.
+priv fn note_compacted(deleted: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"
+        INSERT INTO maintenance VALUES ('compacted_bytes', $deleted)
+        ON CONFLICT(key) DO UPDATE SET value = max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))
+    ".exec()?
 }
 
 /// Gives free pages back to the file system if there are many. Returns whether there are more.
@@ -663,12 +689,13 @@ priv const PAUSE_NS: u64 = 10_000_000
 /// Merges the full-text indexes until no entries of deleted rows are left. Returns false if `stop` came first.
 priv fn compact(mut progress: Progress, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
     let budget = -MERGE_PAGES
+    let deleted = provide { sqlite.Connection(.Upkeep) } { deleted_bytes()? }
     while provide { sqlite.Connection(.Upkeep) } { merge_indexes(budget)? } {
         budget = MERGE_PAGES
         if stop.wait_timeout(PAUSE_NS) { return false }
         provide { sqlite.Connection(.Upkeep) } { shorten_log(mut progress)? }
     }
-    provide { sqlite.Connection(.Upkeep) } { reset_deleted()? }
+    provide { sqlite.Connection(.Upkeep) } { note_compacted(deleted)? }
     true
 }
 

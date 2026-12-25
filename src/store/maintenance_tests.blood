@@ -1060,8 +1060,7 @@ test "pages that send little don't make a full database compact its full-text in
             let before = number(sql"SELECT count(*) FROM logs")?
             maintain_now(Retention { max_size_mb: 4, log_batch: 2, ..default_retention() })?
             let gone = before - number(sql"SELECT count(*) FROM logs")?
-            // Compacting would have set the count of what was deleted back. Each log has over 8,000 bytes.
-            assert gone >= 6 && number(sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'uncompacted_bytes'")? >= gone * 8000
+            assert gone >= 6 && number(sql"SELECT count(*) FROM maintenance WHERE key = 'compacted_bytes'")? == 0
         }
     }
 }
@@ -1183,6 +1182,85 @@ test "a page makes room for many small traces at once" {
     }
 }
 
+test "what is deleted while the full-text indexes are compacted still counts, also if two servers do it" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            sql.tx_write { mut tx => count_deleted(tx, 1000)? }?
+            let first = deleted_bytes()?
+            sql.tx_write { mut tx => count_deleted(tx, 20)? }?
+            let second = deleted_bytes()?
+            sql.tx_write { mut tx => count_deleted(tx, 3)? }?
+            note_compacted(first)?
+            assert uncompacted_bytes()? == 23
+            note_compacted(second)?
+            // The first server is done last.
+            note_compacted(first)?
+            note_compacted(second)?
+            assert uncompacted_bytes()? == 3
+        }
+    }
+}
+
+test "services lose nothing while entries of deleted rows are to be compacted, if there is data of pages" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let retention = Retention { max_size_mb: 2, ..default_retention() }
+        for has_page in [true, false] {
+            provide { sqlite.File.Open(dir.join("$has_page.sqlite")?, .{}) } {
+                provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+                    set_up()?
+                    if has_page { let _ = ingest_logs([own_log(-1000, true)?])? }
+                    for i in 0..230 { let _ = ingest_logs([own_log(i.to_i64() * 1000 - 40_000_000, false)?])? }
+                    // As a request of a page does between two steps.
+                    count_deleted(tx, 1024 * 1024)?
+                } }? }
+                for step in [Step.EvictExcess, .EvictTraces, .EvictLogs, .EvictPoints, .EvictErrors] {
+                    let goes_on = provide { sqlite.Connection(.Upkeep) } { run_step(step, retention, NOW)? }
+                    if has_page { assert goes_on && number(sql"SELECT count(*) FROM logs WHERE page_bytes = 0")? == 230 }
+                }
+                if !has_page { assert number(sql"SELECT count(*) FROM logs")? < 230 }
+                // It ends at once if the server stops, and otherwise with a compacted index.
+                let stop = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move stop)
+                stop.notify_all()
+                let progress = Progress {}
+                maintain(retention, mut progress, stop)?
+                assert number(sql"SELECT count(*) FROM maintenance WHERE key = 'compacted_bytes'")? == 0
+                maintain_now(retention)?
+                assert number(sql"SELECT CAST(value AS INTEGER) FROM maintenance WHERE key = 'compacted_bytes'")? >= 1024 * 1024
+                assert number(sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size")? <= 2 * 1024 * 1024
+            }
+        }
+    }
+}
+
+test "a metric of a page is gone with its last point, also if there is room again" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+                set_up()?
+                // Older points of a service keep the usual cleanup of series from getting there.
+                let _ = ingest_metrics([own_point("service", -9_000_000, false)])?
+                for i in 0..40 { for j in 0..30 { let _ = ingest_metrics([own_point("$i $j", i.to_i64() * 200_000 - 8_000_000, true)])? } }
+            } }? }
+            // After every step, because each can be the last one before there is room.
+            while provide { sqlite.Connection(.Upkeep) } { run_step(.EvictPages, Retention { max_size_mb: 1, ..default_retention() }, NOW)? } {
+                let left = rows_left()?
+                assert left[4][1] == left[3][1]
+            }
+            let left = rows_left()?
+            assert left[3][1] > 0 && left[3][1] < 1200 && left[4][1] == left[3][1]
+        }
+    }
+}
+
+/// How many blocks the index on bodies has.
 priv fn body_blocks() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM log_body_fts_data".scalar<i64>()? }
 
 test "compacting drops all entries of deleted rows, however the parts of an index lie" {
@@ -1224,27 +1302,5 @@ test "compacting drops all entries of deleted rows, however the parts of an inde
             }
         }
         assert std.text.join(dirty, ", ") == ""
-    }
-}
-
-test "a metric of a page is gone with its last point, also if there is room again" {
-    provide { std.sys.Host, sqlite.Sys } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
-            provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
-                set_up()?
-                // Older points of a service keep the usual cleanup of series from getting there.
-                let _ = ingest_metrics([own_point("service", -9_000_000, false)])?
-                for i in 0..40 { for j in 0..30 { let _ = ingest_metrics([own_point("$i $j", i.to_i64() * 200_000 - 8_000_000, true)])? } }
-            } }? }
-            // After every step, because each can be the last one before there is room.
-            while provide { sqlite.Connection(.Upkeep) } { run_step(.EvictPages, Retention { max_size_mb: 1, ..default_retention() }, NOW)? } {
-                let left = rows_left()?
-                assert left[4][1] == left[3][1]
-            }
-            let left = rows_left()?
-            assert left[3][1] > 0 && left[3][1] < 1200 && left[4][1] == left[3][1]
-        }
     }
 }
