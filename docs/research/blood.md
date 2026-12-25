@@ -19,7 +19,7 @@ Researched 2026-12-22 against Blood 0.0.19 (`anomalyco/blood` at `dd1c870d`, rel
 - Services and layers are built in: `needs { S }`, `fails { E }`, `provide { L } { .. }`. This replaces Effect's `Context`/`Layer`, so Motel's services map across directly.
 - Packages get no host access unless granted: `caps` on each `Dep`, `grants` for transitive ones.
 - Closures are second-class: they cannot be stored in locals or fields.
-- Probed on 0.0.22: `if x is .Some(y) { y.push(..) }` is refused, because `y` is a copy. Change a clone and assign that: `let z = y.clone()`, change `z`, then `x = .Some(z)`.
+- Probed on 0.0.22: `if x is .Some(y) { y.push(..) }` is refused if `x` is used afterwards, because `y` is a copy. Then change a clone and assign that: `let z = y.clone()`, change `z`, then `x = .Some(z)`.
 - Probed: a C pointer declared as a handle struct stops the program with `assertion_failed` when C returns null, also through an out-parameter. Declare it as `Option` where null is possible.
 - Probed on 0.0.22: a forked task cannot use `std.sys.Env` or another service that isn't `shareable`, also through a function that it calls. Read the environment before.
 - Probed on 0.0.22: a layer for a `shareable` service can own a channel, as `File.Open` in `sqlite/pool.blood` does, but it cannot borrow one through a parameter. The layer of a service that isn't `shareable` can, and one task can use it.
