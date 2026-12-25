@@ -2527,7 +2527,7 @@ priv fn sub_needed_for_proj(mut q: Query, row: RowView, target: ExprId, done: [b
         if rc is .Defer(_) { return rc }
         if rc is .Need { in_proj = .Need; break }
     }
-    if in_proj is .Skip { return .Skip }
+    if in_proj is .Skip && !sub_in_row_context(q, cur) { return .Skip }
     let k: u64 = chain.len()
     while k > 0 {
         k -= 1
@@ -2560,6 +2560,25 @@ priv fn reset_per_row_state(
             q.exprs[tr].json_lit = .None
         }
     }
+}
+
+/// Keep complete OR expressions together. Only top-level AND terms that
+/// need the current row's subquery results belong in the second pass.
+priv fn row_filter(mut q: Query, e: ExprId, deferred: bool) -> Option<ExprId> {
+    if q.exprs[e.raw].kind is .And(a, b) {
+        let left = row_filter(mut q, a, deferred)
+        let right = row_filter(mut q, b, deferred)
+        if left is .Some(l) && right is .Some(r) {
+            q.exprs[e.raw].kind = .And(l, r)
+            return .Some(e)
+        }
+        if left is .Some { return left }
+        return right
+    }
+    let pending = for sub in q.subqueries {
+        if sub.per_row && expr_reaches(q, e, enclosing_sub_target(q, sub.target), 0) { break true }
+    } else { false }
+    if pending == deferred { .Some(e) } else { .None }
 }
 
 priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
@@ -2597,7 +2616,11 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             } else { false }
             if hit { break true }
         } else { false }
-        if !q.distinct && !order_uses_per_row {
+        if q.filter is .Some(fe) {
+            q_scan.filter = row_filter(mut q_scan, fe, false)
+            q.filter = row_filter(mut q, fe, true)
+        }
+        if !q.distinct && !order_uses_per_row && q.filter is .None && !q.has_agg {
             q_scan.limit = q.limit
             q_scan.offset = q.offset
             if q.order.len() == 0 && q.offset == 0 && q.skip_proj > 0 { q_scan.skip_proj = q.skip_proj }
@@ -2643,13 +2666,13 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         q_scan.resident = resident_slots(q_scan, t)
         let msink = Output.memory()
         let scan_mode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
-        run_plan(mut p, mut q_scan, t, s, mut env, ids, index, scan_mode, mut mat, mut msink)?
+        let scan_index = if q.filter is .Some { choose_index(s, q_scan, t)? } else { index }
+        run_plan(mut p, mut q_scan, t, s, mut env, ids, scan_index, scan_mode, mut mat, mut msink)?
     }
     let mat_charge: u64 = mat.retained
     if mat_charge > 0 { charge(mut env.retained, mat_charge)? }
     defer { env.retained -= mat_charge }
 
-    q.filter = .None
     q.defer_filter = .None
     q.stream = false
     let acc = accumulator_with_key(q, mode.header, env.hash_key)
