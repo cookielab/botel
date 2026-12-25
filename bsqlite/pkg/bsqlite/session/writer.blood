@@ -591,7 +591,25 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
                 change_schema(mut s, "ANALYZE")?
             }
         }
-        .WalStatus => {
+        .WalStatus | .WalCheckpoint(_) => {
+            if op is .WalCheckpoint(kind) {
+                if in_transaction(s.pager) { fail Error.Transaction }
+                if s.pager.snap.base is .Wal {
+                    require_writer(mut s)?
+                    match (try checkpoint(mut s.pager, kind)) {
+                        .Ok(done) => {
+                            if done.log == done.installed && done.log > 0 && s.settings.journal_limit >= 0 &&
+                                32 + done.log.to_u64() * (page_size(s.pager) + 24) > s.settings.journal_limit.to_u64() {
+                                let _ = try_truncate_after_passive(mut s.pager)?
+                            }
+                            return pragma_output(op, [.Int(0), .Int(done.log), .Int(done.installed)], labels, mut out)?
+                        }
+                        .Err(.Busy) => (),
+                        .Err(e) => fail e,
+                    }
+                }
+            }
+            let busy = if op is .WalCheckpoint && s.pager.snap.base is .Wal { 1i64 } else { 0i64 }
             let log = -1i64
             let installed = -1i64
             if s.pager.snap.base is .Wal(wal) {
@@ -600,23 +618,7 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
                     read_shm_u32(mut s.pager, GUARD_SHM_BACKFILL)?.to_i64()
                 } else if wal.installed is .Through(_, n) { n.to_i64() } else { 0i64 }
             }
-            pragma_output(op, [.Int(0), .Int(log), .Int(installed)], labels, mut out)?
-        }
-        .WalCheckpoint(kind) => {
-            if in_transaction(s.pager) { fail Error.Transaction }
-            let log: i64 = -1
-            let installed: i64 = -1
-            if s.pager.snap.base is .Wal {
-                require_writer(mut s)?
-                let done = checkpoint(mut s.pager, kind)?
-                log = done.log
-                installed = done.installed
-                if log == installed && log > 0 && s.settings.journal_limit >= 0 &&
-                    32 + log.to_u64() * (page_size(s.pager) + 24) > s.settings.journal_limit.to_u64() {
-                    let _ = try_truncate_after_passive(mut s.pager)?
-                }
-            }
-            pragma_output(op, [.Int(0), .Int(log), .Int(installed)], labels, mut out)?
+            pragma_output(op, [.Int(busy), .Int(log), .Int(installed)], labels, mut out)?
         }
         .SetSynchronous(_) => {
             if in_transaction(s.pager) { fail Error.Transaction }
