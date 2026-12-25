@@ -48,7 +48,9 @@ Open <http://127.0.0.1:27686>. The page lists the traces of each service and dra
 
 ### In the terminal
 
-`botel` without a command starts the server if necessary and lists the newest traces of a service. `Enter` goes to the waterfall of a trace and to a span, and `Esc` back. A call to a language model opens as a conversation: `h` and `l` fold a message, `Enter` shows all of it, and `v` shows the attributes instead. `Tab` shows the logs of the service, `[` and `]` change the service, `/` and `f` filter, `y` copies, `o` opens the browser and `?` shows all keys.
+`botel` without a command starts the server if necessary, as `botel start` does, and lists the newest traces of a service. `Enter` goes to the waterfall of a trace and to a span, and `Esc` back. A call to a language model opens as a conversation: `h` and `l` fold a message, `Enter` shows all of it, and `v` shows the attributes instead. `Tab` shows the logs of the service, `[` and `]` change the service, `/` and `f` filter, `y` copies, `o` opens the browser and `?` shows all keys.
+
+Beside a `botel server` that runs in a terminal, it ends with an error, because it may not stop or replace that one. Stop it there with Ctrl-C first, or use the browser and the commands below, which work with both.
 
 ### Queries
 
@@ -110,7 +112,7 @@ The state directory, `~/.local/state/botel` by default, holds the database, the 
 
 ### Botel in Botel
 
-With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements, its logs and metrics as the service `botel`. The metrics say what it receives, stores and refuses, how long requests take and wait, and how much memory and disk it uses. Run `botel restart` with it if a server already runs. Its pages report their errors, page loads and clicks as the service `botel_web`, each with the requests that it caused. They don't record what they ask for only to stay up to date. If `BOTEL_OTEL_EXPORTER_ENDPOINT` names another server, it also gets the addresses of the requests, with the IDs and the texts that somebody searched for, and the pages report nothing.
+With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statements, its logs and metrics as the service `botel`. The metrics say what it receives, stores and refuses, how long requests take and wait, and how much memory and disk it uses. Run `botel restart` with it if a server already runs. Its pages report their errors, page loads and clicks as the service `botel_web`, each with the requests that it caused. So addresses with the IDs and the texts that somebody searched for are in the database. The pages don't record what they ask for only to stay up to date. If `BOTEL_OTEL_EXPORTER_ENDPOINT` names another server, it also gets the addresses of the requests, with the IDs and the texts that somebody searched for, and the pages report nothing.
 
 ### Development
 
@@ -124,8 +126,8 @@ With `BOTEL_OTEL_ENABLED=1`, Botel records its own requests, their SQL statement
 | `BOTEL_OTEL_HOST` | The host in the base URL. Must be an IPv4 address or `localhost` |
 | `BOTEL_OTEL_PORT` | The port in the base URL |
 | `BOTEL_OTEL_DB_PATH` | `telemetry.sqlite` in the state directory |
-| `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services`, the query commands and the terminal interface look |
-| `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui`. The service that query commands ask about if they get none, and that the terminal interface opens with instead of the last one |
+| `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440`. How far back `/api/services`, the terminal interface and the commands for services, traces, spans, facets and the list of metrics look. Commands for logs have no limit, and those for errors and a single metric take `lookback=` |
+| `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui`. The service that `traces`, `logs` and the searches ask about if they get none, and that the terminal interface opens with instead of the last one |
 | `BOTEL_OTEL_TRACE_LIMIT` | `100`. Most traces that a query command prints and the terminal interface lists |
 | `BOTEL_OTEL_LOG_LIMIT` | `80`. Most spans or logs that a query command prints, and most logs of a service in the terminal interface |
 | `BOTEL_OTEL_RETENTION_HOURS` | `168`. Older logs, traces, errors and points of metrics are deleted. The age of a trace counts from its last span, and points go up to ten minutes later |
