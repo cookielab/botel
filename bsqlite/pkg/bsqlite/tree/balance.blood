@@ -437,9 +437,13 @@ priv fn bl_split_overflow(mut p: Pager, spec: TreeSpec, d: u64, kind: NodeKind, 
     // fence; an index promotes the previous last entry and leaves the new
     // entry alone on the right. Both sides fit: the left was a valid leaf.
     let tail = tmp.group.cells.len() - 1
-    let secondary = kind is .IndexLeaf && spec.kind is .Secondary
-    if (kind is .TableLeaf || secondary) && c == pn.count && bl_right_append(mut p, spec, tmp.path.view_of(), d, tail)? {
-        tmp.group.cuts[0] = if secondary { (tail - 1).to_u32() } else { tail.to_u32() }
+    let index_leaf = kind is .IndexLeaf
+    if (kind is .TableLeaf || index_leaf) && c == pn.count && bl_right_append(mut p, spec, tmp.path.view_of(), d, tail)? {
+        tmp.group.cuts[0] = if index_leaf { (tail - 1).to_u32() } else { tail.to_u32() }
+    } else if index_leaf && pn.count > 0 {
+        // Redistribute nonsequential inserts across adjacent leaves before
+        // allocating. A lone split strands half a page in each older range.
+        return .None
     }
     let p0 = tr_child(mut p, .Current, parent, pn, c)?
     let grant = allocate_page(mut p, .Node(spec.id))?
