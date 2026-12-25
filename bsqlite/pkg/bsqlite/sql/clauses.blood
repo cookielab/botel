@@ -569,7 +569,7 @@ priv fn ident_list(mut p: Parser) -> Vec<str> fails { Error } {
 }
 
 priv fn parse_ctes(mut p: Parser, mut q: Query) fails { Error } {
-    if p.word("RECURSIVE") { fail Error.Unsupported }
+    let recursive = p.consume("RECURSIVE")
     loop {
         let name: str = p.ident()?
         for c in q.ctes { if name_eq(c.name, name) { fail Error.Sql { at: p.peek().off } } }
@@ -581,7 +581,7 @@ priv fn parse_ctes(mut p: Parser, mut q: Query) fails { Error } {
         p.expect_punct('(')?
         let base = fragment_base(p, p.peek().off)
         let sql: str = p.nested()?
-        q.ctes.push(CommonTable { name, columns, sql, base })
+        q.ctes.push(CommonTable { name, columns, sql, base, recursive })
         if !p.punct(',') { break }
         p.pos += 1
     }

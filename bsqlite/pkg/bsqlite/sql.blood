@@ -225,6 +225,7 @@ priv struct Source {
 }
 
 pub struct CommonTable {
+    pub recursive: bool = false,
     pub name: str, pub columns: Vec<str>, pub sql: str, pub base: Option<u64> = .None,
     pub definition: str = "",
     pub body_at: u32 = 0,
