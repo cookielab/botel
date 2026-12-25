@@ -3,11 +3,11 @@ import { AsyncResult } from "effect/reactivity"
 import { Command, Component, Head, Router, UiSchema } from "effect/ui"
 import { Html, HtmlSubscription } from "effect/ui/html"
 import { Tabs } from "effect/ui/kit"
-import { BotelClient, GetTrace, ListTraceLogs } from "../client.ts"
+import { BotelClient, GetTrace, ListTraceErrors, ListTraceLogs } from "../client.ts"
 import { SpanDetail } from "../components/SpanDetail.ts"
-import { clip, isNotFound, Loaded, LongText, Notice, Refresh, RunningSign, Severity, TextButton } from "../components/shared.ts"
+import { clip, ErrorLink, isNotFound, Loaded, LongText, Notice, Refresh, RunningSign, Severity, TextButton, Unhandled } from "../components/shared.ts"
 import { outlineOf, serviceColor, Waterfall, WATERFALL_ID } from "../components/Waterfall.ts"
-import type { LogItem, TraceItem } from "../domain.ts"
+import type { ErrorEventItem, LogItem, TraceItem } from "../domain.ts"
 import { formatDuration, formatTimestamp } from "../format.ts"
 import { AppRoute } from "../routes.ts"
 
@@ -37,16 +37,24 @@ export const TraceDetailPageNoDeps = Html.component({
 					onSome: ({ data }) => ({ traceId: props.route.params.traceId, running: data.isRunning }),
 				}),
 		},
+		errors: {
+			query: ListTraceErrors,
+			args: ({ props, queries }) =>
+				Option.match(AsyncResult.value(queries.trace), {
+					onNone: () => undefined,
+					onSome: ({ data }) => ({ traceId: props.route.params.traceId, running: data.isRunning }),
+				}),
+		},
 	},
 }).make({
 	init: () => ({}),
 	update: ($, message) => {
-		const show = (search: { readonly span?: string | undefined; readonly view?: "logs" | undefined }) =>
+		const show = (search: { readonly span?: string | undefined; readonly view?: "logs" | "errors" | undefined }) =>
 			$.run(Router.patchSearch(AppRoute, $.props.route, search).pipe(Command.asNoop))
 		return TraceDetailMessage.match(message, {
 			SelectedSpan: ({ spanId }) => show({ span: spanId }),
 			RequestedClose: () => show({ span: undefined }).run(FocusWaterfall.make().pipe(Command.asNoop)),
-			SelectedTab: ({ value }) => show({ view: value === "logs" ? "logs" : undefined }),
+			SelectedTab: ({ value }) => show({ view: value === "logs" || value === "errors" ? value : undefined }),
 			ClickedRefresh: () => $.run(Refresh.make()),
 		})
 	},
@@ -61,6 +69,9 @@ export const TraceDetailPageNoDeps = Html.component({
 		const logs = Option.map(AsyncResult.value(h.queries.logs), ({ data }) => data)
 		const allLogs = Option.getOrElse(logs, (): ReadonlyArray<LogItem> => [])
 
+		const errors = Option.map(AsyncResult.value(h.queries.errors), ({ data }) => data)
+		const allErrors = Option.getOrElse(errors, (): ReadonlyArray<ErrorEventItem> => [])
+
 		const header = (trace: TraceItem) => {
 			const { services } = outlineOf(trace.spans)
 			const fact = (name: string, value: string, color = "text-ink") =>
@@ -74,7 +85,7 @@ export const TraceDetailPageNoDeps = Html.component({
 					h.dl.class("mt-1 flex flex-wrap gap-x-5 gap-y-0.5").children(
 						fact("Duration", formatDuration(trace.durationMs)),
 						fact("Spans", trace.spanCount.toLocaleString("en-US")),
-						trace.errorCount > 0 && fact("Errors", trace.errorCount.toLocaleString("en-US"), "font-medium text-error"),
+						trace.errorCount > 0 && fact("Failed spans", trace.errorCount.toLocaleString("en-US"), "font-medium text-error"),
 						fact("Started", formatTimestamp(trace.startedAt)),
 						h.div.key("Services").class("flex flex-wrap gap-x-3").children(
 							h.dt.class("sr-only").children("Services"),
@@ -133,15 +144,48 @@ export const TraceDetailPageNoDeps = Html.component({
 				)
 		}
 
+		const errorTable = (trace: TraceItem, list: ReadonlyArray<ErrorEventItem>, truncated: boolean) => {
+			const { indexes } = outlineOf(trace.spans)
+			return list.length === 0
+				? h.div.id(WATERFALL_ID).attr("tabindex", "-1").class("focus-visible:-outline-offset-2").children(
+					Notice(h, { title: "No errors in this trace", children: [h.p("Errors appear here if a Sentry SDK sends them with the ID of this trace. Spans that failed have a sign in the waterfall.")] }),
+				)
+				: h.div.id(WATERFALL_ID).attrs({ tabindex: "0", role: "region", "aria-label": "Errors of the trace" }).class("min-h-0 flex-1 overflow-y-auto focus-visible:-outline-offset-2").children(
+					truncated && h.p.key("truncated").class("px-4 py-2 text-ink-2 md:px-6").children(`Only the newest ${list.length} errors are shown.`),
+					h.ol.children(list.map((error) => {
+						const index = error.spanId === null ? undefined : indexes.get(error.spanId)
+						return h.li.key(error.eventId).class("border-b border-line/50 px-4 py-2 md:px-6", error.spanId !== null && error.spanId === selected && "bg-raised").children(
+							h.div.class("flex items-start gap-2").children(
+								h.span.class("shrink-0 text-ink-3 tabular-nums").children(formatTimestamp(error.timestamp)),
+								h.div.class("line-clamp-2 min-w-0 wrap-anywhere").children(ErrorLink(h, error)),
+								error.handled === false && Unhandled(h),
+							),
+							h.div.class("flex flex-wrap gap-x-4 text-ink-2").children(
+								h.span.class("max-w-48 truncate").children(clip(error.serviceName)),
+								error.culprit !== null && h.span.key("culprit").class("max-w-full truncate font-mono text-xs/5").children(clip(error.culprit)),
+								index !== undefined
+									&& h.button.key("span").attr("type", "button").class("max-w-full truncate text-left text-teal hover:underline").on("click", TraceDetailMessage.SelectedSpan({ spanId: trace.spans[index]!.spanId })).children(`Span ${clip(trace.spans[index]!.operationName)}`),
+							),
+						)
+					})),
+				)
+		}
+
+		const countsOf = (items: ReadonlyArray<{ readonly spanId: string | null }>) => {
+			const counts: Record<string, number> = Object.create(null)
+			for (const { spanId } of items) if (spanId !== null) counts[spanId] = (counts[spanId] ?? 0) + 1
+			return counts
+		}
+
 		const body = (trace: TraceItem) => {
 			const index = selected === undefined ? undefined : outlineOf(trace.spans).indexes.get(selected)
 			const span = index === undefined ? undefined : trace.spans[index]!
-			const logCounts: Record<string, number> = Object.create(null)
-			for (const { spanId } of allLogs) if (spanId !== null) logCounts[spanId] = (logCounts[spanId] ?? 0) + 1
+			// Most traces have none, but the page says so if it doesn't know.
+			const hasErrorTab = view === "errors" || allErrors.length > 0 || AsyncResult.isFailure(h.queries.errors)
 			return h.div.class("flex min-h-0 flex-1 flex-col").children(
 				header(trace),
 				Tabs(h, {
-					props: { value: view ?? "waterfall", tabs: [{ value: "waterfall" }, { value: "logs" }] },
+					props: { value: view ?? "waterfall", tabs: [{ value: "waterfall" }, { value: "logs" }, ...(hasErrorTab ? [{ value: "errors" }] : [])] },
 					onEmit: { Selected: ({ value }) => TraceDetailMessage.SelectedTab({ value }) },
 					view: (tabs) => {
 						const tab = (value: string, label: string) =>
@@ -150,11 +194,12 @@ export const TraceDetailPageNoDeps = Html.component({
 							tabs.list(h.div.attr("aria-label", "Views of the trace").class("flex gap-1 border-b border-line px-2 md:px-4")).children(
 								tab("waterfall", "Waterfall"),
 								tab("logs", Option.match(logs, { onNone: () => "Logs", onSome: (list) => `Logs (${list.length})` })),
+								hasErrorTab && tab("errors", Option.match(errors, { onNone: () => "Errors", onSome: (list) => `Errors (${list.length})` })),
 							),
 							h.div.class("flex min-h-0 flex-1 flex-col md:flex-row").children(
 								tabs.panel({ element: h.div.class("flex min-h-0 min-w-0 flex-1 flex-col"), value: "waterfall" })?.children(
 									Waterfall(h, {
-										props: { spans: trace.spans, startedAt: trace.startedAt.getTime(), durationMs: trace.durationMs, selected: selected ?? null, logCounts },
+										props: { spans: trace.spans, startedAt: trace.startedAt.getTime(), durationMs: trace.durationMs, selected: selected ?? null, logCounts: countsOf(allLogs), errorCounts: countsOf(allErrors) },
 										onEmit: { Selected: ({ spanId }) => TraceDetailMessage.SelectedSpan({ spanId }) },
 									}),
 								),
@@ -165,11 +210,19 @@ export const TraceDetailPageNoDeps = Html.component({
 										children: ({ data, meta }) => logTable(trace, data.toReversed(), meta.truncated),
 									}),
 								),
+								hasErrorTab && tabs.panel({ element: h.div.class("flex min-h-0 min-w-0 flex-1 flex-col"), value: "errors" })?.children(
+									Loaded(h, h.queries.errors, {
+										what: "the errors",
+										retry: TraceDetailMessage.ClickedRefresh(),
+										children: ({ data, meta }) => errorTable(trace, data, meta.truncated),
+									}),
+								),
 								span !== undefined &&
 									SpanDetail(h, {
 										span,
 										services: outlineOf(trace.spans).services,
 										logs: allLogs.filter(({ spanId }) => spanId === span.spanId).toReversed(),
+										errors: allErrors.filter(({ spanId }) => spanId === span.spanId),
 										onClose: TraceDetailMessage.RequestedClose(),
 									}),
 							),
@@ -200,5 +253,5 @@ export const TraceDetailPageNoDeps = Html.component({
 })
 
 export const TraceDetailPage = TraceDetailPageNoDeps.pipe(
-	Component.provide(Layer.mergeAll(GetTrace.layer, ListTraceLogs.layer).pipe(Layer.provide(BotelClient.layer), Layer.merge(Refresh.layer))),
+	Component.provide(Layer.mergeAll(GetTrace.layer, ListTraceLogs.layer, ListTraceErrors.layer).pipe(Layer.provide(BotelClient.layer), Layer.merge(Refresh.layer))),
 )

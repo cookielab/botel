@@ -98,6 +98,8 @@ const WaterfallProps = Schema.Struct({
 	selected: Schema.NullOr(Schema.String),
 	/** How many logs each span has. */
 	logCounts: Schema.Record(Schema.String, Schema.Number),
+	/** How many errors of a Sentry SDK each span has. */
+	errorCounts: Schema.Record(Schema.String, Schema.Number),
 })
 
 /** A trace shorter than its clock's resolution still needs a scale. */
@@ -188,7 +190,7 @@ export const Waterfall = Html.component({
 		})
 	},
 	view: (h, model) => {
-		const { spans, startedAt, selected, logCounts } = h.props
+		const { spans, startedAt, selected, logCounts, errorCounts } = h.props
 		const duration = lengthOf(h.props)
 		const view = model.view ?? { start: 0, end: duration }
 		const length = view.end - view.start
@@ -226,6 +228,7 @@ export const Waterfall = Html.component({
 			const hidden = ends[index]! - index - 1
 			const isCollapsed = model.collapsed.has(span.spanId)
 			const logs = logCounts[span.spanId] ?? 0
+			const errors = errorCounts[span.spanId] ?? 0
 			const isSelected = span.spanId === selected
 			const label = [
 				span.status === "error" && "error",
@@ -233,6 +236,7 @@ export const Waterfall = Html.component({
 				clip(span.serviceName),
 				formatDuration(span.durationMs),
 				span.isRunning && "running",
+				errors > 0 && plural(errors, "error"),
 				logs > 0 && plural(logs, "log"),
 			]
 			return h.div
@@ -268,7 +272,10 @@ export const Waterfall = Html.component({
 						(parent < 0 || spans[parent]!.serviceName !== span.serviceName) &&
 							h.span.class("hidden max-w-40 min-w-0 shrink-[4] truncate text-ink-3 md:inline").children(clip(span.serviceName)),
 						span.isRunning && RunningSign(h),
-						logs > 0 && h.span.class("ml-auto shrink-0 text-xs text-ink-3 tabular-nums").children(plural(logs, "log")),
+						(errors > 0 || logs > 0) && h.span.class("ml-auto flex shrink-0 gap-2 text-xs text-ink-3 tabular-nums").children(
+							errors > 0 && h.span.key("errors").class("text-error").children(plural(errors, "error")),
+							logs > 0 && h.span.key("logs").children(plural(logs, "log")),
+						),
 					),
 					h.div.attr("role", "gridcell").class("flex items-center justify-end pr-3 text-ink-2 tabular-nums").children(formatDuration(span.durationMs)),
 					h.div.attrs({ role: "gridcell", "aria-hidden": "true" }).class("relative mr-3").children(bar(span)),

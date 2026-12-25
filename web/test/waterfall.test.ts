@@ -18,7 +18,7 @@ const nested = [
 ]
 
 const mount = (spans: ReadonlyArray<TraceSpanItem>, selected: string | null = null) =>
-	HtmlPlay.make(Waterfall, { spans, startedAt: START, durationMs: 1000, selected, logCounts: { render: 2 } })
+	HtmlPlay.make(Waterfall, { spans, startedAt: START, durationMs: 1000, selected, logCounts: { render: 2 }, errorCounts: {} })
 
 const grid = HtmlLocator.role("treegrid")
 const row = (name: string) => HtmlLocator.role("row", { name: new RegExp(`\\b${name}\\b`) })

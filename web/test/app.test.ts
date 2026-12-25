@@ -51,6 +51,34 @@ test("the address alone brings back the service", () =>
 			expect(namesOf(play, "link", /cart|send/)).toEqual(["send"])
 		})))
 
+const errorOf = (eventId: string, spanId: string | null) => ({ eventId, groupId: "g", serviceName: "shop", type: "TypeError", value: `failed in ${eventId}`, culprit: null, level: "error", timestamp: new Date(START).toISOString(), handled: false, environment: null, release: null, traceId: "t1", spanId, pageOrigin: null })
+
+test("a trace and its spans lead to their errors, also to one whose span nobody sent", () => {
+	const server = fakeServer({ "/api/errors/events": () => Response.json(list([errorOf("e1", "b"), errorOf("e2", "b"), errorOf("e3", null)])) })
+	return open("/trace/t1?span=b", server, (play, address) =>
+		Effect.gen(function* () {
+			expect(namesOf(play, "row", /SELECT/)).toEqual(["SELECT, shop, 100ms, 2 errors, 1 log"])
+			expect(namesOf(play, "link", /failed in/)).toEqual(["TypeError: failed in e1", "TypeError: failed in e2"])
+			yield* play.click(HtmlLocator.role("tab", text("Errors (3)")))
+			expect(address()).toBe("/trace/t1?span=b&view=errors")
+			expect(HtmlLocator.queryAllByRole(play.root.container, "link", { name: "TypeError: failed in e3" })[0]!.attrs!.href).toBe("/errors/g?event=e3")
+			// The span alone has no index.
+			expect(server.asked.filter(({ pathname }) => pathname === "/api/errors/events").map(({ searchParams }) => searchParams.get("traceId"))).toEqual(["t1"])
+		}))
+})
+
+test("a trace without errors has no tab for them, and one whose errors can't be read says so", () => {
+	let answer = () => Response.json(list([]))
+	return open("/trace/t1", fakeServer({ "/api/errors/events": () => answer() }), (play) =>
+		Effect.gen(function* () {
+			yield* play.expect(HtmlLocator.role("tab", text(/Errors/))).toBeAbsent()
+			answer = () => new Response("", { status: 400 })
+			yield* play.click(HtmlLocator.role("button", text("Refresh")))
+			yield* play.click(HtmlLocator.role("tab", text(/Errors/)))
+			yield* play.expect(Locator.text("Botel sent an answer that this page cannot use")).toExist()
+		}))
+})
+
 test("the selected span and the tab are in the address", () =>
 	open("/traces", fakeServer(), (play, address) =>
 		Effect.gen(function* () {

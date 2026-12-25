@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { resolve } from "node:path"
@@ -41,6 +43,14 @@ export const bundle = async (code: string, sdk: "@sentry/browser" | "@sentry/bro
 	})
 	if (!("output" in result)) throw new Error("no output")
 	return result.output[0].code
+}
+
+/** Runs a program with a server that says its address in a line, and returns that. */
+export const startService = async (program: string) => {
+	const child = spawn(process.execPath, ["--input-type=module", "-e", program], { cwd: import.meta.dirname, stdio: ["ignore", "pipe", "inherit"] })
+	onTestFinished(() => void child.kill("SIGKILL"))
+	const [line] = await once(child.stdout.setEncoding("utf8"), "data")
+	return (line as string).trim()
 }
 
 /** Serves a page with `script` on a port of its own, which is another origin. */

@@ -1,20 +1,10 @@
-import { spawn } from "node:child_process"
-import { once } from "node:events"
 import { readFileSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
 import { Effect } from "effect"
 import { expect, onTestFinished, test } from "vitest"
 import { startBotel, temporaryDatabase } from "./botel.ts"
 import { openPage } from "./browser.ts"
-import { type Botel, bundle, dsn, envelope, errorsOf, newId, sendEnvelope, startSite } from "./sentry.ts"
-
-/** Runs a program with a server that says its address in a line, and returns that. */
-const startService = async (program: string) => {
-	const child = spawn(process.execPath, ["--input-type=module", "-e", program], { cwd: import.meta.dirname, stdio: ["ignore", "pipe", "inherit"] })
-	onTestFinished(() => void child.kill("SIGKILL"))
-	const [line] = await once(child.stdout.setEncoding("utf8"), "data")
-	return (line as string).trim()
-}
+import { type Botel, bundle, dsn, envelope, errorsOf, newId, sendEnvelope, startService, startSite } from "./sentry.ts"
 
 const CORS = `{ "access-control-allow-origin": "*", "access-control-allow-headers": "traceparent, sentry-trace, baggage" }`
 
