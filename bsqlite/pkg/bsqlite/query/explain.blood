@@ -52,7 +52,7 @@ priv fn explain_sources(s: Schema, q: Query, t: TableRef, index: Option<IndexPla
         if t.root != 0 && q.operands.len() != 0 && q.filter is .Some(fe) &&
             plan_param_index(s, q, t, fe) is .Some((param, _)) { plan = .Some(param) }
         if plan is .Some(ix) {
-            steps.push(explain_index(s, t, name, ix, covering_slots(s, t, q, ix).len() != 0))
+            steps.push(explain_index(s, t, name, ix, !covering_slots(s, t, q, ix).is_empty() || !ordered_cover(s, t, q, ix).is_empty()))
         } else if source.hint is .Force(hint) {
             steps.push("SCAN $name USING INDEX $hint")
         } else {
