@@ -176,6 +176,11 @@ test("wrong arguments end with status 1 and nothing on stdout", async () => {
 		[["metric-series", "requests", "by=route"], "groupBy=<value>, step=<value>, lookback=<value>, limit=<value>"],
 		[["metric-series", "requests", "step=1m", "shop"], "The name of a service comes first"],
 		[["metric-attributes", "requests", "attr.route=/pay", "shop"], "The name of a service comes first"],
+		[["trace-stats", "operation", "count", "status=error", "shop"], "The name of a service comes first"],
+		[["log-stats", "severity", "attr.a=1", "shop"], "The name of a service comes first"],
+		[["search-spans", "shop", "status=error", "cart"], "The service and the operation come first"],
+		[["search-traces", "shop", "GET", "/cart"], "The service and the operation come first"],
+		[["search-logs", "shop", "attr.a=1", "declined"], "The service and the text come first"],
 	] as const) expect(await runBotel(args, database)).toEqual({ code: 1, stdout: "", stderr: expect.stringContaining(known) })
 	// This is a text.
 	expect(await runBotel(["search-spans", "shop", "GET /cart?a=b"], database)).toEqual({ code: 0, stdout: "[]\n", stderr: "" })
