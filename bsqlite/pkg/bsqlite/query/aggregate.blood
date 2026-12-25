@@ -399,16 +399,20 @@ priv fn add_concat(spec: AggArg, v: Val, separator: Val, buf: Buf, count: u64, m
         if spec.separator is .Some { concat_value(separator, buf, mut aux.texts[ti], mut retained)? }
         else { charge(mut retained, 1)?; aux.texts[ti].push_byte(',') }
     }
-    concat_value(v, buf, mut aux.texts[ti], mut retained)?
+    if spec.func is .JsonArray {
+        let before = aux.texts[ti].len()
+        append_json_value(v, buf, mut aux.texts[ti])?
+        charge(mut retained, aux.texts[ti].len() - before)?
+    } else { concat_value(v, buf, mut aux.texts[ti], mut retained)? }
 }
 
 priv fn add_agg(spec: AggArg, v: Val, separator: Val, buf: Buf, coll: Collation, mut state: AggState, mut aux: AggAux, mut retained: u64) -> bool fails { Error } {
-    if v is .Null { return (spec.func is .Min | .Max) && state.best_tag == BEST_NONE }
+    if v is .Null && !(spec.func is .JsonArray) { return (spec.func is .Min | .Max) && state.best_tag == BEST_NONE }
     if spec.distinct && !add_distinct(v, buf, coll, mut state, mut aux, mut retained)? { return false }
     state.count += 1
     match spec.func {
         .Count => (),
-        .Concat => add_concat(spec, v, separator, buf, state.count, mut state, mut aux, mut retained)?,
+        .Concat | .JsonArray => add_concat(spec, v, separator, buf, state.count, mut state, mut aux, mut retained)?,
         .Sum | .Avg | .Total => add_number(mut state, v, buf),
         .Min | .Max => {
             if beats_state(v, buf, state, aux, spec.func, coll) {
@@ -447,6 +451,15 @@ priv fn group_result(a: AggState, func: Aggregate, aux: AggAux, mut tmp: std.byt
         if a.best_tag == BEST_INT { return Val.Int(a.isum) }
         if a.best_tag == BEST_REAL { return Val.Real(a.sum) }
         return lend_owned(aux.bests[a.best_id.to_u64() - 1], .Computed, mut tmp)?
+    }
+    if func is .JsonArray {
+        let at = tmp.len()
+        let bytes = if a.text_id == 0 { b"" } else { aux.texts[a.text_id.to_u64() - 1].view_of() }
+        if at + bytes.len + 2 > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+        tmp.push_byte('[')
+        tmp.push_bytes(bytes)
+        tmp.push_byte(']')
+        return Val.JsonText { off: at.to_u32(), len: (bytes.len + 2).to_u32() }
     }
     if func is .Concat {
         if a.count == 0 { return Val.Null }

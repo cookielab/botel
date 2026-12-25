@@ -339,22 +339,7 @@ priv fn eval_json(q: Query, row: RowView, f: JsonFn, args: [ExprId], mut tmp: st
         let x: Val = arg_at(q, row, args, 0, mut tmp)?
         let buf: Buf = row.buf(q, tmp)
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        if x is .Null {
-            out.push_str("null")
-            return computed_json(out.view_of(), mut tmp)?
-        }
-        if class_rank(x) == 3 { fail Error.Sql { at: 0 } }
-        if x is .JsonText {
-            let raw: Vec<u8> = j_arg_owned(x, buf)
-            if raw.len() > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
-            return computed_json(raw.view_of(), mut tmp)?
-        }
-        if x is .Int(i) { out.push_i64(i); return computed_json(out.view_of(), mut tmp)? }
-        if x is .Real(r) {
-            if std.f64.is_nan(r) { out.push_str("null") } else { fmt_real_literal(r, mut out) }
-            return computed_json(out.view_of(), mut tmp)?
-        }
-        j_encode_bounded(val_bytes(x, buf), mut out)?
+        append_json_value(x, buf, mut out)?
         return computed_json(out.view_of(), mut tmp)?
     }
     if f is .JsonArray {
@@ -815,4 +800,16 @@ priv fn eval_json_arrow(q: Query, row: RowView, op: u8, a: Val, b: Val, mut tmp:
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     j_write(doc, id, mut out)?
     computed_json(out.view_of(), mut tmp)?
+}
+
+
+priv fn append_json_value(x: Val, buf: Buf, mut out: std.bytes.Bytes) fails { Error } {
+    if x is .Null { out.push_str("null") }
+    else if class_rank(x) == 3 { fail Error.Sql { at: 0 } }
+    else if x is .JsonText { out.push_bytes(val_bytes(x, buf)) }
+    else if x is .Int(i) { out.push_i64(i) }
+    else if x is .Real(r) {
+        if std.f64.is_nan(r) { out.push_str("null") } else { fmt_real_literal(r, mut out) }
+    } else { j_encode_bounded(val_bytes(x, buf), mut out)? }
+    if out.len() > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
 }

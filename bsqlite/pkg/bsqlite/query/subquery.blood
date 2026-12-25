@@ -745,6 +745,7 @@ priv fn decorrelate(
         child.limit is .None && child.order.len() == 0 && !child.distinct {
         if !(child.exprs[child.cols[0].expr.raw].kind is .Agg) { return .None }
         let fallback: Val = match child.agg_args[0].func {
+            .JsonArray => return .None,
             .Count => Val.Int(0), .Total => Val.Real(0.0), .Avg | .Min | .Max | .Sum | .Concat => Val.Null,
         }
         grouped_agg = true

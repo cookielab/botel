@@ -143,9 +143,8 @@ priv fn parse_call(mut p: Parser, mut q: Query, name: str) -> ExprId fails { Err
     let at: u64 = p.peek().off
     p.expect_punct('(')?
     if name_eq(name, "string_agg") { return parse_aggregate(mut p, mut q, .Concat, true)? }
-    if name_eq(name, "json_group_array") || name_eq(name, "json_group_object") {
-        let two: bool = name_eq(name, "json_group_object")
-        let id: ExprId = parse_aggregate(mut p, mut q, if two { .Concat } else { .Sum }, two)?
+    if name_eq(name, "json_group_object") {
+        let id = parse_aggregate(mut p, mut q, .Concat, true)?
         q.has_ordered_agg = true
         return id
     }

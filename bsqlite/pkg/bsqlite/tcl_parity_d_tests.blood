@@ -42,13 +42,13 @@ test "tcl_parity_d: zero-arg printf/format and json_group aggregate classificati
         assert tp_rows(mut db, "SELECT concat()") == "ERR:Sql"
         assert tp_prep_err(mut db, "SELECT concat()") == "ERR:Sql"
 
-        // Valid json_group_array / json_group_object forms report Unsupported (not Sql).
+        assert tp_rows(mut db, "SELECT json_group_array(a) FROM t") == "[1,2]"
+        assert tp_rows(mut db, "SELECT json_group_array(DISTINCT b) FROM t") == "[\"x\",\"y\"]"
+        assert tp_rows(mut db, "SELECT json_group_array(ALL a) FROM t WHERE 0") == "[]"
+        assert tp_rows(mut db, "SELECT json_group_array(NULL) FILTER (WHERE a=1) FROM t") == "[null]"
+        assert tp_rows(mut db, "SELECT json_group_array(json_array(a)) FROM t") == "[[1],[2]]"
         let valid_jg: [str] = [
-            "SELECT json_group_array(a) FROM t",
-            "SELECT json_group_array(DISTINCT a) FROM t",
-            "SELECT json_group_array(ALL a) FROM t",
             "SELECT json_group_array(a ORDER BY b) FROM t",
-            "SELECT json_group_array(a) FILTER (WHERE a > 0) FROM t",
             "SELECT json_group_array(a) OVER () FROM t",
             "SELECT json_group_object(b, a) FROM t",
             "SELECT json_group_object(ALL b, a) FROM t",
