@@ -40,6 +40,8 @@ priv fn trace_id() -> Param { required("traceId", "Full 32-character hex trace I
 
 priv fn span_id() -> Param { required("spanId", "Full 16-character hex span ID.") }
 
+priv fn event_id() -> Param { required("eventId", "ID of the error: lastEventId of a group, or eventId from botel_search_errors.") }
+
 priv fn service() -> Param { text("service", "Filter by OTel service name (e.g. 'my-app').") }
 
 priv fn status() -> Param {
@@ -75,7 +77,7 @@ priv const STATUS: str = "botel_status"
 /// The one whose route answers with a text instead of JSON.
 priv const GET_DOC: str = "botel_get_doc"
 
-/// Motel's tools, in its order, and those for metrics before the ones for documents.
+/// Motel's tools, in its order, and those for metrics and errors before the ones for documents.
 priv fn tools() -> Vec<Tool> {
     [
         Tool {
@@ -85,7 +87,7 @@ priv fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "botel_services",
-            about: "List every OTel service name that has sent traces, logs or metrics recently. Use this to discover what's being observed before narrowing down with botel_search_traces or botel_search_logs.",
+            about: "List every OTel service name that has sent traces, logs, metrics or errors recently. Use this to discover what's being observed before narrowing down with botel_search_traces or botel_search_logs.",
             path: "/api/services",
         },
         Tool {
@@ -288,6 +290,38 @@ priv fn tools() -> Vec<Tool> {
             ],
         },
         Tool {
+            name: "botel_error_groups",
+            about: "List the errors that applications with a Sentry SDK have sent, grouped by where they were thrown, the group with the latest error first. Call this first for 'what is failing'. Each group has type, message, place in the code, count, how many nobody caught (unhandledCount), first and last time, and lastEventId for botel_get_error. pageOrigin says which web page sent the latest one. Only errors sent through a Sentry SDK are here: for failed spans and error logs use botel_search_traces and botel_search_logs.",
+            path: "/api/errors",
+            params: [service(), text("groupId", "Only this group."), text("lookback", "Time window to look back, e.g. '15m', '1h', '7d'. No maximum. Default 24h."), limit()],
+        },
+        Tool {
+            name: "botel_search_errors",
+            about: "List single errors, newest first, without their stack traces. Pass groupId to see how the errors of one group differ, or traceId to see what failed in a trace, in every service that took part.",
+            path: "/api/errors/events",
+            params: [
+                service(),
+                text("groupId", "Only errors of this group from botel_error_groups."),
+                text("traceId", "Only errors of this trace."),
+                text("spanId", "Only errors of this span. Pass its traceId too, which is much faster."),
+                text("lookback", "Time window to look back, e.g. '15m', '1h', '7d'. No maximum. Default 24h."),
+                limit(),
+                cursor(),
+            ],
+        },
+        Tool {
+            name: "botel_get_error",
+            about: "Fetch what matters of one error, short enough to read: the exceptions with their causes, each with its frames from where it was thrown, source lines and variables, then breadcrumbs, request, user, tags, contexts and extra. The first exception is the one that was reported, and the ones after it caused it, so the root cause is often the last. leftOut names what was cut. If isTraceStored is true, continue with botel_get_trace and its traceId to see the request that failed and what other services did.",
+            path: "/api/errors/events/{eventId}/brief",
+            params: [event_id()],
+        },
+        Tool {
+            name: "botel_get_whole_error",
+            about: "Fetch one error exactly as the SDK sent it, which can be megabytes. Use this only if leftOut of botel_get_error names something that you need.",
+            path: "/api/errors/events/{eventId}",
+            params: [event_id()],
+        },
+        Tool {
             name: "botel_docs_index",
             about: "List the documentation pages bundled with Botel, such as the debug workflow and Effect guide. Use this before botel_get_doc if you are unsure which docs are available.",
             path: "/api/docs",
@@ -314,7 +348,8 @@ priv fn advice(tool: Tool) -> str {
         "botel_get_span" => "It is a single span, so no tool returns less of it.",
         "botel_search_spans" => "Use a smaller limit or more filters.",
         "botel_metric_series" => "Use a longer step or a smaller limit.",
-        "botel_search_traces" | "botel_search_logs" | "botel_get_trace_logs" | "botel_get_span_logs" => "Use a smaller limit, and cursor for the rest.",
+        "botel_get_whole_error" => "botel_get_error has what matters of it.",
+        "botel_search_traces" | "botel_search_logs" | "botel_search_errors" | "botel_get_trace_logs" | "botel_get_span_logs" => "Use a smaller limit, and cursor for the rest.",
         _ => "Use a smaller limit.",
     }
 }

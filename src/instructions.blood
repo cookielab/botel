@@ -4,7 +4,7 @@ namespace botel
 pub fn instructions(config: Config) -> str {
     let url = address(config.host, config.port)
     """
-    Botel is a local OpenTelemetry server for traces, logs and metrics. Use it for OTLP/HTTP ingestion and as a runtime evidence loop for debugging.
+    Botel is a local OpenTelemetry server for traces, logs and metrics, which also takes the errors of Sentry SDKs. Use it for OTLP/HTTP ingestion and as a runtime evidence loop for debugging.
 
     Base URL: $url
 
@@ -13,6 +13,7 @@ pub fn instructions(config: Config) -> str {
     - Logs: POST $url/v1/logs
     - Metrics: POST $url/v1/metrics
     - Content-Type: application/json or application/x-protobuf, also with Content-Encoding: gzip
+    - Sentry SDKs: the DSN ${url.replace("://", "://<service>@")}/1
     - No auth required
 
     Query endpoints:
@@ -36,6 +37,10 @@ pub fn instructions(config: Config) -> str {
     - Metrics that exist: GET $url/api/metrics
     - Attributes of a metric: GET $url/api/metrics/attributes?name=<metric>
     - A metric over time: GET $url/api/metrics/series?name=<metric>&groupBy=attr.<key>
+    - Groups of errors, latest first: GET $url/api/errors
+    - Single errors: GET $url/api/errors/events?groupId=<group-id>, or ?traceId=<trace-id>
+    - What matters of one error, with stack traces: GET $url/api/errors/events/<event-id>/brief
+    - One error as it was sent, up to megabytes: GET $url/api/errors/events/<event-id>
     - OpenAPI: GET $url/openapi.json
     - Docs: GET $url/api/docs
 
@@ -49,7 +54,7 @@ pub fn instructions(config: Config) -> str {
 
     Debug workflow (hypothesis-driven):
 
-    1. Start Botel, or find the one that runs: botel start
+    1. Start Botel, or find the one that runs: botel start. If the application has a Sentry SDK, read its errors first: botel errors, then botel error <event-id>
     2. Generate 3-5 hypotheses about why the bug occurs before touching code.
     3. Add temporary instrumentation to confirm or reject all hypotheses.
        - Use whatever tracing/logging the codebase already has (spans, structured logs, annotations).
@@ -79,7 +84,7 @@ pub fn instructions(config: Config) -> str {
     - Use attr.<key>=<value> for an exact attribute match, attrContains.<key>=<substring> for a case-insensitive substring of at most 200 characters in the first 300,000 of the value.
     - /api/logs supports severity=ERROR|WARN|INFO|DEBUG|TRACE and a case-insensitive search for words in the body.
     - /api/spans/search supports traceId to scope to one trace.
-    - Lists look back one hour by default. lookback=1d is the most, except for metrics and the logs of one trace or span, which may be of any age.
+    - Lists look back one hour by default. Errors look back one day. lookback=1d is the most, except for metrics, errors and the logs of one trace or span, which may be of any age.
     - Metrics take attr.<key>=<value>, but not attrContains. Percentiles of histograms are estimates from their buckets, and one named in atLeast can be higher.
     - Lists of traces and logs include meta.nextCursor. Pass it as cursor for the next page while meta.truncated is true.
     """

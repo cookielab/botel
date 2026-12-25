@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/client"
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio"
 import { expect, onTestFinished, test } from "vitest"
 import { binary, environment, startBotel, temporaryDatabase } from "./botel.ts"
+import { envelope, sendEnvelope } from "./sentry.ts"
 
 /** Starts `botel mcp` for the servers of a state directory, with the official client. */
 const connect = async (databasePath: string, settings: Record<string, string> = {}) => {
@@ -22,6 +23,9 @@ const connect = async (databasePath: string, settings: Record<string, string> = 
 	return { client, call }
 }
 
+const EVENT = "e".repeat(32)
+const TRACE = "a".repeat(32)
+
 const seed = async (url: string) => {
 	const time = `${Date.now() - 1000}000000`
 	const attributes = [{ key: "service.name", value: { stringValue: "shop" } }, { key: `odd "k" &=%é`, value: { stringValue: "a+b {c}" } }]
@@ -32,9 +36,11 @@ const seed = async (url: string) => {
 	await send("/v1/logs", { resourceLogs: [{ resource: { attributes }, scopeLogs: [{ logRecords }] }] })
 	const dataPoints = [{ timeUnixNano: time, asInt: 7, attributes: [{ key: "queue", value: { stringValue: "mail" } }] }]
 	await send("/v1/metrics", { resourceMetrics: [{ resource: { attributes }, scopeMetrics: [{ metrics: [{ name: "waiting", gauge: { dataPoints } }] }] }] })
+	const event = { contexts: { trace: { trace_id: TRACE } }, exception: { values: [{ type: "TypeError", value: "no user", stacktrace: { frames: [{ filename: "/a.js", function: "load", lineno: 5, in_app: true }] } }] }, modules: { a: "1" } }
+	expect((await sendEnvelope(url, envelope({ event_id: EVENT }, [{ type: "event" }, event])))[0]).toBe(200)
 }
 
-test("the official client lists 22 tools and gets an answer from each", async () => {
+test("the official client lists 26 tools and gets an answer from each", async () => {
 	const database = temporaryDatabase()
 	const { url } = await startBotel(database)
 	await seed(url)
@@ -62,13 +68,17 @@ test("the official client lists 22 tools and gets an answer from each", async ()
 		metrics: [{ service: "shop" }, expect.objectContaining({ data: [expect.objectContaining({ name: "waiting" })] })],
 		metric_attributes: [{ name: "waiting", key: "queue" }, expect.objectContaining({ data: [{ key: "queue", valueCount: 1, values: [{ value: "mail", count: 1 }] }] })],
 		metric_series: [{ name: "waiting", groupBy: "attr.queue", ...odd, step: "1h", limit: 5 }, expect.objectContaining({ data: [expect.objectContaining({ groups: [expect.objectContaining({ group: "mail" })] })] })],
+		error_groups: [{ service: "shop", lookback: "7d" }, expect.objectContaining({ data: [expect.objectContaining({ type: "TypeError", culprit: "load (/a.js:5)", lastEventId: EVENT })] })],
+		search_errors: [{ traceId: TRACE, cursor: null }, expect.objectContaining({ data: [expect.objectContaining({ eventId: EVENT, traceId: TRACE })] })],
+		get_error: [{ eventId: EVENT }, { data: expect.objectContaining({ exceptions: [expect.objectContaining({ frames: [{ at: "load (/a.js:5)", isApp: true }] })], leftOut: ["modules"], isTraceStored: false }) }],
+		get_whole_error: [{ eventId: EVENT }, { data: expect.objectContaining({ event: expect.objectContaining({ modules: { a: "1" } }) }) }],
 		docs_index: [{}, { docs: [expect.objectContaining({ name: "debug" }), expect.objectContaining({ name: "effect" }), expect.objectContaining({ name: "blood" })] }],
 		get_doc: [{ name: "debug" }, { data: expect.stringContaining("# Botel debug") }],
 		openapi: [{}, expect.objectContaining({ openapi: "3.1.0" })],
 	}
 	const { tools } = await client.listTools()
 	expect(tools.map((tool) => tool.name)).toEqual(Object.keys(calls).map((name) => `botel_${name}`))
-	expect(tools).toHaveLength(22)
+	expect(tools).toHaveLength(26)
 	for (const [name, [args, answer]] of Object.entries(calls)) expect({ name, ...(await call(name, args)) }).toEqual({ name, answer, isError: false })
 }, 20_000)
 
