@@ -897,7 +897,7 @@ priv fn try_build_index_step_many(q: Query, schema: Schema, tidx: u64, hint: Ind
     if keys.len == 0 { return .None }
     let table: Table = schema.tables[tidx]
     let .Some(pm) = find_best_join_probe(schema, table, hint, keys) else { return .None }
-    if !should_use_join_probe(pm, keys.len, outer_est, inner_est) { return .None }
+    if !(hint is .Force) && !should_use_join_probe(pm, keys.len, outer_est, inner_est) { return .None }
     if pm.target is .Rowid {
         let ki: u64 = pm.key_idxs[0].to_u64()
         let k: JoinKey = keys[ki]

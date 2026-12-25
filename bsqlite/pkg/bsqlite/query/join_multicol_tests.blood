@@ -550,3 +550,20 @@ test "multi-column join late-NaN pre-scan skips key 1 allocation and budget" {
         assert !matched && probes[0].key_buf.len() == 0 && probes[0].key_peak == 0 && acc.tvf_retained == 0
     }
 }
+
+test "join hints bind the named index and respect left join null extension" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE s(t TEXT,id TEXT,up TEXT,st TEXT,ms INTEGER);
+            INSERT INTO s VALUES ('t','1',NULL,'ok',1),('t','2','1','error',2),('t','3','2','ok',3);
+            CREATE INDEX a ON s(ms) WHERE st='error';
+            CREATE INDEX b ON s(t,up) WHERE st='error';
+            CREATE INDEX c ON s(t,up)")?
+        assert r9_sql("/db", "SELECT p.id FROM s p INDEXED BY a LEFT JOIN s q ON q.t=p.t WHERE p.st='error'")? == "2\n2\n2\n"
+        assert r9_sql("/db", "SELECT p.id FROM s p CROSS JOIN s q INDEXED BY b ON q.t=p.t AND q.up=p.id AND q.st='error'")? == "1\n"
+        assert r9_sql("/db", "SELECT p.id FROM s p JOIN s q INDEXED BY c ON q.t=p.t AND q.up=p.id")? == "1\n2\n"
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        assert (try db.query("SELECT p.id FROM s p LEFT JOIN s q INDEXED BY b ON q.up=p.id WHERE q.st='error'")) is .Err(.Unsupported)
+        assert (try db.query("SELECT p.id FROM s p JOIN s q INDEXED BY b ON q.up=p.id WHERE p.st='error'")) is .Err(.Unsupported)
+    }
+}

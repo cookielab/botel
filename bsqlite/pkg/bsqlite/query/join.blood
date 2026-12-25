@@ -504,14 +504,14 @@ priv fn match_index_prefix(table: Table, terms: [IndexKey], keys: [JoinKey]) -> 
 priv fn find_best_join_probe(schema: Schema, table: Table, hint: IndexHint, keys: [JoinKey]) -> Option<ProbeMatch> {
     for j in 0..keys.len {
         let k: JoinKey = keys[j]
-        if is_src_rowid_local(table, k.right.to_u64()) && k.can_probe_int() {
+        if !(hint is .Force) && is_src_rowid_local(table, k.right.to_u64()) && k.can_probe_int() {
             return .Some(ProbeMatch { target: .Rowid, eq_count: 1, key_idxs: [j.to_u32(), 0, 0, 0] })
         }
     }
-    if hint is .Table || hint is .Force { return .None }
+    if hint is .Table { return .None }
     let best: Option<ProbeMatch> = .None
     let best_sc: u64 = 0
-    if table.without_rowid {
+    if table.without_rowid && !(hint is .Force) {
         if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
             let (eq, idxs) = match_index_prefix(table, cluster.terms.view_of(), keys)
             if eq > 0u8 {
@@ -524,7 +524,9 @@ priv fn find_best_join_probe(schema: Schema, table: Table, hint: IndexHint, keys
     }
     for i in 0..schema.indexes.len() {
         let ix: DbIndex = schema.indexes[i]
-        if !usable_table_index(ix, table) { continue }
+        if hint is .Force(name) {
+            if !name_eq(name, ix.name) || !name_eq(table.name, ix.table) { continue }
+        } else if !usable_table_index(ix, table) { continue }
         let (eq, idxs) = match_index_prefix(table, ix.layout.keys.view_of(), keys)
         if eq == 0u8 { continue }
         let unique_full = ix.unique && eq.to_u64() == ix.layout.keys.len()
@@ -1495,6 +1497,15 @@ priv fn consider_secondary_index(q: Query, t: TableRef, schema: Schema, table: T
 }
 
 priv fn plan_src_access_with_rows(q: Query, t: TableRef, schema: Schema, table_idx: u64, table: Table, hint: IndexHint, start: u64, exprs: [ExprId], range: RowRange, table_rows: u64, index_ids: [u64], use_index_ids: bool) -> SourceEstimate {
+    if hint is .Force(name) {
+        for i in 0..schema.indexes.len() {
+            let ix = schema.indexes[i]
+            if !name_eq(ix.table, table.name) || !name_eq(ix.name, name) { continue }
+            let tail: IndexTail = if table.without_rowid { .Primary(i) } else { .Rowid }
+            let plan = IndexPlan { root: ix.root, arity: ix.layout.arity, access: .All, tail }
+            return SourceEstimate { access: .IndexScan(plan, false, false), est_rows: table_rows, table_rows, selective: false }
+        }
+    }
     let bounded_lo: bool = range.lo != std.i64.MIN
     let bounded_hi: bool = range.hi != std.i64.MAX
     if bounded_lo || bounded_hi {
@@ -1545,7 +1556,7 @@ priv fn plan_src_access(mut p: Pager, q: Query, t: TableRef, schema: Schema, tab
     if range.lo > range.hi {
         return SourceEstimate { access: .Empty, table_rows: 0, est_rows: 0, selective: true }
     }
-    if range.lo == range.hi {
+    if range.lo == range.hi && !(hint is .Force) {
         return SourceEstimate { access: .RowidPoint(range.lo), table_rows: 1, est_rows: 1, selective: true }
     }
     let table_rows: u64 = estimate_table_rows(mut p, table.root)?
