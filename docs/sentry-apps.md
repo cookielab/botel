@@ -16,7 +16,7 @@ http://shop@127.0.0.1:27686/1
 
 ## A page and a service in one trace
 
-This is a whole app: a page with two buttons, and a service that refuses the larger order. It needs Node.js 22 or newer. Put these four files into an empty directory.
+This is a whole app: a page with two buttons, and a service that refuses the larger order. It needs Node.js 22.12 or newer. Put these four files into an empty directory.
 
 `index.html` is the page:
 
@@ -108,6 +108,8 @@ npx vite --port 5173 --strictPort
 
 Open <http://localhost:5173> and click both buttons. The SDKs send within about 5 seconds.
 
+Click each only once for now. SDKs drop an error that is the same as the one before, so a second click on "Buy for 500" is a failed trace without an error.
+
 ## Look at it
 
 **In the browser**, open <http://127.0.0.1:27686/errors>. There are two errors: "no receipt" from the page and "card declined" from the service. Open the second one. It shows the line in `service.mjs`, and **Show in the trace** opens its span `charge card`. A few rows above is the span `buy`, which is the click in the page that caused it.
@@ -127,30 +129,34 @@ botel trace <trace-id>
 
 ## In your own app
 
-- **The page needs all four options** of `Sentry.init` above. Without `browserTracingIntegration` it sends errors, but no trace.
+- **The page needs all four options** of `Sentry.init` above. Without `browserTracingIntegration` it sends errors and its own spans such as `buy`, but no page loads and no requests, and the service begins a trace of its own.
 - **A service on another origin has to allow `sentry-trace` and `baggage`**, as above. Otherwise the browser blocks the request itself. Name in `tracePropagationTargets` only services that do.
 - **A service with OpenTelemetry** reads `traceparent`. Add `propagateTraceparent: true` to the `Sentry.init` of whoever calls it, and `traceparent` to the headers that it allows. It sends its own spans to `http://127.0.0.1:27686/v1/traces`. The other way round, `@sentry/node` reads only `sentry-trace`, so a caller with OpenTelemetry begins another trace there.
 - **Logs** need the option `enableLogs: true` and are sent with `Sentry.logger.info("...")`. One that is written while a request is handled belongs to its trace. The page of the trace shows it under **Logs**, and so does `botel trace-logs <trace-id>`. `Sentry.metrics.count("orders", 1)` sends a metric.
 - **A name that a DSN can't have**, such as `web-shop`, is another option. It wins over the one in the DSN, which stays as it is. Tags are for errors and transactions, and attributes for the rest: `initialScope: { tags: { "service.name": "web-shop" }, attributes: { "service.name": "web-shop" } }`.
-- **A short script** has to call `await Sentry.close()` at its end, or what waits is lost.
+- **A script that calls `process.exit()`** loses what waits, also its error. Call `await Sentry.close()` before. One that just ends loses nothing.
 - **SDKs for other languages** take the same DSN. We have tested the one for Python.
 - **Use it only in development.** Read the DSN from the environment, so that production keeps its own.
 - Sessions, replays, profiles, attachments and source maps are not stored. In a minified build, stack traces have the names and lines of that.
 
 ## What personal data arrives
 
-**The SDKs send personal data by default, and Botel stores it as it is.** It stays in the database on your machine until it expires, after a week unless you changed that. This is what they sent in a test, a `POST` with an error and with tracing on:
+**The SDKs send personal data by default, and Botel stores it as it is.** It stays in the database on your machine until it expires, after a week unless you changed that. This is what arrived in a test with tracing on, where a page and services got a request with a query, cookies, an `Authorization` header and a JSON body, and failed:
 
-| SDK | By default | With the settings below |
+| SDK | By default | What stays with the settings below |
 |---|---|---|
-| `@sentry/browser` 11 | The address with its query, the user agent | The user agent, on the spans of web vitals such as `Largest contentful paint` |
-| `@sentry/browser` 10 | The same | The user agent |
-| `@sentry/node` 11 | Cookies and all other headers, the address with its query, the IP address of the caller, the user agent, the name of the machine | The user agent |
-| `@sentry/node` 10 | The same and the body of the request. A cookie named `sid` was not hidden | The body, the IP address, the user agent |
-| `sentry-sdk` 3.1 for Python | Cookies and all other headers, the body, the address with its query, the IP address, the user agent, the name of the machine, local variables, the arguments of the command | The user agent and the arguments, on spans |
-| `sentry-sdk` 2.78 for Python | The same, but cookies only if a local variable has them | Nothing of that |
+| `@sentry/browser` 11 | The addresses of the page and of its requests with their queries, the user agent | The user agent, on the spans of web vitals such as `Largest contentful paint` |
+| `@sentry/browser` 10 | The same | The user agent, and the queries of requests, in the breadcrumbs |
+| `@sentry/node` 11 | Cookies and other headers, the address with its query, the IP address of the caller, the user agent, the name of the machine, and the body, unless the service reads it with `for await` | The user agent and the IP address of whoever connects. With Fastify the query, in `url.path` |
+| `@sentry/node` 10 | The same, also cookies and headers with secrets | The same as for 11, the IP address in `X-Forwarded-For`, and the body |
+| `sentry-sdk` 3.1 for Python | Cookies and other headers, the address with its query, the IP address, the user agent, the name of the machine, the body, local variables, the arguments of the command | The user agent and the arguments, on spans |
+| `sentry-sdk` 2.78 for Python | The same without cookies and the IP address | Nothing of that |
 
-The body was JSON, and Python sent it with Flask. Otherwise the SDKs hide what looks like a password or a token, by its name only. Error messages, breadcrumbs, and what the app sets itself, such as with `setUser`, are always sent.
+The services in JavaScript used `node:http`, Express and Fastify, and those in Python Flask.
+
+**Passwords and tokens can be stored as plain text.** Most SDKs leave out headers and cookies whose names look like a secret, such as `Authorization` and `session`. `@sentry/node` 10 doesn't. **A `password` in the body was stored by all four SDKs for services**, by the older one for Python as a local variable.
+
+**These always stay**, whatever you set: error messages, the lines of source code around an error in a service, what an app in JavaScript writes to the console, and what it sets itself, such as with `setUser`.
 
 Add these to the options that you have:
 
@@ -180,5 +186,4 @@ To see all that an error has, run `botel whole-error <event-id>`. Look at the at
 - **Nothing arrives.** Compare the address in the DSN with the `url` of `botel status`. Then look at the requests to `/api/1/envelope/` in the network panel of the browser. For a service, add `debug: true` to `Sentry.init`.
 - **The answer is 403.** Only pages on `localhost` and private addresses may send. For a page on `https://shop.test`, set `BOTEL_TRUSTED_HOSTS=shop.test` and run `botel restart`. No page can read anything from Botel.
 - **The page may not connect.** If it has a content security policy, add `http://127.0.0.1:27686` to its `connect-src`.
-- **An error comes only once.** SDKs drop one that is the same as the one before.
 - **In a container**, `127.0.0.1` is the container. Use an address under which it reaches the machine, such as `host.docker.internal`. Botel listens on other addresses than `127.0.0.1` only with `BOTEL_OTEL_HOST=0.0.0.0`, and then the whole network can read it.
