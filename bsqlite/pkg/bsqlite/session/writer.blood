@@ -2,7 +2,7 @@
 namespace bsqlite;
 
 priv fn require_writer(mut s: Session) fails { Error } {
-    if !writer_access(s.pager.lease.access) {
+    if s.settings.query_only || !writer_access(s.pager.lease.access) {
         s.pager.err_primary = ABI_READONLY
         fail Error.Transaction
     }
@@ -458,6 +458,10 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
         .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList => {
             foreign_report(mut s, op, labels, mut out)?
         }
+        .MmapSize | .SetMmapSize => {
+            if op is .SetMmapSize(n) { set_main_map(mut s.pager, n) }
+            pragma_output(op, [.Int(s.pager.map_limit.to_i64())], labels, mut out)?
+        }
         .CacheSize | .SetCacheSize(_) => cache_pragma(mut s.pager, op, labels, mut out)?,
         .BusyTimeout => pragma_output(op, [.Int(s.pager.busy_timeout_ms)], labels, mut out)?,
         .SetBusyTimeout(ms) => {
@@ -578,6 +582,17 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
             }
             local_pragma(.JournalMode, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
         }
+        .WalStatus => {
+            let log = -1i64
+            let installed = -1i64
+            if s.pager.snap.base is .Wal(wal) {
+                log = wal.committed.frames.to_i64()
+                installed = if wal.shared is .Some {
+                    read_shm_u32(mut s.pager, GUARD_SHM_BACKFILL)?.to_i64()
+                } else if wal.installed is .Through(_, n) { n.to_i64() } else { 0i64 }
+            }
+            pragma_output(op, [.Int(0), .Int(log), .Int(installed)], labels, mut out)?
+        }
         .WalCheckpoint(kind) => {
             if in_transaction(s.pager) { fail Error.Transaction }
             let log: i64 = -1
@@ -587,6 +602,10 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
                 let done = checkpoint(mut s.pager, kind)?
                 log = done.log
                 installed = done.installed
+                if log == installed && log > 0 && s.settings.journal_limit >= 0 &&
+                    32 + log.to_u64() * (page_size(s.pager) + 24) > s.settings.journal_limit.to_u64() {
+                    let _ = try_truncate_after_passive(mut s.pager)?
+                }
             }
             pragma_output(op, [.Int(0), .Int(log), .Int(installed)], labels, mut out)?
         }

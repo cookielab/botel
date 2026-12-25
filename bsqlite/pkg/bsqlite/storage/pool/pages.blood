@@ -203,7 +203,7 @@ priv fn read_run(mut p: Pager, tag: Tag, at: VisibilityAt, ahead: Lookahead) -> 
 /// A stored committed version: a byte offset into a private volume's
 /// memory (no file) or into an open descriptor.
 @derive(Copy)
-priv struct Stored { priv file: Option<FileRef>, priv offset: u64 }
+priv struct Stored { priv map: u64 = 0, priv limit: u64 = 0, priv file: Option<FileRef>, priv offset: u64 }
 
 // The descriptor and byte offset of a stored committed version. The open
 // descriptor keeps its identity; unpinned fills recheck the lease after a read.
@@ -219,11 +219,15 @@ priv fn stored_at(p: Pager, tag: Tag) -> Stored fails { Error } {
         _ => fail Error.Corrupt
     }
     if slot is .None { fail Error.Io }
+    if tag.version is .Main && p.main_map != 0 && (p.read_lock_held || pinned_rollback_read(p) || exclusive_wal(p)) {
+        return Stored { map: p.main_map, limit: std.num.min(p.map_limit, p.snap.main_bytes), file: slot, offset }
+    }
     Stored { file: slot, offset }
 }
 
 /// Replace `dst` with `len` stored bytes.
 priv fn read_stored(memory: MemoryBase, at: Stored, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if mapped_read(at, len, mut dst) { return }
     match at.file {
         .Some(file) => read_slot(file, at.offset, len, mut dst)?,
         .None => memory.read(at.offset, len, mut dst)?,
@@ -668,4 +672,59 @@ priv fn edit_slab_page(mut p: Pager, move w: WriteTicket, id: PageId, op: SlabOp
     p.pool.frames[frame.slot.raw] = .Some(stamped_unchecked_frame(f, stamp))
     p.mutation = stamp
     Ticket { slot: frame.slot, tag: frame.tag, incarnation: frame.incarnation, content: stamp }
+}
+
+/// Only the main file is mapped. A committed page must still resolve through
+/// the WAL/rollback snapshot before its bytes can be copied into a frame.
+priv const MAIN_MAP_KEY: std.hot.BoxKey<std.SharedReadMap> = std.hot.box_key<std.SharedReadMap>()
+
+priv fn close_main_map(mut p: Pager) {
+    if p.main_map != 0 {
+        match std.hot.try_box_lease(p.main_map, MAIN_MAP_KEY) {
+            .Busy | .Invalid => (),
+            .Claimed(pair) => {
+                let (lease, map) = move pair
+                let _ = (try std.SharedReadMap.close(move map)).ok()
+                std.hot.box_retire(move lease)
+            }
+        }
+        p.main_map = 0
+    }
+}
+
+priv fn set_main_map(mut p: Pager, size: i64) needs { std.sys.Fs } {
+    close_main_map(mut p)
+    p.map_limit = 0
+    if size <= 0 { return }
+    let .Some(file) = p.files.main else { return }
+    if file.raw < 0 { return }
+    let fd = std.os.from_raw(file.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    match move (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
+        .Err(_) => return,
+        .Ok(map) => {
+            if !map.is_live() {
+                let _ = (try std.SharedReadMap.close(move map)).ok()
+                return
+            }
+            match std.hot.try_box_new_shared_with_key(move map, MAIN_MAP_KEY) {
+                .Ok(id) => { p.main_map = id; p.map_limit = size.to_u64() }
+                .Err(unused) => { let _ = (try std.SharedReadMap.close(move unused)).ok() }
+            }
+        }
+    }
+}
+
+priv fn mapped_read(at: Stored, len: u64, mut dst: std.bytes.Bytes) -> bool {
+    if at.map == 0 || at.offset + len > at.limit { return false }
+    match std.hot.try_box_lease(at.map, MAIN_MAP_KEY) {
+        .Claimed(pair) => {
+            let (lease, map) = move pair
+            dst.resize(len, 0)
+            let copied = map.copy_out(at.offset, mut dst.slice_mut(0, len))
+            std.hot.box_restore(move lease, move map)
+            copied == len
+        }
+        .Busy | .Invalid => false,
+    }
 }

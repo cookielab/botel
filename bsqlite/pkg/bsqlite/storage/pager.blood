@@ -163,7 +163,10 @@ pub enum SyncPolicy { Default, WalPending, AppleWal, Off, Normal, Full, Extra }
 @derive(Copy, Eq)
 pub enum Checkpoint { Passive, Full, Restart, Truncate }
 @derive(Copy)
-priv struct Settings { priv sync: SyncPolicy = .Default, priv threshold: u64 = 1000, priv fullfsync: bool = false, priv exclusive: bool = false, priv temp_store: u8 = 0 }
+priv struct Settings {
+    priv query_only: bool = false,
+    priv journal_limit: i64 = -1,
+    priv sync: SyncPolicy = .Default, priv threshold: u64 = 1000, priv fullfsync: bool = false, priv exclusive: bool = false, priv temp_store: u8 = 0 }
 
 @derive(Copy)
 priv struct FileRef {
@@ -254,6 +257,8 @@ priv struct ProofWork {
 priv struct IdleAppend { pub gen: Epoch, pub frames: u32, pub index: u64 }
 
 pub struct Pager {
+    priv main_map: u64 = 0,
+    priv map_limit: u64 = 0,
     priv progress: u64 = 0,
     // Only a stepped execution must cap every fully owned record. The
     // legacy streaming interfaces can still visit larger payloads.
