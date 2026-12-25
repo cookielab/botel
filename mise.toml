@@ -60,7 +60,7 @@ npm exec --yes --ignore-scripts --package=@kitlangton/motel@0.2.8 \
 """
 
 [tasks.bench-stacks]
-description = "Compare Botel, Motel, Grafana LGTM, Jaeger and OpenObserve in Docker Compose"
+description = "Benchmark OTLP latency, throughput, CPU and RAM in Docker Compose"
 depends = ["build"]
 run = [
   "npm install --prefix build/bench-motel --no-save --ignore-scripts --no-audit --no-fund @kitlangton/motel@0.2.8 effect@4.0.0-beta.90 @effect/platform-node-shared@4.0.0-beta.90",

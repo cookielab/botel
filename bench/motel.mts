@@ -8,9 +8,10 @@ import { join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { LogItem, SpanItem } from "../web/src/domain.ts"
-import { ingest, median, request, targetLogs, targetSpans, total } from "./workload.mts"
+import { ingest, median, payloads, request, targetLogs, targetSpans, total } from "./workload.mts"
 
 const limit = 100
+const data = payloads()
 
 async function search<T>(url: string, matches: string[], key: (item: T) => string, warmups = 3, samples = 11) {
 	const expected = matches.slice(-limit).reverse()
@@ -69,8 +70,8 @@ async function run(name: Server) {
 			}
 			await sleep(50)
 		}
-		const logs = await ingest(url, "logs")
-		const spans = await ingest(url, "traces")
+		const { rate: logs } = await ingest(url, "logs", data)
+		const { rate: spans } = await ingest(url, "traces", data)
 		const logSearch = await search<LogItem>(`${url}/api/logs/search?body=target&service=bench-api`, targetLogs, log => log.body)
 		const query = `${url}/api/spans/search?operation=search.target&parentOperation=request.root`
 		const id = (item: SpanItem) => item.span.spanId

@@ -3,11 +3,19 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
-import type { LogItem, TraceItem } from "../web/src/domain.ts"
-import { ingest, median, request, spanId, targetLogs, total, traceId, traceSize } from "./workload.mts"
+import type { LogItem, MetricSeriesItem, SpanItem, TraceItem } from "../web/src/domain.ts"
+import { gauge, lastSample, samples, series, writeMetrics } from "../web/bench/metrics.mts"
+import { resources } from "./resources.mts"
+import { ingest, median, payloads, request, spanId, targetLogs, targetSpans, total, traceId, traceSize, writeBatches } from "./workload.mts"
 
-const servers = ["botel", "motel", "lgtm", "jaeger", "openobserve"] as const
-type Server = typeof servers[number]
+const servers = {
+	traces: ["botel", "motel", "lgtm", "jaeger", "openobserve"],
+	logs: ["botel", "motel", "lgtm", "openobserve"],
+	metrics: ["botel", "victoriametrics", "lgtm", "openobserve"],
+} as const
+type Signal = keyof typeof servers
+type Server = typeof servers[Signal][number]
+const rounds = 8
 const project = `botel-bench-${randomUUID()}`
 const password = `${randomUUID()}Aa1!`
 const auth = { authorization: `Basic ${Buffer.from("bench@example.com:" + password).toString("base64")}` }
@@ -36,16 +44,47 @@ type Backend = {
 	url: string
 	logs?: Read
 	logCount?: () => Promise<number>
-	trace: (id: string) => ReturnType<Read>
+	trace?: (id: string) => ReturnType<Read>
+	spans?: Read
+	metric?: (slot: number) => ReturnType<Read>
+}
+
+function promQuery(url: string, headers: Record<string, string> = {}) {
+	return async (slot: number) => {
+		const expr = encodeURIComponent(`${gauge}{slot="${slot}"}[1h]`)
+		type Series = { values: [number, string][] }
+		const { ms, result } = await request<{ data: { result: Series[] } }>(`${url}/api/v1/query?query=${expr}`, { headers })
+		return { ms, values: result.data.result.flatMap(s => s.values.map(([time, value]) => `${time}=${value}`)) }
+	}
 }
 
 async function backend(name: Server): Promise<Backend> {
 	const port = (n: number) => "http://" + compose("port", name, String(n))
+	if (name === "victoriametrics") {
+		const url = port(8428)
+		await ready(url + "/health")
+		return { url: url + "/opentelemetry", metric: promQuery(url) }
+	}
 	if (name === "jaeger") {
 		const api = port(16686)
 		await ready(api + "/api/v3/services")
+		const query = new URLSearchParams({
+			"query.service_name": "bench-api",
+			"query.operation_name": "search.target",
+			"query.attributes": JSON.stringify({ tenant: "tenant-9" }),
+			"query.start_time_min": new Date(Date.now() - 3_600_000).toISOString(),
+			"query.start_time_max": new Date().toISOString(),
+			"query.search_depth": "100",
+		})
 		return {
 			url: port(4318),
+			async spans() {
+				// Jaeger finds traces by span and returns every span in those traces.
+				type Resource = { scopeSpans: { spans: { name: string; spanId: string }[] }[] }
+				const { ms, result } = await request<{ result: { resourceSpans: Resource[] } }>(`${api}/api/v3/traces?${query}`)
+				const spans = result.result.resourceSpans.flatMap(r => r.scopeSpans.flatMap(s => s.spans))
+				return { ms, values: spans.filter(s => s.name === "search.target").map(s => s.spanId) }
+			},
 			async trace(id) {
 				type Trace = { spans: { spanID: string }[] }
 				const { ms, result } = await request<{ data: Trace[] }>(`${api}/api/traces/${id}`)
@@ -56,11 +95,19 @@ async function backend(name: Server): Promise<Backend> {
 	if (name === "lgtm") {
 		const loki = port(3100) + "/loki/api/v1"
 		const tempo = port(3200)
+		await ready(port(9090) + "/-/ready")
 		await Promise.all([3100, 3200, 13133].map(n => ready(port(n) + "/ready")))
 		const filter = '{service_name="bench-api"}'
 		const query = encodeURIComponent(`${filter} |= "target"`)
 		return {
 			url: port(4318),
+			metric: promQuery(port(9090)),
+			async spans() {
+				const expr = encodeURIComponent('{name="search.target" && span.tenant="tenant-9"}')
+				type Trace = { spanSet: { spans: { spanID: string }[] } }
+				const { ms, result } = await request<{ traces: Trace[] }>(`${tempo}/api/search?q=${expr}&limit=100`)
+				return { ms, values: result.traces.flatMap(t => t.spanSet.spans.map(s => s.spanID)) }
+			},
 			async logs() {
 				type Stream = { values: [string, string][] }
 				const { ms, result } = await request<{ data: { result: Stream[] } }>(`${loki}/query_range?query=${query}&since=1h&limit=100`)
@@ -91,6 +138,13 @@ async function backend(name: Server): Promise<Backend> {
 			})
 		return {
 			url,
+			metric: promQuery(url + "/prometheus", auth),
+			async spans() {
+				const { ms, result } = await sql<{ span_id: string }>("traces",
+					`SELECT * FROM "default" WHERE operation_name = 'search.target' AND tenant = 'tenant-9'`,
+				)
+				return { ms, values: result.hits.map(span => span.span_id) }
+			},
 			async logs() {
 				const { ms, result } = await sql<{ body: string }>("logs",
 					`SELECT * FROM "default" WHERE service_name = 'bench-api' AND body LIKE '%target%' ORDER BY _timestamp DESC LIMIT 100`,
@@ -111,6 +165,18 @@ async function backend(name: Server): Promise<Backend> {
 	await ready(url + "/api/health")
 	return {
 		url,
+		async metric(slot) {
+			const path = `/api/metrics/series?name=${gauge}&attr.slot=${slot}&step=10s`
+			const { ms, result } = await request<{ data: MetricSeriesItem[] }>(url + path)
+			// Botel can carry the last gauge value forward beyond the last sample.
+			const points = result.data[0].groups[0].points.filter(p => Date.parse(p.time) / 1000 <= lastSample)
+			return { ms, values: points.map(p => `${Date.parse(p.time) / 1000}=${p.average}`) }
+		},
+		async spans() {
+			const path = "/api/spans/search?operation=search.target&attr.tenant=tenant-9&limit=100"
+			const { ms, result } = await request<{ data: SpanItem[] }>(url + path)
+			return { ms, values: result.data.map(item => item.span.spanId) }
+		},
 		async logs() {
 			const { ms, result } = await request<{ data: LogItem[] }>(url + "/api/logs/search?body=target&service=bench-api&limit=100")
 			return { ms, values: result.data.map(log => log.body) }
@@ -136,8 +202,10 @@ async function measure(read: Read, expected: string[]) {
 			assert.deepEqual(values.sort(), expected)
 			break
 		} catch (error) {
-			if (performance.now() - before > 30_000) throw error
-			await sleep(25)
+			const elapsed = performance.now() - before
+			if (elapsed > 60_000) throw error
+			// Limit the load from polling slower indexes.
+			await sleep(elapsed < 500 ? 25 : 250)
 		}
 	}
 	const delay = performance.now() - before
@@ -164,55 +232,81 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 	})
 }
 
-async function run(name: Server) {
+async function run(name: Server, signal: Signal) {
 	try {
-		compose("up", "-d", name)
+		compose("up", "-d", "--wait", "--wait-timeout", "90", name)
 		const api = await backend(name)
-		const standard = name !== "botel" && name !== "motel"
 		const headers = name === "openobserve" ? auth : {}
-		const logs = api.logs && await ingest(api.url, "logs", standard, headers)
-		const search = api.logs && await measure(api.logs, targetLogs.slice(-100))
-		const spans = await ingest(api.url, "traces", standard, headers)
-		const trace = await measure(() => api.trace(traceId(traces - 1)), ids(traces - 1))
+		// Stop resource measurement before the exhaustive read-back checks.
+		if (signal === "metrics") {
+			const usage = resources(compose("ps", "-q", name))
+			const writes = await writeBatches(i => writeMetrics(api.url, headers, i))
+			const { metric } = api
+			assert(metric)
+			const read = await measure(() => metric(series - 1), samples(series - 1))
+			const result = { ...writes, ...read, spanSearch: undefined, ...usage() }
+			for (let i = 0; i < series; i++) {
+				assert.deepEqual((await metric(i)).values.sort(), samples(i))
+			}
+			return result
+		}
 
-		// Check the full workload outside the timed requests.
-		if (api.logCount) assert.equal(await api.logCount(), total)
+		const data = payloads()
+		const usage = resources(compose("ps", "-q", name))
+		const standard = name !== "botel" && name !== "motel"
+		const writes = await ingest(api.url, signal, data, standard, headers)
+		if (signal === "logs") {
+			assert(api.logs && api.logCount)
+			const read = await measure(api.logs, targetLogs.slice(-100))
+			const result = { ...writes, ...read, spanSearch: undefined, ...usage() }
+			assert.equal(await api.logCount(), total)
+			return result
+		}
+		const { trace, spans } = api
+		assert(trace && spans)
+		const read = await measure(() => trace(traceId(traces - 1)), ids(traces - 1))
+		const search = await measure(spans, targetSpans.filter((_, i) => i % 10 === 9))
+		const result = { ...writes, ...read, spanSearch: search.latency, ...usage() }
 		for (let i = 0; i < traces; i++) {
-			const { values } = await api.trace(traceId(i))
-			assert.deepEqual(values.sort(), ids(i))
+			assert.deepEqual((await trace(traceId(i))).values.sort(), ids(i))
 		}
-		return {
-			logs, spans,
-			logDelay: search?.delay, traceDelay: trace.delay,
-			logSearch: search?.latency, traceLookup: trace.latency,
-		}
+		return result
 	} finally {
 		cleanup()
 	}
 }
 
 type Result = Awaited<ReturnType<typeof run>>
-const results = new Map<Server, Result[]>()
-for (let round = 0; round < servers.length; round++) {
-	for (const name of [...servers.slice(round), ...servers.slice(0, round)]) {
-		console.log(`Run ${round + 1} of ${servers.length} · ${name}`)
-		const result = await run(name)
-		console.log(JSON.stringify(result))
-		const runs = results.get(name) ?? []
-		runs.push(result)
-		results.set(name, runs)
+function summary(server: Server, runs: Result[]) {
+	const times = runs.flatMap(r => r.times).sort((a, b) => a - b)
+	const percentile = (p: number) => times[Math.ceil(times.length * p / 100) - 1].toFixed(2)
+	const value = (key: Exclude<keyof Result, "times" | "spanSearch">, digits = 2) => median(runs.map(r => r[key])).toFixed(digits)
+	const searches = runs.map(r => r.spanSearch).filter(n => n !== undefined)
+	return {
+		server, "records/s": value("rate", 0), p50: percentile(50), p95: percentile(95), p99: percentile(99),
+		firstRead: value("delay"), warmRead: value("latency"),
+		...(searches.length && { spanSearch: median(searches).toFixed(2) }),
+		cpuMs: value("cpuMs", 1), "CPU %": value("cpuPercent", 1), readyMiB: value("readyMiB", 1), peakMiB: value("peakMiB", 1),
 	}
 }
 
-console.log("Medians · acknowledged records/s and milliseconds")
-console.table(Array.from(results, ([server, runs]) => {
-	const value = (key: keyof Result, digits = 2) => {
-		const samples = runs.map(run => run[key]).filter(n => n !== undefined)
-		return samples.length ? median(samples).toFixed(digits) : "—"
+const selected = process.argv[2]
+assert(!selected || Object.hasOwn(servers, selected), "Choose traces, logs or metrics")
+for (const signal of ["traces", "logs", "metrics"] as const) {
+	if (selected && signal !== selected) continue
+	const results = new Map<Server, Result[]>()
+	const order: Server[] = [...servers[signal]]
+	for (let round = 1; round <= rounds; round++) {
+		for (const server of order) {
+			console.log(`${signal} · ${round}/${rounds} · ${server}`)
+			const result = await run(server, signal)
+			console.log(JSON.stringify({ signal, server, round, ...result }))
+			const runs = results.get(server) ?? []
+			runs.push(result)
+			results.set(server, runs)
+		}
+		order.push(order.shift()!)
 	}
-	return {
-		server, "logs/s": value("logs", 0), "spans/s": value("spans", 0),
-		logDelay: value("logDelay"), traceDelay: value("traceDelay"),
-		logSearch: value("logSearch"), traceLookup: value("traceLookup"),
-	}
-}))
+	console.log(`${signal} · pooled write percentiles and median reads in ms · 100% CPU = one core`)
+	console.table(Array.from(results, ([server, runs]) => summary(server, runs)))
+}

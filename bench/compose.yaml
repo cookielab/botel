@@ -26,10 +26,13 @@ services:
 
   lgtm:
     image: grafana/otel-lgtm:0.44.0
+    healthcheck:
+      start_period: 60s
+      start_interval: 1s
     cpuset: ${BENCH_CPUSET:-}
     environment:
       GF_ANALYTICS_REPORTING_ENABLED: "false"
-    ports: ["127.0.0.1::4318", "127.0.0.1::3100", "127.0.0.1::3200", "127.0.0.1::13133"]
+    ports: ["127.0.0.1::4318", "127.0.0.1::3100", "127.0.0.1::3200", "127.0.0.1::13133", "127.0.0.1::9090"]
 
   jaeger:
     image: jaegertracing/jaeger:2.23.0
@@ -44,3 +47,8 @@ services:
       ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD:?}
       ZO_TELEMETRY: "false"
     ports: ["127.0.0.1::5080"]
+
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.159.0
+    cpuset: ${BENCH_CPUSET:-}
+    ports: ["127.0.0.1::8428"]

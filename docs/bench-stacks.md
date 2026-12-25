@@ -1,89 +1,158 @@
-# Five local OpenTelemetry servers
+# Local OpenTelemetry servers
 
-Run `mise run bench-stacks` on Linux with Docker Compose and the
-[Botel build tools](../README.md#build-from-source). The first run downloads
-the images and installs Motel under `build/`. The task starts a fresh container
-for each trial, publishes ports only on loopback and removes its containers
-and volumes afterwards. It leaves the images cached.
+Run `mise run bench-stacks` on Linux with local Docker Compose, readable
+[cgroup v2 counters](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+and the [Botel build tools](../README.md#build-from-source). To run a single
+workload, append `traces`, `logs` or `metrics`. The first run downloads
+the images and installs Motel under `build/`.
+
+[The runner](../bench/stacks.mts) starts one fresh container per server,
+signal and round, rotating the order over eight rounds. It publishes only
+loopback ports and removes containers and volumes afterwards. Images stay
+cached. Jaeger only participates in traces, VictoriaMetrics only in metrics,
+and Motel in traces and logs.
 
 ## Results
 
-Medians of five runs per server. Higher rates and lower times are better.
+The 104 trials ran on a Radxa ROCK 5B. Each row covers one server and
+one signal. Rates, reads and resource figures are medians across the eight
+trials. The percentiles pool individual requests across those trials.
 
-| Server | Logs/s | Spans/s | First logs (ms) | First trace (ms) | Warm log search (ms) | Warm trace lookup (ms) |
-|---|---:|---:|---:|---:|---:|---:|
-| Botel | 23,614 | 15,459 | 7.64 | 2.07 | 5.77 | 1.23 |
-| Motel | 14,735 | 1,186 | 288.39 | 7.94 | 7.32 | 6.06 |
-| Grafana LGTM | 127,463 | 121,058 | 242.04 | 210.59 | 13.85 | 6.67 |
-| Jaeger | — | 158,959 | — | 221.14 | — | 2.07 |
-| OpenObserve | 79,773 | 38,312 | 17.54 | 12.11 | 11.30 | 11.61 |
+### Write latency
 
-<details>
-<summary>Lowest and highest result across the five runs</summary>
+Each request sends **512 records**. Lower times and higher rates are better.
+The client starts timing just before sending each request and stops after
+reading the entire HTTP response. This includes loopback and Docker networking.
+An acknowledgement can arrive while a collector still has data buffered.
 
-| Server | Logs/s | Spans/s | First logs (ms) | First trace (ms) | Warm log search (ms) | Warm trace lookup (ms) |
-|---|---:|---:|---:|---:|---:|---:|
-| Botel | 15,587–24,291 | 14,633–17,264 | 7.50–9.20 | 2.02–3.98 | 5.73–6.07 | 1.19–2.77 |
-| Motel | 12,958–17,252 | 1,170–1,195 | 284.72–396.91 | 7.45–23.25 | 6.72–10.46 | 3.84–7.95 |
-| Grafana LGTM | 117,208–150,401 | 101,029–133,533 | 220.85–287.14 | 199.60–218.67 | 10.91–16.72 | 5.12–6.89 |
-| Jaeger | — | 85,244–173,191 | — | 166.78–223.37 | — | 1.98–2.07 |
-| OpenObserve | 70,404–80,470 | 34,003–40,070 | 16.70–21.11 | 12.07–15.29 | 11.15–11.45 | 11.27–12.22 |
+| Signal | Server | Records/s | p50 (ms) | p95 (ms) | p99 (ms) |
+|---|---|---:|---:|---:|---:|
+| Spans | Botel | 15,072 | 28.93 | 70.68 | 81.42 |
+| Spans | Motel | 1,179 | 440.07 | 662.73 | 687.42 |
+| Spans | Grafana LGTM | 136,803 | 3.28 | 6.30 | 9.09 |
+| Spans | Jaeger | 158,858 | 3.05 | 4.98 | 6.39 |
+| Spans | OpenObserve | 38,025 | 13.38 | 16.49 | 19.73 |
+| Logs | Botel | 23,036 | 21.42 | 34.59 | 73.96 |
+| Logs | Motel | 16,138 | 28.22 | 54.86 | 69.67 |
+| Logs | Grafana LGTM | 157,102 | 3.01 | 5.15 | 6.84 |
+| Logs | OpenObserve | 76,616 | 6.59 | 8.19 | 9.68 |
+| Metrics | Botel | 95,123 | 5.44 | 15.55 | 16.31 |
+| Metrics | Grafana LGTM | 401,530 | 1.30 | 1.74 | 3.80 |
+| Metrics | OpenObserve | 172,685 | 2.90 | 4.42 | 4.94 |
+| Metrics | VictoriaMetrics | 345,902 | 1.38 | 3.00 | 4.18 |
 
-</details>
+### Read latency
 
-LGTM acknowledged 5.4 times as many logs and 7.8 times as many spans per
-second as Botel. For a client reading a trace immediately after export,
-Botel returned the complete trace in 2.07 ms and LGTM in 210.59 ms.
-Those times start **after** the last acknowledgement. They exclude the
-time spent sending all the batches.
+**First read** measures the time from the last acknowledgement to a correct
+response, including retries, cold query initialization and validation. It
+bounds when the data became readable. The client retries after 25 ms for
+the first half second and every 250 ms thereafter. **Warm reads** are medians
+of 11 requests following three warm-ups. Span search starts after trace
+lookup and has its own warm-up.
 
-## What the times include
+| Signal | Server | First read (ms) | Warm read (ms) | Span search (ms) |
+|---|---|---:|---:|---:|
+| Spans | Botel | 3.09 | 1.50 | 4.09 |
+| Spans | Motel | 297.36 | 4.65 | 8.45 |
+| Spans | Grafana LGTM | 216.35 | 5.12 | 22.48 |
+| Spans | Jaeger | 212.74 | 2.14 | 11.03 |
+| Spans | OpenObserve | 18.73 | 11.83 | 12.14 |
+| Logs | Botel | 7.71 | 5.93 | — |
+| Logs | Motel | 278.30 | 7.05 | — |
+| Logs | Grafana LGTM | 258.82 | 10.93 | — |
+| Logs | OpenObserve | 18.61 | 11.53 | — |
+| Metrics | Botel | 13.61 | 12.04 | — |
+| Metrics | Grafana LGTM | 227.11 | 1.78 | — |
+| Metrics | OpenObserve | 16.34 | 8.61 | — |
+| Metrics | VictoriaMetrics | 9,940.76 | 3.87 | — |
 
-[The runner](../bench/stacks.mts) uses the [same workload](../bench/workload.mts)
-as the [native Botel and Motel comparison](bench-motel.md). Here all five
-servers run in Docker, one at a time. Each gets a turn in each position over
-five rounds. The Node client runs on the host. It sends one request at a time
-and times through receipt of the body, excluding JSON parsing and checks.
+VictoriaMetrics took 9.94 seconds to return all 80 samples when the client
+started polling immediately. In a separate check, that series still returned
+no samples at eight seconds and all 80 at ten seconds. Other series queried
+for the first time at four, six and eight seconds already returned all 80.
+The delay applies to this polling pattern. It does not establish how long
+VictoriaMetrics took to store the data.
 
-1. **Acknowledgement throughput** measures how quickly the HTTP endpoint
-   accepts uncompressed OTLP JSON. Each signal gets four warm-up batches and
-   16 timed batches of 512 records. The rate is 8,192 divided by the sum of
-   the 16 request times in seconds. The client checks the inserted count
-   from Botel and Motel and checks for OTLP rejections from the other servers.
-2. **First correct read** starts after the last batch response. The client
-   immediately requests the newest 100 matching log messages or the last
-   complete trace, retrying after 25 ms if necessary. This includes the read
-   itself, cold query initialization, validation and polling. It gives an
-   upper bound on when that result was available.
-3. **Warm reads** repeat the successful query three times to warm up, then
-   take the median of 11 requests. Logs are searched before sending spans.
-   All 10,240 logs belong to `bench-api`, and every ninth body contains
-   `target`. The trace lookup fetches all 32 spans of one trace by ID.
-4. **Verification** checks the newest 100 matching bodies and the span IDs
-   on every measured read. After timing, the client verifies the log count
-   and fetches each of the 320 traces to check all 10,240 span IDs.
+### CPU and RAM
 
-## What differs between servers
+[Linux counters](../bench/resources.mts) cover the entire container, including
+the collector and all storage and UI processes in LGTM. They exclude Docker
+itself and the Node client.
 
-| Server | Ingest and read paths |
+- **CPU time** is the change in `cpu.stat`'s `usage_usec` in milliseconds
+  from immediately before the first warm-up write through the final timed
+  read. It includes all 20 batches, reads, polling and background work.
+  Server startup and the exhaustive verification pass are outside that window.
+- **CPU %** divides CPU time by elapsed time. One fully busy core is 100%.
+  A server waiting for its index can have a low percentage despite using
+  substantial CPU time over the full trial.
+- **Ready** is `memory.current` before writes. **Peak** is `memory.peak` since
+  container start, sampled after timed reads and before verification. Both
+  include file cache and kernel memory charged to the container. Each trial
+  starts with a new cgroup, so a previous signal cannot set its peak.
+
+| Signal | Server | CPU (ms) | CPU (%) | Ready (MiB) | Peak (MiB) |
+|---|---|---:|---:|---:|---:|
+| Spans | Botel | 672.5 | 86.4 | 16.0 | 62.0 |
+| Spans | Motel | 8,283.5 | 105.4 | 98.4 | 203.9 |
+| Spans | Grafana LGTM | 4,289.4 | 40.1 | 401.8 | 630.3 |
+| Spans | Jaeger | 257.3 | 48.5 | 13.3 | 38.2 |
+| Spans | OpenObserve | 843.1 | 123.0 | 209.9 | 370.6 |
+| Logs | Botel | 510.8 | 87.8 | 15.8 | 46.3 |
+| Logs | Motel | 1,332.0 | 129.4 | 97.8 | 187.9 |
+| Logs | Grafana LGTM | 643.1 | 123.6 | 401.5 | 483.0 |
+| Logs | OpenObserve | 384.5 | 114.6 | 220.3 | 327.8 |
+| Metrics | Botel | 268.8 | 81.5 | 15.2 | 26.3 |
+| Metrics | Grafana LGTM | 122.1 | 39.0 | 425.5 | 447.7 |
+| Metrics | OpenObserve | 255.9 | 119.2 | 214.7 | 323.5 |
+| Metrics | VictoriaMetrics | 173.9 | 1.8 | 9.6 | 24.6 |
+
+## Workload and checks
+
+The host sends one request at a time. Each trial ingests 10,240 records.
+Four batches warm up the server. The remaining 16 supply 8,192 records for
+throughput, divided by total timed request duration. The nearest-rank p50,
+p95 and p99 are observations 64, 122 and 127 in the sorted list of 128
+timed requests. The p99 is sensitive to individual slow writes.
+
+- **Spans** use the [JSON workload](../bench/workload.mts) of 320 traces,
+  each with 32 spans. The first read fetches the last trace by ID. The
+  separate search finds the 32 spans named `search.target` for `tenant-9`.
+  The runner checks the returned span IDs and later verifies all 320 traces.
+  Timestamps are relative to each trial to keep spans in Tempo's recent
+  search window.
+- **Logs** use the same JSON generator. The client searches `bench-api`
+  for `target`, checks the newest 100 matching bodies and verifies the total
+  log count.
+- **Metrics** use the same [OTLP protobuf batches](../web/bench/metrics.mts)
+  on every server. VictoriaMetrics requires protobuf. The gauge has 128
+  series with 80 distinct samples each, spaced ten seconds apart. Reads
+  select the last series by `slot`. The client checks every timestamp and
+  value across all 128 series after timing. It ignores gauge values Botel
+  carries forward past the last sample. The metric timestamps are fixed
+  when the runner starts. If a slow run puts samples outside the one-hour
+  query window, run `mise run bench-stacks metrics` separately.
+
+Every write checks the HTTP response and any OTLP rejections. Botel and
+Motel also report inserted counts for JSON. All reads request comparable
+data but response sizes and formats differ. The measurements describe a
+single client with a small dataset. They do not measure sustained throughput
+or persistence across restarts.
+
+## Versions and APIs
+
+| Server | Configuration and query paths |
 |---|---|
-| Botel 0.0.1 | Local Blood build in Ubuntu 26.04, SQLite, `/api/logs/search` and `/api/traces/{id}` |
-| Motel 0.2.8 | Bun 1.5.0, SQLite, same HTTP API as Botel |
-| [grafana/otel-lgtm:0.44.0](https://github.com/grafana/docker-otel-lgtm/tree/v0.44.0) | [Collector with batching](https://github.com/grafana/docker-otel-lgtm/blob/v0.44.0/docker/otelcol-config.yaml), Loki range query and Tempo trace lookup |
-| [Jaeger 2.23.0](https://www.jaegertracing.io/) | Default in-memory trace storage, `/api/traces/{id}`. No log backend |
-| [OpenObserve 1.3.0](https://openobserve.ai/) | Local mode with basic authentication, SQL searches over the default log and trace streams |
+| Botel 0.0.1 | Local Blood build in Ubuntu 26.04, SQLite, HTTP searches, trace detail and metric series grouped into ten-second steps |
+| Motel 0.2.8 | Bun 1.5.0, SQLite, same log and trace APIs as Botel |
+| [grafana/otel-lgtm:0.44.0](https://github.com/grafana/docker-otel-lgtm/tree/v0.44.0) | [Collector with batching](https://github.com/grafana/docker-otel-lgtm/blob/v0.44.0/docker/otelcol-config.yaml), Loki, Tempo and Prometheus |
+| [Jaeger 2.23.0](https://www.jaegertracing.io/) | Default in-memory storage. Its v3 search returns complete matching traces, so the client extracts matching spans after reading the response |
+| [OpenObserve 1.3.0](https://openobserve.ai/) | Local mode with basic authentication, SQL for traces and logs, Prometheus API for metrics |
+| [VictoriaMetrics 1.159.0](https://docs.victoriametrics.com/victoriametrics/integrations/opentelemetry/) | Single-node defaults, `/opentelemetry/v1/metrics` and Prometheus range vector queries |
 
-An HTTP success can precede indexing or storage. The checks establish that
-data was readable during the trial. They say nothing about survival after
-a restart. Each API returns different metadata and response sizes. The
-results apply to this small, single-client burst with warm reads. A sustained
-load or concurrent queries may give different rankings.
-
-## Reproducing this run
-
-Measured on 2026-12-25 on a Radxa ROCK 5B running Linux 6.18.68 arm64,
-with Docker 29.10.2, Compose 5.8.1, Node.js 26.15.1 and Botel at `d0c041e`
-built with Blood 0.0.23. This board has two types of CPU core. To use the
-same four Cortex-A76 cores for both the client and the containers we ran
-`BENCH_CPUSET=4-7 taskset -c 4-7 mise run bench-stacks`. Leave both settings
-out on other machines.
+On 2026-12-25 the host ran Linux 6.18.68 arm64, Docker 29.10.2,
+Compose 5.8.1 and Node.js 26.15.1. Botel was built from `18452aa` with
+Blood 0.0.23. The board has two types of CPU core. We used
+`BENCH_CPUSET=4-7 taskset -c 4-7 mise run bench-stacks` to keep the client
+and containers on the four Cortex-A76 cores. Omit both settings on other
+machines.
