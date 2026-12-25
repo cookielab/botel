@@ -443,6 +443,7 @@ priv fn seal(mut p: Pager) -> Option<Sealed> needs { std.sys.Fs } fails { Error 
         if p.edits.levels[k].first is .Some { fold_level(mut p, k)? }
     }
     truncate_levels(mut p.edits, 1)
+    map_dirty(mut p)?
     let .Some(live) = p.edits.live else { fail Error.Corrupt }
     let last = extent_pages(live)
     let committed = extent_pages(p.snap.head)

@@ -1,0 +1,25 @@
+namespace bsqlite
+
+test "incremental vacuum relocates overflow and btree pages within budget" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/av", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; PRAGMA auto_vacuum=INCREMENTAL;
+                CREATE TABLE t(id INTEGER PRIMARY KEY,x BLOB);
+                INSERT INTO t VALUES(1,zeroblob(60000)),(2,zeroblob(11000));
+                CREATE INDEX i ON t(x); CREATE TABLE extra(a); DROP TABLE extra;
+                DELETE FROM t WHERE id=1;")?
+            assert b10e_read_i64(mut db, "PRAGMA auto_vacuum")? == 2
+            let before = b10e_read_i64(mut db, "PRAGMA page_count")?
+            let _ = db.exec("PRAGMA incremental_vacuum(7)")?
+            assert b10e_read_i64(mut db, "PRAGMA page_count")? == before - 7
+        }
+        let db = Database.open_writer("/av", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA incremental_vacuum")?
+        assert b10e_read_i64(mut db, "PRAGMA freelist_count")? == 0
+        assert b10e_read_i64(mut db, "SELECT length(x) FROM t INDEXED BY i")? == 11000
+        assert tpd_fmt(db.query("PRAGMA integrity_check")?) == "ok"
+    }
+}

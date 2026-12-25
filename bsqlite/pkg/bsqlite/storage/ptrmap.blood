@@ -1,0 +1,204 @@
+namespace bsqlite
+
+// SQLite file format, section 1.8. The lock-byte page has no map entry.
+priv const PTR_ROOT: u8 = 1
+priv const PTR_FREE: u8 = 2
+priv const PTR_FIRST: u8 = 3
+priv const PTR_NEXT: u8 = 4
+priv const PTR_CHILD: u8 = 5
+
+priv fn map_page(g: Geometry, n: u64) -> u64 {
+    if n < 2 { return 0 }
+    let stride = g.usable / 5 + 1
+    let base = 2 + (n - 2) / stride * stride
+    if base == lock_page(g) { base + 1 } else { base }
+}
+
+priv fn map_slot(p: Pager, id: PageId) -> (PageId, u64) fails { Error } {
+    let n = id.raw.to_u64()
+    let base = map_page(p.pool.geometry, n)
+    if base < 2 || n <= base || n > page_count(p) { fail Error.Corrupt }
+    (PageId { raw: base.to_u32() }, (n - base - 1) * 5)
+}
+
+priv fn map_get(mut p: Pager, id: PageId) -> (u8, u32) needs { std.sys.Fs } fails { Error } {
+    let (page, at) = map_slot(p, id)?
+    let t = fetch(mut p, page, .Current, .Seek)?
+    let bytes = page_view(p, t)?
+    (bytes[at], be32(bytes, at + 1)?)
+}
+
+priv fn map_put(mut p: Pager, id: PageId, kind: u8, parent: u32) needs { std.sys.Fs } fails { Error } {
+    if map_get(mut p, id)? == (kind, parent) { return }
+    let (page, at) = map_slot(p, id)?
+    let b = sp_be32(parent)
+    let entry = [kind, b[0], b[1], b[2], b[3]]
+    sp_write(mut p, page, .Existing, .Replace(at.to_u32(), entry[0..5]))?
+}
+
+priv fn map_root(mut p: Pager, root: u32) fails { Error } {
+    require_edit(p)?
+    let h = current_head(p)
+    h.rest.largest_root = root
+    h.rest.incremental = if root == 0 { 0 } else { 1 }
+    p.edits.live = .Some(h)
+    p.mutation = tick(mut p.clock)?
+}
+
+priv fn map_freed(mut p: Pager, id: PageId) needs { std.sys.Fs } fails { Error } {
+    map_put(mut p, id, PTR_FREE, 0)?
+    if current_head(p).rest.largest_root != id.raw { return }
+    let n = id.raw.to_u64() - 1
+    let g = p.pool.geometry
+    while n > 1 {
+        if n != lock_page(g) && map_page(g, n) != n && map_get(mut p, PageId { raw: n.to_u32() })?.0 == PTR_ROOT { break }
+        n -= 1
+    }
+    map_root(mut p, n.to_u32())?
+}
+
+@derive(Copy)
+priv struct PageLink { priv id: PageId, priv kind: u8, priv at: u32 }
+
+// Collect offsets before fetching any other page, which may evict this one.
+priv fn page_links(mut p: Pager, id: PageId, kind: u8) -> Vec<PageLink> needs { std.sys.Fs } fails { Error } {
+    let links: Vec<PageLink> = []
+    let t = fetch(mut p, id, .Current, .Seek)?
+    let bytes = page_view(p, t)?
+    let g = p.pool.geometry
+    if kind == PTR_FIRST || kind == PTR_NEXT {
+        let next = be32(bytes, 0)?
+        if next != 0 { links.push(PageLink { id: node_page_ref(g, id, next)?, kind: PTR_NEXT, at: 0 }) }
+        return links
+    }
+    if kind != PTR_ROOT && kind != PTR_CHILD { fail Error.Corrupt }
+    let off = page_header_off(id.raw)
+    let ty = node_kind(bytes[off])?
+    let count = be16(bytes, off + 3)?.to_u64()
+    let start = off + page_hdr_len(bytes[off])
+    if start + 2 * count > g.usable { fail Error.Corrupt }
+    if !tr_leaf(ty) {
+        let child = node_page_ref(g, id, be32(bytes, off + 8)?)?
+        links.push(PageLink { id: child, kind: PTR_CHILD, at: (off + 8).to_u32() })
+    }
+    for i in 0..count {
+        let at = be16(bytes, start + 2 * i)?.to_u32()
+        let (cell, data) = checked_cell(bytes, id, g, ty, at)?
+        if cell.left is .Some(child) { links.push(PageLink { id: child, kind: PTR_CHILD, at }) }
+        if data is .Some(d) && d.first is .Some(first) {
+            links.push(PageLink { id: first, kind: PTR_FIRST, at: d.off + d.local })
+        }
+    }
+    links
+}
+
+priv fn map_children(mut p: Pager, id: PageId, kind: u8) needs { std.sys.Fs } fails { Error } {
+    if kind == PTR_FREE { return }
+    let links = page_links(mut p, id, kind)?
+    for link in links { map_put(mut p, link.id, link.kind, id.raw)? }
+}
+
+// Page edits may move cells between siblings without allocating pages. Only
+// inspect private versions, once their final layouts are known.
+priv fn map_dirty(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if current_head(p).rest.incremental == 0 { return }
+    for i in 0..p.edits.levels.len() {
+        let cur = p.edits.levels[i].first
+        while cur is .Some(v) {
+            let node = get_version(mut p.work, v)?
+            cur = node.next
+            let id = node.page
+            let n = id.raw.to_u64()
+            if n > page_count(p) || map_page(p.pool.geometry, n) == n { continue }
+            if head_of(mut p, id)? != .Some(v) { continue }
+            let kind = if n == 1 { PTR_ROOT } else { map_get(mut p, id)?.0 }
+            map_children(mut p, id, kind)?
+        }
+    }
+}
+
+priv fn move_mapped_page(mut p: Pager, src: PageId, dst: PageId, kind: u8, parent: u32) needs { std.sys.Fs } fails { Error } {
+    if parent == 0 || src == dst || kind < PTR_FIRST || kind > PTR_CHILD { fail Error.Corrupt }
+    let owner = PageId { raw: parent }
+    let parent_kind = if parent == 1 { PTR_ROOT } else { map_get(mut p, owner)?.0 }
+    let links = page_links(mut p, owner, parent_kind)?
+    let offset = for link in links {
+        if link.id == src && link.kind == kind { break link.at }
+    } else { fail Error.Corrupt }
+    let t = fetch(mut p, src, .Current, .Seek)?
+    let copy = page_view(p, t)?[0..usable(p)].to_vec()
+    overwrite_usable(mut p, dst, copy.view_of())?
+    let addr = sp_be32(dst.raw)
+    sp_write(mut p, owner, .Existing, .Replace(offset, addr[0..4]))?
+    if parent == 1 { ss_bump_cookie(mut p)? }
+    map_put(mut p, dst, kind, parent)?
+    map_children(mut p, dst, kind)?
+}
+
+// Remove an arbitrary free page. When it is a nonempty trunk promote its
+// last leaf into its place, preserving the rest of the chain.
+priv fn take_free_page(mut p: Pager, id: PageId) needs { std.sys.Fs } fails { Error } {
+    let h = header(p)
+    let prev = 0u32
+    let raw = h.freelist_trunk
+    for _ in 0..h.freelist_pages.to_u64() {
+        if raw == 0 { break }
+        let trunk = sp_ref(p, raw)?
+        let t = fetch(mut p, trunk, .Current, .Seek)?
+        let (next, count) = sp_trunk_words(p, t)?
+        if count > trunk_capacity(p.pool.geometry) { fail Error.Corrupt }
+        if trunk == id {
+            let replacement = next
+            if count > 0 {
+                replacement = sp_trunk_leaf(p, t, count - 1)?
+                let bytes = page_view(p, t)?[0..usable(p)].to_vec()
+                let dst = sp_ref(p, replacement)?
+                overwrite_usable(mut p, dst, bytes.view_of())?
+                let size = sp_be32((count - 1).to_u32())
+                sp_write(mut p, dst, .Existing, .Replace(4, size[0..4]))?
+            }
+            if prev != 0 {
+                let addr = sp_be32(replacement)
+                sp_write(mut p, PageId { raw: prev }, .Existing, .Replace(0, addr[0..4]))?
+            }
+            sp_counts(mut p, if prev == 0 { replacement } else { h.freelist_trunk }, h.freelist_pages - 1)?
+            return
+        }
+        for i in 0..count {
+            if sp_trunk_leaf(p, t, i)? != id.raw { continue }
+            let last = sp_be32(sp_trunk_leaf(p, t, count - 1)?)
+            let size = sp_be32((count - 1).to_u32())
+            sp_write(mut p, trunk, .Existing, .Replace((8 + 4 * i).to_u32(), last[0..4]))?
+            sp_write(mut p, trunk, .Existing, .Replace(4, size[0..4]))?
+            sp_counts(mut p, h.freelist_trunk, h.freelist_pages - 1)?
+            return
+        }
+        prev = raw
+        raw = next
+    }
+    fail Error.Corrupt
+}
+
+priv fn incremental_vacuum(mut p: Pager, budget: u64) needs { std.sys.Fs } fails { Error } {
+    if current_head(p).rest.incremental == 0 || header(p).freelist_pages == 0 { return }
+    map_dirty(mut p)?
+    let g = p.pool.geometry
+    let n = page_count(p)
+    let limit = std.num.min(budget, n - 1)
+    for _ in 0..limit {
+        if n <= 1 { break }
+        if n != lock_page(g) && map_page(g, n) != n {
+            if header(p).freelist_pages == 0 { break }
+            let src = PageId { raw: n.to_u32() }
+            let (kind, parent) = map_get(mut p, src)?
+            if kind == PTR_ROOT { break }
+            if kind == PTR_FREE { take_free_page(mut p, src)? }
+            else {
+                let dst = sp_grant(mut p, .FreeTrunk)?
+                move_mapped_page(mut p, src, dst, kind, parent)?
+            }
+        }
+        n -= 1
+    }
+    if n < page_count(p) { set_extent(mut p, n)? }
+}

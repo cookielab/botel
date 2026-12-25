@@ -11,6 +11,7 @@ enum PragmaOp {
     PageSize,
     SetPageSize(u64),
     PageCount,
+    AutoVacuum, SetAutoVacuum(bool), IncrementalVacuum(u64),
     FreelistCount,
     SchemaVersion,
     UserVersion,
@@ -43,7 +44,7 @@ enum PragmaOp {
 }
 
 fn PragmaOp.writes(op: PragmaOp) -> bool {
-    op is .SetJournalMode | .WalCheckpoint | .SetUserVersion | .SetApplicationId | .SetPageSize
+    op is .SetAutoVacuum | .IncrementalVacuum | .SetJournalMode | .WalCheckpoint | .SetUserVersion | .SetApplicationId | .SetPageSize
 }
 
 // Parse the shared PRAGMA name [= value | (value)] grammar once, including
@@ -76,6 +77,8 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
         if name_eq(name, "wal_autocheckpoint") { return .WalAutocheckpoint }
         if name_eq(name, "wal_checkpoint") { return .WalCheckpoint(.Passive) }
         if name_eq(name, "page_size") { return .PageSize }
+        if name_eq(name, "auto_vacuum") { return .AutoVacuum }
+        if name_eq(name, "incremental_vacuum") { return .IncrementalVacuum(std.u64.MAX) }
         if name_eq(name, "page_count") { return .PageCount }
         if name_eq(name, "freelist_count") { return .FreelistCount }
         if name_eq(name, "schema_version") { return .SchemaVersion }
@@ -122,6 +125,15 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
     let text = span_text(p.b, tok)
     if paren { p.expect_punct(')')? }
     end_statement(p)?
+    if name_eq(name, "auto_vacuum") && !signed {
+        if name_eq(text, "incremental") || text == "2" { return .SetAutoVacuum(true) }
+        if name_eq(text, "none") || text == "0" { return .SetAutoVacuum(false) }
+        fail Error.Unsupported
+    }
+    if name_eq(name, "incremental_vacuum") {
+        let n = pragma_number(text, negative, tok.off)?
+        return .IncrementalVacuum(if n <= 0 { std.u64.MAX } else { n.to_u64() })
+    }
     if name_eq(name, "foreign_keys") || name_eq(name, "defer_foreign_keys") || name_eq(name, "recursive_triggers") ||
         name_eq(name, "fullfsync") || name_eq(name, "trusted_schema") || name_eq(name, "bsqlite_fast_paths") {
         let on = !negative && pragma_bool(text)
@@ -279,6 +291,8 @@ priv fn pragma_labels(op: PragmaOp) -> Vec<str> {
         .WalAutocheckpoint | .SetWalAutocheckpoint => ["wal_autocheckpoint"],
         .WalCheckpoint => ["busy", "log", "checkpointed"],
         .PageSize => ["page_size"],
+        .AutoVacuum => ["auto_vacuum"],
+        .SetAutoVacuum | .IncrementalVacuum => [],
         .PageCount => ["page_count"],
         .FreelistCount => ["freelist_count"],
         .SchemaVersion => ["schema_version"],

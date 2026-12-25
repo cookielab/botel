@@ -138,6 +138,7 @@ priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output)
         .Schema(sql) => change_schema(mut s, sql)?
         .Vacuum => {
             require_writer(mut s)?
+            if current_head(s.pager).rest.incremental != 0 { fail Error.Unsupported }
             if in_transaction(s.pager) { fail Error.Transaction }
             let shared = s.pager.lease.access is .SharedWriter
             let rb = !shared && is_rollback_dynamic(s.pager) && s.pager.files.main is .Some(_)
@@ -474,6 +475,28 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
         }
         .TableInfo(_) | .TableXInfo(_) | .IndexList(_) | .IndexInfo(_) | .IndexXInfo(_) |
             .DatabaseList | .IntegrityCheck => introspection_report(mut s, op, labels, mut out)?,
+        .AutoVacuum => {
+            let rest = current_head(s.pager).rest
+            let mode = if rest.largest_root == 0 { 0i64 } else if rest.incremental != 0 { 2i64 } else { 1i64 }
+            pragma_output(op, [.Int(mode)], labels, mut out)?
+        }
+        .SetAutoVacuum(_) | .IncrementalVacuum(_) => {
+            require_writer(mut s)?
+            let boundary = open_write_boundary(mut s)?
+            try {
+                if op is .SetAutoVacuum(on) {
+                    if page_count(s.pager) <= 1 {
+                        map_root(mut s.pager, if on { 1 } else { 0 })?
+                    }
+                } else if op is .IncrementalVacuum(n) {
+                    incremental_vacuum(mut s.pager, n)?
+                }
+            } catch { e => {
+                let _ = (try cancel_statement(mut s, boundary)).ok()
+                fail e
+            } }
+            accept_statement(mut s, boundary)?
+        }
         .SetUserVersion(_) | .SetApplicationId(_) => {
             require_writer(mut s)?
             let boundary = open_write_boundary(mut s)?
