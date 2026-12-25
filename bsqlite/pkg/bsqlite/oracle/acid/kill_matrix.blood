@@ -143,13 +143,13 @@ priv fn kill_matrix(ctx: EnvCtx, folder: str) needs { std.sys.Fs, std.sys.Env, s
             ensure(bytes_eq_v(want, prefix_bytes("ok\n", got.view_of())), "kill_matrix twin mismatch $db")?
             ensure(bytes_eq_v(got, before) || bytes_eq_v(got, after), "kill_matrix torn $db")?
             if name == "create" || name == "delete" || name == "to-wal" || name == "to-delete" || name == "recover" {
-                let exp: Vec<u8> = if side == "-dir" { after.clone() } else { before.clone() }
-                ensure(bytes_eq_v(got, exp), "kill_matrix commit boundary $name #$j")?
+                let matches = if side == "-dir" { bytes_eq_v(got, after) } else { bytes_eq_v(got, before) }
+                ensure(matches, "kill_matrix commit boundary $name #$j")?
             }
             if name == "append" || name == "restart" {
                 let done = (evt == "fsync" && pos < 0i64) || evt == "unlink"
-                let exp: Vec<u8> = if done { after.clone() } else { before.clone() }
-                ensure(bytes_eq_v(got, exp), "kill_matrix wal boundary $name #$j")?
+                let matches = if done { bytes_eq_v(got, after) } else { bytes_eq_v(got, before) }
+                ensure(matches, "kill_matrix wal boundary $name #$j")?
             }
             if name == "delete" && evt == "pwrite64" && side == "" && pos == 1i64 {
                 let jb: Vec<u8> = fs_read("$db-journal")?
