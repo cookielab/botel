@@ -26,6 +26,8 @@ export interface Frame {
 	readonly place: string
 	readonly isApp: boolean
 	readonly source: ReadonlyArray<SourceLine>
+	/** How many lines around it there are besides. */
+	readonly missingLines: number
 	/** The index in `source` of the line that failed. */
 	readonly failedLine: number
 	readonly variables: Limited<Entry>
@@ -41,6 +43,10 @@ export interface Exception {
 	readonly runs: ReadonlyArray<{ readonly isApp: boolean; readonly frames: ReadonlyArray<Frame> }>
 	/** How many frames there are besides, the furthest from where it was thrown. */
 	readonly missing: number
+	/** The names of fields that frames have besides. */
+	readonly frameFields: ReadonlyArray<string>
+	/** Every other field, such as `mechanism.type`. */
+	readonly others: Limited<Entry>
 }
 
 export interface Breadcrumb {
@@ -48,6 +54,7 @@ export interface Breadcrumb {
 	readonly category: string
 	readonly level: string | null
 	readonly message: string | null
+	/** Its data, and every other field. */
 	readonly data: Limited<Entry>
 }
 
@@ -60,7 +67,16 @@ const numberIn = (fields: Fields, key: string) => (Predicate.isNumber(fields[key
 /** SDKs send some lists by themselves and some in an object. */
 const listOf = (value: unknown): ReadonlyArray<unknown> => (Array.isArray(value) ? value : Array.isArray(fieldsOf(value).values) ? (fieldsOf(value).values as ReadonlyArray<unknown>) : [])
 
-const textOf = (value: unknown): string => (Predicate.isString(value) ? value : (JSON.stringify(value, null, 2) ?? ""))
+/** JavaScript rounds long integers while it reads them, such as the ID of a user. */
+const exact = (_key: string, value: unknown) => (Predicate.isNumber(value) && !Number.isSafeInteger(value) && (Number.isInteger(value) || !Number.isFinite(value)) ? `${value} (rounded, the JSON has the exact number)` : value)
+
+const textOf = (value: unknown): string => {
+	const read = exact("", value)
+	return Predicate.isString(read) ? read : (JSON.stringify(read, exact, 2) ?? "")
+}
+
+/** The fields that have something in them and aren't in `read`. */
+const unread = (fields: Fields, ...read: ReadonlyArray<string>) => Object.fromEntries(Object.entries(fields).filter(([key, value]) => Predicate.isNotNullish(value) && !read.includes(key)))
 
 /** The fields of an object, or pairs such as tags and headers can be. Anything else is one entry with this name. */
 export const entriesOf = (value: unknown, name: string): Limited<Entry> => {
@@ -73,20 +89,21 @@ export const entriesOf = (value: unknown, name: string): Limited<Entry> => {
 /** The same, but with the fields of the objects in it, such as `headers.accept` and `os.name`. */
 export const flatEntriesOf = (value: unknown, name: string): Limited<Entry> => {
 	if (!Predicate.isObject(value) || Array.isArray(value)) return entriesOf(value, name)
-	const all: Array<Entry> = []
-	let missing = 0
+	const items: Array<Entry> = []
+	let count = 0
 	for (const [key, field] of Object.entries(value)) {
-		const isNested = Predicate.isObject(field) || (Array.isArray(field) && Array.isArray(field[0]))
-		const entries = isNested ? entriesOf(field, key) : { items: [["", textOf(field)] as const], missing: 0 }
-		for (const [inner, text] of entries.items) all.push([inner === "" || inner === key ? key : `${key}.${inner}`, text])
-		missing += entries.missing
-		if (all.length > LIMIT) return { items: all.slice(0, LIMIT), missing: missing + all.length - LIMIT }
+		const inner = Predicate.isObject(field) || (Array.isArray(field) && Array.isArray(field[0])) ? entriesOf(field, "") : { items: [], missing: 0 }
+		const entries: ReadonlyArray<Entry> = inner.items.length === 0 ? [[key, textOf(field)]] : inner.items.map(([name, text]) => [name === "" ? key : `${key}.${name}`, text])
+		items.push(...entries.slice(0, LIMIT - items.length))
+		count += entries.length + inner.missing
 	}
-	return { items: all, missing }
+	return { items, missing: count - items.length }
 }
 
 /** A line of minified code can have a megabyte. */
 const LINE = 300
+/** The lines that are shown before the one that failed, and after it. */
+const LINES = 10
 
 const cutLine = (line: unknown) => {
 	const text = textOf(line)
@@ -113,8 +130,10 @@ const frameOf = (value: unknown, isApp: boolean): Frame => {
 	const column = numberIn(frame, "colno")
 	const name = textIn(frame, "function")
 	const address = textIn(frame, "instruction_addr")
-	const before = Array.isArray(frame.pre_context) ? frame.pre_context.slice(-10) : []
-	const after = Array.isArray(frame.post_context) ? frame.post_context.slice(0, 10) : []
+	const allBefore = Array.isArray(frame.pre_context) ? frame.pre_context : []
+	const allAfter = Array.isArray(frame.post_context) ? frame.post_context : []
+	const before = allBefore.slice(-LINES)
+	const after = allAfter.slice(0, LINES)
 	const failed = textIn(frame, "context_line")
 	return {
 		name: name === undefined || name === "?" || name === "<anonymous>" ? (file === undefined ? (address ?? null) : null) : name,
@@ -125,6 +144,7 @@ const frameOf = (value: unknown, isApp: boolean): Frame => {
 			{ number: line, ...failedLine(failed, column) },
 			...after.map((text, index) => ({ number: line === null ? null : line + 1 + index, text: cutLine(text) })),
 		],
+		missingLines: allBefore.length - before.length + allAfter.length - after.length,
 		failedLine: before.length,
 		variables: entriesOf(frame.vars, "variables"),
 	}
@@ -148,7 +168,16 @@ const threadFrames = (event: Fields): ReadonlyArray<unknown> => {
 	return thread === undefined ? framesIn(event) : framesIn(thread)
 }
 
-const runsOf = (frames: ReadonlyArray<unknown>): Pick<Exception, "runs" | "missing"> => {
+/** What a page shows of a frame. The others are the same in most frames, such as the path from the root of the disk. */
+const FRAME = ["filename", "function", "lineno", "colno", "in_app", "pre_context", "context_line", "post_context", "vars"]
+
+const unreadOf = (value: unknown): ReadonlyArray<string> => {
+	const frame = fieldsOf(value)
+	const place = textIn(frame, "filename") !== undefined ? [] : textIn(frame, "abs_path") !== undefined ? ["abs_path"] : textIn(frame, "module") !== undefined ? ["module"] : ["package", ...(textIn(frame, "function") === undefined ? ["instruction_addr"] : [])]
+	return Object.keys(unread(frame, ...FRAME, ...place))
+}
+
+const runsOf = (frames: ReadonlyArray<unknown>): Pick<Exception, "runs" | "missing" | "frameFields"> => {
 	const needsApp = frames.some((frame) => isApp(frame) === true)
 	const runs: Array<{ isApp: boolean; frames: Array<Frame> }> = []
 	for (const frame of frames.slice(-LIMIT).reverse()) {
@@ -157,7 +186,7 @@ const runsOf = (frames: ReadonlyArray<unknown>): Pick<Exception, "runs" | "missi
 		if (last?.isApp === read.isApp) last.frames.push(read)
 		else runs.push({ isApp: read.isApp, frames: [read] })
 	}
-	return { runs, missing: Math.max(0, frames.length - LIMIT) }
+	return { runs, missing: Math.max(0, frames.length - LIMIT), frameFields: [...new Set(frames.slice(-LIMIT).flatMap(unreadOf))] }
 }
 
 /** The most exceptions of an event. A cause has a cause, but not a hundred. */
@@ -172,15 +201,17 @@ export const exceptionsOf = (event: Fields): Limited<Exception> => {
 		const mechanism = fieldsOf(exception.mechanism)
 		const parent = Predicate.isNumber(mechanism.parent_id) ? shown.find((other) => fieldsOf(other.mechanism).exception_id === mechanism.parent_id) : shown[index - 1]
 		const frames = framesIn(exception)
+		const stack = unread(fieldsOf(exception.stacktrace), "frames")
 		return {
 			type: typeOf(exception) ?? null,
 			value: textIn(exception, "value") ?? (index === 0 ? message : null),
 			relation: index === 0 ? null : { kind: /^(exceptions|errors)\[/.test(textIn(mechanism, "source") ?? "") ? "Part of" : "Cause of", type: typeOf(parent) ?? "the error above" },
 			...runsOf(index === 0 && frames.length === 0 ? threadFrames(event) : frames),
+			others: flatEntriesOf({ ...unread(exception, "stacktrace", ...["type", "value"].filter((key) => Predicate.isString(exception[key]))), ...(Object.keys(stack).length > 0 ? { stacktrace: stack } : {}) }, "exception"),
 		}
 	})
 	return items.length === 0
-		? { items: [{ type: null, value: message, relation: null, ...runsOf(threadFrames(event)) }], missing: 0 }
+		? { items: [{ type: null, value: message, relation: null, ...runsOf(threadFrames(event)), others: { items: [], missing: 0 } }], missing: 0 }
 		: { items, missing: all.length - items.length }
 }
 
@@ -196,23 +227,34 @@ export const breadcrumbsOf = (event: Fields): Limited<Breadcrumb> => {
 	return {
 		items: all.slice(-LIMIT).map((value) => {
 			const crumb = fieldsOf(value)
+			const time = timeOf(crumb.timestamp)
+			const category = textIn(crumb, "category") ?? textIn(crumb, "type") ?? ""
+			const read = [...(time === null ? [] : ["timestamp"]), ...["category", "level", "message"].filter((key) => Predicate.isString(crumb[key])), "data", ...(crumb.type === category || crumb.type === "default" ? ["type"] : [])]
+			const data = entriesOf(crumb.data, "data")
+			const others = entriesOf(unread(crumb, ...read), "")
 			return {
-				time: timeOf(crumb.timestamp),
-				category: textIn(crumb, "category", "type") ?? "",
+				time,
+				category,
 				level: textIn(crumb, "level") ?? null,
-				message: textIn(crumb, "message") ?? null,
-				data: entriesOf(crumb.data, "data"),
+				// Some are only a text.
+				message: Predicate.isObject(value) ? (textIn(crumb, "message") ?? null) : textOf(value),
+				data: { items: [...data.items, ...others.items], missing: data.missing + others.missing },
 			}
 		}),
 		missing: Math.max(0, all.length - LIMIT),
 	}
 }
 
-/** What has a part of its own on the page, or is among the facts of the error. */
-const SHOWN = new Set(["event_id", "timestamp", "level", "environment", "release", "exception", "message", "breadcrumbs", "request", "user", "tags", "contexts", "extra"])
+/** The names of the facts of an error. */
+const FACTS = ["event_id", "timestamp", "level", "environment", "release"]
 
-/** Every other field as it was sent, and a message that the heading doesn't have. */
+/** Every field that has no part of its own on the page, as it was sent. One that is empty has none. */
 export const otherFieldsOf = (event: Fields): Limited<Entry> => {
-	const isInHeading = !("message" in event) || exceptionsOf(event).items[0]!.value === event.message
-	return entriesOf(Object.fromEntries(Object.entries(event).filter(([key]) => !SHOWN.has(key) || (key === "message" && !isInHeading))), "event")
+	const parts = [
+		...["request", "user", "contexts"].filter((key) => flatEntriesOf(event[key], key).items.length > 0),
+		...["tags", "extra"].filter((key) => entriesOf(event[key], key).items.length > 0),
+		...["exception", "breadcrumbs"].filter((key) => listOf(event[key]).length > 0),
+		...("message" in event && exceptionsOf(event).items[0]!.value === event.message ? ["message"] : []),
+	]
+	return entriesOf(Object.fromEntries(Object.entries(event).filter(([key, value]) => !(FACTS.includes(key) && !Predicate.isObject(value)) && !parts.includes(key))), "event")
 }

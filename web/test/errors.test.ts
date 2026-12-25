@@ -62,10 +62,24 @@ test("what the SDKs send in several forms is read in each, and nothing disappear
 	expect(entriesOf([["a", "1"], ["b", 2]], "tags").items).toEqual([["a", "1"], ["b", "2"]])
 	expect(entriesOf("odd", "tags").items).toEqual([["tags", "odd"]])
 	expect(flatEntriesOf({ url: "/x", headers: { accept: "*/*" }, cookies: [["sid", "1"]], data: ["a"] }, "request").items).toEqual([["url", "/x"], ["headers.accept", "*/*"], ["cookies.sid", "1"], ["data", "[\n  \"a\"\n]"]])
-	expect(otherFieldsOf({ event_id: "1", tags: {}, sdk: { name: "x" }, odd: 1 }).items).toEqual([["sdk", "{\n  \"name\": \"x\"\n}"], ["odd", "1"]])
+	expect(otherFieldsOf({ event_id: "1", tags: {}, sdk: { name: "x" }, odd: 1 }).items).toEqual([["tags", "{}"], ["sdk", "{\n  \"name\": \"x\"\n}"], ["odd", "1"]])
 	// A message beside an exception isn't in the heading.
 	expect(otherFieldsOf({ message: "while paying", exception: { values: [thrown("E", [])] } }).items).toEqual([["message", "while paying"]])
 	expect(otherFieldsOf({ message: "hi", exception: { values: [{ value: "hi" }] } }).items).toEqual([])
+})
+
+test("what is missing is counted, and an empty object keeps its name", () => {
+	const entries = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, key) => [`k${key}`, 1]))
+	const { items, missing } = flatEntriesOf({ a: entries(600), b: entries(600), c: entries(5000), d: 1 }, "x")
+	expect([items.length, missing]).toEqual([1000, 5201])
+	expect(flatEntriesOf({ url: "/x", headers: {}, cookies: [] }, "request").items).toEqual([["url", "/x"], ["headers", "{}"], ["cookies", "[]"]])
+	expect(otherFieldsOf({ tags: {}, request: null, user: { id: 1 } }).items).toEqual([["tags", "{}"], ["request", "null"]])
+})
+
+test("a number that JavaScript rounds says so, wherever it is", () => {
+	const user = JSON.parse(`{"id":1234567890123456789,"small":-9007199254740991,"part":0.5,"huge":1e999,"list":[{"id":1234567890123456789}]}`)
+	const rounded = "1234567890123456800 (rounded, the JSON has the exact number)"
+	expect(flatEntriesOf(user, "user").items).toEqual([["id", rounded], ["small", "-9007199254740991"], ["part", "0.5"], ["huge", "Infinity (rounded, the JSON has the exact number)"], ["list", `[\n  {\n    "id": "${rounded}"\n  }\n]`]])
 })
 
 test("fields of any type and lists of any length are read without failing", () => {

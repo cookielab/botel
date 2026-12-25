@@ -134,6 +134,33 @@ test("the parts of an event have their places, and characters that a terminal ob
 			yield* play.expect(shows("bad [U+001B][201~[U+000D]rm")).toExist()
 		})))
 
+/** Fields that each have a text of their own. */
+const said = (...names: ReadonlyArray<string>) => Object.fromEntries(names.map((name) => [name, `the ${name}`]))
+
+test("nothing that was sent disappears without a word", () => {
+	const frame = { ...said("filename", "abs_path", "module", "function", "package", "context_line", "symbol"), pre_context: ["the pre_context"], post_context: ["the post_context"], vars: said("variable") }
+	const exception = { ...said("type", "value", "exception_module", "thread_id"), mechanism: { ...said("mechanism_type"), data: said("mechanism_data"), meta: { errno: said("errno") } }, stacktrace: { ...said("registers"), frames: [frame, { ...frame, in_app: false }] } }
+	const crumb = { ...said("category", "crumb_type", "crumb_message", "event_id"), type: "the kind", level: "the crumb_level", timestamp: "the timestamp", data: said("crumb_data") }
+	const parts = Object.fromEntries(["request", "user", "tags", "contexts", "extra", "sdk", "modules", "threads", "stacktrace"].map((name) => [name, { a: { b: `the ${name}` } }]))
+	const long = `SELECT ${"x".repeat(400)} WHERE id = 7`
+	const event = { logentry: { message: "the template", params: ["the params"] }, ...said("transaction", "platform", "server_name", "odd"), exception: { values: [exception, exception] }, breadcrumbs: [crumb, "the bare crumb", { message: long, data: Object.fromEntries(Array.from({ length: 1001 }, (_, index) => [`k${index}`, index])) }], ...parts }
+	return open("/errors/g?event=g3", fakeServer({ ...three, "/api/errors/events/g3": () => detail("g3", { value: "the value", type: "the type", event }) }), (play) =>
+		Effect.gen(function* () {
+			for (const name of [
+				"filename", "function", "context_line", "pre_context", "post_context", "variable", "type", "value", "exception_module", "thread_id", "mechanism_type", "mechanism_data", "errno", "registers", "category", "crumb_type", "kind", "crumb_level",
+				"crumb_message", "event_id", "timestamp", "crumb_data", "template", "params", "transaction", "platform", "server_name", "odd", "bare crumb", ...Object.keys(parts),
+			]) yield* play.expect(Locator.text(`the ${name}`)).toExist()
+			// What every frame has only the JSON has.
+			yield* play.expect(shows("Of the frames, abs_path, module, package, symbol are only in the JSON of the event.")).toExist()
+			yield* play.expect(shows(long)).toExist()
+			yield* play.expect(shows("1 more entries are only in the JSON of the event.")).toExist()
+		}))
+})
+
+test("the JSON of an event is always one link away", () =>
+	open("/errors/g?event=g3", fakeServer({ ...three, "/api/errors/events/g3": () => detail("g3", { event: { message: "no user in g3" } }) }), (play) =>
+		play.expect(button("Open the whole event as JSON")).toHaveAttribute("href", "/api/errors/events/g3")))
+
 test("loading, failed and unknown errors say so, and a group outlives its error", () => {
 	let isDown = true
 	const server = fakeServer({ ...three, "/api/errors": ({ searchParams }) => (isDown ? new Response("", { status: 400 }) : Response.json(list(searchParams.get("groupId") === "g" ? [group("g")] : []))), "/api/errors/events/gone": missing, "/api/errors/events/g2": () => new Response("", { status: 400 }) })

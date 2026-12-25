@@ -19,7 +19,7 @@ const Source = <M>(h: Html.H<M>, lines: ReadonlyArray<SourceLine>, failedLine: n
 	)
 
 const FrameView = <M>(h: Html.H<M>, frame: Frame, isOpen: boolean) => {
-	const { name, place, isApp, source, failedLine, variables } = frame
+	const { name, place, isApp, source, missingLines, failedLine, variables } = frame
 	const head = [
 		name !== null && h.span.class("font-mono text-xs/5 wrap-anywhere", isApp && "font-medium").children(clip(name)),
 		h.span.class("font-mono text-xs/5 wrap-anywhere", name !== null && "text-ink-2").children(clip(place === "" && name === null ? "An unknown place" : place)),
@@ -33,6 +33,7 @@ const FrameView = <M>(h: Html.H<M>, frame: Frame, isOpen: boolean) => {
 		),
 		h.div.class("mb-3 space-y-2 pl-5").children(
 			source.length > 0 && Source(h, source, failedLine),
+			Missing(h, missingLines, "lines"),
 			variables.items.length > 0 && h.div.class("px-3").children(h.p.class("mb-1 text-ink-3").children("Variables"), Entries(h, variables)),
 		),
 	)
@@ -62,13 +63,13 @@ const Frames = <M>(h: Html.H<M>, { runs, missing }: Pick<Exception, "runs" | "mi
 }
 
 /** Whether the heading of the page has all of the message. */
-const fitsHeading = (value: string) => value.length <= 200 && !value.includes("\n")
+export const fitsHeading = (value: string) => value.length <= 200 && !value.includes("\n")
 
 /** The exceptions of an error with their stacks. The first one is in the heading of the page. */
 export const StackTrace = <M>(h: Html.H<M>, { items, missing }: Limited<Exception>) =>
 	h.div.class("max-w-5xl space-y-6").children(
 		items.map((exception, index) => {
-			const { type, value, relation, runs } = exception
+			const { type, value, relation, runs, others, frameFields } = exception
 			return h.div.key(`${index}`).children(
 				h.div.class("mb-2 space-y-0.5").children(
 					relation !== null && h.p.class("wrap-anywhere text-ink-2").children(`${relation.kind} ${clip(relation.type)}`),
@@ -76,6 +77,15 @@ export const StackTrace = <M>(h: Html.H<M>, { items, missing }: Limited<Exceptio
 					value !== null && (index > 0 || !fitsHeading(value)) && h.div.class("whitespace-pre-wrap wrap-anywhere").children(LongText(h, value)),
 				),
 				runs.length === 0 ? h.p.class("text-ink-2").children("It was sent without a stack trace.") : Frames(h, exception),
+				others.items.length + frameFields.length > 0 &&
+					h.details.class("group/others pl-5").children(
+						h.summary.class("relative -ml-5 w-fit list-none rounded py-1 pr-2 pl-5 text-ink-2 hover:text-ink [&::-webkit-details-marker]:hidden").children(
+							h.span.class("absolute top-2.5 left-1 text-ink-3 group-open/others:rotate-90").children(Chevron(h, false)),
+							"Other fields",
+						),
+						others.items.length > 0 && Entries(h, others),
+						frameFields.length > 0 && h.p.class("mt-1 wrap-anywhere text-ink-2").children(`Of the frames, ${clip(frameFields.join(", "))} are only in the JSON of the event.`),
+					),
 			)
 		}),
 		missing > 0 && h.p.class("text-ink-2").children(`${missing.toLocaleString("en-US")} more causes are only in the JSON of the event.`),

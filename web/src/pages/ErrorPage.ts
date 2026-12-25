@@ -26,15 +26,16 @@ const Breadcrumbs = <M>(h: Html.H<M>, { items, missing }: Limited<Breadcrumb>) =
 		h.li.key(`${index}`).class("grid grid-cols-[6rem_minmax(0,1fr)] gap-x-3 border-b border-line/50 py-1.5 sm:grid-cols-[6rem_9rem_minmax(0,1fr)]").children(
 			h.span.class("text-ink-3 tabular-nums").children(time === null ? "" : formatTimestamp(time)),
 			h.span.class("flex min-w-0 gap-2").children(
-				h.span.class("truncate text-ink-2").children(clip(category)),
-				level !== null && level !== "info" && h.span.class("truncate").children(Severity(h, clip(level))),
+				h.span.class("min-w-0 wrap-anywhere text-ink-2").children(clip(category)),
+				level !== null && h.span.class("min-w-0 wrap-anywhere").children(Severity(h, clip(level))),
 			),
 			h.div.class("min-w-0 max-sm:col-span-2").children(
-				message !== null && h.p.class("whitespace-pre-wrap wrap-anywhere").children(clip(message)),
+				message !== null && h.p.class("whitespace-pre-wrap wrap-anywhere").children(LongText(h, message)),
 				data.items.length > 0 &&
 					h.dl.class("flex flex-wrap gap-x-4 font-mono text-xs/5").children(data.items.map(([key, value], index) =>
 						h.div.key(`${index}`).class("flex min-w-0 gap-x-1.5").children(h.dt.class("min-w-0 text-ink-3 wrap-anywhere").children(clip(key)), h.dd.class("min-w-0 whitespace-pre-wrap wrap-anywhere").children(LongText(h, value)))
 					)),
+				Missing(h, data.missing, "entries"),
 			),
 		)
 	const earlier = items.length - CRUMBS
@@ -50,15 +51,15 @@ interface Part {
 	readonly title: string
 	readonly content: <M>(h: Html.H<M>) => View.Content<M>
 }
-const parts = new WeakMap<ErrorDetail, ReadonlyArray<Part>>()
+const parts = new WeakMap<ErrorDetail["event"], ReadonlyArray<Part>>()
 
 /** The parts of the page that come from the event. They are kept, because the group is asked for again and again. */
-const partsOf = (error: ErrorDetail): ReadonlyArray<Part> => {
-	const known = parts.get(error)
+const partsOf = (event: ErrorDetail["event"]): ReadonlyArray<Part> => {
+	const known = parts.get(event)
 	if (known) return known
-	const { event } = error
 	const exceptions = exceptionsOf(event)
 	const breadcrumbs = breadcrumbsOf(event)
+	const rest = otherFieldsOf(event)
 	const table = (id: string, title: string, entries: Limited<Entry>): ReadonlyArray<Part> =>
 		entries.items.length === 0 ? [] : [{ id, title, content: (h) => h.div.class("max-w-5xl").children(h.lazy(Entries, entries)) }]
 	const all: ReadonlyArray<Part> = [
@@ -69,9 +70,9 @@ const partsOf = (error: ErrorDetail): ReadonlyArray<Part> => {
 		...table("tags", "Tags", entriesOf(event.tags, "tags")),
 		...table("contexts", "Contexts", flatEntriesOf(event.contexts, "contexts")),
 		...table("extra", "Extra", entriesOf(event.extra, "extra")),
-		...table("rest", "Everything else", otherFieldsOf(event)),
+		{ id: "rest", title: "Everything else", content: (h) => (rest.items.length === 0 ? h.p.class("text-ink-2").children("The event has no other fields.") : h.div.class("max-w-5xl").children(h.lazy(Entries, rest))) },
 	]
-	parts.set(error, all)
+	parts.set(event, all)
 	return all
 }
 
@@ -190,7 +191,7 @@ export const ErrorPageNoDeps = Html.component({
 		const body = (error: ErrorDetail, group: ErrorGroupItem) => {
 			const isNewest = group.lastEventId === error.eventId
 			const sections = [
-				...partsOf(error).map(({ id, title, content }) => ({ id, title, content: content(h) })),
+				...partsOf(error.event).map(({ id, title, content }) => ({ id, title, content: content(h) })),
 				{ id: "group", title: `Errors of this group (${group.count.toLocaleString("en-US")})`, content: others(error.eventId) },
 			]
 			return h.div.class("flex flex-1 flex-col").children(
