@@ -140,6 +140,25 @@ test("a stack of 1,000 frames and a message of 1 MB open without a long pause", 
 	}
 })
 
+test("a message is readable to its end on a phone", async () => {
+	const { url } = await startBotel(temporaryDatabase())
+	const words = "The river rose again last night and we moved the gangway. ".repeat(4)
+	const cases = [{ exception: { values: [thrown("Error", words.slice(0, 193), [frame(1)])] } }, { message: words.slice(0, 199) }, { exception: { values: [thrown("Error", words + words, [frame(1)])] } }, { message: words + words }]
+	const { page } = await openPage()
+	for (const width of [320, 390]) {
+		await page.setViewportSize({ width, height: 800 })
+		for (const event of cases) {
+			const message = event.message ?? event.exception.values[0]!.value
+			await page.goto(await report(url, event))
+			const text = page.getByText(message.trim(), { exact: true }).filter({ visible: true })
+			await text.first().waitFor()
+			// One of the places that have the text shows all of it.
+			const whole = await text.evaluateAll((all) => all.some((one) => one.scrollHeight <= one.clientHeight + 1 && one.scrollWidth <= one.clientWidth + 1))
+			expect([width, message.length, whole]).toEqual([width, message.length, true])
+		}
+	}
+})
+
 test("errors are read and left with the keyboard alone, and the focus stays on what is pressed again", async () => {
 	const { url } = await startBotel(temporaryDatabase())
 	const now = Date.now() / 1000

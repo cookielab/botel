@@ -151,10 +151,10 @@ export const ErrorPageNoDeps = Html.component({
 				h.div.class("min-w-0 flex-1").children(
 					h.div.class("flex items-center gap-2").children(
 						isError(level) ? ErrorSign(h) : h.span.class("max-w-20 shrink-0 truncate").children(Severity(h, clip(level))),
-						h.h1.class("line-clamp-3 text-base font-medium wrap-anywhere").attr("title", name).children(name),
+						h.h1.class(!fitsHeading(name) && "line-clamp-3", "text-base font-medium wrap-anywhere").attr("title", name).children(name),
 						handled === false && Unhandled(h),
 					),
-					type !== null && value !== null && h.p.class("line-clamp-3 max-w-prose wrap-anywhere").children(clip(value)),
+					type !== null && value !== null && h.p.class(!fitsHeading(value) && "line-clamp-3", "max-w-prose wrap-anywhere").children(clip(value)),
 					culprit !== null && h.p.class("font-mono text-xs/5 wrap-anywhere text-ink-2").children(clip(culprit)),
 					h.dl.class("mt-1 flex flex-wrap gap-x-5 gap-y-0.5").children(
 						fact("Service", clip(error.serviceName)),
