@@ -542,7 +542,7 @@ pub fn serve(move config: botel.Config)
     scope {
         let sender = fork {
             defer sent.notify_all()
-            provide { botel.telemetry.QuickConnect, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                 outbox.send(target, handle, is_own, stop)
             }
         }
