@@ -23,7 +23,6 @@ setTimeout(() => { throw new RangeError("nobody caught it") }, 50)
 test("pages of another origin report their errors with both versions of the SDK, minified or not", async () => {
 	const botel = await startBotel(temporaryDatabase())
 	const builds = [["v11", "@sentry/browser", false], ["v11min", "@sentry/browser", true], ["v10", "@sentry/browser-10", false], ["v10min", "@sentry/browser-10", true]] as const
-	/** The errors of a build, newest first. */
 	const errorsOfBuild = async (build: string) => (await errorsOf(botel)).filter(({ release }) => release === build)
 	const sites: Array<readonly [build: string, site: string]> = []
 	// One after the other, because a build takes all cores, and tests beside this one measure time.
@@ -37,8 +36,10 @@ test("pages of another origin report their errors with both versions of the SDK,
 		// The page can read every answer, also that for the refused one.
 		await expect.poll(() => new Set(statuses)).toEqual(new Set([200]))
 		await expect.poll(() => errors).toEqual(["nobody caught it"])
-		const [uncaught, saved, opened, openedBefore] = await errorsOfBuild(build)
-		expect([uncaught, saved, opened, openedBefore].map((error) => error!.value)).toEqual(["nobody caught it", "no user 3", "no user 2", "no user 1"])
+		const stored = await errorsOfBuild(build)
+		// By their text, because errors of the same millisecond have no order.
+		const [uncaught, saved, opened, openedBefore] = ["nobody caught it", "no user 3", "no user 2", "no user 1"].map((text) => stored.find(({ value }) => value === text))
+		expect([uncaught, saved, opened, openedBefore]).not.toContain(undefined)
 		// The same function throws the last three. Two calls are two groups, also where the names are gone.
 		expect(opened!.groupId).toBe(openedBefore!.groupId)
 		expect(new Set([uncaught, saved, opened].map((error) => error!.groupId)).size).toBe(3)
