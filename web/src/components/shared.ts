@@ -23,6 +23,13 @@ export class Refresh extends Command.Service<Refresh>()("Refresh", {
 export const TextButton = <M>(h: Html.H<M>) =>
 	h.button.attr("type", "button").class("rounded border border-line bg-panel px-2.5 py-1 text-ink-2 hover:bg-raised hover:text-ink")
 
+/** All that a terminal could obey, except for tabs and line feeds, and what turns the direction of a text around. */
+const HIDDEN = /\r\n|[\0-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g
+
+/** `text` with the number of each character that nobody would see in its place, so that what is copied from the page has none of them. */
+export const visible = (text: string) =>
+	text.replace(HIDDEN, (hidden) => (hidden === "\r\n" ? "\n" : `[U+${hidden.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}]`))
+
 /** Longer texts start folded, so that a prompt does not hide what comes after it. */
 const FOLD = 1000
 
@@ -33,14 +40,14 @@ const FOLD = 1000
  */
 export const LongText = <M>(h: Html.H<M>, text: string) =>
 	text.length <= FOLD
-		? text
+		? visible(text)
 		: h.details.class("font-[monospace]").children(
-			h.summary.class("text-ink-2").children(`${text.slice(0, 200)}… (${text.length.toLocaleString("en-US")} characters)`),
-			text,
+			h.summary.class("text-ink-2").children(`${visible(text.slice(0, 200))}… (${text.length.toLocaleString("en-US")} characters)`),
+			visible(text),
 		)
 
 /** A name from telemetry for one line. The browser would measure all of a longer one, even if it shows only the start. */
-export const clip = (name: string) => (name.length <= 300 ? name : `${name.slice(0, 300)}…`)
+export const clip = (name: string) => visible(name.length <= 300 ? name : `${name.slice(0, 300)}…`)
 
 /** Whether a click follows a link here, and doesn't open it elsewhere. */
 export const isPlain = ({ button, shift, ctrl, alt, meta }: Html.PointerPayload) => button === 0 && !shift && !ctrl && !alt && !meta

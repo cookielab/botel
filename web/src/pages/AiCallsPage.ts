@@ -4,7 +4,7 @@ import { Command, Component, Head, Router, Subscription, UiSchema } from "effect
 import { Html } from "effect/ui/html"
 import { BotelClient, ListAiCalls, ListAiGroups, ListServices } from "../client.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
-import { clip, ErrorSign, Loaded, Notice, Refresh, TextButton } from "../components/shared.ts"
+import { clip, ErrorSign, Loaded, Notice, Refresh, TextButton, visible } from "../components/shared.ts"
 import type { AiCallSummary, StatsItem } from "../domain.ts"
 import { formatDuration, formatRelativeTime, formatTimestamp, plural } from "../format.ts"
 import { previewOf } from "../messages.ts"
@@ -102,8 +102,8 @@ export const AiCallsPageNoDeps = Html.component({
 								call.functionId !== null && h.span.class("max-w-1/2 shrink-0 truncate text-ink-3").children(clip(call.operation)),
 								call.toolCallCount > 0 && h.span.class("shrink-0 text-ink-3").children(plural(call.toolCallCount, "tool call")),
 							),
-							call.promptPreview !== null && h.p.class("truncate text-ink-2").children(previewOf(call.promptPreview)),
-							call.responsePreview !== null && h.p.class("truncate").children(call.responsePreview),
+							call.promptPreview !== null && h.p.class("truncate text-ink-2").children(visible(previewOf(call.promptPreview))),
+							call.responsePreview !== null && h.p.class("truncate").children(visible(call.responsePreview)),
 							h.p.class("flex gap-3 text-xs text-ink-3 lg:hidden").children(
 								call.model !== null && h.span.class("truncate").children(clip(call.model)),
 								call.usage.inputTokens !== null && h.span.class("shrink-0 sm:hidden").children(

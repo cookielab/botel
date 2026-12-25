@@ -124,7 +124,7 @@ export const TraceDetailPageNoDeps = Html.component({
 							const cell = "border-b border-line/50 px-2 py-1.5 align-top"
 							return h.tr.key(log.id).class(log.spanId !== null && log.spanId === selected && "bg-raised").children(
 								h.td.class(cell, "pl-4 text-ink-3 tabular-nums md:pl-6").children(formatTimestamp(log.timestamp)),
-								h.td.class(cell).children(Severity(h, log.severityText)),
+								h.td.class(cell).children(Severity(h, clip(log.severityText))),
 								h.td.class(cell, "whitespace-pre-wrap wrap-anywhere").children(LongText(h, log.body), h.div.class("grid sm:hidden").children(spanButton(log))),
 								h.td.class(cell, "hidden sm:table-cell").children(spanButton(log)),
 							)

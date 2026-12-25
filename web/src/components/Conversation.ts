@@ -1,7 +1,7 @@
 import type { View } from "effect/ui"
 import type { Html } from "effect/ui/html"
 import { formatBytes, type Message, Part } from "../messages.ts"
-import { clip } from "./shared.ts"
+import { clip, visible } from "./shared.ts"
 
 /**
  * The bundled fonts take the browser a time that grows with the square of a line's length: a minute for 500 kB on one
@@ -13,18 +13,18 @@ const isSlow = (text: string) => text.split("\n").some((line) => line.length > 2
 const Passage = <M>(h: Html.H<M>, text: string, limit: number, font: "font-reading text-base/relaxed" | "font-mono text-xs/5") => {
 	const box = h.div.attr("dir", "auto").class("whitespace-pre-wrap wrap-anywhere", font, isSlow(text) && (font.startsWith("font-mono") ? "font-[monospace]!" : "font-[sans-serif]!"))
 	// Folding the last few lines would only be a nuisance.
-	if (text.length <= limit * 1.5) return box.children(text)
+	if (text.length <= limit * 1.5) return box.children(visible(text))
 	const breaks = ["\n", " "].map((space) => text.lastIndexOf(space, limit)).find((at) => at > limit / 2)
 	const cut = breaks ?? limit
 	return box.children(
-		text.slice(0, cut),
+		visible(text.slice(0, cut)),
 		h.details.class("group").children(
 			h.summary.class("my-1 w-fit rounded font-sans text-sm text-teal select-none hover:underline").children(
 				h.span.class("group-open:hidden").children(`Show ${(text.length - cut).toLocaleString("en-US")} more characters`),
 				h.span.class("hidden group-open:inline").children("Show less"),
 			),
 			// The space where it was cut is the end of the line above.
-			text.slice(breaks === undefined ? cut : cut + 1),
+			visible(text.slice(breaks === undefined ? cut : cut + 1)),
 		),
 	)
 }
