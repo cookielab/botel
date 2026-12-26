@@ -3,6 +3,9 @@ blood = "0.0.23"
 node = "26.15.1" # LTS
 pnpm = "12.26.0"
 
+[task_config]
+includes = ["scripts"]
+
 [tasks.packages]
 description = "Fetch the locked Blood packages"
 run = "blood pkg fetch"
