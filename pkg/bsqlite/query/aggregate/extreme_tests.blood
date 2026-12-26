@@ -1,0 +1,48 @@
+namespace bsqlite
+
+/// The first cell as text, or `-` for NULL and `none` for no row.
+priv fn ex_cell(mut db: Database, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let rows = db.query(sql)?
+    match rows.cell(0, 0) {
+        .None => "none",
+        .Some(.Null) => "-",
+        .Some(.Int(n)) => "$n",
+        .Some(.Real(f)) => "$f",
+        .Some(.Text(b) | .Blob(b)) => (std.text.from_utf8_slice(b.view_of()) ?? "?").clone(),
+    }
+}
+
+test "a lone min or max reads one end of an ordered path" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER, c TEXT COLLATE NOCASE NOT NULL);
+            CREATE INDEX t_a ON t(a); CREATE INDEX t_b ON t(b); CREATE INDEX t_c ON t(c);
+            CREATE TABLE w(p INTEGER NOT NULL, q INTEGER NOT NULL, PRIMARY KEY(p, q)) WITHOUT ROWID;
+            CREATE TABLE empty(id INTEGER PRIMARY KEY);
+            INSERT INTO t WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+            SELECT i * 2, (i * 7919) % 3001, CASE WHEN i % 5 THEN i END, CASE WHEN i % 2 THEN 'x' ELSE 'Y' END || i FROM n;
+            INSERT INTO w SELECT a / 100, id FROM t;
+            """)?
+        // Each has the same answer when a `+` hides the column from every ordered path.
+        for (fast, slow) in [
+            ("SELECT max(coalesce(max(id), 0), 0) + 1 FROM t", "SELECT max(coalesce(max(+id), 0), 0) + 1 FROM t"),
+            ("SELECT min(id) FROM t WHERE id > 700", "SELECT min(+id) FROM t WHERE id > 700"),
+            ("SELECT max(id) FROM t WHERE id < 0", "SELECT max(+id) FROM t WHERE id < 0"),
+            ("SELECT max(rowid) FROM t WHERE c LIKE 'x1%'", "SELECT max(+rowid) FROM t WHERE c LIKE 'x1%'"),
+            ("SELECT max(a) - 1 FROM t", "SELECT max(+a) - 1 FROM t"),
+            ("SELECT min(a) FROM t WHERE a >= 1500", "SELECT min(+a) FROM t WHERE a >= 1500"),
+            ("SELECT min(b) FROM t", "SELECT min(+b) FROM t"),
+            ("SELECT max(b) FROM t", "SELECT max(+b) FROM t"),
+            ("SELECT max(c) FROM t", "SELECT max(+c COLLATE NOCASE) FROM t"),
+            ("SELECT min(p) FROM w", "SELECT min(+p) FROM w"),
+            ("SELECT min(p) FROM w WHERE p > 7", "SELECT min(+p) FROM w WHERE p > 7"),
+            ("SELECT max(q) FROM w WHERE p = 7", "SELECT max(+q) FROM w WHERE p = 7"),
+            ("SELECT max(id) FROM empty", "SELECT max(+id) FROM empty"),
+            ("SELECT max(id) FROM t HAVING max(id) > 9999", "SELECT max(+id) FROM t HAVING max(+id) > 9999"),
+            ("SELECT max(id), a FROM t", "SELECT max(+id), a FROM t"),
+        ] { assert ex_cell(mut db, fast)? == ex_cell(mut db, slow)? }
+        assert ex_cell(mut db, "SELECT group_concat((SELECT min(p) FROM w WHERE p > t.id)) FROM t WHERE id IN (2, 4)")? == "3,5"
+    }
+}
