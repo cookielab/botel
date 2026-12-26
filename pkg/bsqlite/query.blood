@@ -509,7 +509,21 @@ priv fn try_fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: s
     }
 }
 
+/// The whole clustered tree when its key has the order that `q` asks for.
+priv fn clustered_order_plan(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> {
+    if !t.without_rowid || t.root < 2 || q.filter is .Some || q.sources.len() != 1 || q.sources[0].hint is .Table { return .None }
+    let .Some(ti) = s.table_index(q.sources[0].name) else { return .None }
+    let .Some(cluster) = s.tables[ti].cluster else { return .None }
+    if !cluster.ordered || cluster.terms.len() == 0 { return .None }
+    let plan = IndexPlan {
+        tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
+        access: .All, all_stripped: true,
+    }
+    if trim_index_order(s, q, t, plan, std.u64.MAX) is .Some { .Some(plan) } else { .None }
+}
+
 priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    if p.fast_paths && q.has_agg && read_extreme(mut p, mut q, t, s, mut env, mode, mut rel, mut out)? is .Some(done) { return done }
     // A plain numeric ORDER BY with a bounded LIMIT compares unboxed keys and
     // materializes only the winners; any shape it cannot prove falls through.
     if p.fast_paths && !q.defer_key_err && index is .None && t.root != 0 && !t.without_rowid {
@@ -526,19 +540,9 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         scan_secondary(mut p, q, t, s, ix, mut acc, mut out)?
     } else if t.without_rowid {
         let trimmed_primary = false
-        if t.root >= 2 && q.filter is .None && q.sources.len() == 1 && !(q.sources[0].hint is .Table) {
-            if s.table_index(q.sources[0].name) is .Some(ti) {
-                if s.tables[ti].cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
-                    let cplan = IndexPlan {
-                        tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
-                        access: .All, all_stripped: true,
-                    }
-                    if trim_index_order(s, q, t, cplan, std.u64.MAX) is .Some {
-                        let _ = scan_clustered(mut p, q, t, s, cplan, mut acc, mut out)?
-                        trimmed_primary = true
-                    }
-                }
-            }
+        if clustered_order_plan(s, q, t) is .Some(cplan) {
+            let _ = scan_clustered(mut p, q, t, s, cplan, mut acc, mut out)?
+            trimmed_primary = true
         }
         if !trimmed_primary {
             scan_primary(mut p, q, t, mut acc, mut out)?

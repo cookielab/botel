@@ -1,0 +1,58 @@
+/// A lone `min` or `max` read from the end of an ordered access path.
+namespace bsqlite
+
+/// `q` as `SELECT col ... ORDER BY col LIMIT 1` when its only aggregate is the
+/// `min` or `max` of a column, with the path that already has this order.
+/// NULLs sort first, so `min` needs a column that cannot hold one.
+priv fn extreme_probe(s: Schema, q: Query, t: TableRef) -> Option<(Query, Option<IndexPlan>)> fails { Error } {
+    if q.agg_args.len() != 1 || q.group_by.len() != 0 || q.needs_sample || q.sources.len() != 1 || t.root < 2 ||
+        q.arms.len() != 0 || q.value_rows.len() != 0 || q.has_per_row_sub || q.has_empty_in_sub || q.defer_key_err ||
+        q.defer_filter is .Some || has_win_syntax(q) { return .None }
+    let spec = q.agg_args[0]
+    if spec.filter is .Some || !(spec.func is .Min | .Max) { return .None }
+    let .Some(e) = spec.arg else { return .None }
+    let desc = spec.func is .Max
+    let by_rowid = is_rowid_expr(q, t, e)
+    if !by_rowid {
+        let .Col(ci) = q.exprs[e.raw].kind else { return .None }
+        if ci.to_u64() >= t.cols.len || (!desc && !t.cols[ci].not_null) { return .None }
+    }
+    let probe = q.clone()
+    probe.has_agg = false
+    probe.agg_args.clear()
+    probe.having = .None
+    probe.cols = [ProjCol { expr: e, alias: .None, is_star: false }]
+    probe.order = if by_rowid { [] } else { [OrderKey { expr: e, desc, is_ord: false, ord: 0, ord_at: 0 }] }
+    probe.row_order = if by_rowid { .Some(desc) } else { .None }
+    probe.distinct = false
+    probe.limit = .Some(1)
+    probe.offset = 0
+    probe.skip_proj = 0
+    let index = choose_index(s, probe, t)?
+    let ordered = match index {
+        .Some(ix) => !by_rowid && trim_index_order(s, probe, t, ix, 1) is .Some,
+        .None => by_rowid || clustered_order_plan(s, probe, t) is .Some,
+    }
+    if ordered { .Some((move probe, index)) } else { .None }
+}
+
+priv fn read_extreme(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, mode: Run, mut rel: Relation, mut out: Output) -> Option<Outcome> needs { std.sys.Fs } fails { Error } {
+    let .Some((probe, index)) = extreme_probe(s, q, t)? else { return .None }
+    let found = relation()
+    let sink = Output.memory()
+    let at = run_plan(mut p, mut probe, t, s, mut env, [], index, Run { destination: .Typed, depth: mode.depth }, mut found, mut sink)?
+    let acc = accumulator_with_key(q, mode.header, env.hash_key)
+    if found.rows.len() != 0 {
+        let .Some(e) = q.agg_args[0].arg else { fail .Corrupt }
+        let bytes = std.bytes.Bytes.new()
+        let value = lend_owned(found.rows[0].vals[0], .Row, mut bytes)?
+        let rowid = if value is .Int(n) { n } else { 0i64 }
+        // Only this column is read: a sampled bare column has been ruled out.
+        let vals = Vec.filled(t.cols.len, Val.Null)
+        if q.exprs[e.raw].kind is .Col(ci) && ci.to_u64() < t.cols.len { vals[ci] = value }
+        q.filter = .None
+        let row = RowView { table: t, payload: bytes.view_of(), types: [], offsets: [], values: vals.view_of(), aggs: [], rowid, sql: live_sql(p) }
+        emit(mut p, q, row, no_tail(), mut acc, mut out)?
+    }
+    .Some(finish(p.progress, q, t, at.plan, mode, move acc, mut rel, mut out)?)
+}
