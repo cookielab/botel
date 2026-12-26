@@ -1,6 +1,6 @@
 namespace botel.tui
 
-// The cases of `web/test/messages.test.ts`, because both interfaces show the same conversation.
+// The cases of `ui/test/messages.test.ts`, because both interfaces show the same conversation.
 
 /// Who says what in a prompt, one text for each chunk.
 priv fn said(prompt: str) -> Vec<str> { ["${chunk.role}: ${chunk.title()} ${chunk.summary} | ${chunk.body}" for chunk in build(prompt)] }

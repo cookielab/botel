@@ -44,14 +44,14 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: ci-browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/pnpm-lock.yaml') }}
+          key: ci-browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
       - name: Run half of the web tests
         env:
           WEB_SHARD: ${{ matrix.shard }}
         run: |
           mise run web-packages
           # The libraries that the browser needs. `mise run web` installs the browser itself.
-          mise exec -- pnpm --dir web exec playwright install-deps chromium-headless-shell
+          mise exec -- pnpm --dir ui exec playwright install-deps chromium-headless-shell
           mise run build
           mise run web
 

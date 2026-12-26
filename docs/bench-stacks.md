@@ -182,10 +182,10 @@ timed requests. The p99 is sensitive to individual slow writes.
   The runner checks the returned span IDs and later verifies all 320 traces.
   Timestamps are relative to each trial to keep spans in Tempo's recent
   search window.
-- **Logs** use the same [protobuf encoder](../web/bench/otlp.mts) as spans.
+- **Logs** use the same [protobuf encoder](../ui/bench/otlp.mts) as spans.
   The client searches `bench-api` for `target`, checks the newest 100
   matching bodies and verifies the total log count.
-- **Metrics** use the same [OTLP protobuf batches](../web/bench/metrics.mts)
+- **Metrics** use the same [OTLP protobuf batches](../ui/bench/metrics.mts)
   on every server. VictoriaMetrics requires protobuf. The gauge has 128
   series with 80 distinct samples each, spaced ten seconds apart. Reads
   select the last series by `slot`. The client checks every timestamp and

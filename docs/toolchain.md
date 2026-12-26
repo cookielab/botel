@@ -1,6 +1,6 @@
 # Toolchain
 
-[mise](https://mise.jdx.dev) installs the Blood compiler from its GitHub releases. It also installs Node LTS and pnpm for `web/`. `mise.toml` pins the versions and `mise.lock` pins the checksums.
+[mise](https://mise.jdx.dev) installs the Blood compiler from its GitHub releases. It also installs Node LTS and pnpm for `ui/`. `mise.toml` pins the versions and `mise.lock` pins the checksums.
 
 ```sh
 mise install

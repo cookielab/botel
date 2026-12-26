@@ -7,7 +7,7 @@ import { createServer } from "node:net"
 import { join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { setTimeout as sleep } from "node:timers/promises"
-import type { LogItem, SpanItem } from "../web/src/domain.ts"
+import type { LogItem, SpanItem } from "../ui/src/domain.ts"
 import { ingest, median, payloads, request, targetLogs, targetSpans, total } from "./workload.mts"
 
 const limit = 100
