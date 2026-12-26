@@ -658,7 +658,7 @@ priv fn IndexCursor.pop_top(mut c: IndexCursor, top: u64) fails { Error } {
 /// enables `c.has_seek` so `descend_upper` positions at the plan's upper bound;
 /// callers must pass a fresh cursor opened with `seek = .None` (ignores
 /// `c.exhausted` and `c.seek_mode`).
-priv fn IndexCursor.prev(mut c: IndexCursor, mut p: Pager, plan: IndexPlan, lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+fn IndexCursor.prev(mut c: IndexCursor, mut p: Pager, plan: IndexPlan, lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
     check_progress(p.progress)?
     loop {
         if c.next_page is .Some(pgno) {
@@ -715,6 +715,20 @@ fn IndexCursor.entry(mut c: IndexCursor, mut p: Pager, i: u64, plan: IndexPlan, 
     let (ord, rowid) = index_at(mut p, h, page, i, plan, lits, mut c.scratch, mut c.rec)?
     if ord is .Equal && slots.len > 0 { index_locator(slots, c.scratch.view_of(), c.rec, mut target)? }
     (ord, rowid)
+}
+
+/// The first `target.len()` columns of the entry that `entry` has just read, NULL included.
+fn IndexCursor.columns(mut c: IndexCursor, mut p: Pager, i: u64, mut target: Vec<OwnedVal>) needs { std.sys.Fs } fails { Error } {
+    let top: u64 = c.frames.len() - 1
+    if c.frames[top].bytes.len() == 0 {
+        let t: Ticket = ensure_ticket(mut p, mut c.frames[top], .Scan)?
+        c.frames[top].bytes = take_page(p, t, mut c.spare)?
+    }
+    let page: [u8] = c.frames[top].bytes.view_range(0, usable(p))
+    let cell: IndexCell = index_cell(page, c.frames[top].layout, i)?
+    let payload: [u8] = if cell.local == cell.total { page[cell.payload_off..(cell.payload_off + cell.local)] } else { c.scratch.view_of() }
+    rec_fill(payload, target.len(), mut c.rec)?
+    for slot in 0..target.len() { target[slot] = owned_of(rec_val(payload, c.rec, slot)?, Buf { row: payload, lits: b"", agg: b"" }) }
 }
 
 priv fn descend_upper(mut c: IndexCursor, mut p: Pager, pgno: u32, plan: IndexPlan, lits: [u8], seek: bool) needs { std.sys.Fs } fails { Error } {

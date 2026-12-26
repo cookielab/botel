@@ -1,0 +1,33 @@
+namespace bsqlite
+
+test "ORDER BY with LIMIT takes the same rows from an index as from the whole table" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        // Eight rows share each value of a, every ninth is NULL, and some rows do not fit on their page.
+        let _ = db.exec("""
+            CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE NOCASE, c REAL, body TEXT);
+            CREATE INDEX t_a ON t(a DESC); CREATE INDEX t_ba ON t(b, a, id DESC); CREATE INDEX t_c ON t(c, b) WHERE a > 5;
+            INSERT INTO t WITH RECURSIVE i(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM i WHERE x < 2400)
+            SELECT x * 2, iif(x % 9, x * 7 % 300, NULL), char(65 + x % 4 + x % 3 * 32), x % 50 / 4.0, iif(x % 40, 'n' || x, printf('%05000d', x)) FROM i;
+            """)?
+        for filter in ["1", "a >= 20", "b = 'B'", "b = 'B' AND a < 200", "body LIKE '%7%'", "a > 5 AND c > 3", "a IS NULL", "body = 'n1999'", "id > 4000"] {
+            for order in ["a DESC, id", "a DESC, id DESC", "a, id", "b, a, id DESC", "b DESC, a DESC, id", "c, b, id", "a DESC, body", "a", "c DESC"] {
+                for limit in ["LIMIT 1", "LIMIT 20", "LIMIT 9 OFFSET 60", "LIMIT 3 OFFSET 2390"] {
+                    let sql = "SELECT group_concat(id || ':' || ifnull(a, '-') || substr(body, -3)) FROM (SELECT * FROM t WHERE $filter ORDER BY $order $limit)"
+                    db.session.pager.fast_paths = false
+                    let want = ex_cell(mut db, sql)?
+                    db.session.pager.fast_paths = true
+                    assert ex_cell(mut db, sql)? == want
+                }
+            }
+        }
+
+        // abs() fails for the oldest row. A page of the newest rows does not get there.
+        let _ = db.exec("INSERT INTO t VALUES(9999, -1, 'x', 0, -9223372036854775807 - 1)")?
+        let newest = "SELECT count(*) FROM (SELECT id FROM t WHERE abs(CAST(body AS INTEGER)) >= 0 ORDER BY a DESC, id LIMIT 20)"
+        assert ex_cell(mut db, newest)? == "20"
+        db.session.pager.fast_paths = false
+        assert (try ex_cell(mut db, newest)) is .Err(_)
+    }
+}
