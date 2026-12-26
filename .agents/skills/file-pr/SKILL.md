@@ -1,16 +1,20 @@
 ---
-name: fill-pr
+name: file-pr
 description: Use this skill whenever you create a merge request or pull request.
 ---
 
 # Write merge and pull request descriptions
 
-Each description should cover four things.
+Each description should cover four things:
 
 - A brief summary of the problem it solves.
 - A brief summary of how it solves the problem.
 - Any decisions you made without user input and why. If there were none, say so.
 - Evidence that the change solves the problem, such as tests.
+
+## Measurements
+
+Include performance and efficiency measurements in the description whenever the change can affect them.
 
 ## Screenshots
 

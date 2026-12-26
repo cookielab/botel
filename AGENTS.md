@@ -1,14 +1,30 @@
 # Botel
 
-Small and efective OTEL server that can be used by Agents.
+A small, efficient OTel collector for agents.
 
-## Documentation and context
+Our goal is to build a small, efficient, and performant OTel collector for agents so users can use it as part of their feedback loop.
 
-All researches and other stuff thats worth of preserving you should store in `./docs/`.
+## Performance & Efficiency
+
+We want to be as fast as possible while staying efficient.
+For now, we aim to stay within half a CPU core and 128 MB of RAM at 20k spans, logs, and metrics per second.
+This is a goal, not a hard rule.
+
+We don't care much about package or container image size for now, but we shouldn't sacrifice build or verification speed. Verification needs to stay fast.
+
+## Blood
+
+The Blood language is young and improving rapidly, so we should monitor new releases and upgrade accordingly.
+
+We should also take inspiration from Anomaly's own projects written in Blood, since they are the authors of the language.
+
+## Documentation & Context
+
+Store research and anything else worth preserving in `./docs/`.
 
 ## Workflow
 
-Use atomic commits.
+Use atomic commits and follow the `file-pr` skill when creating PRs.
 
 ## Development
 
