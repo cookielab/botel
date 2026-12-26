@@ -142,13 +142,13 @@ priv enum FastCell { Null, Int(i64), Real(f64), Text(u32), Blob(u32), LitText(u3
 priv const FD_MAX_SETS: u64 = 8
 
 /// Decide once per prepared plan; the step repeats the cheap table tests.
-priv fn fast_dml_plan(cat: Catalog, prog: Program, units: [TriggerUnit]) -> Option<FastDml> {
+priv fn fast_dml_plan(cat: Catalog, prog: Program, units: [TriggerUnit], fragments: [ReadFragment]) -> Option<FastDml> {
     match prog.body {
         .Insert(ins) => {
             if ins.upsert is .Some { return fast_upsert_plan(cat, ins) }
             if fast_insert_plan(cat, prog) is .Some(plan) { return .Some(.Insert(move plan)) }
             if fast_wr_insert_plan(cat, ins) is .Some(plan) { return .Some(move plan) }
-            fast_indexed_insert_plan(cat, ins)
+            fast_indexed_insert_plan(cat, ins, fragments)
         }
         .Update(m) => {
             if fast_update_plan(cat, m) is .Some(plan) { return .Some(move plan) }
@@ -355,6 +355,9 @@ priv fn fd_route(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal
         }
         .IndexedInsert(plan) => {
             let .Insert(ins) = prog.body else { return false }
+            if plan.edge is .Some(edge) {
+                return fast_indexed_insert(mut s, plan, edge.view().tuple, values)?
+            }
             fast_indexed_insert(mut s, plan, ins, values)?
         }
         .Upsert(plan) => {
