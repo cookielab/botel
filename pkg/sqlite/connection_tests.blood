@@ -209,13 +209,15 @@ test "kept statements bind anew, survive schema changes and are bounded" {
     }
 }
 
-test "upkeep has no deadline, and the next writer has one again" {
+test "upkeep has no deadline, and the next borrower has one again" {
     provide { std.sys.Host, Sys } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
         let slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000) SELECT count(*) FROM n"
-        provide { File.Open(path, deadline: std.time.millis(1)) } {
+        provide { File.Open(path, readers: 1, deadline: std.time.millis(1)) } {
+            provide { Connection(.UpkeepReader) } { assert sql.scalar<i64>(slow, [])? == 300_000 }
+            provide { Connection(.Reader) } { assert (try sql.scalar<i64>(slow, [])) is .Err(sql.Error.Timeout) }
             provide { Connection(.Upkeep) } { assert sql.scalar<i64>(slow, [])? == 300_000 }
             provide { Connection(.Writer) } { assert (try sql.scalar<i64>(slow, [])) is .Err(sql.Error.Timeout) }
         }
