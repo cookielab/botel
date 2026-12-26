@@ -10,18 +10,20 @@ mise run bench:stacks
 ```
 
 This builds Botel, installs [Motel's locked packages](../bench/motel/package-lock.json)
-and runs eight rounds of all four workloads. [Compose](../bench/compose.yaml)
+and runs eight rounds of all five workloads. [Compose](../bench/compose.yaml)
 pins the images by multi-platform digest and downloads them on first use.
-One round of all four workloads took about three minutes on the machine below.
+One round of all five workloads took about four minutes on the machine below.
 
 Each invocation prints a new directory under `build/bench-stacks/`. It contains
 `trials.csv` with one row per verified trial, including all 16 write timings
-for single-signal trials. Mixed trials leave the timing columns empty.
+for single-signal trials. Mixed and concurrent trials leave the timing columns
+empty. `requests.csv` has the latency of every request of the concurrent trials.
 Only a complete run produces `summary.md`, with the same tables as the console,
 tool versions, CPU settings, image digests and the Git revision when available.
 Previous runs stay in place. A failed or interrupted run can leave a partial CSV.
 
-- Append `traces`, `logs`, `metrics` or `mixed` to run a single workload.
+- Append `traces`, `logs`, `metrics`, `mixed` or `concurrent` to run a single
+  workload.
 - Set `BENCH_ROUNDS` to a positive integer to change the number of rounds.
   `BENCH_ROUNDS=1 mise run bench:stacks metrics` is a quick check. With
   only 16 timed writes per server, p95 and p99 both equal the slowest write.
@@ -181,7 +183,8 @@ itself and the Node client.
 
 ## Workload and checks
 
-The host sends one request at a time. Each signal gets 10,240 records.
+Except in the concurrent workload, the host sends one request at a time.
+Each signal gets 10,240 records.
 For single-signal trials, four batches warm up the server. Throughput
 divides 8,192 records by the time spent on the remaining 16 requests. The nearest-rank p50,
 p95 and p99 are observations 64, 122 and 127 in the sorted list of 128
@@ -203,6 +206,15 @@ timed requests. The p99 is sensitive to individual slow writes.
   value across all 128 series after timing. It ignores gauge values Botel
   carries forward past the last sample. The final sample is about two
   minutes old at the start of each trial.
+
+The **concurrent** workload uses the same data and queries. It writes the four
+warm-up batches of each signal and waits until every query finds them. Then
+one writer per signal sends a batch every 100 ms and one reader per query
+repeats it every 50 ms, all at the same time for 1.6 seconds. The fixed pace
+gives every stack the same work. A request that starts late because the
+previous one was still running counts the wait as latency. Every read must
+return the warm-up data, and a log search 100 matches at least that recent.
+The exact checks of the other workloads follow after the last write.
 
 Every write checks the HTTP response and any OTLP rejections. Motel returns
 inserted counts as JSON. The read APIs return different response formats

@@ -8,7 +8,7 @@ import { gauge, metricPayloads, series } from "../ui/bench/metrics.mts"
 import { encode, writeOtlp } from "../ui/bench/otlp.mts"
 import { createReport } from "./report.mts"
 import { resources } from "./resources.mts"
-import { batches, median, records, request, requestText, spanId, targetLogs, targetSpans, total, traceId, traceSize, warmup, writeBatches } from "./workload.mts"
+import { batches, batchSize, median, paced, records, request, requestText, spanId, targetLogs, targetSpans, total, traceId, traceSize, warmup, writeBatches } from "./workload.mts"
 
 const victoria = { traces: "victoriatraces", logs: "victorialogs", metrics: "victoriametrics" } as const
 const signals = ["traces", "logs", "metrics"] as const
@@ -17,6 +17,7 @@ const servers = {
 	logs: ["botel", "motel", "lgtm", "openobserve", victoria.logs],
 	metrics: ["botel", victoria.metrics, "lgtm", "openobserve"],
 	mixed: ["botel", "lgtm", "victoria"],
+	concurrent: ["botel", "lgtm", "victoria"],
 } as const
 type Signal = typeof signals[number]
 type Workload = keyof typeof servers
@@ -224,14 +225,12 @@ async function backend(name: Exclude<Server, "victoria">): Promise<Backend> {
 }
 
 // Include the successful read and any polling in the delay after the last acknowledgement.
-async function measure(read: Read, expected: string[]) {
+async function poll(read: Read, check: (values: string[]) => void) {
 	const before = performance.now()
-	expected.sort()
 	while (true) {
 		try {
-			const { values } = await read()
-			assert.deepEqual(values.sort(), expected)
-			break
+			check((await read()).values)
+			return performance.now() - before
 		} catch (error) {
 			const elapsed = performance.now() - before
 			if (elapsed > 60_000) throw error
@@ -239,11 +238,16 @@ async function measure(read: Read, expected: string[]) {
 			await sleep(elapsed < 500 ? 25 : 250)
 		}
 	}
-	const delay = performance.now() - before
+}
+
+async function measure(read: Read, expected: string[]) {
+	expected.sort()
+	const check = (values: string[]) => assert.deepEqual(values.sort(), expected)
+	const delay = await poll(read, check)
 	const times = []
 	for (let i = -3; i < 11; i++) {
 		const { values, ms } = await read()
-		assert.deepEqual(values.sort(), expected)
+		check(values)
 		if (i >= 0) times.push(ms)
 	}
 	return { delay, latency: median(times), spanSearch: undefined }
@@ -251,6 +255,18 @@ async function measure(read: Read, expected: string[]) {
 
 const traces = total / traceSize
 const ids = (trace: number) => Array.from({ length: traceSize }, (_, i) => spanId(trace * traceSize + i))
+
+// What the warm-up batches contain. Reads during later writes must still find it.
+const seeded = warmup * batchSize
+const contains = (expected: string[]) => (values: string[]) => {
+	const found = new Set(values)
+	assert.deepEqual(expected.filter(value => !found.has(value)), [])
+}
+const recentLogs = new Set(targetLogs.slice(Math.ceil(seeded / 9) - 100))
+function newestLogs(values: string[]) {
+	assert.equal(new Set(values).size, 100)
+	assert(values.length === 100 && values.every(body => recentLogs.has(body)))
+}
 
 function cleanup() {
 	compose("down", "--volumes", "--timeout", "1")
@@ -269,8 +285,13 @@ function prepare(api: Backend, signal: Signal, headers: Record<string, string>, 
 		const { metric } = api
 		assert(metric)
 		const read = (slot: number) => metric(slot, metrics.lastSample)
+		const seededSamples = metrics.samples(series - 1).slice(0, seeded / series)
+		// Botel carries gauge values forward, so ignore what follows the warm-up.
+		const seededEnd = Number(seededSamples.at(-1)?.split("=")[0])
 		return {
+			signal,
 			send: (index: number) => writeOtlp(api.url, signal, metrics.payloads[index], headers),
+			reads: [{ operation: "metric query", read: () => metric(series - 1, seededEnd), check: contains(seededSamples) }],
 			measure: () => measure(() => read(series - 1), metrics.samples(series - 1)),
 			async verify() {
 				for (let i = 0; i < series; i++) {
@@ -285,15 +306,23 @@ function prepare(api: Backend, signal: Signal, headers: Record<string, string>, 
 		const { logs, logCount } = api
 		assert(logs && logCount)
 		return {
+			signal,
 			send,
+			reads: [{ operation: "log search", read: logs, check: newestLogs }],
 			measure: () => measure(logs, targetLogs.slice(-100)),
 			async verify() { assert.equal(await logCount(), total) },
 		}
 	}
 	const { trace, spans } = api
 	assert(trace && spans)
+	const lastSeeded = seeded / traceSize - 1
 	return {
+		signal,
 		send,
+		reads: [
+			{ operation: "trace lookup", read: () => trace(traceId(lastSeeded)), check: contains(ids(lastSeeded)) },
+			{ operation: "span search", read: spans, check: contains(targetSpans.filter((_, i) => i % 10 === 9 && i <= lastSeeded)) },
+		],
 		async measure() {
 			const read = await measure(() => trace(traceId(traces - 1)), ids(traces - 1))
 			const search = await measure(spans, targetSpans.filter((_, i) => i % 10 === 9))
@@ -307,24 +336,55 @@ function prepare(api: Backend, signal: Signal, headers: Record<string, string>, 
 	}
 }
 
+// Every stack gets the same load, because writers that wait only for acknowledgements could finish before the first read.
+const writeInterval = 100
+const readInterval = 50
+
+async function readDuringWrites(jobs: ReturnType<typeof prepare>[]) {
+	for (let i = 0; i < warmup; i++) {
+		for (const job of jobs) await job.send(i)
+	}
+	const reads = jobs.flatMap(job => job.reads)
+	for (const { read, check } of reads) await poll(read, check)
+	return Promise.all([
+		...jobs.map(async job => ({
+			operation: `write ${job.signal}`,
+			times: await paced(batches, writeInterval, i => job.send(warmup + i)),
+		})),
+		...reads.map(async ({ operation, read, check }) => ({
+			operation,
+			times: await paced(batches * writeInterval / readInterval, readInterval, async () => {
+				const { ms, values } = await read()
+				check(values)
+				return ms
+			}),
+		})),
+	])
+}
+
 async function run(name: Server, workload: Workload) {
+	const isStack = workload === "mixed" || workload === "concurrent"
 	const services = name === "victoria" ? Object.values(victoria) : [name]
 	try {
 		compose("up", "-d", "--wait", "--wait-timeout", "90", ...services)
 		const apis = new Map(await Promise.all(services.map(async service => [service, await backend(service)] as const)))
 		const data = workload === "metrics" ? [] : records()
-		const jobs = (workload === "mixed" ? signals : [workload]).map(signal => {
+		const jobs = (isStack ? signals : [workload]).map(signal => {
 			const api = apis.get(name === "victoria" ? victoria[signal] : name)
 			assert(api)
 			return prepare(api, signal, name === "openobserve" ? auth : {}, data)
 		})
 		const containers = services.map(service => compose("ps", "-q", service))
-		using usage = resources(containers, workload === "mixed")
+		using usage = resources(containers, isStack)
 		let timing
+		let operations
 		if (workload === "mixed") {
 			for (let i = 0; i < warmup + batches; i++) {
 				for (const job of jobs) await job.send(i)
 			}
+			for (const job of jobs) await job.measure()
+		} else if (workload === "concurrent") {
+			operations = await readDuringWrites(jobs)
 			for (const job of jobs) await job.measure()
 		} else {
 			const [job] = jobs
@@ -332,7 +392,7 @@ async function run(name: Server, workload: Workload) {
 			const read = await job.measure()
 			timing = { ...writes, ...read }
 		}
-		const result = { ...usage.finish(), timing }
+		const result = { ...usage.finish(), timing, operations }
 		for (const job of jobs) await job.verify()
 		return result
 	} finally {
@@ -343,9 +403,9 @@ async function run(name: Server, workload: Workload) {
 export type Result = Awaited<ReturnType<typeof run>>
 
 const selected = process.argv[2]
-assert(process.argv.length <= 3 && (selected === undefined || Object.hasOwn(servers, selected)), "Choose traces, logs, metrics or mixed")
+assert(process.argv.length <= 3 && (selected === undefined || Object.hasOwn(servers, selected)), "Choose traces, logs, metrics, mixed or concurrent")
 const report = createReport(rounds, compose("config", "--images"))
-for (const signal of [...signals, "mixed"] as const) {
+for (const signal of [...signals, "mixed", "concurrent"] as const) {
 	if (selected && signal !== selected) continue
 	const results = new Map<Server, Result[]>()
 	const order: Server[] = [...servers[signal]]
