@@ -199,14 +199,20 @@ priv fn try_step_resident_in(mut db: Database, mut st: Statement, allow_live_tx:
         return end
     }
     let .Single(fast) = st.plan.body else { return .NeedFs }
-    if fast.slot.to_u64() >= st.values.len() { return .NeedFs }
-    let n = binding_bytes(st.values[fast.slot])
+    let n = if fast.source is .LastInsertRowid { 0u64 } else {
+        if fast.slot.to_u64() >= st.values.len() { return .NeedFs }
+        binding_bytes(st.values[fast.slot])
+    }
     if n > fast.budget { return .NeedFs }
     let cell: OwnedVal = .Null
     let phase: StatementPhase = .SingleRow
     let row = false
     let root = 0u32
     match fast.source {
+        .LastInsertRowid => {
+            cell = .Int(live_sql(db.session.pager).last_insert_rowid)
+            row = true
+        }
         .Once => {
             let bytes = 0u64
             if (try charge(mut bytes, 32 + n)) is .Err(_) { return .NeedFs }

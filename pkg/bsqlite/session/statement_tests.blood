@@ -714,7 +714,7 @@ test "rowid classification stays out of projections, disjunctions, IS, joins and
 }
 
 priv fn plan_access(st: Statement) -> Option<PlanAccess> {
-    if st.plan.body is .Single(fast) { return if fast.source is .Once { .Some(.Once) } else { .Some(.RowidEq) } }
+    if st.plan.body is .Single(fast) { return if fast.source is .Once | .LastInsertRowid { .Some(.Once) } else { .Some(.RowidEq) } }
     if st.plan.body is .Point { return .Some(.RowidEq) }
     if st.plan.body is .Select(plan) { return .Some(plan.view().access) }
     .None
@@ -753,6 +753,26 @@ test "prepared reads bind once as a plan only where the frame serves every opera
             test_close_statement(move st, mut db)
             assert access is .None
         }
+    }
+}
+
+test "a compact last_insert_rowid read sees each insert after reset" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY)")?
+        let st = db.prepare("SELECT last_insert_rowid() AS id")?
+        let run = try {
+            assert st.plan.body is .Single
+            for id in [42i64, -3i64] {
+                let _ = db.exec("INSERT INTO t VALUES($id)")?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == id
+                assert st.step(mut db)? == .Done
+                st.reset(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
     }
 }
 
