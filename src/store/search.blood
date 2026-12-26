@@ -105,7 +105,7 @@ priv fn has_words(words: Words, column: str, rowid: str, index: str, range: sql.
 }
 
 /// Condition on `spans` for an operation name.
-priv fn names_operation(text: str) -> sql.Query { has_words(Words.of(text), "spans.operation_name", "spans.rowid", "span_operation_fts", sql"") }
+priv fn names_operation(words: Words) -> sql.Query { has_words(words, "spans.operation_name", "spans.rowid", "span_operation_fts", sql"") }
 
 /// Condition on the attributes `a` that hold texts for or from a language model.
 priv fn says(words: Words) -> sql.Query { has_words(words, "a.value", "a.rowid", "span_attr_fts", sql"") }
@@ -165,7 +165,7 @@ priv fn where_traces(filter: TraceFilter, now_ms: i64) -> sql.Query {
         sql.opt(filter.status) { status => if status == .Error { sql"error_count > 0" } else { sql"error_count = 0" } },
         sql.opt(filter.min_duration_ms) { least => sql"${trace_duration(now_ms)} >= $least" },
         // No span starts before its trace.
-        sql.opt(filter.operation) { text => sql"trace_id IN (SELECT trace_id FROM spans WHERE start_time_ms >= $since_ms AND ${names_operation(text)})" },
+        sql.opt(filter.operation) { text => sql"trace_id IN (SELECT trace_id FROM spans WHERE start_time_ms >= $since_ms AND ${names_operation(Words.of(text))})" },
         if attributes.is_empty() { attributes } else { sql"trace_id IN (SELECT trace_id FROM ($attributes))" },
         // Without a word it has no effect, as in Motel. The TUI sends it letter by letter.
         if ai_words.has_word { trace_says(ai_words) } else { sql"" },
@@ -371,6 +371,39 @@ priv fn query_spans(wanted: [sql.Query], limit: u64, max_bytes: u64) -> Vec<Span
     rows
 }
 
+@derive(sql.Row)
+priv struct OperationHits {
+    pub ids: str,
+    /// Only present when there may be more hits with smaller IDs.
+    pub first_id: Option<i64>,
+}
+
+/// Spans can arrive out of order, so every ID below the ones we checked is a possible match.
+/// Use the page only if known hits fill it before any such ID, otherwise search the full index.
+priv fn operation_page(query: str, columns: sql.Query, limit: u64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let most: u64 = 1_024
+    // Skip small tables and cases where even the newest span is far behind in row ID.
+    let newest = sql"SELECT rowid AS id FROM spans WHERE $columns ORDER BY start_time_ms DESC, rowid LIMIT 1"
+    if sql"SELECT EXISTS(SELECT 1 FROM ($newest) WHERE id > $most AND id > (SELECT max(rowid) FROM spans) - $most)".scalar<u64>()? == 0 {
+        return .None
+    }
+    let hits = sql"
+        SELECT json_group_array(id) AS ids, CASE WHEN count(*) = $most THEN min(id) END AS first_id FROM (
+            SELECT rowid AS id FROM span_operation_fts WHERE span_operation_fts MATCH $query ORDER BY rowid DESC LIMIT $most
+        )
+    ".query_one<OperationHits>()?
+    let .Some(first) = hits.first_id else { return .Some(hits.ids) }
+    sql"
+        WITH newest AS (
+            SELECT rowid AS id, start_time_ms FROM spans WHERE $columns ORDER BY start_time_ms DESC, rowid LIMIT ${limit * NEWEST_PER_ROW}
+        ), page AS (
+            SELECT id FROM newest WHERE id < $first OR id IN (SELECT value FROM json_each(${hits.ids}))
+            ORDER BY start_time_ms DESC, id LIMIT $limit
+        )
+        SELECT CASE WHEN count(*) = $limit AND min(id) >= $first THEN json_group_array(id) END FROM page
+    ".scalar<Option<str>>()?
+}
+
 /// Spans, newest first.
 pub fn search_spans(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     // The statements must see the same spans, as in `search_logs`.
@@ -385,13 +418,26 @@ priv fn search_spans_in_tx(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<b
         // Written out, because the index on errors serves only this text.
         sql.opt(filter.status) { status => if status == .Error { sql"status = 'error'" } else { sql"status = 'ok'" } },
     ])
+    let attributes = ids_with(filter.attributes, "trace_id, span_id", "span_attributes")
+    let only_operation = filter.service.is_none() && filter.trace_id.is_none() && filter.status.is_none()
+        && filter.parent_operation.is_none() && attributes.is_empty()
+    let name = sql""
+    if filter.operation is .Some(text) {
+        let words = Words.of(text)
+        if only_operation && words.parts.is_empty() && words.query is .Some(query) {
+            if operation_page(query, in_columns, limit)? is .Some(ids) {
+                if ids == "[]" { return [] }
+                name = sql"rowid IN (SELECT value FROM json_each($ids))"
+            }
+        }
+        if name.is_empty() { name = names_operation(words) }
+    }
     let in_names = sql.and_all([
-        sql.opt(filter.operation) { text => names_operation(text) },
+        name,
         sql.opt(filter.parent_operation) { part =>
             sql"EXISTS (SELECT 1 FROM spans p WHERE p.trace_id = spans.trace_id AND p.span_id = spans.parent_span_id AND ${contains("p.operation_name", part)})"
         },
     ])
-    let attributes = ids_with(filter.attributes, "trace_id, span_id", "span_attributes")
     let rows: Vec<SpanRow> = []
     let is_complete = false
     // A filter that many spans match fills the page from the newest ones. Collecting all matches can take seconds then.
