@@ -164,5 +164,6 @@ priv fn writer_attach_index(
     let pred: Option<Query> = if ix.predicate.len > 0 { .Some(bind_partial_expr(def.table, ix.predicate)?) } else { .None }
     trees.push(secondary_spec(def.table, layout, unique, IndexId { raw: ii.to_u32() }, id, catalog_root(p, ix.root)?, pred))
     indexes[ii].layout = move layout
+    indexes[ii].bound = bound_predicates(def.table, indexes[ii].predicate)
     secondaries.push(id)
 }
