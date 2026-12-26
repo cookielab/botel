@@ -478,18 +478,20 @@ describe.concurrent("daemon manager", { timeout: 60_000 }, () => {
 		expect((await serving).code).toBe(0)
 	})
 
-	test("start gives up when the database refuses for 30 s, but not when the queue is full", async (context) => {
+	test("start gives up when the database refuses for too long, but not when the queue is full", async (context) => {
 		const { expect } = context
 		const [busy, full] = [await setUp(context), await setUp(context)]
 		const refusing = await fakeRegistered(busy, `response.writeHead(503, { "content-type": "application/json" }).end('{"error":"the database is busy"}')`)
 		await fakeRegistered(full, `
-			if (Date.now() - startedAt < 32_000) response.writeHead(503, { "content-type": "text/plain" }).end("Service Unavailable")
+			if (Date.now() - startedAt < 4_000) response.writeHead(503, { "content-type": "text/plain" }).end("Service Unavailable")
 			else response.end("{}")
 		`)
 		const startedAt = performance.now()
-		const [refused, waited] = await Promise.all([busy.run("start"), full.run("start")])
+		// 30 s without the setting.
+		const settings = { BOTEL_DAEMON_REFUSAL_WAIT_SECONDS: "2" }
+		const [refused, waited] = await Promise.all([busy, full].map((daemon) => daemon.run("start", daemon.root, settings)))
 		// The refusing daemon runs, so there is no end of it to wait for.
-		expect(performance.now() - startedAt).toBeLessThan(38_000)
+		expect(performance.now() - startedAt).toBeLessThan(10_000)
 		expect(refused).toMatchObject({ code: 1, status: null, stderr: expect.stringContaining("the database is busy") })
 		expect(refusing.exitCode ?? refusing.signalCode).toBe(null)
 		expect(waited).toMatchObject({ code: 0, status: { managed: true } })
