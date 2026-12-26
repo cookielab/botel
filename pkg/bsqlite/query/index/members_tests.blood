@@ -39,6 +39,12 @@ test "IN over a set visits the same rows as a scan" {
         assert ex_cell(mut db, "SELECT count(*) FROM t")? == left
         let _ = db.exec("UPDATE t SET n = -1 WHERE id IN (SELECT id FROM t WHERE n < 5)")?
         assert ex_cell(mut db, "SELECT count(*) FROM t WHERE n BETWEEN 0 AND 4")? == "0"
+        // A range next to a correlated subquery, over most of the table and over a few rows.
+        for (range, gone) in [("n > 100 AND n <= 890", "n > 100 AND n <= 890 AND id % 9 = 0"), ("n BETWEEN 50 AND 52", "n BETWEEN 50 AND 52 AND id % 9 = 0")] {
+            let want = ex_cell(mut db, "SELECT count(*) || total(id) FROM t WHERE NOT ($gone)")?
+            let _ = db.exec("DELETE FROM t WHERE $range AND NOT EXISTS (SELECT 1 FROM t i WHERE i.id = t.id AND i.id % 9)")?
+            assert ex_cell(mut db, "SELECT count(*) || total(id) FROM t")? == want
+        }
         assert fd_ok(mut db)?
     }
 }
