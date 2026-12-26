@@ -744,7 +744,7 @@ priv fn collect_deferred_targets(mut p: Pager, cat: Catalog, table: TableId, ali
             let filter = resolve_dml_subset_with_key(mut p, cat, t, alias, base_q, row, mut cache, true, in_filter, hash_key)?
             let tref = TableRef { root: t.root, ..writable_ref(t) }
             if member_path(cat.schema, filter, tref, t.name, .None) is .Some(path) {
-                if path.index is .Some(i) { mu_certify_root(mut p, cat, table, cat.schema.indexes[i].root, mut facts, mut tmp)? }
+                if path is .Keys(_, i) { mu_certify_root(mut p, cat, table, cat.schema.indexes[i].root, mut facts, mut tmp)? }
                 named = member_rowids(mut p, cat.schema, filter, tref, path)?
             }
             resolved_filter = .Some(move filter)

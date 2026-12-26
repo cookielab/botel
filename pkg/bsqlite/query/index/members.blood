@@ -49,18 +49,61 @@ priv fn member_keys(set: Membership, aff: Affinity, cap: u64) -> Option<Vec<Val>
     .Some(move found)
 }
 
-/// The set that can name the rows of `q`, and the index by which it does. Without an index its members are rowids.
+/// How many rowids `e` names, when it is `rowid IN (integers)` for an operand that `is_rowid` accepts.
+priv fn named_rowids(q: Query, e: ExprId, is_rowid: ExprId -> bool) -> Option<u64> {
+    match q.exprs[e.raw].kind {
+        .SetTest(x) => {
+            let holds = x.kind is .In(false) | .SelfIn(false) && x.id.to_u64() < q.sets.len() && q.sets[x.id].int_set.active && is_rowid(x.probe)
+            if holds { .Some(q.sets[x.id].int_set.len) } else { .None }
+        }
+        .InList(x) => {
+            if x.negated || !is_rowid(x.operand) { return .None }
+            for i in 0..x.count.to_u64() {
+                if !(q.exprs[q.args[x.first.to_u64() + i].raw].kind is .Lit(.Int(_) | .Null)) { return .None }
+            }
+            .Some(x.count.to_u64())
+        }
+        _ => .None,
+    }
+}
+
+/// The rowids that `named_rowids` counted, ascending and distinct.
+priv fn rowid_members(q: Query, e: ExprId) -> Vec<i64> {
+    let found: Vec<i64> = []
+    match q.exprs[e.raw].kind {
+        .SetTest(x) => return int_set_members(q.sets[x.id].int_set, std.u64.MAX) ?? [],
+        .InList(x) => for i in 0..x.count.to_u64() {
+            if q.exprs[q.args[x.first.to_u64() + i].raw].kind is .Lit(.Int(n)) { found.push(n) }
+        },
+        _ => (),
+    }
+    found.sort_unstable()
+    let kept: u64 = 0
+    for i in 0..found.len() {
+        if i > 0 && found[i] == found[kept - 1] { continue }
+        found[kept] = found[i]
+        kept += 1
+    }
+    found.truncate(kept)
+    found
+}
+
+/// What names the rows of `q`: a conjunct that lists rowids, or a set of keys of an index.
 @derive(Copy)
-priv struct MemberPath { priv set: u32, priv index: Option<u64> }
+priv enum MemberPath { Rowids(ExprId), Keys(u32, u64) }
 
 priv fn member_path(s: Schema, q: Query, t: TableRef, name: str, index: Option<IndexPlan>) -> Option<MemberPath> {
     let .Some(filter) = q.filter else { return .None }
-    if t.root < 2 || t.without_rowid || q.sets.len() == 0 || q.sources.len() > 1 || q.defer_key_err || q.defer_filter is .Some ||
+    if t.root < 2 || t.without_rowid || q.sources.len() > 1 || q.defer_key_err || q.defer_filter is .Some ||
         (index is .Some(ix) && ix.unique_eq) { return .None }
     let only_table = q.sources.len() == 1 && q.sources[0].hint is .Table
     if q.sources.len() == 1 && q.sources[0].hint is .Force { return .None }
-    let rowid_set = required_member(q, filter) { x => q.sets[x.id].int_set.active && is_rowid_expr(q, t, x.probe) }
-    if rowid_set is .Some(x) { return .Some(MemberPath { set: x.id, index: .None }) }
+    let conjuncts: Vec<ExprId> = []
+    flatten_and(q, filter, mut conjuncts)
+    for e in conjuncts {
+        let named = named_rowids(q, e) { x => is_rowid_expr(q, t, x) }
+        if named is .Some { return .Some(.Rowids(e)) }
+    }
     if only_table || (index is .Some(ix) && !(ix.access is .All)) { return .None }
     for i in 0..s.indexes.len() {
         let ix = s.indexes[i]
@@ -68,7 +111,7 @@ priv fn member_path(s: Schema, q: Query, t: TableRef, name: str, index: Option<I
         let key = ix.layout.keys[0]
         if key.coll is .Unknown || key.column.to_u64() >= t.cols.len { continue }
         let on_key = required_member(q, filter) { x => q.exprs[x.probe.raw].kind is .Col(ci) && ci == key.column && q.sets[x.id].coll == key.coll }
-        if on_key is .Some(x) { return .Some(MemberPath { set: x.id, index: .Some(i) }) }
+        if on_key is .Some(x) { return .Some(.Keys(x.id, i)) }
     }
     .None
 }
@@ -77,12 +120,18 @@ priv fn member_path(s: Schema, q: Query, t: TableRef, name: str, index: Option<I
 /// filter, and a rowid of the set can be missing from the table.
 priv fn member_rowids(mut p: Pager, s: Schema, q: Query, t: TableRef, path: MemberPath) -> Option<Vec<i64>> needs { std.sys.Fs } fails { Error } {
     let few = estimate_table_rows(mut p, t.root)? / 4
-    let .Some(i) = path.index else { return int_set_members(q.sets[path.set].int_set, few) }
+    let (set, i) = match path {
+        .Rowids(e) => {
+            let found = rowid_members(q, e)
+            return if found.len() <= few { .Some(move found) } else { .None }
+        }
+        .Keys(set, i) => (set, i),
+    }
     let ix = s.indexes[i]
     let key = ix.layout.keys[0]
     let aff = column_affinity(t, key.column)
     let cap = std.num.min(probe_budget(p), few)
-    let .Some(keys) = member_keys(q.sets[path.set], aff, cap / 4) else { return .None }
+    let .Some(keys) = member_keys(q.sets[set], aff, cap / 4) else { return .None }
     let found: Vec<i64> = []
     for value in keys {
         let edge = Edge { value, inclusive: true }

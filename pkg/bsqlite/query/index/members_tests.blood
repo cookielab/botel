@@ -8,14 +8,19 @@ test "IN over a set visits the same rows as a scan" {
             CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT COLLATE NOCASE, n INTEGER, r REAL);
             CREATE INDEX t_a ON t(a, n); CREATE INDEX t_b ON t(b); CREATE INDEX t_n ON t(n); CREATE INDEX t_r ON t(r);
             CREATE TABLE wanted(v);
+            CREATE TABLE j(k INTEGER PRIMARY KEY, m INTEGER);
             INSERT INTO t WITH RECURSIVE i(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM i WHERE x < 4000)
             SELECT x * 3, 'a' || (x % 500), CASE WHEN x % 2 THEN 'B' ELSE 'b' END || (x % 700), x % 900, x % 50 FROM i;
             INSERT INTO wanted VALUES(9), (3), (4), (9000), (-1), (NULL), (12000), (3), ('a7'), ('A7'), ('b8'), (7), (7.0);
+            INSERT INTO j SELECT id, n FROM t WHERE id < 300;
             """)?
         // The `+` keeps the set from naming the rows.
         for (fast, slow) in [
             ("id IN (SELECT v FROM wanted WHERE typeof(v) = 'integer')", "+id IN (SELECT v FROM wanted WHERE typeof(v) = 'integer')"),
             ("id IN (SELECT v FROM wanted)", "+id IN (SELECT v FROM wanted)"),
+            ("id IN (9, 3, 12, 3, NULL, 5000000)", "+id IN (9, 3, 12, 3, NULL, 5000000)"),
+            ("t.rowid IN (6, 7.0, 9) AND n > 2", "+t.rowid IN (6, 7.0, 9) AND n > 2"),
+            ("id IN (6, 9) AND id IN (9, 12)", "+id IN (6, 9) AND +id IN (9, 12)"),
             ("id > 5 AND id IN (SELECT value FROM json_each('[3, 9, 12, 5000000]'))", "id > 5 AND +id IN (SELECT value FROM json_each('[3, 9, 12, 5000000]'))"),
             ("id NOT IN (SELECT value FROM json_each('[3, 9]')) AND id < 20", "+id NOT IN (SELECT value FROM json_each('[3, 9]')) AND id < 20"),
             ("a IN (SELECT v FROM wanted WHERE typeof(v) = 'text')", "+a IN (SELECT v FROM wanted WHERE typeof(v) = 'text')"),
@@ -24,7 +29,9 @@ test "IN over a set visits the same rows as a scan" {
             ("n IN (SELECT 7 UNION ALL SELECT 8) AND a > 'a2'", "+n IN (SELECT 7 UNION ALL SELECT 8) AND a > 'a2'"),
             ("r IN (SELECT 7 UNION ALL SELECT 8)", "+r IN (SELECT 7 UNION ALL SELECT 8)"),
         ] {
-            for shape in ["SELECT group_concat(id) FROM (SELECT id FROM t WHERE ? ORDER BY id DESC)", "SELECT group_concat(id) FROM (SELECT id FROM t WHERE ? ORDER BY n, id LIMIT 5)", "SELECT count(*) || ' ' || total(n) FROM t WHERE ?"] {
+            for shape in ["SELECT group_concat(id) FROM (SELECT id FROM t WHERE ? ORDER BY id DESC)", "SELECT group_concat(id) FROM (SELECT id FROM t WHERE ? ORDER BY n, id LIMIT 5)", "SELECT count(*) || ' ' || total(n) FROM t WHERE ?",
+                "SELECT group_concat(id || ':' || ifnull(m, '-')) FROM t LEFT JOIN j ON k = n * 3 WHERE ?", "SELECT count(*) || ' ' || total(k) FROM j JOIN t ON m = n WHERE ?",
+                "SELECT count(*) || ' ' || total(k) FROM j LEFT JOIN t ON m = n AND ?"] {
                 assert ex_cell(mut db, shape.replace("?", fast))? == ex_cell(mut db, shape.replace("?", slow))?
             }
         }

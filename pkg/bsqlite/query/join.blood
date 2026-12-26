@@ -163,6 +163,8 @@ priv enum SourceAccess {
     Empty,
     RowidPoint(i64),
     RowidRange(RowRange),
+    /// The rowids of a `rowid IN (…)` conjunct.
+    RowidMembers(ExprId),
     IndexScan(IndexPlan, bool, bool),
     FullTable,
 }
@@ -1608,6 +1610,16 @@ priv fn plan_src_access(mut p: Pager, q: Query, t: TableRef, schema: Schema, tab
     let est = plan_src_access_with_rows(q, t, schema, table_idx, table, hint, start, exprs, range, table_rows, [], false)
     // A forced index can be partial and hold far fewer rows than its table.
     if hint is .Force && est.access is .IndexScan(plan, _, _) { est.est_rows = std.num.min(table_rows, estimate_table_rows(mut p, plan.root)?) }
+    if hint is .Force || table.without_rowid || !p.fast_paths { return est }
+    for e in exprs {
+        let named = named_rowids(q, e) { x =>
+            q.exprs[x.raw].kind is .Col(ci) && q.facts[x.raw].aff is .Integer && ci.to_u64() >= start && ci.to_u64() < start + width &&
+                is_src_rowid_local(table, ci.to_u64() - start)
+        }
+        if named is .Some(rows) && rows < est.est_rows && rows <= table_rows / 4 {
+            est = SourceEstimate { access: .RowidMembers(e), table_rows, est_rows: rows, selective: true }
+        }
+    }
     est
 }
 

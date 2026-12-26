@@ -548,7 +548,7 @@ priv fn access_kind_and_root(access: SourceAccess) -> (u8, u32) {
                 else { ACCESS_INDEX_OPEN_RANGE }
             (kind, ip.root)
         }
-        .Empty | .Materialized(_) => (ACCESS_INVALID, 0),
+        .Empty | .Materialized(_) | .RowidMembers(_) => (ACCESS_INVALID, 0),
     }
 }
 
