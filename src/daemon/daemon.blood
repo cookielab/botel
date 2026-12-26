@@ -50,8 +50,6 @@ priv const REGISTRATION_WAIT: std.time.Duration = std.time.seconds(30)
 priv const GRACE: std.time.Duration = std.time.seconds(10)
 priv const FORCE_WAIT: std.time.Duration = std.time.seconds(2)
 priv const PROGRESS_INTERVAL: std.time.Duration = std.time.seconds(10)
-/// How long a daemon may refuse to store.
-priv const REFUSAL_WAIT: std.time.Duration = std.time.seconds(30)
 
 priv fn log_path(config: botel.Config) -> str { std.path.join(config.state_dir, "daemon.log") }
 
@@ -477,7 +475,7 @@ priv struct StoreFailed {
 
 /// Sends empty requests until one is stored. The server lets them wait until the database is open, but only a limited
 /// number, which applications can use up.
-priv fn store_nothing(url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { StoreFailed } {
+priv fn store_nothing(url: str, refusal_wait_seconds: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { StoreFailed } {
     let refused_at: Option<u64> = .None
     loop {
         let response = request(.Post, "$url/v1/traces", http.ClientTimeout { connect_ms: 10_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }) catch {
@@ -491,7 +489,7 @@ priv fn store_nothing(url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll
         }
         let now = std.sys.Clock.now()
         let since = refused_at ?? now
-        if now - since >= REFUSAL_WAIT.ns.to_u64() {
+        if now - since >= refusal_wait_seconds * 1_000_000_000 {
             fail StoreFailed { message: "the daemon runs but cannot store anything. It answers ${response.status}: ${response.text() ?? ""}", is_lost: false }
         }
         refused_at = .Some(since)
@@ -510,7 +508,7 @@ priv fn wait_for_ingest(config: botel.Config, entry: Entry)
     scope {
         let storing = fork {
             defer done.notify_all()
-            store_nothing(entry.url)?
+            store_nothing(entry.url, config.refusal_wait_seconds)?
         }
         while !done.wait_timeout(PROGRESS_INTERVAL.ns.to_u64()) {
             let seconds = (std.sys.Clock.now() - started) / 1_000_000_000

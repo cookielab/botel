@@ -29,6 +29,8 @@ pub struct Config {
     pub export_endpoint: Option<str>,
     /// Hosts, besides this machine, whose pages may send envelopes, and under which Botel itself may be opened. In lower case.
     pub trusted_hosts: Vec<str>,
+    /// How long the daemon may refuse to store before `botel start` gives up. Tests shorten it.
+    pub refusal_wait_seconds: u64,
     /// Set by `botel start` for the daemon that it launches.
     pub instance_id: Option<str>,
 }
@@ -158,6 +160,7 @@ pub fn Config.load(workdir: str) -> Config needs { std.sys.Env } fails { Invalid
         observes_itself: is_on("BOTEL_OTEL_ENABLED"),
         export_endpoint: export_endpoint()?,
         trusted_hosts: names("BOTEL_TRUSTED_HOSTS"),
+        refusal_wait_seconds: amount("BOTEL_DAEMON_REFUSAL_WAIT_SECONDS", 30),
         instance_id: setting("BOTEL_DAEMON_INSTANCE_ID"),
     }
 }

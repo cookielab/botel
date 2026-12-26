@@ -11,6 +11,7 @@ test "config defaults match Motel's" {
         assert config.trace_lookback_minutes == 1440 && config.trace_limit == 100 && config.log_limit == 80
         assert config.service_name == "botel-otel-tui"
         assert config.instance_id is .None
+        assert config.refusal_wait_seconds == 30
         let retention = config.retention
         assert retention.max_age_hours == 168 && retention.max_size_mb == 1024
         assert retention.trace_batch == 100 && retention.log_batch == 5000 && config.retention_interval_seconds == 10
