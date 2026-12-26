@@ -79,6 +79,7 @@ priv struct FastSelect { priv slot: u32, priv budget: u64, priv source: FastSour
 @derive(Copy)
 priv enum FastSource {
     Once,
+    LastInsertRowid,
     Point { root: u32, table: u64, field: PointField },
 }
 
@@ -86,9 +87,14 @@ priv enum FastSource {
 priv enum PointField { Rowid, Stored { slot: u64, affinity: Affinity } }
 
 priv fn single_projection(q: Query, narrow: Option<ExprId>, src: ScanSpec, schema: Schema) -> Option<FastSelect> {
-    if q.cols.len() != 1 || q.operands.len() != 1 { return .None }
+    if q.cols.len() != 1 { return .None }
     if q.filter is .Some || q.offset != 0 || q.limit is .Some(0) || q.value_rows.len() != 0 { return .None }
     let kind = q.exprs[q.cols[0].expr.raw].kind
+    if src.root == 0 && q.sources.len() == 0 && narrow is .None && q.operands.len() == 0 &&
+        kind is .Call(c) && c.func is .Core(.LastInsertRowid) {
+        return .Some(FastSelect { slot: 0, budget: 0, source: .LastInsertRowid })
+    }
+    if q.operands.len() != 1 { return .None }
     let slot = q.operands[0].slot.raw
     let budget = MAX_BUFFERED_RECORD - std.num.min(q.lits.len(), MAX_BUFFERED_RECORD)
     if src.root == 0 {
@@ -702,11 +708,17 @@ priv fn start_single(mut s: Session, plan: FastSelect, values: [OwnedVal], mut c
                 mut phase: StatementPhase) -> Option<StepResult> needs { std.sys.Fs } fails { Error } {
     stamp_sql_clock(mut s.pager)
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
-    if s.reading.len() != 0 || plan.slot.to_u64() >= values.len { fail Error.Corrupt }
-    let arg = values[plan.slot]
-    let n = binding_bytes(arg)
+    if s.reading.len() != 0 { fail Error.Corrupt }
+    if !(plan.source is .LastInsertRowid) && plan.slot.to_u64() >= values.len { fail Error.Corrupt }
     match plan.source {
+        .LastInsertRowid => {
+            cell = .Int(live_sql(s.pager).last_insert_rowid)
+            plan_rules(mut s, 0)?
+            phase = .SingleRow
+            .Some(.Row)
+        }
         .Once => {
+            let n = binding_bytes(values[plan.slot])
             if n > plan.budget { fail Error.ResourceLimit }
             plan_rules(mut s, 0)?
             // Bindings are immutable through ROW and already normalize NaNs.
@@ -717,7 +729,8 @@ priv fn start_single(mut s: Session, plan: FastSelect, values: [OwnedVal], mut c
         }
         .Point { root, table, field } => {
             if !point_root_current(s.pager, cat.schema, root, table) { fail Error.Corrupt }
-            if n > plan.budget { fail Error.ResourceLimit }
+            let arg = values[plan.slot]
+            if binding_bytes(arg) > plan.budget { fail Error.ResourceLimit }
             let key = rowid_seek(arg)
             plan_rules(mut s, root)?
             let .Some(k) = key else { phase = .SingleRow; return .Some(.Done) }
