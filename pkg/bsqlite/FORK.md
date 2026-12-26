@@ -30,7 +30,12 @@ this directory with Clang and Bash available.
 ```sh
 ./test-gaps.sh
 ./test-store.sh
+SQLITE3=path/to/sqlite3 ./test-interop.sh
 ```
+
+[The interop check](test-interop.sh) lets the bsqlite command line and the
+[original one](https://sqlite.org/download.html) take turns on one database.
+After each turn the original checks the file and both must read the same.
 
 [The SQL comparison](test-gaps.sh) extracts the 23 examples directly from
 the gap report and runs each on fresh in-memory databases. It builds the
