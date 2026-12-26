@@ -36,6 +36,23 @@ test("each type starts with the view that says most about it", () => {
 	expect(viewsOf(metric({ type: "histogram", groups: [group({ 0: { count: 1, average: 2 } })] }), false).map(({ id }) => id)).toEqual(["average", "count"])
 })
 
+test("summary lines use the first value with each rounded name in that step, after explicit percentiles", () => {
+	const summary = metric({ type: "summary", groups: [group({
+		0: { quantiles: [{ quantile: 0.99, value: 9 }, { quantile: 0.5000001, value: 0 }, { quantile: 0.5, value: 5 }] },
+		1: { quantiles: [{ quantile: 0.95, value: 8 }] },
+		2: { count: 0 },
+		4: { p50: 1, p95: 2, p99: 3, quantiles: [{ quantile: 0.5, value: 5 }, { quantile: 0.95, value: 8 }, { quantile: 0.99, value: 9 }] },
+	})] })
+	const { lines } = chart(summary)
+	expect(lines.map(({ name, values }) => [name, ...values.slice(0, 5)])).toEqual([
+		["p50", 0, undefined, undefined, undefined, 1],
+		["p50", 0, undefined, undefined, undefined, 1],
+		["p95", undefined, 8, undefined, undefined, 2],
+		["p99", 9, undefined, undefined, undefined, 3],
+	])
+	expect(lines[0]!.breaks.slice(0, 5)).toEqual([false, false, false, true, false])
+})
+
 test("a step without a value ends the line, and a value without neighbors is a dot", () => {
 	const x = (step: number) => step * 100 + 50
 	expect(pathOf(counter(group({ 0: { rate: 0 }, 1: { rate: 10 }, 4: { rate: 5 }, 6: { rate: 10 }, 7: { rate: 10 } })))).toEqual({

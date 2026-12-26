@@ -36,22 +36,26 @@ export interface View {
 }
 
 const percentileName = (quantile: number) => `p${Number((quantile * 100).toFixed(4))}`
-const quantilesOf = (metric: MetricSeriesItem) => {
-	const all = new Set(metric.groups.flatMap(({ points }) => points.flatMap(({ quantiles = [] }) => quantiles.map(({ quantile }) => quantile))))
-	return [...all].sort((a, b) => a - b).map(percentileName)
+const quantileNamesOf = (metric: MetricSeriesItem) => {
+	const names = new Map<number, string>()
+	for (const { points } of metric.groups) {
+		for (const { quantiles } of points) {
+			if (!quantiles) continue
+			for (const { quantile } of quantiles) {
+				if (!names.has(quantile)) names.set(quantile, percentileName(quantile))
+			}
+		}
+	}
+	return names
 }
-const percentilesOf = (metric: MetricSeriesItem) =>
-	metric.type === "summary" ? quantilesOf(metric) : metric.groups.some(({ total }) => total.p50 !== undefined) ? ["p50", "p95", "p99"] : []
 
-/** The views of a metric. The first one says most about its type. */
-export const viewsOf = (metric: MetricSeriesItem, isGrouped: boolean): ReadonlyArray<View> => {
+const viewsFor = (metric: MetricSeriesItem, isGrouped: boolean, percentiles: ReadonlyArray<string>): ReadonlyArray<View> => {
 	if (metric.type === "gauge") return [{ id: "last", label: "Last value" }, { id: "average", label: "Average" }, { id: "min", label: "Minimum" }, { id: "max", label: "Maximum" }]
 	if (metric.type === "sum") {
 		const isCounter = metric.isMonotonic === true
 		const changes = [{ id: "rate", label: isCounter ? "Rate" : "Change per second" }, { id: "increase", label: isCounter ? "Increase per step" : "Change per step" }]
 		return isCounter || metric.temporality === "delta" ? changes : [{ id: "last", label: "Last value" }, ...changes]
 	}
-	const percentiles = percentilesOf(metric)
 	// A group has one line, and the 95th percentile shows best what is slow.
 	const first = percentiles.includes("p95") ? "p95" : percentiles.at(-1)
 	const single = isGrouped ? [...percentiles.filter((name) => name === first), ...percentiles.filter((name) => name !== first)] : percentiles
@@ -63,13 +67,23 @@ export const viewsOf = (metric: MetricSeriesItem, isGrouped: boolean): ReadonlyA
 	]
 }
 
-/** The view with this name, or the first one if the metric doesn't have it. */
-export const viewOf = (metric: MetricSeriesItem, isGrouped: boolean, wanted: string | undefined): View => {
-	const views = viewsOf(metric, isGrouped)
-	return views.find(({ id }) => id === wanted) ?? views[0]!
+const optionsOf = (metric: MetricSeriesItem, isGrouped: boolean, wanted?: string) => {
+	const quantileNames = metric.type === "summary" ? quantileNamesOf(metric) : undefined
+	const percentiles = quantileNames
+		? [...quantileNames.keys()].sort((a, b) => a - b).map((quantile) => quantileNames.get(quantile)!)
+		: metric.type === "histogram" && metric.groups.some(({ total }) => total.p50 !== undefined) ? ["p50", "p95", "p99"] : []
+	const views = viewsFor(metric, isGrouped, percentiles)
+	const view = views.find(({ id }) => id === wanted) ?? views[0]!
+	return { quantileNames, percentiles, views, view }
 }
 
-const readStat = (stats: MetricStats, stat: string): number | undefined => {
+/** The views of a metric. The first one says most about its type. */
+export const viewsOf = (metric: MetricSeriesItem, isGrouped: boolean) => optionsOf(metric, isGrouped).views
+
+/** The view with this name, or the first one if the metric doesn't have it. */
+export const viewOf = (metric: MetricSeriesItem, isGrouped: boolean, wanted: string | undefined) => optionsOf(metric, isGrouped, wanted).view
+
+const readStat = (stats: MetricStats, stat: string, quantiles?: ReadonlyMap<string, number>): number | undefined => {
 	switch (stat) {
 		case "rate":
 		case "increase":
@@ -84,6 +98,7 @@ const readStat = (stats: MetricStats, stat: string): number | undefined => {
 		case "p99":
 			if (stats[stat] !== undefined) return stats[stat]
 	}
+	if (quantiles) return quantiles.get(stat)
 	return stats.quantiles?.find(({ quantile }) => percentileName(quantile) === stat)?.value
 }
 
@@ -140,27 +155,48 @@ export interface Drawing {
 const nameOf = (group: string | null, by: string) => (group === null ? `without ${by}` : group === "" ? "empty" : group)
 
 export const draw = (metric: MetricSeriesItem, meta: Meta, by: string | undefined, wanted: string | undefined): Drawing => {
-	const view = viewOf(metric, by !== undefined, wanted)
+	const { quantileNames, percentiles, view } = optionsOf(metric, by !== undefined, wanted)
 	const from = Date.parse(meta.from)
 	const stepMs = meta.step * 1000
 	const steps = Math.max(1, Math.ceil((Date.parse(meta.to) - from) / stepMs))
 
-	const lineOf = (group: MetricGroup, stat: string, key: string, name: string): Line => {
-		const values = Array<number | undefined>(steps).fill(undefined)
-		const atLeast = Array<boolean>(steps).fill(false)
-		const breaks = Array<boolean>(steps).fill(true)
+	const allPercentiles = view.id === "percentiles"
+	const stats = allPercentiles ? percentiles : [view.id]
+	const linesOf = (group: MetricGroup): ReadonlyArray<Line> => {
+		const complete = Math.floor((Date.parse(group.completeUntil) - from) / stepMs)
+		const pending = Math.max(0, Math.min(steps, complete))
+		const lines = stats.map((stat) => {
+			const key = allPercentiles ? stat : group.group === null ? "" : `=${group.group}`
+			const name = allPercentiles ? stat : by === undefined ? view.label : nameOf(group.group, by)
+			const values = Array<number | undefined>(steps).fill(undefined)
+			const atLeast = Array<boolean>(steps).fill(false)
+			const breaks = Array<boolean>(steps).fill(true)
+			const total = readStat(group.total, stat === "rate" ? "increase" : stat)
+			const totalAtLeast = group.total.atLeast?.some((name) => name === stat) ?? false
+			return { key, name, group, values, atLeast, breaks, total, totalAtLeast, pending }
+		})
 		// The quantiles of a summary are those of its last minutes, so they go on over a step in which it sent nothing.
-		const goesOn = metric.type === "summary" && group.seriesCount === 1 && stat !== "average" && stat !== "count"
-		const isAtLeast = (stats: MetricStats) => stats.atLeast?.some((name) => name === stat) ?? false
+		const goesOn = metric.type === "summary" && group.seriesCount === 1 && view.id !== "average" && view.id !== "count"
 		for (const point of group.points) {
 			const step = Math.round((Date.parse(point.time) - from) / stepMs)
 			if (!(step >= 0 && step < steps)) continue
-			values[step] = readStat(point, stat)
-			atLeast[step] = isAtLeast(point)
-			breaks[step] = !goesOn
+			// Look up all lines in one pass over this point. The first quantile with a given rounded name wins.
+			let quantiles: Map<string, number> | undefined
+			if (allPercentiles && quantileNames && point.quantiles) {
+				quantiles = new Map()
+				for (const { quantile, value } of point.quantiles) {
+					const name = quantileNames.get(quantile)!
+					if (!quantiles.has(name)) quantiles.set(name, value)
+				}
+			}
+			for (const line of lines) {
+				const stat = allPercentiles ? line.key : view.id
+				line.values[step] = readStat(point, stat, quantiles)
+				line.atLeast[step] = point.atLeast?.some((name) => name === stat) ?? false
+				line.breaks[step] = !goesOn
+			}
 		}
-		const complete = Math.floor((Date.parse(group.completeUntil) - from) / stepMs)
-		return { key, name, group, values, atLeast, breaks, total: readStat(group.total, stat === "rate" ? "increase" : stat), totalAtLeast: isAtLeast(group.total), pending: Math.max(0, Math.min(steps, complete)) }
+		return lines
 	}
 	const serverRank = serverRankOf(metric)
 	// The totals of a summary have no percentiles.
@@ -168,9 +204,7 @@ export const draw = (metric: MetricSeriesItem, meta: Meta, by: string | undefine
 	const totalOf = ({ total }: MetricGroup) => readStat(total, view.id) ?? -Infinity
 	// Two that have none are neither above nor below each other.
 	const groups = (isRanked ? metric.groups.toSorted((a, b) => (totalOf(a) === totalOf(b) ? 0 : totalOf(b) - totalOf(a))) : metric.groups).slice(0, MAX_GROUPS)
-	const lines = view.id === "percentiles"
-		? metric.groups.slice(0, 1).flatMap((group) => percentilesOf(metric).map((stat) => lineOf(group, stat, stat, stat)))
-		: groups.map((group) => lineOf(group, view.id, group.group === null ? "" : `=${group.group}`, by === undefined ? view.label : nameOf(group.group, by)))
+	const lines = (allPercentiles ? metric.groups.slice(0, 1) : groups).flatMap(linesOf)
 
 	const pending = Math.min(steps, ...lines.map(({ pending }) => pending))
 	let newest = -1
