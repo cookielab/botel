@@ -1978,3 +1978,16 @@ test "incremental vacuum fills earlier root holes after dropping a table and its
         assert write_test_script("SELECT rootpage FROM sqlite_schema ORDER BY rootpage; SELECT y FROM b INDEXED BY i; PRAGMA integrity_check")? == "3\n4\n42\nok\n"
     }
 }
+
+test "index creation shares the catalog used to fill the index with the following statement" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("BEGIN; CREATE TABLE t(k INT); INSERT INTO t VALUES(2),(1)")?
+        let before = db.session.pager.observed.catalogs
+        let _ = db.exec("CREATE INDEX i ON t(k)")?
+        assert ex_cell(mut db, "SELECT count(*) FROM t INDEXED BY i WHERE k >= 1")? == "2"
+        assert db.session.pager.observed.catalogs == before + 1
+        let _ = db.exec("ROLLBACK")?
+    }
+}
