@@ -423,11 +423,12 @@ priv fn bas_step_batch_rb_ac(mut c: AbiConnection, mut child: AbiPrepared, w: u6
         child.stmt.plan.writes || child.stmt.plan.uses_clock || child.stmt.cells.len() != 0u64 {
         return step_child_body(mut c, mut child)
     }
+    let before = mark_restamp(c.db.session)
     let refreshed = try refresh_rollback_pager(mut c.db.session.pager, false)
     match refreshed {
         .Ok(reloaded) => {
             if reloaded {
-                let rs = try refresh_session_state(mut c.db.session, c.db.session.pager.lease.access, true)
+                let rs = try refresh_session_state(mut c.db.session, c.db.session.pager.lease.access, true, before)
                 if c.db.shm.len_linear() != 0 || c.db.session.pager.files.shm is .Some || c.db.shm_tried is .Some { sync_shm_map(mut c.db) }
                 release_session_locks(mut c.db.session)
                 if rs is .Err(e) {

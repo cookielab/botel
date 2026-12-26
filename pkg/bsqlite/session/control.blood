@@ -201,7 +201,9 @@ priv fn fresh_catalog(mut s: Session) needs { std.sys.Fs } fails { Error } {
     s.catalog = .Some(cat)
 }
 
-priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) needs { std.sys.Fs } fails { Error } {
+/// `before` is the mark from before the pager looked for another connection's commit. While the schema cookie stays the
+/// same, so do the catalog and the plans made with it, as in SQLite.
+priv fn refresh_session_state(mut s: Session, access: Access, changed: bool, before: RestampMark) needs { std.sys.Fs } fails { Error } {
     let is_writer = writer_access(access)
     let need_admit = s.pager.proof is .Needed &&
         (access is .SharedWriter || (is_writer && !is_virtual(s.pager) && page_count(s.pager) != 0))
@@ -209,10 +211,13 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
     if is_writer && (access is .SharedWriter || s.pager.proof is .Needed) {
         s.facts = empty_evidence_for(s.trusted)
     }
-    let _ = tick(mut s.layout)?
-    let _ = tick(mut s.semantics)?
-    s.rules.cache = trigger_cache_with_key(s.hash_key)
-    cache_clear(mut s.programs)
+    let same_schema = s.pager.fast_paths && before.current && schema_cookie_of(s.pager) == before.cookie
+    if !same_schema {
+        let _ = tick(mut s.layout)?
+        let _ = tick(mut s.semantics)?
+        s.rules.cache = trigger_cache_with_key(s.hash_key)
+        cache_clear(mut s.programs)
+    }
     if is_writer {
         if access is .SharedWriter || s.pager.proof is .Needed {
             let facts = empty_evidence()
@@ -223,11 +228,12 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
             facts.trusted = s.trusted
             s.facts = move facts
         }
-        s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
+        if !same_schema { s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?) }
     } else {
         s.facts = empty_evidence()
-        s.catalog = .Some(read_catalog_with_key(mut s.pager, .Current, s.hash_key)?)
+        if !same_schema { s.catalog = .Some(read_catalog_with_key(mut s.pager, .Current, s.hash_key)?) }
     }
+    if same_schema { finish_restamp(mut s, before) }
 }
 
 /// Reload an idle reader or shared writer after another connection publishes.
@@ -369,15 +375,17 @@ priv fn ensure_rollback_write(mut s: Session) needs { std.sys.Fs } fails { Error
 
 priv fn ensure_rollback_write_in(mut s: Session, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
     if !is_rollback_dynamic(s.pager) || s.pager.files.main is .None { return }
+    let before = mark_restamp(s)
     let changed = refresh_rollback_pager(mut s.pager, true)?
     errdefer {
         if !in_transaction(s.pager) { release_session_locks(mut s) }
     }
-    refresh_session_state(mut s, s.pager.lease.access, changed)?
+    refresh_session_state(mut s, s.pager.lease.access, changed, before)?
     if s.pager.lease.access is .SharedWriter {
         acquire_wal_write_lock(mut s.pager)?
+        let locked = mark_restamp(s)
         let wal_changed = refresh_writer_locked_in(mut s.pager, maps)?
-        refresh_session_state(mut s, .SharedWriter, wal_changed)?
+        refresh_session_state(mut s, .SharedWriter, wal_changed, locked)?
     }
 }
 
@@ -389,9 +397,10 @@ priv fn ensure_fresh_session_in(mut s: Session, maps: [ShmMap]) needs { std.sys.
             s.pager.phase = .Poisoned
             fail Error.Io
         }
+        let before = mark_restamp(s)
         let changed = refresh_rollback_pager(mut s.pager, false)?
         errdefer release_session_locks(mut s)
-        refresh_session_state(mut s, s.pager.lease.access, changed)?
+        refresh_session_state(mut s, s.pager.lease.access, changed, before)?
         return
     }
     let access = s.pager.lease.access
@@ -421,12 +430,14 @@ priv fn ensure_fresh_session_in(mut s: Session, maps: [ShmMap]) needs { std.sys.
         // its row; fall through to refresh and pin a fresh WAL read-mark.
     }
     if access is .SharedWriter && s.pager.tx_write_lock {
+        let before = mark_restamp(s)
         let changed = refresh_writer_locked_in(mut s.pager, maps)?
-        refresh_session_state(mut s, access, changed)?
+        refresh_session_state(mut s, access, changed, before)?
         return
     }
+    let before = mark_restamp(s)
     let changed = refresh_pager_in(mut s.pager, maps)?
-    refresh_session_state(mut s, access, changed)?
+    refresh_session_state(mut s, access, changed, before)?
 }
 
 priv fn begin_session(mut s: Session, kind: Transaction) fails { Error } {
