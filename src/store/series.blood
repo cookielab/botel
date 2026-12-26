@@ -806,10 +806,15 @@ priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, window: Win
     needs { sql.Db, std.sys.Clock }
     fails { sql.Error, TooLarge }
 {
-    let reading = Reading.of(metric)
     let first_period = if periods.is_empty() { std.i64.MAX } else { periods[0] }
+    let series = list_series(metric, filter, first_period)?
+    if series.is_empty() {
+        budget.check()?
+        return botel.MetricSeries { metric, groups: [], left_out: 0, skipped_points: 0 }
+    }
+    let reading = Reading.of(metric)
     let reader = Reader {
-        series: list_series(metric, filter, first_period)?,
+        series,
         periods: std.json.encode(periods),
         batch: std.num.clamp(CHUNK_LOOKUPS / std.num.max(periods.len(), 1), 1, 5000),
     }
