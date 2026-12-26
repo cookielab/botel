@@ -2722,7 +2722,9 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             q.offset = 0
             q.skip_proj = 0
         } else {
-            q_scan.order.clear()
+            // With the rows in order first, the subqueries only run until the limit is reached.
+            let sort_first: bool = q.limit is .Some && !q.distinct && !order_uses_per_row && !q.has_agg && q.windows.len() == 0 && p.fast_paths
+            if sort_first { q.order.clear() } else { q_scan.order.clear() }
             q_scan.limit = .None
             q_scan.offset = 0
         }

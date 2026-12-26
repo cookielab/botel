@@ -1,0 +1,21 @@
+namespace bsqlite
+
+test "a subquery in WHERE runs only until ORDER BY and LIMIT have their rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        // abs() fails for the value of row 3, so a query that gets there fails.
+        let _ = db.exec("""
+            CREATE TABLE o(id INTEGER PRIMARY KEY, at INTEGER);
+            CREATE INDEX o_at ON o(at DESC);
+            CREATE TABLE i(id INTEGER PRIMARY KEY, o INTEGER, v INTEGER);
+            INSERT INTO o VALUES(1, 40), (2, 30), (3, 10), (4, 20), (5, 50);
+            INSERT INTO i VALUES(1, 1, 7), (2, 2, 0), (3, 3, -9223372036854775807 - 1), (4, 4, 7), (5, 5, 7);
+            """)?
+        let sql = "SELECT group_concat(id) FROM (SELECT id FROM o WHERE (SELECT abs(v) FROM i WHERE i.o = o.id AND i.id < o.id + 9) > 0 ORDER BY at DESC"
+        assert ex_cell(mut db, "$sql LIMIT 3)")? == "5,1,4"
+        assert ex_cell(mut db, "$sql LIMIT 1 OFFSET 2)")? == "4"
+        assert (try ex_cell(mut db, "$sql LIMIT 4)")) is .Err(_)
+        assert (try ex_cell(mut db, "$sql)")) is .Err(_)
+    }
+}
