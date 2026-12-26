@@ -1,6 +1,6 @@
 # Botel's bsqlite fork
 
-Keep an independently buildable Blood workspace in `bsqlite/` with the engine,
+Keep an independently buildable Blood workspace in `pkg/bsqlite/` with the engine,
 CLI, C ABI, compatibility library, upstream tests, license and source revision.
 Leave Botel on its current production driver until the fork passes the store
 suite. The engine must work without linking SQLite. Use SQLite as an independent

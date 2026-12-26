@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Run the unchanged Botel store suite against a temporary copy of the sqlite package.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 BLOOD=$(mise which blood)
 export BLOOD
-compat=$PWD/bsqlite/pkg/bsqlite/compat
+compat=$PWD/pkg/bsqlite/compat
 mkdir -p "$tmp/pkg/sqlite/lib"
 cp -R workspace.blood package.blood package.lock src bench "$tmp/"
 cp pkg/sqlite/*.blood "$tmp/pkg/sqlite/"

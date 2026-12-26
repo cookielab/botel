@@ -61,6 +61,7 @@ src/        package botel
   telemetry/  self-observation (2.1)
 pkg/        helper packages
   sqlite/     FFI, pool, sql.Db layer
+  bsqlite/    fork of Blood's bsqlite, a workspace of its own that Botel does not use yet
 bench/      package bench: ingest and retention benchmarks
 web/        pnpm package: API contract, app, end-to-end tests
 ```

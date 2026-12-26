@@ -1,24 +1,26 @@
 # Botel's bsqlite fork
 
 Imported from [Blood at 4f1f5c7](https://github.com/anomalyco/blood/tree/4f1f5c7422eca9eb875983041877acf238437243)
-under the [MIT license](LICENSE). The [engine](pkg/bsqlite/), [command-line
-client](apps/bsqlite/) and [C shim](pkg/bsqlite/compat/) share a separate
+under the [MIT license](LICENSE). The [engine](README.md), [command-line
+client](cli/) and [C shim](compat/) share a separate
 workspace so testing the fork does not change Botel's production driver.
+In Blood's repository the client is in `apps/bsqlite`. Paths such as
+`pkg/bsqlite/oracle` in the engine's documentation start at Botel's root.
 
 From this directory, with Botel's pinned Blood compiler, run
 
 ```sh
 blood pkg fetch
 blood check
-blood test apps/bsqlite
+blood test cli
 blood build bsqlitecli.main -o /tmp/bsqlite
-sh pkg/bsqlite/compat/build.sh /tmp/libsqlite3.so
+sh compat/build.sh /tmp/libsqlite3.so
 ```
 
 Local build changes use the installed standard library, lock the test dependency
 on `verify`, and handle EPERM through the 0.0.23 I/O error representation.
-See the [acceptance criteria](../docs/specs/bsqlite.md) and
-[original repros](../docs/research/bsqlite-gaps.md).
+See the [acceptance criteria](../../docs/specs/bsqlite.md) and
+[original repros](../../docs/research/bsqlite-gaps.md).
 
 ## Botel compatibility checks
 
@@ -43,10 +45,10 @@ The native tests also exercise suspended FTS merges, incremental vacuum,
 expression indexes and correlated plans. Run them from this workspace with
 
 ```sh
-blood test pkg/bsqlite/fts5/merge_tests.blood
-blood test pkg/bsqlite/transaction_tests.blood
+blood test fts5/merge_tests.blood
+blood test transaction_tests.blood
 ```
 
-See [supported SQL and limits](pkg/bsqlite/README.md#file-format-and-sql-support)
+See [supported SQL and limits](README.md#file-format-and-sql-support)
 before using the fork with other workloads. The compatibility checks exercise
 Botel’s store and leave production driver selection unchanged.

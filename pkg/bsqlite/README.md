@@ -4,7 +4,7 @@ Pure-Blood SQLite 3 reader, transaction engine and WAL writer. Reads real databa
 
 ## Quick start
 
-CLI: `apps/bsqlite/` (`bsqlitecli.main`).
+CLI: `cli/` (`bsqlitecli.main`).
 
 ```sh
 blood build bsqlitecli.main -o /tmp/bsqlite
