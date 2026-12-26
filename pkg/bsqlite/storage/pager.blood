@@ -327,6 +327,8 @@ pub struct Pager {
     priv memo: SeekMemo = SeekMemo {},
     pub requests: u64,
     pub bytes_read: u64,
+    /// Outer rows whose correlated subquery took its value from a compiled lookup.
+    priv lookups: u64 = 0,
 }
 priv struct IoBuffers {
     pub read: std.bytes.Bytes,
