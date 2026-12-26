@@ -68,6 +68,35 @@ priv fn in_log_text(filter: LogFilter) -> sql.Query {
     ])
 }
 
+/// A short list of IDs saves a walk through the entire time index. When the probe fills up, the list may be incomplete.
+priv fn few_log_ids(matches: sql.Query) -> Option<sql.Query> needs { sql.Db } fails { sql.Error } {
+    let cap: u64 = 256
+    let ids = sql.column<i64>(sql"$matches LIMIT $cap")?
+    if ids.len() == cap { return .None }
+    if ids.is_empty() { return .Some(sql"0") }
+    .Some(sql"id IN (SELECT value FROM json_each(${std.json.encode(ids)}))")
+}
+
+/// Probe just the indexed prefix of one exact attribute. The usual check on each log still compares the whole value.
+priv fn by_log_attribute(filter: LogFilter) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    let .Some(pair) = filter.attributes.exact.get_view(0) else { return sql"" }
+    few_log_ids(sql"
+        SELECT log_id FROM log_attributes
+        WHERE key = ${pair.0} AND substr(value, 1, 64) = substr(${pair.1}, 1, 64) AND octet_length(value) = octet_length(${pair.1})
+    ")? ?? sql""
+}
+
+/// A common prefix can be expensive even with LIMIT, so probe the full-text index only on the fallback path.
+priv fn by_log_body(filter: LogFilter) -> Option<sql.Query> needs { sql.Db } fails { sql.Error } {
+    let .Some(text) = filter.body else { return .None }
+    // FTS5 expands prefixes before applying LIMIT. Short ones can cover thousands of distinct words.
+    if text.len() < 4 { return .None }
+    let words = Words.of(text)
+    let .Some(query) = words.query else { return .None }
+    if !words.parts.is_empty() { return .None }
+    few_log_ids(sql"SELECT rowid FROM log_body_fts WHERE log_body_fts MATCH $query")?
+}
+
 /// The newest logs that a search looks at one by one.
 @derive(sql.Row, Copy)
 priv struct Newest {
@@ -131,14 +160,17 @@ priv fn search_logs_in_tx(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs
     // A filter that many logs match fills the page from the newest ones, as in `search_spans`.
     if !in_text.is_empty() {
         let most = limit * NEWEST_PER_ROW
-        let newest = sql"SELECT id FROM logs WHERE $in_columns ORDER BY timestamp_ms DESC, id DESC LIMIT $most"
+        let attributes = has_attributes(filter.attributes, sql"SELECT 1 FROM log_attributes a WHERE a.log_id = logs.id")
+        let where = sql.where_all([in_columns.clone(), by_log_attribute(filter)?])
+        let newest = sql"SELECT id FROM logs $where ORDER BY timestamp_ms DESC, id DESC LIMIT $most"
         let found = sql"SELECT count(*) AS count, min(id) AS first_id, max(id) AS last_id FROM ($newest)".query_one<Newest>()?
         rows = query_logs([
             sql"id IN ($newest)",
-            has_attributes(filter.attributes, sql"SELECT 1 FROM log_attributes a WHERE a.log_id = logs.id"),
+            attributes.clone(),
             sql.opt(filter.body) { text => in_body(text, sql"AND rowid BETWEEN ${found.first_id} AND ${found.last_id}") },
         ], limit, filter.max_bytes, advice)?
         is_complete = rows.len() == limit || found.count < most
+        if !is_complete && by_log_body(filter)? is .Some(ids) { in_text = sql.and_all([ids, attributes]) }
     }
     if !is_complete { rows = query_logs([in_columns, in_text], limit, filter.max_bytes, advice)? }
     let logs: Vec<botel.Log> = []
