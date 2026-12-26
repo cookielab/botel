@@ -310,6 +310,23 @@ test "a page of spans is the same whether the newest fill it or not" {
     }
 }
 
+test "operation search includes an earlier row ID that wins a tie by start time" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // The first span is outside the last 1,024 matches, but wins the tie for second place.
+            let _ = ingest("api", [span_json("t", "first", "", "load", 2, 3, "")])?
+            let _ = ingest("api", [span_json("t", "late$i", "", "load", 2, 4, "") for i in 1..1_024])?
+            let _ = ingest("api", [span_json("t", "last", "", "load", 3, 4, "")])?
+            let filter = SpanFilter { since_ms: 0, operation: .Some("loa") }
+            assert [item.span.span_id.clone() for item in search_spans(filter, 2, NOW)?] == ["last", "first"]
+        }
+    }
+}
+
 test "a page starts after the cursor, also among equal times and while traces arrive" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
