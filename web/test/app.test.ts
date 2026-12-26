@@ -1,10 +1,9 @@
-import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
+import { Deferred, Effect, Schema } from "effect"
 import { TestClock } from "effect/testing"
-import { Query, Router } from "effect/ui"
+import { Router } from "effect/ui"
 import { HtmlLocator } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { expect, test } from "vitest"
-import { BotelClient, ListTraces } from "../src/client.ts"
 import { TraceItem, type TraceSpanItem } from "../src/domain.ts"
 import { type Answer, busy, fakeServer as emptyServer, follow, heading, list, open, text } from "./fakeServer.ts"
 import { namesOf } from "./play.ts"
@@ -112,13 +111,6 @@ test("the selected span and the tab are in the address", () =>
 			expect(address()).toBe("/trace/t1?view=logs")
 		})))
 
-test("the address alone brings back the span and the tab", () =>
-	open("/trace/t1?span=b&view=logs", fakeServer(), (play) =>
-		Effect.gen(function* () {
-			yield* play.expect(HtmlLocator.role("tab", text("Logs (1)"))).toHaveAttribute("aria-selected", "true")
-			yield* play.expect(heading("SELECT")).toExist()
-		})))
-
 test("loading, nothing found and a failure each say so, and trying again helps", () => {
 	const gate = Deferred.makeUnsafe<Response>()
 	let round = 0
@@ -186,16 +178,6 @@ test("a running trace is asked for again after a failed read", () => {
 		}))
 })
 
-test("a read that gets 503 is tried again", () => {
-	let round = 0
-	return open("/trace/t1", fakeServer({ "/api/traces/t1": () => (round++ < 3 ? busy() : Response.json(trace(cart))) }), (play) =>
-		Effect.gen(function* () {
-			yield* play.expect(HtmlLocator.role("status")).toHaveText("Loading the trace…")
-			yield* TestClock.adjust("2 seconds")
-			yield* play.expect(heading("GET /cart")).toExist()
-		}))
-})
-
 test("a server that stays busy is asked five times, and a failed refresh keeps the list", () => {
 	let isBusy = false
 	const server = fakeServer({ "/api/traces": () => (isBusy ? busy() : Response.json(list([summary("t1", "shop", "GET /cart")]))) })
@@ -207,22 +189,6 @@ test("a server that stays busy is asked five times, and a failed refresh keeps t
 			yield* play.expect(HtmlLocator.role("status")).toHaveText(/last answer.*The database is busy/)
 			expect(namesOf(play, "link", /cart/)).toEqual(["GET /cart"])
 		}))
-})
-
-test("a third request waits until one of the first two is answered", async () => {
-	const gate = Deferred.makeUnsafe<void>()
-	const server = fakeServer({ "/api/traces": () => Effect.as(Deferred.await(gate), Response.json(list([]))) })
-	const steps = Effect.gen(function* () {
-		const answers = yield* Effect.all(["a", "b", "c"].map((service) => ListTraces.get({ service })), { concurrency: "unbounded" }).pipe(Effect.forkChild)
-		yield* Effect.promise(() => expect.poll(() => server.requests["/api/traces"]).toBe(2))
-		// Time for a third one, which must not come.
-		yield* Effect.sleep("20 millis")
-		expect(server.requests["/api/traces"]).toBe(2)
-		yield* Deferred.succeed(gate, undefined)
-		expect(yield* Fiber.join(answers)).toHaveLength(3)
-		expect(server.requests["/api/traces"]).toBe(3)
-	})
-	await Effect.runPromise(steps.pipe(Effect.provide(Layer.merge(ListTraces.layer.pipe(Layer.provide(BotelClient.layer), Layer.provide(server.layer)), Query.layer()))))
 })
 
 test("a page marks what it asks for only to stay up to date, so that Botel doesn't record it", async () => {

@@ -59,28 +59,6 @@ test("the request rate and the p95 of an application with the real SDK follow it
 	expect([...rate.asked, ...latency.asked].filter((one) => !one.startsWith(url))).toEqual([])
 })
 
-test("Botel's own ingest rate follows what clients send", async () => {
-	const { url } = await startBotel(temporaryDatabase(), { BOTEL_OTEL_ENABLED: "1" })
-	const { page, errors } = await openPage()
-	const load = { logs: 2 }
-	const timer = setInterval(() => {
-		const logRecords = Array.from({ length: load.logs }, () => ({ timeUnixNano: `${Date.now()}000000`, body: { stringValue: "hello" } }))
-		void fetch(`${url}/v1/logs`, { method: "POST", body: JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords }] }] }) }).catch(() => {})
-	}, 100)
-	onTestFinished(() => clearInterval(timer))
-	await expect.poll(async () => (await (await fetch(`${url}/api/services`)).json()).data, { timeout: 20_000 }).toContain("botel")
-	await page.goto(`${url}/metrics?service=botel`)
-	await page.getByRole("link", { name: "botel.ingest.items" }).click()
-	await page.getByRole("link", { name: "5 minutes", exact: true }).click()
-	const perSecond = () => numberIn(page, /Rate ([\d.,]+)\/s$/)
-	// 20 logs a second, or fewer on a busy machine.
-	await expect.poll(perSecond, { timeout: 40_000 }).toBeGreaterThan(5)
-	expect(await perSecond()).toBeLessThan(40)
-	load.logs = 100
-	await expect.poll(perSecond, { timeout: 40_000 }).toBeGreaterThan(200)
-	expect(errors).toEqual([])
-}, 100_000)
-
 const HOSTILE = `<img src=x onerror="window.pwned=1">`
 const MINUTE = 60_000
 

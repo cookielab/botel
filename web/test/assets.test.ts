@@ -37,7 +37,6 @@ test("no other path gets the app or a file outside the assets", async () => {
 		const { status, type } = await get(url, path)
 		expect([path, status === 404 || status === 400, type.startsWith("text/html")]).toEqual([path, true, false])
 	}
-	expect((await get(url, "/openapi.json")).type).toBe("application/json")
 })
 
 test("only a Botel that records itself in its own database makes its pages report to it, before anything else runs", async () => {

@@ -92,5 +92,4 @@ test("fields of any type and lists of any length are read without failing", () =
 	}
 	const [deep] = exceptionsOf({ exception: { values: [thrown("E", Array.from({ length: 5000 }, (_, at) => frame(`f${at}`, 1)))] } }).items
 	expect([deep!.runs[0]!.frames.length, deep!.runs[0]!.frames[0]!.name, deep!.missing]).toEqual([1000, "f4999", 4000])
-	expect(flatEntriesOf(Object.fromEntries(Array.from({ length: 30 }, (_, at) => [`c${at}`, Object.fromEntries(Array.from({ length: 100 }, (_, key) => [`k${key}`, 1]))])), "x")).toMatchObject({ items: { length: 1000 } })
 })

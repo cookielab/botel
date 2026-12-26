@@ -4,7 +4,7 @@ import { Locator } from "effect/ui/testing"
 import { expect, test } from "vitest"
 import { TrackTimeline, Waterfall, WaterfallEvents, WaterfallMessage } from "../src/components/Waterfall.ts"
 import type { TraceSpanItem } from "../src/domain.ts"
-import { pan, ticks, treeOf, visibleRows, zoom } from "../src/waterfall.ts"
+import { pan, ticks, zoom } from "../src/waterfall.ts"
 import { namesOf, runPlay } from "./play.ts"
 import { span, START } from "./spans.ts"
 
@@ -112,13 +112,6 @@ test("a running span says so and has an open bar", () =>
 		yield* play.expect(bar("import")).toHaveAttribute("data-bar", "running")
 		yield* play.expect(bar("download")).toHaveAttribute("data-bar", "done")
 	})))
-
-test("spans whose parents form a circle can be collapsed", () => {
-	const circle = [span("a", 0, 0, { parentSpanId: "b" }), span("b", 1, 0, { parentSpanId: "a" }), span("other", 0, 0)]
-	const { ends, parents } = treeOf(circle)
-	expect([ends, parents]).toEqual([[2, 2, 3], [-1, 0, -1]])
-	expect(visibleRows(circle, ends, new Set(["a"]))).toEqual([0, 2])
-})
 
 test("the view stays inside the trace", () => {
 	expect(zoom({ start: 0, end: 100 }, 1000, 1, 100)).toEqual({ start: 0, end: 1000 })

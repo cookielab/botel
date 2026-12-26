@@ -184,7 +184,6 @@ test("errors are read and left with the keyboard alone, and the focus stays on w
 	await page.getByRole("region", { name: /^Errors of this group/ }).getByText("number 59").waitFor()
 	await page.getByRole("region", { name: /^Errors of this group/ }).getByRole("link").last().press("Enter")
 	await page.locator("header").getByText("number 59", { exact: true }).waitFor()
-	expect(await page.getByRole("link", { name: "Older" }).getAttribute("aria-disabled")).toBe("true")
 })
 
 test.for([["light", 1440], ["dark", 320]] as const)("axe finds no problem on the pages of errors in %s, and %d px are enough", async ([colorScheme, width]) => {

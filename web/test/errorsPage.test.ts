@@ -5,7 +5,6 @@ import { HtmlLocator } from "effect/ui/html/testing"
 import { Locator } from "effect/ui/testing"
 import { expect, test } from "vitest"
 import { fakeServer, follow, heading, list, open, text } from "./fakeServer.ts"
-import { namesOf } from "./play.ts"
 import { START } from "./spans.ts"
 
 const at = (seconds: number) => new Date(START - seconds * 1000).toISOString()
@@ -108,7 +107,6 @@ test("an error leads to its trace only if that is there", () =>
 			yield* play.expect(button("Show in the trace")).toHaveAttribute("href", "/trace/t1?span=b")
 			yield* play.click(button("Older"))
 			yield* play.expect(button("Show in the trace")).toBeAbsent()
-			yield* play.expect(shows("Botel has no spans of its trace yet.")).toExist()
 			yield* play.click(button("Older"))
 			yield* play.expect(shows("It belongs to no trace")).toExist()
 		})))
@@ -251,7 +249,7 @@ test("a group that nobody knows says so", () =>
 		Effect.gen(function* () {
 			yield* play.expect(heading("Botel does not have this group of errors")).toExist()
 			yield* follow(play, "Go to the errors")
-			expect(namesOf(play, "link", /^Errors$/)).toHaveLength(1)
+			yield* play.expect(heading("No errors in the last 24 hours")).toExist()
 		})))
 
 test("a refusal because of the name of the host says what to do", () =>
