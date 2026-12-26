@@ -25,6 +25,12 @@ test "a correlated lookup by index gives each outer row the value that the ordin
             "SELECT i.id FROM i WHERE i.a = lower(o.a) AND i.b = o.b + 1 LIMIT 1",
             "SELECT i.id FROM i WHERE i.v = 'v' || o.id AND i.b = o.b",
             "SELECT EXISTS (SELECT * FROM i WHERE i.a = o.a AND i.b = o.b AND i.v IS NULL)",
+            // These only take a key without rows from the index.
+            "SELECT i.id FROM i WHERE i.a = o.a AND i.b = o.b AND i.id > o.id",
+            "SELECT i.id + o.id FROM i WHERE i.a = o.a AND i.b = o.b AND i.id = (SELECT max(m.id) FROM i m WHERE m.a = o.a AND m.b = i.b)",
+            "SELECT NOT EXISTS (SELECT 1 FROM i WHERE i.a = o.a AND i.b = o.b AND (i.id > 30 OR EXISTS (SELECT 1 FROM o p WHERE p.id = i.id AND p.b = o.b)))",
+            "SELECT count(*) FROM i WHERE i.a = o.a AND i.b = o.b AND i.id > o.id",
+            "SELECT count(*) FROM i WHERE i.a = o.a AND i.b = o.b AND i.id = (SELECT max(m.id) FROM i m WHERE m.a = o.a AND m.b = i.b)",
         ] {
             let sql = "SELECT group_concat(ifnull(r, '-') || typeof(r)) FROM (SELECT ($sub) AS r FROM o ORDER BY o.id)"
             db.session.pager.fast_paths = false
