@@ -11,9 +11,6 @@ export function median(values: number[]) {
 	return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
 }
 
-const attribute = (key: string, stringValue: string) => ({ key, value: { stringValue } })
-const resource = { attributes: [attribute("service.name", "bench-api"), attribute("host.name", "bench-host")] }
-const scope = { name: "bench" }
 export const traceId = (trace: number) => (trace + 1).toString(16).padStart(32, "0")
 export const spanId = (i: number) => (i + 1).toString(16).padStart(16, "0")
 export const targetLogs = Array.from({ length: Math.ceil(total / 9) }, (_, i) => `log ${i * 9} search target`)
@@ -42,38 +39,6 @@ export function records() {
 	)
 }
 
-export function payloads() {
-	return records().map(batch => {
-		const logRecords = []
-		const spans = []
-		for (const item of batch) {
-			const fields = {
-				traceId: item.traceId,
-				spanId: item.spanId,
-				attributes: Object.entries(item.attributes).map(([key, value]) => attribute(key, value)),
-			}
-			logRecords.push({
-				...fields,
-				timeUnixNano: `${item.time}000000`,
-				body: { stringValue: item.body },
-				severityText: item.severityText,
-			})
-			spans.push({
-				...fields,
-				name: item.name,
-				kind: item.parentSpanId ? 1 : 2,
-				parentSpanId: item.parentSpanId,
-				startTimeUnixNano: `${item.time}000000`,
-				endTimeUnixNano: `${item.time + item.duration}000000`,
-			})
-		}
-		return {
-			logs: JSON.stringify({ resourceLogs: [{ resource, scopeLogs: [{ scope, logRecords }] }] }),
-			traces: JSON.stringify({ resourceSpans: [{ resource, scopeSpans: [{ scope, spans }] }] }),
-		}
-	})
-}
-
 export async function requestText(url: string, options?: RequestInit) {
 	const signal = AbortSignal.timeout(15_000)
 	const before = performance.now()
@@ -89,11 +54,6 @@ export async function request<T>(url: string, options?: RequestInit) {
 	return { ms, result: JSON.parse(body) as T }
 }
 
-type Acknowledgement = {
-	insertedLogs?: number
-	insertedSpans?: number
-}
-
 export async function writeBatches(send: (index: number) => Promise<number>) {
 	const times = []
 	for (let i = 0; i < warmup + batches; i++) {
@@ -102,16 +62,4 @@ export async function writeBatches(send: (index: number) => Promise<number>) {
 	}
 	const elapsed = times.reduce((a, b) => a + b, 0)
 	return { rate: batches * batchSize * 1000 / elapsed, times }
-}
-
-export async function ingest(url: string, signal: "logs" | "traces", data: ReturnType<typeof payloads>) {
-	return writeBatches(async index => {
-		const { ms, result } = await request<Acknowledgement>(`${url}/v1/${signal}`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: data[index][signal],
-		})
-		assert.equal(signal === "logs" ? result.insertedLogs : result.insertedSpans, batchSize)
-		return ms
-	})
 }

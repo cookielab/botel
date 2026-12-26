@@ -116,12 +116,6 @@ description = "Measure ingest and search, and check 100 rounds of retention"
 depends = ["deps:blood"]
 run = ["mkdir -p build", "blood build bench.main -o build/bench", "build/bench"]
 
-[tasks."bench:motel"]
-description = "Compare Botel and Motel ingest and search over HTTP"
-depends = ["build", "deps:motel"]
-tools = { bun = "1.5.0" }
-run = 'PATH="$PWD/bench/motel/node_modules/.bin:$PATH" node bench/motel.mts'
-
 [tasks."bench:stacks"]
 description = "Benchmark OTLP latency, throughput, CPU and RAM in Docker Compose"
 depends = ["build", "deps:motel"]
