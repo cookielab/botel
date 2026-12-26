@@ -31,16 +31,21 @@ depends = ["packages", "assets"]
 run = ["mkdir -p build", "blood build botel.main -o build/botel"]
 
 [tasks.web]
-description = "Typecheck web/ and run its tests against build/botel, some of them in the browser that Playwright pins"
+description = "Typecheck web/ and run its tests against build/botel, some of them in the browser that Playwright pins. WEB_SHARD=1/2 runs half of them"
 depends = ["web-packages"]
 dir = "web"
 run = [
   "pnpm typecheck",
   "pnpm exec playwright install chromium-headless-shell",
-  "pnpm test --exclude test/bloodApp.test.ts",
-  # By itself, because it compiles an app on all cores, and others have limits of time.
-  "pnpm test bloodApp",
+  "pnpm test --exclude test/bloodApp.test.ts ${WEB_SHARD:+--shard=$WEB_SHARD}",
 ]
+
+# By itself, because it compiles an app on all cores, and the tests of `web` have limits of time.
+[tasks.guide-app]
+description = "Build the app in the guide for Blood apps and run it against build/botel"
+depends = ["web-packages"]
+dir = "web"
+run = "pnpm test bloodApp"
 
 [tasks.bench]
 description = "Measure ingest and search, and check that a hundred rounds of retention leave nothing behind"
@@ -62,15 +67,22 @@ description = "Benchmark OTLP latency, throughput, CPU and RAM in Docker Compose
 depends = ["build", "motel-packages"]
 run = '${BENCH_CPUSET:+taskset -c "$BENCH_CPUSET"} node bench/stacks.mts'
 
-[tasks.ci]
-description = "Run every gate"
+[tasks.blood]
+description = "Check, lint and test the Blood code"
 depends = ["packages", "assets"]
 run = [
   "uname -m",
   "blood check",
   "blood lint src sqlite bench",
   "blood test",
+]
+
+[tasks.ci]
+description = "Run every gate. CI runs the same ones beside each other"
+run = [
+  { task = "blood" },
   { task = "build" },
   { task = "smoke" },
   { task = "web" },
+  { task = "guide-app" },
 ]

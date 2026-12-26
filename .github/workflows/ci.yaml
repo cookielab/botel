@@ -14,28 +14,58 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ci:
+  # Together these run every gate of `mise run ci`. Each builds what it needs, because waiting for another job takes longer.
+  blood:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    container:
+    timeout-minutes: 15
+    container: &container
       image: node:26-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: ./.github/actions/tools
+      - run: mise run blood
+
+  web:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: *container
+    steps:
+      - *checkout
       - uses: ./.github/actions/tools
       - name: Cache the browser for the web tests
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: ci-browser-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/pnpm-lock.yaml') }}
-      - name: Run every gate
+      - name: Run half of the web tests
+        env:
+          WEB_SHARD: ${{ matrix.shard }}
         run: |
           mise run web-packages
-          # The libraries that the browser needs. `mise run ci` installs the browser itself.
+          # The libraries that the browser needs. `mise run web` installs the browser itself.
           mise exec -- pnpm --dir web exec playwright install-deps chromium-headless-shell
-          mise run ci
+          mise run build
+          mise run web
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: *container
+    steps:
+      - *checkout
+      - uses: ./.github/actions/tools
+      - run: |
+          mise run build
+          mise run smoke
+          mise run guide-app
           mise run archive
       - name: Keep the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -46,7 +76,7 @@ jobs:
           retention-days: 7
 
   archive:
-    needs: ci
+    needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
