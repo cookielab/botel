@@ -40,7 +40,7 @@ signals it supports.
 
 ## Results
 
-The 144 trials ran on a [64-core x86 virtual machine](#versions-and-apis).
+The trials ran on a [64-core x86 virtual machine](#versions-and-apis).
 Rates, reads and resource figures are medians across eight trials. Write
 percentiles pool individual requests across those trials. Every signal uses
 OTLP protobuf, so each server receives the same format. Earlier versions of
@@ -81,6 +81,58 @@ The runner samples total memory across each stack every 10 ms
 from readiness through timed reads, including the endpoints. This captures
 the highest observed simultaneous usage and can miss shorter spikes.
 The single-signal tables below use the kernel's peak since container start.
+
+### Writes and reads at the same time
+
+Run `mise run bench:stacks concurrent` for this workload, [described below](#workload-and-checks).
+Spans, logs and metrics are written while four queries repeat. Percentiles
+pool 128 writes per signal and 256 reads per query from eight trials.
+
+| Operation | Stack | p50 (ms) | p95 (ms) | p99 (ms) |
+|---|---|---:|---:|---:|
+| Write spans | Botel | 29.92 | 86.53 | 96.62 |
+| Write spans | Grafana LGTM | 2.96 | 10.03 | 19.45 |
+| Write spans | Victoria stack | 6.93 | 14.33 | 18.27 |
+| Write logs | Botel | 43.18 | 102.72 | 120.79 |
+| Write logs | Grafana LGTM | 2.78 | 13.48 | 21.76 |
+| Write logs | Victoria stack | 5.42 | 12.95 | 14.41 |
+| Write metrics | Botel | 45.11 | 108.78 | 125.05 |
+| Write metrics | Grafana LGTM | 2.35 | 16.31 | 29.81 |
+| Write metrics | Victoria stack | 4.11 | 10.94 | 14.66 |
+| Trace lookup | Botel | 2.66 | 9.29 | 15.64 |
+| Trace lookup | Grafana LGTM | 12.97 | 34.73 | 69.75 |
+| Trace lookup | Victoria stack | 5.64 | 13.54 | 18.15 |
+| Span search | Botel | 6.56 | 18.23 | 21.74 |
+| Span search | Grafana LGTM | 11.33 | 32.80 | 69.32 |
+| Span search | Victoria stack | 4.54 | 12.03 | 16.51 |
+| Log search | Botel | 8.20 | 21.10 | 27.76 |
+| Log search | Grafana LGTM | 17.59 | 39.84 | 70.19 |
+| Log search | Victoria stack | 6.09 | 14.79 | 18.87 |
+| Metric query | Botel | 10.71 | 26.21 | 33.41 |
+| Metric query | Grafana LGTM | 3.00 | 17.66 | 34.21 |
+| Metric query | Victoria stack | 2.92 | 8.36 | 13.38 |
+
+Botel's writes took longest because the three batches of a cycle start
+together and [wait for its only writer](architecture.md). A batch of metrics
+often waits for the spans and logs. Its queries use connections of their own.
+Botel had the lowest median for trace lookups. The Victoria stack had
+the lowest for the other three queries.
+
+| Stack | CPU (ms) | CPU (%) | Ready (MiB) | Sampled peak (MiB) |
+|---|---:|---:|---:|---:|
+| Botel | 1,884.5 | 87.3 | 5.8 | 77.9 |
+| Grafana LGTM | 10,311.0 | 62.9 | 515.4 | 1,031.6 |
+| Victoria stack | 2,275.3 | 11.6 | 50.3 | 243.8 |
+
+CPU and memory are measured like in the mixed workload. CPU time includes the
+warm-up and the exact reads after the last write.
+
+These trials ran after the others, on a busier host, so compare the stacks
+with each other and not with the other tables. We applied the same limit for
+spare CPU, but to whole rounds of the three stacks. It rejected 19 of 27
+rounds. The host was 51% to 68% idle on average in the eight we kept. In two
+of them Botel's median writes still took 1.6 to 1.9 times as long as is typical
+of the other six. No trial failed.
 
 ### Write latency
 
@@ -238,4 +290,5 @@ or persistence across restarts.
 On 2026-12-26 the host ran Linux 7.0.0 x86-64 in a KVM virtual machine with
 64 cores of an AMD EPYC 7742, 188 GiB of RAM and ext4. It used Docker 29.10.2,
 Compose 5.8.1 and Node.js 26.15.1. Botel was built from `3152588` with
-Blood 0.0.23. The client and containers were not pinned to cores.
+Blood 0.0.23, and from `a62b8d2` for the concurrent workload. The client and
+containers were not pinned to cores.
