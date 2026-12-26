@@ -16,15 +16,15 @@ function counters(container: string) {
 	}
 }
 
-export function resources(containers: string[], mixed: boolean) {
+export function resources(containers: string[], isStack: boolean) {
 	const groups = containers.map(counters)
 	const cpuMs = () => groups.reduce((sum, group) => sum + group.cpuMs(), 0)
 	const currentMiB = () => groups.reduce((sum, group) => sum + group.currentMiB(), 0)
 	const readyMiB = currentMiB()
-	// Sample the sum for every mixed stack. Individual peaks need not coincide.
+	// Sample the sum for every stack. Individual peaks need not coincide.
 	let peakMiB = readyMiB
 	const sample = () => { peakMiB = Math.max(peakMiB, currentMiB()) }
-	const timer = mixed ? setInterval(sample, 10) : undefined
+	const timer = isStack ? setInterval(sample, 10) : undefined
 	const initial = cpuMs()
 	const start = performance.now()
 
@@ -34,7 +34,7 @@ export function resources(containers: string[], mixed: boolean) {
 			const elapsed = performance.now() - start
 			const cpu = cpuMs() - initial
 			clearInterval(timer)
-			if (mixed) sample()
+			if (isStack) sample()
 			else peakMiB = groups[0].peakMiB()
 			assert(cpu > 0 && readyMiB > 0 && peakMiB >= readyMiB, "Invalid container resource counters")
 			return { cpuMs: cpu, cpuPercent: 100 * cpu / elapsed, readyMiB, peakMiB }

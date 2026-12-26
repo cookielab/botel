@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { setTimeout as sleep } from "node:timers/promises"
 
 export const batchSize = 512
 export const warmup = 4
@@ -62,4 +63,16 @@ export async function writeBatches(send: (index: number) => Promise<number>) {
 	}
 	const elapsed = times.reduce((a, b) => a + b, 0)
 	return { rate: batches * batchSize * 1000 / elapsed, times }
+}
+
+// Starts a request every `interval` ms. Time spent waiting for the previous request counts as latency.
+export async function paced(count: number, interval: number, send: (index: number) => Promise<number>) {
+	const start = performance.now()
+	const times = []
+	for (let i = 0; i < count; i++) {
+		const wait = start + i * interval - performance.now()
+		if (wait > 0) await sleep(wait)
+		times.push(Math.max(0, -wait) + await send(i))
+	}
+	return times
 }
