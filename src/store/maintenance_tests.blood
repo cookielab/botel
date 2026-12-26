@@ -99,6 +99,57 @@ test "does not rewrite legacy auto_vacuum databases on startup" {
     }
 }
 
+test "checking a large trace leaves the writer free and repairs the whole trace" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let progress = Progress {}
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, readers: 1, writer_wait: std.time.millis(50), deadline: std.time.millis(1)) } {
+            provide { sqlite.Connection(.Upkeep) } {
+                set_up()?
+                let _ = ingest("api", [ span_json("large", "$i", "", "op", 0, 1, "") for i in 0..=CHECK_ROWS ])?
+                // A healthy check needs no writer, even for more than a request's deadline.
+                let mapped = number(sql"PRAGMA mmap_size")?
+                reconcile_summaries(mut progress, stop)?
+                assert progress.trace_id == "large"
+                assert number(sql"PRAGMA mmap_size")? == mapped
+                sql.exec_script("UPDATE trace_summaries SET span_count = $CHECK_ROWS")?
+                reconcile_summaries(mut progress, stop)?
+                assert progress.trace_id == ""
+                // A failed repair must leave the same trace for the next pass.
+                assert (try reconcile_summaries(mut progress, stop)) is .Err(sql.Error.Busy)
+                assert progress.trace_id == ""
+            }
+            reconcile_summaries(mut progress, stop)?
+            assert number(sql"SELECT span_count FROM trace_summaries")? == CHECK_ROWS + 1
+        }
+    }
+}
+
+test "summary repairs include later spans and leave deleted traces gone" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = ingest("api", [span_json("kept", "s", "", "op", 0, 1, ""), span_json("gone", "s", "", "op", 0, 1, "")])?
+                sql.exec_script("DELETE FROM trace_summaries")?
+            }
+            let (_, wrong) = provide { sqlite.Connection(.UpkeepReader) } { scan_summaries("")? }
+            assert wrong.len() == 2
+            provide { sqlite.Connection(.Writer) } {
+                let _ = ingest("api", [span_json("kept", "late", "s", "op", 1, 2, "")])?
+                sql.exec_script("DELETE FROM spans WHERE trace_id = 'gone'")?
+                repair_summaries(wrong)?
+                assert sql.column<i64>(sql"SELECT span_count FROM trace_summaries")? == [2]
+            }
+        }
+    }
+}
+
 test "expired traces go as a whole, also those that never finished, and running ones stay" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

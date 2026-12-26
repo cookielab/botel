@@ -90,24 +90,43 @@ priv fn excess(retention: Retention) -> i64 needs { sql.Db } fails { sql.Error }
     std.num.max(used_bytes()? - retention.max_size_mb.to_i64() * 1024 * 1024, 0)
 }
 
-/// Writes the summaries that don't match their spans. Eviction goes by the summaries, so a trace without one would
-/// stay forever.
-priv fn reconcile_summaries(mut progress: Progress) needs { sql.Db } fails { sql.Error } {
-    let after = progress.trace_id.clone()
-    let last = sql"SELECT max(trace_id) FROM (SELECT trace_id FROM spans WHERE trace_id > $after ORDER BY trace_id LIMIT $CHECK_ROWS)".scalar<Option<str>>()?
-    progress.trace_id = (last ?? "").clone()
-    if last is .None { return }
+/// Check the whole last trace, even if it alone has more than `CHECK_ROWS` spans.
+priv fn wrong_summaries(after: str) -> (str, Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let .Some(last) = sql"
+        SELECT max(trace_id) FROM (SELECT trace_id FROM spans WHERE trace_id > $after ORDER BY trace_id LIMIT $CHECK_ROWS)
+    ".scalar<Option<str>>()? else { return ("", []) }
     let wrong = sql.column<str>(sql"
         SELECT trace_id FROM (
-            ${sql.frag(SUMMARIES)} WHERE trace_id > $after AND trace_id <= ${progress.trace_id} GROUP BY trace_id
+            ${sql.frag(SUMMARIES)} WHERE trace_id > $after AND trace_id <= $last GROUP BY trace_id
             EXCEPT
-            SELECT ${sql.frag(SUMMARY_COLUMNS)} FROM trace_summaries WHERE trace_id > $after AND trace_id <= ${progress.trace_id}
+            SELECT ${sql.frag(SUMMARY_COLUMNS)} FROM trace_summaries WHERE trace_id > $after AND trace_id <= $last
         )
     ")?
-    if wrong.is_empty() { return }
+    (move last, move wrong)
+}
+
+/// Keep the scan in SQLite's page cache. Otherwise each reader in turn maps the whole trace into memory.
+priv fn scan_summaries(after: str) -> (str, Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let mapped = sql"PRAGMA mmap_size".scalar_opt<i64>()? ?? 0
+    sql.exec_script("PRAGMA mmap_size = 0")?
+    let result = try sql.tx { mut tx => provide { sql.InTx(tx.id()) } { wrong_summaries(after)? } }
+    sql.exec_script("PRAGMA mmap_size = $mapped")?
+    result?
+}
+
+/// Spans may have arrived or gone since the check. Read them again under the write lock.
+priv fn repair_summaries(wrong: [str]) needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
         for id in wrong { write_summary(tx, id)? }
     }?
+}
+
+/// Eviction goes by the summaries, so a trace without one would stay forever.
+priv fn reconcile_summaries(mut progress: Progress, stop: std.sync.WaitFlag) needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+    let (last, wrong) = provide { sqlite.Connection(.UpkeepReader) } { scan_summaries(progress.trace_id)? }
+    if stop.wait_timeout(0) { return }
+    if !wrong.is_empty() { provide { sqlite.Connection(.Upkeep) } { repair_summaries(wrong)? } }
+    progress.trace_id = move last
 }
 
 /// About how many bytes the spans of a trace take, without its entries in the full-text indexes. Attributes are stored twice.
@@ -705,7 +724,9 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
     needs { sqlite.File, sqlite.Sys, std.sys.Clock }
     fails { sql.Error }
 {
-    provide { sqlite.Connection(.Upkeep) } { reconcile_summaries(mut progress)? }
+    if stop.wait_timeout(0) { return }
+    reconcile_summaries(mut progress, stop)?
+    if stop.wait_timeout(0) { return }
     if !progress.has_recounted {
         let .Some(error) = provide { sqlite.Connection(.Reader) } { metrics_error(stop)? } else { return }
         provide { sqlite.Connection(.Upkeep) } { correct_metrics(error)? }
