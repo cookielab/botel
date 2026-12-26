@@ -472,6 +472,7 @@ static void *tsan_hot_reader(void *arg) {
 static int g_file_busy_left = 0;
 static int g_prep_busy_left = 0;
 static int32_t g_db_state_rc = BSQLITE_OK;
+static int g_db_state_calls;
 static int32_t g_get_autocommit_rc = BSQLITE_OK;
 static uint32_t g_mock_autocommit = 1u;
 static uint32_t g_mock_trusted_schema_val = 1u;
@@ -1229,6 +1230,7 @@ int32_t bsqlite_column_int64(uint64_t st, uint32_t c, int64_t *v) {
 
 int32_t bsqlite_db_state(uint64_t db, int64_t *ch, int64_t *tot, int64_t *rid, uint32_t *txn) {
     (void)db; *ch = 0; *tot = 0; *rid = 0; *txn = 0;
+    g_db_state_calls++;
     if (g_trap == TRAP_DB_STATE) return BSQLITE_TRAP;
     return g_db_state_rc;
 }
@@ -2276,6 +2278,15 @@ int main(void) {
         CHECK_EQ_INT(g_mock_bas_calls, 1);
         CHECK_EQ_INT((int)g_mock_bas_last_flags, 2);
         CHECK_EQ_INT((int)g_mock_bas_last_count, 4);
+        g_db_state_calls = 0;
+        CHECK_EQ_I64(sqlite3_total_changes64(tdb), 0);
+        CHECK_EQ_INT(sqlite3_changes(tdb), 0);
+        CHECK_EQ_INT(sqlite3_reset(tst), SQLITE_OK);
+        CHECK_EQ_I64(sqlite3_total_changes64(tdb), 0);
+        CHECK_EQ_INT(g_db_state_calls, 1);
+        CHECK_EQ_INT(sqlite3_step(tst), SQLITE_DONE);
+        CHECK_EQ_I64(sqlite3_total_changes64(tdb), 0);
+        CHECK_EQ_INT(g_db_state_calls, 2);
         CHECK_EQ_INT(sqlite3_finalize(tst), SQLITE_OK);
         g_mock_split_semi = 0;
         g_mock_nparam = 2;
@@ -7875,6 +7886,17 @@ static void check_autocommit_lifecycle(sqlite3 *db) {
     CHECK_EQ_INT(sqlite3_exec(db, "COMMIT", NULL, NULL, NULL), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_get_autocommit(db), 1);
     CHECK_EQ_INT(sqlite3_txn_state(db, "main"), SQLITE_TXN_NONE);
+
+    /* Interrupting a parked RETURNING statement completes its write on reset. */
+    sqlite3_int64 before = sqlite3_total_changes64(db);
+    CHECK_EQ_INT(sqlite3_prepare_v2(db, "INSERT INTO t VALUES(900, 1), (901, 2) RETURNING id", -1, &ret, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_step(ret), SQLITE_ROW);
+    CHECK_EQ_I64(sqlite3_total_changes64(db), before);
+    sqlite3_interrupt(db);
+    CHECK_EQ_INT(sqlite3_step(ret), SQLITE_INTERRUPT);
+    CHECK_EQ_I64(sqlite3_total_changes64(db), before + 2);
+    CHECK_EQ_INT(sqlite3_finalize(ret), SQLITE_OK);
+    ret = NULL;
 
     /* BEGIN IMMEDIATE and BEGIN EXCLUSIVE. */
     CHECK_EQ_INT(sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL), SQLITE_OK);

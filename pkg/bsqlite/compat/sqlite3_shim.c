@@ -413,6 +413,9 @@ struct sqlite3 {
     struct sqlite3_stmt *pending_reset_head;
     struct sqlite3_stmt *deferred_done_stmt;
     uint64_t             write_epoch;  /* bumped on any DML/DDL/tx/exec mutation */
+    uint64_t             counts_epoch;
+    int64_t              changes;
+    int64_t              total_changes;
     uint64_t             reset_epoch;  /* bumped on any state transition invalidating CLEAN_DONE */
     uint8_t              poisoned;     /* 0=clean, 1=probe pending, 2=confirmed poisoned */
     struct sqlite3_mutex db_mtx;
@@ -3070,6 +3073,7 @@ BS_NOINLINE static int bs_step_slow(sqlite3_stmt *stmt) {
             int trapped = 0;
             if (stmt->on_row) {
                 if (stmt->on_row == BS_ROW_BATCH) bs_clear_batch(stmt->batch);
+                db->counts_epoch = 0;
                 int32_t irrc = bsqlite_reset(stmt->handle);
                 if (irrc == BSQLITE_TRAP) trapped = 1;
                 stmt->step_state = (irrc == BSQLITE_OK) ? BS_STEP_READY : BS_STEP_OTHER;
@@ -3294,6 +3298,8 @@ BS_NOINLINE static int bs_reset_slow(sqlite3_stmt *stmt) {
         if (locked) (void)pthread_mutex_unlock(&db->db_mtx.mtx);
         return SQLITE_OK;
     }
+    /* Reset and finalize can complete a parked RETURNING write. */
+    if (!stmt->readonly && stmt->ncol) db->counts_epoch = 0;
     int32_t rc = bsqlite_reset(stmt->handle);
     if (BS_UNLIKELY(stmt->on_row == BS_ROW_BATCH)) bs_clear_batch(stmt->batch);
     if ((stmt->pending_flags & BS_PEND_RESET) && rc != BSQLITE_BUSY) {
@@ -3349,6 +3355,7 @@ BS_EXPORT int sqlite3_finalize(sqlite3_stmt *stmt) {
     sqlite3 *db = stmt->db;
     bs_lock(db);
 
+    if (!stmt->readonly && stmt->ncol) db->counts_epoch = 0;
     if (stmt->prev) stmt->prev->next = stmt->next;
     else db->stmts_head = stmt->next;
     if (stmt->next) stmt->next->prev = stmt->prev;
@@ -4776,7 +4783,7 @@ BS_EXPORT const char *sqlite3_errstr(int rc) {
     }
 }
 
-static int bs_read_db_state(sqlite3 *db, int64_t *changes, int64_t *total,
+static int bs_read_db_state(sqlite3 *db, int counts_only, int64_t *changes, int64_t *total,
                             int64_t *rowid, uint32_t *txn_state) {
     if (!db) return 0;
     bs_lock(db);
@@ -4790,11 +4797,25 @@ static int bs_read_db_state(sqlite3 *db, int64_t *changes, int64_t *total,
             return 0;
         }
     }
+    /* Botel reads both counters after a write and total again before the
+     * next step. Rowid and transaction state still require a live read. */
+    int cache_counts = counts_only && !db->progress;
+    if (cache_counts && db->counts_epoch && db->counts_epoch == db->write_epoch) {
+        *changes = db->changes;
+        *total = db->total_changes;
+        bs_unlock(db);
+        return 1;
+    }
     int32_t rc = bsqlite_db_state(db->handle, changes, total, rowid, txn_state);
     if (BS_UNLIKELY(rc != BSQLITE_OK)) {
         (void)bs_record_err(db, db->handle, rc);
         bs_unlock(db);
         return 0;
+    }
+    if (cache_counts) {
+        db->changes = *changes;
+        db->total_changes = *total;
+        db->counts_epoch = db->write_epoch;
     }
     bs_unlock(db);
     return 1;
@@ -4803,7 +4824,7 @@ static int bs_read_db_state(sqlite3 *db, int64_t *changes, int64_t *total,
 BS_EXPORT sqlite3_int64 sqlite3_changes64(sqlite3 *db) {
     int64_t ch = 0, tot = 0, rid = 0;
     uint32_t txn = 0;
-    return bs_read_db_state(db, &ch, &tot, &rid, &txn) ? (sqlite3_int64)ch : 0;
+    return bs_read_db_state(db, 1, &ch, &tot, &rid, &txn) ? (sqlite3_int64)ch : 0;
 }
 
 BS_EXPORT int sqlite3_changes(sqlite3 *db) {
@@ -4813,7 +4834,7 @@ BS_EXPORT int sqlite3_changes(sqlite3 *db) {
 BS_EXPORT sqlite3_int64 sqlite3_total_changes64(sqlite3 *db) {
     int64_t ch = 0, tot = 0, rid = 0;
     uint32_t txn = 0;
-    return bs_read_db_state(db, &ch, &tot, &rid, &txn) ? (sqlite3_int64)tot : 0;
+    return bs_read_db_state(db, 1, &ch, &tot, &rid, &txn) ? (sqlite3_int64)tot : 0;
 }
 
 BS_EXPORT int sqlite3_total_changes(sqlite3 *db) {
@@ -4823,7 +4844,7 @@ BS_EXPORT int sqlite3_total_changes(sqlite3 *db) {
 BS_EXPORT sqlite3_int64 sqlite3_last_insert_rowid(sqlite3 *db) {
     int64_t ch = 0, tot = 0, rid = 0;
     uint32_t txn = 0;
-    return bs_read_db_state(db, &ch, &tot, &rid, &txn) ? (sqlite3_int64)rid : 0;
+    return bs_read_db_state(db, 0, &ch, &tot, &rid, &txn) ? (sqlite3_int64)rid : 0;
 }
 
 BS_EXPORT int sqlite3_busy_timeout(sqlite3 *db, int ms) {
@@ -5914,7 +5935,7 @@ BS_EXPORT int sqlite3_txn_state(sqlite3 *db, const char *zSchema) {
     if (zSchema && sqlite3_stricmp(zSchema, "main") != 0) return -1;
     int64_t ch = 0, tot = 0, rid = 0;
     uint32_t txn = 0;
-    if (!bs_read_db_state(db, &ch, &tot, &rid, &txn)) return -1;
+    if (!bs_read_db_state(db, 0, &ch, &tot, &rid, &txn)) return -1;
     return (txn <= BSQLITE_TXN_WRITE) ? (int)txn : SQLITE_TXN_NONE;
 }
 
