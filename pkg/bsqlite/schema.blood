@@ -702,6 +702,8 @@ priv struct DbIndex {
     priv sql: str,
     /// Partial index WHERE expression text, empty for a full index.
     priv predicate: str = "",
+    /// See [[bound_predicates]]. Empty until the schema is read again after DDL.
+    priv bound: Vec<Query> = [],
 }
 
 /// Every table, index and view named by `sqlite_schema`.
@@ -961,6 +963,7 @@ priv fn load_schema_with(mut p: Pager, mut defs: Vec<CachedDef>, hash_key: std.c
     for j in 0..s.indexes.len() {
         let layout: IndexLayout = index_layout(s, s.indexes[j], header(p).schema_format, mut defs)
         s.indexes[j].layout = move layout
+        if s.table_index(s.indexes[j].table) is .Some(ti) { s.indexes[j].bound = bound_predicates(s.tables[ti], s.indexes[j].predicate) }
     }
     s
 }

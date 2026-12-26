@@ -211,11 +211,25 @@ priv fn partial_pred_implied(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth:
     false
 }
 
+/// The predicate of a partial index for plain queries and for those with per-row subqueries, or nothing if it cannot be bound.
+/// Queries compare with it on every execution, so it is parsed only once for a schema.
+priv fn bound_predicates(table: Table, predicate: str) -> Vec<Query> {
+    if predicate.len == 0 { return [] }
+    let bound: Vec<Query> = []
+    for per_row in [false, true] {
+        match (try partial_predicate(table, predicate, per_row)) {
+            .Ok(q) => bound.push(q.clone()),
+            .Err(_) => return [],
+        }
+    }
+    bound
+}
+
 /// Compare like syntax. Queries with deferred subqueries retain unfurled
 /// comparisons until their outer values are bound.
-priv fn partial_for_query(table: Table, predicate: str, q: Query) -> Query fails { Error } {
+priv fn partial_predicate(table: Table, predicate: str, per_row_sub: bool) -> Query fails { Error } {
     let pred = parse_schema_expr(predicate)?
-    pred.has_per_row_sub = q.has_per_row_sub
+    pred.has_per_row_sub = per_row_sub
     bind_schema_expr_ref(mut pred, writable_ref(table), table.name, false)?
     pred
 }
@@ -234,10 +248,14 @@ priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> 
         table.rowid_alias != t.rowid_alias || table.cols.len() != t.cols.len {
         return false
     }
-    let pq: Query = match (try partial_for_query(table, ix.predicate, q)) {
-        .Ok(bound) => bound,
-        .Err(_) => return false,
+    if ix.bound.len() == 2 { return partial_filter_implied(ix.bound[if q.has_per_row_sub { 1u64 } else { 0u64 }], q, fe) }
+    match (try partial_predicate(table, ix.predicate, q.has_per_row_sub)) {
+        .Ok(pq) => partial_filter_implied(pq, q, fe),
+        .Err(_) => false,
     }
+}
+
+priv fn partial_filter_implied(pq: Query, q: Query, fe: ExprId) -> bool {
     if pq.cols.len() != 1 { return false }
     let root: ExprId = pq.cols[0].expr
     let p_budget: u32 = PARTIAL_NODE_BUDGET
@@ -258,7 +276,7 @@ priv fn validate_join_hint(s: Schema, q: Query, t: TableRef, src: u64, name: str
         if !name_eq(ix.table, table.name) || !name_eq(ix.name, name) { continue }
         if ix.root < 2 || ix.layout.arity == 0 { fail Error.Unsupported }
         if ix.predicate.len == 0 { return }
-        let pred = partial_for_query(table, ix.predicate, q)?
+        let pred = partial_predicate(table, ix.predicate, q.has_per_row_sub)?
         let root = pred.cols[0].expr
         let budget = PARTIAL_NODE_BUDGET
         if !expr_partial_safe(pred, root, 0, mut budget) { fail Error.Unsupported }
