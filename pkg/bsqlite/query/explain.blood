@@ -68,7 +68,9 @@ priv fn explain_forced_join(s: Schema, q: Query, t: TableRef, src: u64, hint: st
             let probes: Vec<JoinKey> = []
             collect_on_keys(q, t, q.sources.len(), src, start, on, true, mut probes)
             if !probes.is_empty() {
-                add_literal_keys(q, t, src, start, mut probes)
+                let parts: Vec<ExprId> = []
+                flatten_and(q, on, mut parts)
+                add_literal_keys(q, t, src, start, parts.view_of(), mut probes)
                 let (n, _) = match_index_prefix(table, ix.layout.keys.view_of(), probes.view_of())
                 if n > 0 {
                     let spec = CompositeSpec { eq_count: n }

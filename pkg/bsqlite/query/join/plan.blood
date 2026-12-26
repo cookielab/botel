@@ -36,6 +36,7 @@ priv fn pick_inner_step(q: Query, t: TableRef, schema: Schema, env: Scope, ids: 
         let preds = collect_ready_equi_keys(q, t, s, starts[s], placed, conjuncts, assigned, mode, mut cand_keys) { _ => () }
         let equi: u64 = cand_keys.len()
         let cand_rank: u64 = if k > 0 && equi > 0 && tidx is .Some(ti) {
+            add_conjunct_literals(q, t, s, starts[s], conjuncts, mut cand_keys)
             match find_best_join_probe(schema, schema.tables[ti], hint, cand_keys.view_of()) {
                 .Some(pm) => if should_use_join_probe(pm, equi, outer_est, rows) { probe_match_score(pm) } else { 0 },
                 .None => 0,
@@ -81,13 +82,15 @@ priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Sco
         } else {
             let step_keys: Vec<JoinKey> = []
             let _ = collect_ready_equi_keys(q, t, s, starts[s], placed.view_of(), conjuncts, assigned.view_of(), .Collect, mut step_keys) { _ => () }
-            let idx_step: Option<(JoinStep, Vec<u64>)> = if step_keys.len() > 0 && env.tables[ids[s]].outer is .Some(ti) {
+            let equi = step_keys.len()
+            let idx_step: Option<(JoinStep, Vec<u64>)> = if equi > 0 && env.tables[ids[s]].outer is .Some(ti) {
+                add_conjunct_literals(q, t, s, starts[s], conjuncts, mut step_keys)
                 try_build_index_step_many(q, schema, ti, q.sources[s].hint, step_keys.view_of(), [], .None, outer_est, inner_est)?
             } else { .None }
             if s == 0 { return idx_step is .Some }
             let joined: u64 = match idx_step {
                 .Some((step, _)) => next_outer_est(outer_est, inner_est, step, false),
-                .None => if step_keys.len() > 0 {
+                .None => if equi > 0 {
                     std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est))
                 } else {
                     outer_est.saturating_mul(std.num.max(1u64, inner_est))
@@ -137,9 +140,12 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
         let step: JoinStep = if is_outer_stream {
             JoinStep.Walk(.None)
         } else if step_keys.len() > 0 {
+            let equi = step_keys.len()
             let idx_step: Option<(JoinStep, Vec<u64>)> = if tidx is .Some(ti) {
+                add_conjunct_literals(q, t, s, starts[s], conjuncts.view_of(), mut step_keys)
                 try_build_index_step_many(q, schema, ti, q.sources[s].hint, step_keys.view_of(), [], .None, outer_est, ests[s].est_rows)?
             } else { .None }
+            step_keys.truncate(equi)
             if idx_step is .Some((built, stripped)) {
                 let sec_inline: bool = tail_where == .Inline && is_secondary_index_step(built)
                 for ki in stripped {
