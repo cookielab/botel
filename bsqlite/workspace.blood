@@ -1,3 +1,0 @@
-Workspace {
-    members: ["pkg/bsqlite", "pkg/bsqlite/cabi", "pkg/bsqlite/oracle/acid", "apps/bsqlite"]
-}

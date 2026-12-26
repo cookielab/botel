@@ -1,0 +1,3 @@
+Workspace {
+    members: [".", "cabi", "cli", "oracle/acid"]
+}

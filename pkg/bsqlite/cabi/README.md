@@ -8,7 +8,7 @@ Separating these `@export` cdylib roots from `pkg/bsqlite` lets pure-Blood packa
 `provide { std.sys.SystemFs }` blocks.
 
 ```sh
-blood check pkg/bsqlite/cabi/
-blood test pkg/bsqlite/cabi/
+blood check cabi/
+blood test cabi/
 blood build bsqlite.cabi --cdylib --release --emit-header blood_sqlite.h -o libbsqlite.so
 ```

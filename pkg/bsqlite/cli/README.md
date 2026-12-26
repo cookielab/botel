@@ -1,6 +1,6 @@
 # bsqlite
 
-Command-line SQL script runner for SQLite `.db` files (including `-wal`) or `:memory:`, backed by [`pkg/bsqlite`](../../pkg/bsqlite/).
+Command-line SQL script runner for SQLite `.db` files (including `-wal`) or `:memory:`, backed by [`pkg/bsqlite`](../).
 
 ## Build and run
 
@@ -19,6 +19,6 @@ blood build bsqlitecli.main -o target/bsqlite
 ## Tests
 
 ```sh
-blood check apps/bsqlite/
-blood test apps/bsqlite/
+blood check cli/
+blood test cli/
 ```
