@@ -239,7 +239,6 @@ Self-observation records request URLs, including trace IDs and search text. If `
 - `mise run ci` runs type checks, linting, unit tests, the build, smoke tests, and Playwright web tests. On Linux, Playwright requires [system libraries](https://playwright.dev/docs/browsers#install-system-dependencies).
 - `pnpm dev` in `ui/` runs the frontend dev server against the Botel instance at `BOTEL_URL`, defaulting to `http://127.0.0.1:27686`.
 - `mise run bench` benchmarks ingest and search and tests retention over 100 rounds.
-- `mise run bench:motel` compares Botel and Motel over HTTP. See the [results and workload](docs/bench-motel.md).
 - `mise run bench:stacks` compares Botel, Motel, Grafana LGTM, Jaeger, OpenObserve, VictoriaLogs, VictoriaTraces and VictoriaMetrics on Linux with Docker Compose and cgroup v2. Use `mise run bench:stacks mixed` to compare total CPU and RAM for Botel, LGTM and the three Victoria services running together. Each run saves its CSV and Markdown report under `build/bench-stacks/`. See [write percentiles, read latency, CPU and RAM](docs/bench-stacks.md).
 - `mise run release:archive` builds a portable archive for machines without a compiler. Archives must be [built on Debian 13](docs/toolchain.md#archive).
 
