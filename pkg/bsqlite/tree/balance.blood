@@ -58,44 +58,17 @@ priv fn bl_reach(costs: [u64], n: u64, s: u64, limit: u64) -> u64 {
     lo
 }
 
-/// Can k nonempty groups starting at s end exactly at n under limit? Reachable
-/// ends after j groups form one interval because every single item fits.
-priv fn bl_feasible(costs: [u64], n: u64, s: u64, k: u64, limit: u64, promote: bool) -> bool {
-    if k == 0 { return s == n }
-    let least = s + if promote { 2 * k - 1 } else { k }
-    if least > n { return false }
-    bl_covers(costs, n, s, k, limit, promote)
-}
-
-/// Whether k greedy groups from s reach n. The greedy reach never falls as
-/// s grows, so this is monotone in s: false, then true.
-@inline
-priv fn bl_covers(costs: [u64], n: u64, s: u64, k: u64, limit: u64, promote: bool) -> bool {
-    let hi = s
-    for j in 0..k {
-        let start = if j == 0 { s } else if promote { hi + 1 } else { hi }
-        hi = if start >= n { n } else { bl_reach(costs, n, start, limit) }
-    }
-    hi >= n
-}
-
-/// The earliest end e of the group starting at s that fits limit and leaves
-/// [e (+1 when promoting), n) to rest feasible groups. Feasibility is
-/// bl_covers (monotone in e) plus a lower bound on what remains, which only
-/// later ends can break, so a binary search finds the cut a linear scan would.
-priv fn bl_cut(costs: [u64], n: u64, s: u64, rest: u64, limit: u64, promote: bool) -> u64 fails { Error } {
-    let top = bl_reach(costs, n, s, limit)
-    if top < s + 1 { fail Error.Corrupt }
+/// Greedily fill all but the last page. If a divider would take the last
+/// cell, the minimum cell count ensures we can move the cut back.
+priv fn bl_feasible(costs: [u64], n: u64, k: u64, limit: u64, promote: bool) -> bool {
     let step = if promote { 1u64 } else { 0u64 }
-    if !bl_covers(costs, n, top + step, rest, limit, promote) { fail Error.Corrupt }
-    let lo = s + 1
-    let hi = top
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if bl_covers(costs, n, mid + step, rest, limit, promote) { hi = mid } else { lo = mid + 1 }
+    if k + step * (k - 1) > n { return false }
+    let start = 0u64
+    for _ in 1..k {
+        if costs[n] - costs[start] <= limit { return true }
+        start = bl_reach(costs, n, start, limit) + step
     }
-    if !bl_feasible(costs, n, lo + step, rest, limit, promote) { fail Error.Corrupt }
-    lo
+    costs[n] - costs[start] <= limit
 }
 
 /// Split group.cells into the fewest legal groups, then the smallest largest
@@ -122,29 +95,38 @@ priv fn partition(mut group: Neighborhood, kind: NodeKind, usable: u32, site: No
     }
     let costs = group.costs.view_of()
     let m = 1u64
-    while !bl_feasible(costs, n, 0, m, cap, promote) {
+    while !bl_feasible(costs, n, m, cap, promote) {
         m += 1
         if m > n { fail Error.Corrupt }
     }
+    // At most m - 1 cells leave the pages as dividers.
+    let step = if promote { 1u64 } else { 0u64 }
+    let saved = step * (m - 1) * widest
     let lo = widest
+    if costs[n] > saved { lo = std.num.max(lo, (costs[n] - saved + m - 1) / m) }
     let hi = cap
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if bl_feasible(costs, n, 0, m, mid, promote) { hi = mid } else { lo = mid + 1 }
+        if bl_feasible(costs, n, m, mid, promote) { hi = mid } else { lo = mid + 1 }
     }
+    // Pack from the right under the optimal limit. An earlier end can only
+    // move the earliest fitting start to the left, so this gives every cut
+    // its earliest feasible position. Reserve a cell and any divider per
+    // preceding page to keep those pages nonempty.
     let limit = lo
-    let s = 0u64
-    for t in 0..m {
-        let rest = m - t - 1
-        if rest == 0 {
-            if costs[n] - costs[s] > limit { fail Error.Corrupt }
-            group.cuts.push(n.to_u32())
-            break
+    let end = n
+    group.cuts.push(n.to_u32())
+    for i in 1..m {
+        let first = (m - i) * (1 + step)
+        let last = end - 1
+        while first < last {
+            let mid = first + (last - first) / 2
+            if costs[end] - costs[mid] <= limit { last = mid } else { first = mid + 1 }
         }
-        let e = bl_cut(costs, n, s, rest, limit, promote)?
-        group.cuts.push(e.to_u32())
-        s = if promote { e + 1 } else { e }
+        end = first - step
+        group.cuts.push(end.to_u32())
     }
+    group.cuts.reverse()
     for t in 0..group.cuts.len() {
         let (a, b) = bl_span(group, t, promote)?
         if !count_ok(site, kind, (b - a).to_u32()) { fail Error.Corrupt }
