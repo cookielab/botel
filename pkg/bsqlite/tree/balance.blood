@@ -413,19 +413,23 @@ priv fn bl_split_overflow(mut p: Pager, spec: TreeSpec, d: u64, kind: NodeKind, 
     let (parent, c) = (tmp.path[d - 1].page, tmp.path[d - 1].child)
     let pn = tr_node(mut p, spec, .Current, parent)?
     if c > pn.count || (pn.count == 0 && d - 1 != 0) { fail Error.Corrupt }
-    partition(mut tmp.group, kind, p.pool.geometry.usable.to_u32(), .Child)?
-    if tmp.group.cuts.len() != 2 { return .None }
-    // Sequential inserts never revisit the left leaf. A table copies its
-    // fence; an index promotes the previous last entry and leaves the new
-    // entry alone on the right. Both sides fit: the left was a valid leaf.
-    let tail = tmp.group.cells.len() - 1
+    // Decide the leaf cases before computing cuts that neither uses.
+    let count = tmp.group.cells.len()
     let index_leaf = kind is .IndexLeaf
-    if (kind is .TableLeaf || index_leaf) && c == pn.count && bl_right_append(mut p, spec, tmp.path.view_of(), d, tail)? {
-        tmp.group.cuts[0] = if index_leaf { (tail - 1).to_u32() } else { tail.to_u32() }
+    if (kind is .TableLeaf || index_leaf) && c == pn.count && count >= (if index_leaf { 3u64 } else { 2u64 }) &&
+        bl_right_append(mut p, spec, tmp.path.view_of(), d, count - 1)? {
+        // The old leaf already fit. Only the new cell moves right, and
+        // an index promotes the previous last entry into the parent.
+        tmp.group.cuts.clear()
+        tmp.group.cuts.push((if index_leaf { count - 2 } else { count - 1 }).to_u32())
+        tmp.group.cuts.push(count.to_u32())
     } else if index_leaf && pn.count > 0 {
         // Redistribute nonsequential inserts across adjacent leaves before
         // allocating. A lone split strands half a page in each older range.
         return .None
+    } else {
+        partition(mut tmp.group, kind, p.pool.geometry.usable.to_u32(), .Child)?
+        if tmp.group.cuts.len() != 2 { return .None }
     }
     let p0 = tr_child(mut p, .Current, parent, pn, c)?
     let grant = allocate_page(mut p, .Node(spec.id))?
