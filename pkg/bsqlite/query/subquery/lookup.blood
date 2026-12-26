@@ -79,7 +79,7 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
     let child = parse_subquery(sub, mut env)?
     if child.sources.len() != 1 || child.cols.len() != 1 || child.cols[0].is_star != exists && child.cols[0].is_star || child.arms.len() != 0 ||
         child.ctes.len() != 0 || child.value_rows.len() != 0 || child.agg_args.len() != 0 || has_win_syntax(child) ||
-        child.group_by.len() != 0 || child.having is .Some || child.order.len() != 0 || child.distinct || child.offset != 0 || child.has_offset ||
+        child.group_by.len() != 0 || child.having is .Some || child.distinct || child.offset != 0 || child.has_offset ||
         child.bad_limit is .Some || child.limit == .Some(0) || child.has_untrusted || env.pass is .Describe { return .None }
     // While a statement runs, its parameters have become literals.
     child.operands = []
@@ -119,7 +119,14 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
         first.cols = [ProjCol { expr: push_node(mut first, .Lit(.Int(1))), alias: .None, is_star: false }]
     }
     if (try bind_query(mut first, inner_ref)) is .Err(_) { return .None }
-    let .Some(plan) = choose_index(s, first, inner_ref)? else { return .None }
+    let ordered = !child.order.is_empty()
+    let plan = if ordered {
+        let .Some(walk) = order_walk(s, first, inner_ref, .None) else { return .None }
+        walk.plan
+    } else {
+        let .Some(chosen) = choose_index(s, first, inner_ref)? else { return .None }
+        chosen
+    }
     let count: u64 = match plan.access {
         .Bounded(_, _, b) if b.equal => 1,
         .Composite(spec) if !spec.has_range && spec.like_byte == 0 => spec.eq_count.to_u64(),
@@ -129,6 +136,14 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
     let at = for i in 0..s.indexes.len() { if s.indexes[i].root == plan.root && name_eq(s.indexes[i].table, table.name) { break i } } else { return .None }
     let ix = s.indexes[at]
     if ix.predicate.len != 0 && ix.bound.is_empty() || count > ix.layout.keys.len() { return .None }
+
+    // A lookup takes the first passing entry in forward index order. Require
+    // the whole suffix so equal sort keys keep their rowid tie-break.
+    if ordered {
+        if partial || count + child.order.len() != ix.layout.keys.len() ||
+            !(match_keys_order_limit(first, inner_ref, ix.layout.keys.view_of(), plan.access, 1) is .Some((1, false))) { return .None }
+        child.order = []
+    }
 
     let taken: Vec<bool> = Vec.filled(conjuncts.len(), false)
     let values: Vec<ExprId> = []
@@ -177,6 +192,9 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
     if exists || partial { inner.cols = [ProjCol { expr: push_node(mut inner, .Lit(.Int(1))), alias: .None, is_star: false }] }
     inner.sources[0].is_main_table = true
     if (try bind_query(mut inner, inner_ref)) is .Err(_) { return .None }
+    if ordered && inner.filter is .Some(rest) {
+        if !fast_proj_safe(inner, inner_ref, rest) { return .None }
+    }
     inner.stream = false
     inner.need_cmp = inner.need
     apply_slot_demand(mut inner, inner_ref)

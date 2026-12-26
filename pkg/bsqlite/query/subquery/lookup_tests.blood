@@ -58,3 +58,25 @@ test "a correlated lookup by index gives each outer row the value that the ordin
         if ran is .Err(e) { fail e }
     }
 }
+
+test "an ordered correlated lookup follows the index past rejected rows only in the matching direction" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE o(k TEXT);
+            CREATE TABLE i(k TEXT, at INT, parent TEXT, v TEXT, PRIMARY KEY(k, v));
+            CREATE INDEX i_time ON i(k, at);
+            INSERT INTO o VALUES('a'),('b'),('c'),('d'),('e'),('f'),('g'),('h');
+            INSERT INTO i SELECT k, 3, NULL, 'last' FROM o;
+            INSERT INTO i SELECT k, 1, k, 'child' FROM o;
+            INSERT INTO i SELECT k, 2, NULL, 'first' FROM o;
+            """)?
+        for (dir, want) in [("ASC", "first"), ("DESC", "last")] {
+            let before = db.session.pager.lookups
+            let sql = "SELECT count(*) FROM (SELECT (SELECT v FROM i WHERE i.k=t.k AND parent IS NULL ORDER BY at $dir LIMIT 1) AS r FROM (SELECT DISTINCT k FROM o) t) WHERE r='$want'"
+            assert ex_cell(mut db, sql)? == "8"
+            assert (db.session.pager.lookups > before) == (dir == "ASC")
+        }
+    }
+}
