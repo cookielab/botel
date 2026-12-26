@@ -112,8 +112,48 @@ priv fn eval_derived_with_outer(mut p: Pager, s: Schema, mut env: Scope, move ch
     child_result(mut p, s, mut env, depth, move c)?
 }
 
-/// The queue doubles as the result. Only the current row is visible through
-/// the binding, so a join may produce zero, one or many new queue entries.
+/// A simple join distributes over consecutive queue rows. Keep the queue
+/// on the outside so each row's children are appended in the same order.
+priv fn recursive_join(s: Schema, env: Scope, id: CteId, step: Query) -> bool {
+    if step.sources.len() != 2 || step.distinct || step.has_limit || step.has_offset || step.filter is .Some ||
+        step.having is .Some || !step.order.is_empty() || !step.ctes.is_empty() || !step.subqueries.is_empty() { return false }
+    let queue = step.sources[0]
+    let src = step.sources[1]
+    if queue.in_main || queue.sql.len != 0 || !name_eq(queue.name, env.bindings[id.raw].name) ||
+        !(src.join is .Inner) || src.on is .None || !is_base_table_source(src, env) { return false }
+    let .Some(ti) = s.table_index(src.name) else { return false }
+    if !s.tables[ti].generated.is_empty() { return false }
+    for node in step.exprs {
+        match node.kind {
+            .Name(_) | .And(_, _) => (),
+            .Bin(op) if op.op == CMP_EQ => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn recursive_step(mut p: Pager, s: Schema, mut env: Scope, step: Query, depth: u64,
+                       table: u64, next: u64, mut end: u64) -> Relation needs { std.sys.Fs } fails { Error } {
+    if end > next + 1 {
+        let child = step.clone()
+        child.sources[1].cross = true
+        let saved = save_spec_scope(env)
+        return try { eval_derived_with_outer(mut p, s, mut env, move child, depth)? } catch {
+            Error.ResourceLimit => {
+                // A large fan-out may fit one queue row at a time.
+                restore_spec_scope(mut env, saved)
+                end = next + 1
+                env.tables[table].rows.truncate(1)
+                eval_derived_with_outer(mut p, s, mut env, step.clone(), depth)?
+            }
+            e => fail e,
+        }
+    }
+    eval_derived_with_outer(mut p, s, mut env, step.clone(), depth)?
+}
+
+/// The queue doubles as the result. A step may produce zero, one or many new entries.
 priv fn recursive_rows(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body: CteBody, seed: Arm, step: Query, distinct: bool, depth: u64) -> Relation needs { std.sys.Fs } fails { Error } {
     if step.agg_args.len() != 0 || has_win(step) || step.group_by.len() != 0 { fail Error.Unsupported }
     let initial = child_query(mut env, seed.sql, seed.base)?
@@ -133,6 +173,7 @@ priv fn recursive_rows(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
     let next: u64 = 0
     let start = env.statements
     let high = start
+    let width = if p.fast_paths && recursive_join(s, env, id, step) { 32u64 } else { 1u64 }
     loop {
         for row in move batch {
             if distinct {
@@ -154,14 +195,15 @@ priv fn recursive_rows(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
         check_progress(p.progress)?
         if next >= 100_000 { fail Error.ResourceLimit }
         env.tables[table].rows.clear()
-        if next < result.rows.len() { env.tables[table].rows.push(result.rows[next].clone()) }
+        let end = std.num.min(result.rows.len(), std.num.min(next + width, 100_000u64))
+        for i in next..end { env.tables[table].rows.push(result.rows[i].clone()) }
         env.statements = start
-        let more = eval_derived_with_outer(mut p, s, mut env, step.clone(), depth)?
+        let more = recursive_step(mut p, s, mut env, step, depth, table, next, mut end)?
         high = std.num.max(high, env.statements)
         if more.cols.len() != result.cols.len() { fail Error.Unsupported }
         if next == result.rows.len() { break }
         batch = move more.rows
-        next += 1
+        next = end
     }
     env.statements = high
     result

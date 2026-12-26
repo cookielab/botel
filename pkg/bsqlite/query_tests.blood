@@ -3337,3 +3337,21 @@ test "cancel signals stop pending reads and permit connection reuse" {
         assert db.query("SELECT sum(n) FROM nums")?.rows[0].vals[0] is .Int(3)
     }
 }
+
+test "recursive joins share a scan across queued rows and preserve breadth-first order" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE e(a INT, b INT); INSERT INTO e VALUES(1,5),(2,6),(1,7),(3,8),(4,9),(5,1),(6,10),(7,10)")?
+        let sql = """
+            WITH RECURSIVE q(k) AS (
+                VALUES(2),(1),(4),(3)
+                UNION SELECT e.b FROM q JOIN e ON e.a=q.k
+            ) SELECT group_concat(k) FROM q
+            """
+        let start = db.session.pager.requests
+        assert ex_cell(mut db, sql)? == "2,1,4,3,6,5,7,9,8,10"
+        let used = db.session.pager.requests - start
+        assert used < 10
+    }
+}
