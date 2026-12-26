@@ -149,6 +149,26 @@ test "fts5: external content update and delete triggers see pending inserts" {
     }
 }
 
+test "fts5: INSERT SELECT writes one segment and reads what earlier inserts left pending" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t VALUES(1,'alpha'),(2,'beta'),(3,'alpha beta')")?
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(x, content='t', content_rowid='id'); INSERT INTO f(rowid,x) SELECT id, x FROM t")?
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f_idx WHERE length(term)=0")? == 1
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'alpha' ORDER BY rowid", [])?.view_of(), [1, 3])
+
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE g USING fts5(x); BEGIN; INSERT INTO g VALUES('seed'); INSERT INTO g SELECT 'copy' FROM g WHERE g MATCH 'seed'; COMMIT")?
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM g WHERE g MATCH 'copy'")? == 1
+
+        fts_t_exec(mut db, "BEGIN; INSERT INTO g(rowid,x) VALUES(10,'kept')")?
+        assert (try db.exec("INSERT INTO g(rowid,x) SELECT column1, 'lost' FROM (VALUES(11),(10))")) is .Err(.Constraint)
+        fts_t_exec(mut db, "COMMIT")?
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM g WHERE g MATCH 'kept'")? == 1
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM g WHERE g MATCH 'lost'")? == 0
+    }
+}
+
 test "fts5: deletes through a trigger write one segment and keep their order with inserts" {
     provide { std.sys.MemFs } {
         let db = Database.open_memory_rw()?
