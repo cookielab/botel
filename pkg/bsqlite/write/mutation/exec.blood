@@ -449,6 +449,8 @@ priv struct ReadyTableMemo {
 priv struct InsertScratch {
     priv image: std.bytes.Bytes, priv row: WriteRow, priv record: Encoded, priv mark: Option<EdgeMark>, priv cells: Vec<FastCell>,
     priv ready: ReadyTableMemo = ReadyTableMemo {},
+    priv keys: std.bytes.Bytes = std.bytes.Bytes.new(), priv landings: Vec<IndexLanding> = [],
+    priv fields: Rec = rec_new(), priv tmp: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
 priv fn insert_scratch() -> InsertScratch {

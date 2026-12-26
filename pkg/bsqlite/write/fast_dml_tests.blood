@@ -21,7 +21,7 @@ priv fn fd_kind(mut db: Database, sql: str) -> u64 needs { std.sys.Fs } fails { 
     let kind: u64 = match st.plan.fast {
         .Some(plan) => match plan {
             .Insert(_) => 1, .Update(_) => 2, .Delete(_) => 3, .UpdateScan(_) => 4,
-            .WrInsert(_) => 5, .Upsert(_) => 6, .UpdateChecked(_) => 7,
+            .WrInsert(_) => 5, .Upsert(_) => 6, .UpdateChecked(_) => 7, .IndexedInsert(_) => 8,
         },
         .None => 0,
     }
@@ -1416,9 +1416,9 @@ priv fn fd_p_run_both(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Erro
     defer Database.close(move a)
     let b = Database.open_writer("/b", "")?
     defer Database.close(move b)
-    // w takes fast UPDATE only (its index sends INSERT and DELETE to
-    // ordinary DML); d takes every fast plan.
-    if fd_kind(mut a, "INSERT INTO w VALUES(?1, ?2, ?3, ?4, ?5)")? != 0 || fd_kind(mut a, "DELETE FROM w WHERE id = ?1")? != 0 {
+    // w has an index, which has a plan of its own for INSERT and sends DELETE
+    // to ordinary DML; d takes every fast plan.
+    if fd_kind(mut a, "INSERT INTO w VALUES(?1, ?2, ?3, ?4, ?5)")? != 8 || fd_kind(mut a, "DELETE FROM w WHERE id = ?1")? != 0 {
         t.show<str>("phase", "w-kind")
         return false
     }

@@ -1,0 +1,182 @@
+/// `bsqlite` fast single-row INSERT into rowid tables with secondary indexes.
+namespace bsqlite
+
+priv const FD_MAX_INDEXES: u64 = 16
+
+/// Prepared single-row INSERT that appends to a rowid table with secondary
+/// indexes, including partial, expression and unique ones.
+priv struct FastIndexedInsert { table: TableId, defaults: Vec<OwnedVal> }
+
+/// Where one index entry goes, found before anything changes. The entry is
+/// `InsertScratch.keys[start..end]`.
+@derive(Copy)
+priv struct IndexLanding { tree: TreeId, start: u64, end: u64, page: PageId, slot: u32, node: Node, ticket: Ticket }
+
+priv fn fast_indexed_insert_plan(cat: Catalog, ins: InsertProgram) -> Option<FastDml> {
+    let .Some((table, defaults)) = fd_insert_head(cat, ins) else { return .None }
+    let t = cat.schema.tables[table.raw]
+    let rules = cat.tables[table.raw]
+    if t.without_rowid || !(cat.trees[rules.primary.raw].kind is .Rowids) { return .None }
+    if rules.secondaries.len() == 0 || rules.secondaries.len() > FD_MAX_INDEXES { return .None }
+    for sid in rules.secondaries {
+        let ix = cat.trees[sid.raw]
+        if ix.slots.len() > FD_MAX_COLS || t.cols.len() + ix.expressions.len() > FD_MAX_COLS { return .None }
+        if ix.unique is .Terms(n) && (n == 0 || n.to_u64() > ix.order.len() || !tr_order_is_prefix(ix, n)) { return .None }
+    }
+    .Some(.IndexedInsert(FastIndexedInsert { table, defaults }))
+}
+
+/// Like `needs_events`, for a statement that only inserts and never replaces.
+priv fn fd_insert_events(cat: Catalog, rules: RuleState, table: TableId) -> bool {
+    let .Some(objects) = cat.objects else { return false }
+    let .Ok(target) = try table_object(cat, table) else { return true }
+    for rule in objects.triggers {
+        if fires_for(rule, target, .Insert, []) { return true }
+    }
+    if !rules.foreign_keys { return false }
+    for rule in objects.references {
+        if rule.owner == table || (rule.resolved is .Some(key) && key.table == table) { return true }
+    }
+    false
+}
+
+/// Encode the entries of all indexes that hold the row and find their leaves.
+/// False leaves the row to ordinary DML. Only pages are read.
+priv fn fd_land_indexes(mut s: Session, cat: Catalog, table: TableId, id: i64, args: [FastArg; 32], codes: [u64; 32],
+                   defaults: [OwnedVal], values: [OwnedVal], fields: [ValueField]) -> bool needs { std.sys.Fs } fails { Error } {
+    let t = cat.schema.tables[table.raw]
+    let ncols = defaults.len()
+    let max_local = tr_index_max_local(s.pager.pool.geometry)
+    let rowid_code = serial_int(id)
+    let noted = s.insert.row.vals.len()
+    let parsed = false
+    s.insert.keys.clear()
+    s.insert.landings.clear()
+    for sid in cat.tables[table.raw].secondaries {
+        let ix = cat.trees[sid.raw]
+        let nexpr = ix.expressions.len()
+        let all_args = args
+        let all_codes = codes
+        if ix.partial is .Some || nexpr != 0 {
+            // Predicates and expressions read the encoded row, like a scan does.
+            if !parsed {
+                rec_fill(s.insert.record.bytes.view_of(), ncols, mut s.insert.fields)?
+                parsed = true
+            }
+            let view = RowView {
+                table: writable_ref(t), payload: s.insert.record.bytes.view_of(),
+                types: s.insert.fields.types.view_of(), offsets: s.insert.fields.offs.view_of(),
+                rowid: id, values: [], aggs: [], sql: SqlState { schema: true },
+            }
+            if ix.partial is .Some(pq) {
+                s.insert.tmp.clear()
+                if !(predicate(pq, view, pq.cols[0].expr, mut s.insert.tmp)? is .True) { continue }
+            }
+            s.insert.row.vals.truncate(noted)
+            for k in 0..nexpr {
+                s.insert.tmp.clear()
+                let value = eval_generated(ix.expressions[k], view, .Blob, mut s.insert.tmp)?
+                all_codes[ncols + k] = tr_serial(value)?
+                all_args[ncols + k] = .Owned(s.insert.row.vals.len().to_u32())
+                s.insert.row.vals.push(move value)
+            }
+        }
+        if !fd_encode_slots(ix.slots.view_of(), ncols + nexpr, all_args, all_codes, id, rowid_code, defaults, values, fields,
+                s.insert.row.vals.view_of(), max_local, mut s.work.key_buf.bytes) { return false }
+        // A unique prefix without NULL decides both the conflict and the place:
+        // when no entry has it, the whole entry belongs where the prefix does.
+        let terms = ix.order.len().to_u32()
+        if ix.unique is .Terms(n) {
+            if !s.facts.trusted && !mu_coverage_exact(cat, s.pager, s.facts, ix) { return false }
+            let nullable = for k in 0..n.to_u64() {
+                let .Column(c) = ix.slots[k] else { return false }
+                if all_codes[c.raw] == 0 { break true }
+            } else { false }
+            if !nullable { terms = n }
+        }
+        let (hit, node, ticket) = tr_find_record(mut s.pager, ix, s.work.key_buf.bytes.view_of(), terms, mut s.tree)?
+        if hit || !(node.kind is .IndexLeaf) || s.tree.path.len() == 0 { return false }
+        let top = s.tree.path[s.tree.path.len() - 1]
+        let start = s.insert.keys.len()
+        s.insert.keys.push_bytes(s.work.key_buf.bytes.view_of())
+        s.insert.landings.push(IndexLanding { tree: sid, start, end: s.insert.keys.len(), page: top.page, slot: top.child, node, ticket })
+    }
+    s.insert.row.vals.truncate(noted)
+    true
+}
+
+/// Append one prepared row to a rowid table with indexes, without a statement
+/// mark. False means nothing changed and ordinary DML must decide the row: a
+/// conflict, an overflow cell, or a rowid below the right edge.
+priv fn fast_indexed_insert(mut s: Session, fast: FastIndexedInsert, plan: InsertProgram, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
+    if !fd_ready_session(s) || fast_is_virtual(s.pager) { return false }
+    let .Some(cat) = s.catalog else { return false }
+    let epoch = cat.epoch
+    if epoch != s.pager.schema_epoch || !fd_table(cat, fast.table) || fd_insert_events(cat, s.rules, fast.table) { return false }
+    s.rules.schema_used = true
+    let t = cat.schema.tables[fast.table.raw]
+    let rules = cat.tables[fast.table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    let ncols = fast.defaults.len()
+    if t.cols.len() != ncols || (rules.strict.len() != 0 && rules.strict.len() != ncols) || s.pager.pool.geometry.usable < 35 { return false }
+    defer {
+        s.work.key_buf.bytes.clear()
+        s.insert.keys.clear()
+        s.insert.landings.clear()
+    }
+    let args = [FastArg.Null; 32]
+    let hidden: Option<i64> = .None
+    if !fd_coerce_insert(t, plan, ncols, values, mut args, mut hidden, mut s.insert.row.vals) { return false }
+    let before = s.pager.mutation
+    errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
+    let edge = match fast_edge(s, fast.table, epoch) {
+        .Some(e) => e
+        .None => {
+            s.insert.mark = .None
+            tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
+        }
+    }
+    let autoinc = t.autoincrement is .Some
+    let seq: SeqCache = .Unknown
+    let last = edge.last ?? 0
+    if autoinc && seq_cached(mut s.pager, cat, t.name, mut seq)? is .Some(row) {
+        last = if edge.last is .None { std.num.max(row.seq, 0) } else { std.num.max(row.seq, last) }
+    }
+    let id = match hidden {
+        .Some(n) => n
+        .None => {
+            if last == std.i64.MAX { return false }
+            last + 1
+        }
+    }
+    if edge.last is .Some(top) && id <= top { return false }
+    if t.rowid_alias is .Some(ci) { args[ci] = .Int(id) }
+    let defaults = fast.defaults.view_of()
+    let fields = plan.tuples.fields.view_of()
+    let codes = [0u64; 32]
+    if !fd_col_codes(ncols, args, defaults, values, fields, s.insert.row.vals.view_of(), rules, mut codes) { return false }
+    if !fd_encode_slots(primary.slots.view_of(), ncols, args, codes, id, serial_int(id), defaults, values, fields,
+            s.insert.row.vals.view_of(), s.pager.pool.geometry.usable - 35, mut s.insert.record.bytes) { return false }
+    if !fd_land_indexes(mut s, cat, fast.table, id, args, codes, defaults, values, fields)? { return false }
+
+    let next = fd_append_rowid(mut s, fast.table, epoch, primary, edge, id)?
+    for i in 0..s.insert.landings.len() {
+        let at = s.insert.landings[i]
+        let ix = cat.trees[at.tree.raw]
+        let key = s.insert.keys.view_of()[at.start..at.end]
+        // Another tree's edit can evict this leaf, but cannot change it.
+        let ticket = if tr_ticket_live(s.pager, at.ticket, at.page) { at.ticket } else { fetch(mut s.pager, at.page, .Current, .Seek)? }
+        if tr_local_index_add(mut s.pager, ix, at.page, ticket, at.node, at.slot, key, mut s.tree)? { continue }
+        // The leaf is full. Balancing needs the path to it.
+        let (hit, node, fresh) = tr_find_record(mut s.pager, ix, key, ix.order.len().to_u32(), mut s.tree)?
+        if hit { fail Error.Corrupt }
+        let _ = fd_insert_index_landed(mut s.pager, ix, node, fresh, key, mut s.tree)?
+    }
+    if autoinc { seq_advance_cached(mut s.pager, cat, t.name, id, mut seq)? }
+    if next is .Some(open) {
+        let live = if open.ticket is .Some(k) && tr_ticket_live(s.pager, k, open.page) { open.ticket } else { Option<Ticket>.None }
+        s.insert.mark = .Some(fast_mark(s, fast.table, epoch, RightEdge { revision: s.pager.mutation, ticket: live, ..open }))
+    }
+    fd_finish_rowid_insert(mut s, fast.table, epoch, before, ncols, id, args, defaults, values, fields)
+    true
+}
