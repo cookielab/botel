@@ -1,0 +1,23 @@
+namespace bsqlite
+
+test "joins with LIKE and instr conditions find the same rows through an index" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE s(trace TEXT NOT NULL, span TEXT NOT NULL, parent TEXT, name, PRIMARY KEY(trace, span));
+            CREATE INDEX s_ai ON s(trace, parent) WHERE name LIKE 'ai.%' OR instr(name, 'x') > 0;
+            INSERT INTO s WITH RECURSIVE i(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM i WHERE x < 1999)
+            SELECT 't' || (x / 20), 's' || (x % 20), CASE WHEN x % 20 THEN 's' || (x % 20 / 2) END,
+                CASE x % 5 WHEN 0 THEN 'ai.call' WHEN 1 THEN 'box' WHEN 2 THEN NULL WHEN 3 THEN x ELSE 'ai.do.y' END FROM i;
+            """)?
+        for (fast, slow) in [
+            ("SELECT group_concat(a.rowid || '-' || b.rowid) FROM s a CROSS JOIN s b INDEXED BY s_ai ON b.trace = a.trace AND b.parent = a.span AND (b.name LIKE 'ai.%' OR instr(b.name, 'x') > 0) WHERE a.name LIKE 'ai.%.y'",
+             "SELECT group_concat(a.rowid || '-' || b.rowid) FROM s a CROSS JOIN s b ON +b.trace = a.trace AND +b.parent = a.span AND (b.name LIKE 'ai.%' OR instr(b.name, 'x') > 0) WHERE a.name LIKE 'ai.%.y'"),
+            ("SELECT group_concat(a.rowid || ifnull(b.rowid, '-')) FROM s a LEFT JOIN s b ON b.trace = a.trace AND b.span = a.parent AND length(b.name) = 3 AND b.name NOT LIKE '%q%' WHERE a.trace < 't2'",
+             "SELECT group_concat(a.rowid || ifnull(b.rowid, '-')) FROM s a LEFT JOIN s b ON +b.trace = a.trace AND +b.span = a.parent AND length(b.name) = 3 AND b.name NOT LIKE '%q%' WHERE a.trace < 't2'"),
+        ] { assert ex_cell(mut db, fast)? == ex_cell(mut db, slow)? }
+        // A condition that can fail still fails only for the rows that reach it.
+        assert ex_cell(mut db, "SELECT count(*) FROM s a JOIN s b ON b.trace = a.trace AND b.span = a.span AND a.rowid < 0 AND abs(-9223372036854775808) > 0")? == "0"
+    }
+}

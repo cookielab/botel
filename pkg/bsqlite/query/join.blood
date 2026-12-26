@@ -794,6 +794,12 @@ priv fn add_col_source(t: TableRef, n: u64, ci: u32, mut srcs: Vec<u64>) -> bool
 /// may raise a runtime error, is non-deterministic, or cannot be pinned to
 /// explicit tuple slots. Preserves generic 3VL error semantics (`Unknown AND err`)
 /// and avoids spurious errors when pre-filtering materialized relations.
+/// The matcher tries each byte of the text at most once per byte of the pattern, so a literal this short stays within
+/// `pattern_step_limit` for any text and the comparison cannot fail.
+priv fn like_pattern_is_short(q: Query, pattern: ExprId) -> bool {
+    q.exprs[pattern.raw].kind is .Lit(.LitText { len, .. }) && len.to_u64() <= PATTERN_STEP_PER_BYTE
+}
+
 priv fn collect_sources(q: Query, t: TableRef, n: u64, e: ExprId, mut srcs: Vec<u64>) -> bool {
     match q.exprs[e.raw].kind {
         .Lit(_) | .Truth(_) => true,
@@ -826,9 +832,16 @@ priv fn collect_sources(q: Query, t: TableRef, n: u64, e: ExprId, mut srcs: Vec<
             }
             true
         }
-        // All scalar calls (abs overflow, JSON/date/escape parse, buffer limits,
+        // Other scalar calls (abs overflow, JSON/date/escape parse, buffer limits,
         // random) and LIKE fail closed so pushdown/reordering cannot suppress or
         // introduce runtime errors compared to the generic executor.
+        .Call(x) if x.func is .Length | .Octets | .Core(.Instr) => {
+            for i in 0..x.count.to_u64() {
+                if !collect_sources(q, t, n, q.args[x.first.to_u64() + i], mut srcs) { return false }
+            }
+            true
+        }
+        .Like(x) if x.escape is .None && like_pattern_is_short(q, x.pattern) => collect_sources(q, t, n, x.operand, mut srcs),
         .Like(_) | .Call(_) | .Rowid | .Star | .Agg(_) | .Win(_) | .Name(_) | .Extension(_) => false,
     }
 }
