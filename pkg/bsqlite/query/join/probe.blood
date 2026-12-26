@@ -842,6 +842,9 @@ priv fn materialize_join_source(mut p: Pager, q: Query, t: TableRef, schema: Sch
         .RowidPoint(target) => {
             admit_rowid(mut p, q, t, table, sscan, target, false, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
         }
+        .RowidMembers(e) => for id in rowid_members(q, e) {
+            admit_rowid(mut p, q, t, table, sscan, id, false, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+        },
         .RowidRange(range) => {
             scan_rowid_materialize(mut p, q, t, table, sscan, range, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
         }

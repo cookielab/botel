@@ -839,6 +839,16 @@ priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, tabl
                 emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
             }
         }
+        .RowidMembers(e) => {
+            ps0.cpage.pgno = 0
+            for id in rowid_members(q, e) {
+                if acc.stopped { break }
+                tuple.bytes.clear()
+                if load_rowid_into_tuple(mut p, table, sscan, id, start, false, mut ps0.buf, mut tuple, mut ps0.cell_tmp)? {
+                    emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+                }
+            }
+        }
         .RowidRange(range) => {
             ps0.cpage.pgno = 0
             scan_rowid_outer(mut p, mut q, t, schema, table, sscan, range, resume_emit, resume_last, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp, mut tuple, mut probes, mut acc, mut out)?
