@@ -1,6 +1,6 @@
 # Botel and Motel over HTTP
 
-Run `mise run bench-motel` from the repository root. The task builds Botel,
+Run `mise run bench:motel` from the repository root. The task builds Botel,
 uses Bun 1.5.0 through Mise and fetches [Motel 0.2.8](https://www.npmjs.com/package/@kitlangton/motel/v/0.2.8)
 through npm. Both comparisons use the [same lockfile](../bench/motel/package-lock.json)
 to keep the two Effect dependencies compatible with Motel's Bun adapter.
@@ -60,7 +60,7 @@ repetitions. Each run reports the median latency of its timed requests.
 
 Measured on 2026-12-25 on a Radxa ROCK 5B running Linux 6.18.68 arm64,
 with the databases on XFS on NVMe. This board has two types of CPU core.
-`taskset -c 4-7 mise run bench-motel` kept both servers and the client on
+`taskset -c 4-7 mise run bench:motel` kept both servers and the client on
 the four Cortex-A76 cores. Omit `taskset` on other machines.
 
 - Botel 0.0.1 at `83edbf3`, built with Blood 0.0.23 and SQLite 3.55.0

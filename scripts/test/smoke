@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 #MISE description="Start the built binary and check /api/health"
+#MISE depends=["build"]
 set -euo pipefail
 
 # These would override the host and port in the base URL.

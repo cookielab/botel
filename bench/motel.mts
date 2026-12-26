@@ -1,4 +1,4 @@
-// mise run bench-motel. Compare the public HTTP endpoints, including receipt of the full response.
+// mise run bench:motel. Compare the public HTTP endpoints, including receipt of the full response.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"

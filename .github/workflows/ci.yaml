@@ -27,7 +27,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tools
-      - run: mise run blood
+      - run: mise run test:blood
 
   web:
     strategy:
@@ -49,11 +49,10 @@ jobs:
         env:
           WEB_SHARD: ${{ matrix.shard }}
         run: |
-          mise run web-packages
-          # The libraries that the browser needs. `mise run web` installs the browser itself.
+          mise run deps:ui
+          # The libraries that the browser needs. `mise run test:ui` installs the browser itself.
           mise exec -- pnpm --dir ui exec playwright install-deps chromium-headless-shell
-          mise run build
-          mise run web
+          mise run test:ui
 
   package:
     runs-on: ubuntu-24.04
@@ -64,9 +63,9 @@ jobs:
       - uses: ./.github/actions/tools
       - run: |
           mise run build
-          mise run smoke
-          mise run guide-app
-          mise run archive
+          mise run test:smoke
+          mise run test:guide-app
+          mise run release:archive
       - name: Keep the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

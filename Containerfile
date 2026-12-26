@@ -1,4 +1,4 @@
-# Needs the archive of `mise run archive` in build/ for each architecture that it is built for.
+# Needs the archive of `mise run release:archive` in build/ for each architecture that it is built for.
 FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS files
 ARG TARGETARCH
 COPY build/botel-*-linux-$TARGETARCH.tar.gz /botel.tar.gz

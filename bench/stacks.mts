@@ -1,4 +1,4 @@
-// mise run bench-stacks. Only the HTTP requests are timed, never Docker commands.
+// mise run bench:stacks. Only the HTTP requests are timed, never Docker commands.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
