@@ -25,5 +25,16 @@ test "correlated subqueries follow the outer values that change and repeat for t
             // Not deterministic, so it has to run for each row.
             ("SELECT count(DISTINCT v) > 30 FROM (SELECT (SELECT random() + g.id) AS v FROM g CROSS JOIN m WHERE g.id = 1)", "1"),
         ] { assert ex_cell(mut db, sql)? == want }
+
+        // A set of texts is made again from the rows that are kept, so i is only read once for each row of g. The same
+        // goes for a subquery inside a subquery, which reads the row of the outermost query.
+        for (sql, want) in [
+            ("SELECT count(*) FROM g CROSS JOIN m ON m.name IN (SELECT i.name FROM m i WHERE +i.g = g.id LIMIT 30)", "160"),
+            ("SELECT group_concat((SELECT count(*) FROM m WHERE m.name IN (WITH w AS (SELECT i.name FROM m i WHERE +i.g = g.id AND i.id < 6) SELECT name FROM w))) FROM g", "14,27,13,13"),
+        ] {
+            let start = db.session.pager.requests
+            assert ex_cell(mut db, sql)? == want
+            assert db.session.pager.requests - start < 40
+        }
     }
 }

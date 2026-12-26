@@ -2596,15 +2596,29 @@ priv fn row_result_key(sub: Subquery, row: [OwnedVal]) -> Option<Vec<OwnedVal>> 
     .Some(move key)
 }
 
+/// Bind the rows of an `IN` subquery as the set for the current row, and return what its index costs.
+priv fn bind_membership(mut q: Query, target: ExprId, probe: ExprId, negated: bool, rows: Relation, mut env: Scope, mut set_charge: u64) -> u64 fails { Error } {
+    bind_set(mut q, target, probe, TestKind.In(negated), false, rows)?
+    q.sets[q.sets.len() - 1].hash_key = env.hash_key
+    let .SetTest(lookup) = q.exprs[target.raw].kind else { fail Error.Corrupt }
+    let before = env.retained
+    let indexed = try { index_set(q.facts[lookup.probe.raw], lookup, q.lits.view_of(), mut q.sets[lookup.id], mut env.retained)? }
+    set_charge += env.retained - before
+    if indexed is .Err(e) { fail e }
+    env.retained - before
+}
+
 /// Bind the kept result if the subquery would read the same values for this row.
-priv fn reuse_row_result(mut q: Query, si: u64, row: [OwnedVal], mut kept: Option<RowResult>) -> bool fails { Error } {
+priv fn reuse_row_result(mut q: Query, si: u64, row: [OwnedVal], mut kept: Option<RowResult>, mut env: Scope, mut set_charge: u64) -> bool fails { Error } {
     let .Some(reads) = q.subqueries[si].reads else { return false }
     let .Some(last) = kept else { return false }
     for i in 0..reads.len() { if !owned_same(last.key[i], row[reads[i]]) { return false } }
     let target = q.subqueries[si].target
     let kind = q.subqueries[si].kind
     if last.rel is .Some(rel) {
-        bind_result(mut q, target, kind, rel)?
+        if kind is .Membership(probe, negated) {
+            let _ = bind_membership(mut q, target, probe, negated, rel, mut env, mut set_charge)?
+        } else { bind_result(mut q, target, kind, rel)? }
         return true
     }
     let .Membership(probe, negated) = kind else { return false }
@@ -2619,7 +2633,7 @@ priv fn reuse_row_result(mut q: Query, si: u64, row: [OwnedVal], mut kept: Optio
 }
 
 /// Take the sets that later rows can use out of the state that is about to be reset. Only integers do not refer to
-/// literals of the row.
+/// literals of the row. For other values the rows are kept, and the set is made again.
 priv fn keep_row_sets(mut q: Query, base_sets: u64, mut kept: Vec<Option<RowResult>>) {
     while q.sets.len() > base_sets {
         let at = q.sets.len() - 1
@@ -2864,7 +2878,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                             q.exprs[target.raw].json_lit = .None
                             continue
                         }
-                if reuse_row_result(mut q, si, cvals, mut kept[si])? { continue }
+                if reuse_row_result(mut q, si, cvals, mut kept[si], mut env, mut set_charge)? { continue }
                 if run_ready_lookup(mut p, s, mut lookups[si], rv)? is .Some(value) {
                     let v = subquery_value(value, mut q.lits)?
                     q.exprs[target.raw].kind = .Lit(v)
@@ -2875,9 +2889,10 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                     }
                     continue
                 }
-                // Only a subquery that runs reads the outer row from here.
+                // Only a subquery that runs reads the outer row from here. One nested in it can keep its result while it
+                // knows which columns it read.
                 if env.outer is .None {
-                    let (no, ne, _) = build_row_outer_scopes(q, t, rid, cvals, saved_o, saved_e.view_of(), s, false, false)
+                    let (no, ne, _) = build_row_outer_scopes(q, t, rid, cvals, saved_o, saved_e.view_of(), s, true, false)
                     env.outer = move no
                     env.outer_extra = move ne
                 }
@@ -2912,18 +2927,13 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 if env.used_outer && env.min_outer_depth < min_seen { min_seen = env.min_outer_depth }
                 if env.min_non_trig_depth < min_nt_seen { min_nt_seen = env.min_non_trig_depth }
                 if kind is .Membership(e, negated) {
-                    bind_set(mut q, target, e, TestKind.In(negated), false, srel)?
-                    let sid = q.sets.len() - 1
-                    q.sets[sid].hash_key = env.hash_key
-                    let .SetTest(lookup) = q.exprs[target.raw].kind else { fail Error.Corrupt }
-                    let before_idx: u64 = env.retained
-                    let idx_res = try { index_set(q.facts[lookup.probe.raw], lookup, q.lits.view_of(), mut q.sets[lookup.id], mut env.retained)? }
-                    set_charge += env.retained - before_idx
-                    if idx_res is .Err(ie) { fail ie }
+                    let set_bytes = bind_membership(mut q, target, e, negated, srel, mut env, mut set_charge)?
                     if row_result_key(q.subqueries[si], cvals) is .Some(key) {
-                        let bytes = env.retained - before_idx + row_key_bytes(key)
+                        let sid = q.sets.len() - 1
+                        let by_set = q.sets[sid].int_set.active
+                        let bytes = row_key_bytes(key) + (if by_set { set_bytes } else { srel.retained })
                         charge(mut env.retained, bytes)?
-                        kept[si] = .Some(RowResult { key, set_id: .Some(sid), bytes })
+                        kept[si] = .Some(if by_set { RowResult { key, set_id: .Some(sid), bytes } } else { RowResult { key, rel: .Some(move srel), bytes } })
                     }
                 } else {
                     bind_result(mut q, target, kind, srel)?
