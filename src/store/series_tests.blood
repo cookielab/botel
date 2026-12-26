@@ -688,7 +688,9 @@ test "attributes make groups and filters, and those of the resource count unless
             assert totals(SeriesFilter { group_by: .Some("host"), ..all.clone() })? == ["three 2 1100.0", "two 3 70.0", "one 3 7.0"]
             assert totals(SeriesFilter { group_by: .Some(odd.clone()), ..all.clone() })? == ["- 4 1144.0", "x 4 33.0"]
             assert totals(SeriesFilter { attributes: [(odd.clone(), "x"), ("host", "two")], group_by: .Some("route"), ..all.clone() })? == ["/b 1 20.0", "/a 1 10.0"]
-            assert totals(SeriesFilter { attributes: [("route", "/A")], ..all.clone() })? == []
+            let missing = metric_series(SeriesFilter { attributes: [("route", "/A")], ..all.clone() })?
+            assert missing.len() == 1 && missing[0].metric.name == "m" && missing[0].metric.series_count == 8
+            assert missing[0].groups.is_empty() && missing[0].left_out == 0 && missing[0].skipped_points == 0
             assert totals(SeriesFilter { service: .Some("web"), ..all.clone() })? == []
 
             // The largest stay.
