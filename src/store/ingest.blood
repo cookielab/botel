@@ -140,7 +140,7 @@ priv fn write_attributes(tx: sql.Tx, span: SpanRecord, attributes: std.SecureMap
     }
 }
 
-priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resource_json: str) needs { sql.Db } fails { sql.Error } {
+priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resource_json: str) -> bool needs { sql.Db } fails { sql.Error } {
     let duration_ms = std.num.max(0, span.end_ms - span.start_ms)
     let status = if span.failed { "error" } else { "ok" }
     let attributes_json = std.json.encode_secure_map(span.attributes)
@@ -155,9 +155,10 @@ priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resour
             ${span.start_ms}, ${span.end_ms}, $duration_ms, $status, $attributes_json, $resource_json, $events_json, $page_bytes
         )
     ")?
-    if count == 0 { return }
+    if count == 0 { return false }
     write_attributes(tx, span, span.attributes)?
     write_attributes(tx, span, resource.attributes)?
+    true
 }
 
 /// The column of the root of a trace. A page has one for each thing that happens on it, so the first one counts.
@@ -188,6 +189,28 @@ priv fn write_summary(tx: sql.Tx, trace_id: str) needs { sql.Db } fails { sql.Er
     ")?
 }
 
+/// Keep both names if the first parent is a root and every input is a new child. COUNT skips
+/// NULL parents, so a root, a duplicate or an ignored insert makes the whole trace fall back.
+/// As for full-text search, the rows after `last_span` are exactly those just inserted.
+priv fn append_summary(tx: sql.Tx, trace_id: str, parent: str, last_span: i64, count: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.exec(sql"
+        INSERT OR REPLACE INTO trace_summaries (
+            trace_id, service_name, root_operation_name, started_at_ms, ended_at_ms,
+            active_span_count, duration_ms, span_count, error_count, page_bytes
+        )
+        SELECT t.trace_id, t.service_name, t.root_operation_name,
+            min(t.started_at_ms, min(s.start_time_ms)), max(t.ended_at_ms, max(max(s.start_time_ms, s.end_time_ms))),
+            t.active_span_count + sum(s.end_time_ms <= 0),
+            max(t.ended_at_ms, max(max(s.start_time_ms, s.end_time_ms))) - min(t.started_at_ms, min(s.start_time_ms)),
+            t.span_count + count(*), t.error_count + sum(s.status = 'error'), t.page_bytes + sum(s.page_bytes)
+        FROM trace_summaries t CROSS JOIN spans s
+        WHERE t.trace_id = $trace_id AND s.rowid > $last_span AND EXISTS (
+            SELECT 1 FROM spans WHERE trace_id = $trace_id AND span_id = $parent AND parent_span_id IS NULL
+        )
+        GROUP BY t.trace_id HAVING count(s.parent_span_id) = $count
+    ")? == 1
+}
+
 // These add every row with a higher `rowid` than the number that follows to a full-text index. One statement does it
 // for a whole batch, because FTS5 writes to disk after each one. Triggers that add row by row take ten times as long.
 priv const INDEX_OPERATIONS: str = "INSERT INTO span_operation_fts(rowid, operation_name) SELECT rowid, operation_name FROM spans WHERE rowid >"
@@ -199,18 +222,21 @@ priv fn span_key(trace_id: str, span_id: str) -> str { "${trace_id.len()} $trace
 
 /// Removes the span if it is stored already, for a newer version. One without an end is older than one that has ended, also if
 /// it arrives later.
-priv fn delete_span(tx: sql.Tx, span: SpanRecord) needs { sql.Db } fails { sql.Error } {
-    if tx.exec(sql"DELETE FROM spans WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id} AND (end_time_ms <= 0 OR ${span.end_ms} > 0)")? == 0 { return }
+priv fn delete_span(tx: sql.Tx, span: SpanRecord) -> bool needs { sql.Db } fails { sql.Error } {
+    if tx.exec(sql"DELETE FROM spans WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id} AND (end_time_ms <= 0 OR ${span.end_ms} > 0)")? == 0 { return false }
     let _ = tx.exec(sql"DELETE FROM span_attributes WHERE trace_id = ${span.trace_id} AND span_id = ${span.span_id}")?
+    true
 }
 
 /// Stores the spans and brings the summaries of their traces up to date, all or nothing. Returns how many it stored.
 pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError } {
     let trace_ids: Vec<str> = []
+    let parent: Option<str> = .None
     // Of a span that comes twice, the last one counts.
     let last: std.SecureMap<str, u64> = std.SecureMap.new()?
     for resource in resources {
         for span in resource.spans {
+            if trace_ids.is_empty() { parent = span.parent_span_id.clone() }
             last.insert(span_key(span.trace_id, span.span_id), trace_ids.len())
             trace_ids.push(span.trace_id.clone())
         }
@@ -219,21 +245,31 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
     trace_ids.sort_unstable()
     sql.tx_write { mut tx =>
         // All before the first insert, so that every new row gets a higher `rowid` than the old ones.
+        let deleted = false
         for resource in resources {
-            for span in resource.spans { delete_span(tx, span)? }
+            for span in resource.spans {
+                if delete_span(tx, span)? { deleted = true }
+            }
         }
         let last_span = tx.scalar<i64>(sql"SELECT coalesce(max(rowid), 0) FROM spans")?
         let last_attribute = tx.scalar<i64>(sql"SELECT coalesce(max(rowid), 0) FROM span_attributes")?
         let position: u64 = 0
+        let inserted = false
         for resource in resources {
             let resource_json = std.json.encode_secure_map(resource.attributes)
             for span in resource.spans {
-                if last.get_cloned(span_key(span.trace_id, span.span_id)) == .Some(position) { write_span(tx, span, resource, resource_json)? }
+                if last.get_cloned(span_key(span.trace_id, span.span_id)) == .Some(position) && write_span(tx, span, resource, resource_json)? {
+                    inserted = true
+                }
                 position += 1
             }
         }
+        if !deleted && !inserted { return }
         let _ = tx.exec(sql"${sql.frag(INDEX_OPERATIONS)} $last_span")?
         let _ = tx.exec(sql"${sql.frag(INDEX_ATTRIBUTES)} $last_attribute")?
+        if parent is .Some(id) && !deleted && trace_ids[0] == trace_ids[count - 1] {
+            if append_summary(tx, trace_ids[0], id, last_span, count)? { return }
+        }
         for i in 0..trace_ids.len() {
             if i == 0 || trace_ids[i] != trace_ids[i - 1] { write_summary(tx, trace_ids[i])? }
         }

@@ -72,6 +72,62 @@ test "lists trace summaries without loading spans" {
     }
 }
 
+priv fn check_summaries() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    assert sql"
+        SELECT count(*) FROM (
+            ${sql.frag(SUMMARIES)} GROUP BY trace_id
+            EXCEPT SELECT ${sql.frag(SUMMARY_COLUMNS)} FROM trace_summaries
+        )
+    ".scalar<i64>()? == 0
+}
+
+test "appending children gives the same summaries as reading every span" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                // Without a root even a child can change both names. Tied roots then supply one name each.
+                let _ = ingest("z", [span_json("t", "a", "r", "z", 10, 11, "")])?
+                let _ = ingest("m", [span_json("t", "b", "a", "m", 12, 13, "")])?
+                check_summaries()?
+                let _ = ingest("z", [span_json("t", "r", "", "first", 10, 20, "")])?
+                let _ = ingest("m", [span_json("t", "s", "", "second", 10, 21, "")])?
+                let page = own_span("t", -10, true)?
+                for span in mut page.spans { span.parent_span_id = .Some("s") }
+                assert ingest_spans([page])? == 1
+                check_summaries()?
+                let failed = ",\"status\":{\"code\":2}"
+                let running = span_json("t", "c", "r", "running", 50, 0, failed)
+                let ended = span_json("t", "c", "r", "ended", 25, 30, "")
+                let batches: Vec<Vec<str>> = [
+                    [running.clone(), span_json("t", "d", "c", "skewed", 40, 35, failed)],
+                    [ended.clone()],
+                    [running.clone()],
+                    [running.clone(), span_json("t", "e", "r", "later", 50, 60, "")],
+                    [running.clone(), ended.clone()],
+                    [span_json("t", "f", "r", "early", -30, 70, ""), span_json("t", "g", "", "root", -20, 1, "")],
+                    [span_json("t", "j", "g", "child", 20, 35, ""), span_json("u", "a", "g", "other", 30, 45, "")],
+                ]
+                for batch in batches {
+                    assert ingest("a", batch)? == batch.len()
+                    check_summaries()?
+                }
+
+                sql.exec_script("DELETE FROM trace_summaries WHERE trace_id = 't'")?
+                let _ = ingest("a", [span_json("t", "h", "g", "child", 20, 35, "")])?
+                check_summaries()?
+                sql.exec_script("UPDATE trace_summaries SET span_count = 1")?
+                let _ = ingest("a", [span_json("t", "i", "g", "child", 20, 35, "")])?
+            }
+            maintain_now(default_retention())?
+            provide { sqlite.Connection(.Reader) } { check_summaries()? }
+        }
+    }
+}
+
 test "lists trace summaries filtered by service" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
