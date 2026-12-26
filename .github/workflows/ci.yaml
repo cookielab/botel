@@ -3,7 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
+    # Changes to docs only don't run CI, except for the guides that the server ships.
+    paths: &paths
+      - "**"
+      - "!**/*.md"
+      - docs/blood-apps.md
+      - docs/sentry-apps.md
+      - skills/**
   pull_request:
+    paths: *paths
   workflow_dispatch:
 
 permissions:

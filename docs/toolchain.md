@@ -65,7 +65,7 @@ docker run --rm -v "$PWD":/botel:ro debian:trixie-slim bash -c '/botel/tests/arc
 
 ## Release
 
-1. Raise `VERSION` in `src/server/server.blood` and wait until CI has passed on `main`.
+1. Raise `VERSION` in `src/server/server.blood` and wait until CI has passed on `main`. CI skips commits that change only docs, so if the last one does, start it with `gh workflow run ci.yaml`.
 2. Read what `mise run release:notes <version>` prints.
 3. Run the workflow [Release](https://github.com/cookielab/botel/actions/workflows/release.yaml) on `main`, there or with `gh workflow run release.yaml`.
 
