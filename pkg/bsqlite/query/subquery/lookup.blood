@@ -237,3 +237,53 @@ priv fn run_lookup(mut p: Pager, s: Schema, mut lk: RowLookup, outer: RowView) -
     }
     .Some(missing)
 }
+
+/// Whether to look up a correlated subquery for each outer row, instead of reading its whole table once. A lookup costs
+/// about as much as reading 12 rows, and one that has to run the subquery, for an aggregate or a rowid, about as much as 64.
+priv fn seeks_beat_scan(mut p: Pager, s: Schema, q: Query, child: Query, env: Scope) -> bool needs { std.sys.Fs } fails { Error } {
+    if !p.fast_paths || child.sources.len() != 1 || child.sources[0].hint is .Table || !is_base_table_source(child.sources[0], env) ||
+        child.sources[0].in_main { return false }
+    let .Some(filter) = child.filter else { return false }
+    let .Some(ti) = s.table_index(child.sources[0].name) else { return false }
+    let inner = s.tables[ti]
+    if inner.without_rowid || inner.root < 2 { return false }
+
+    // A column of the subquery that equals one of the outer row, first in an index or the rowid.
+    let conjuncts: Vec<ExprId> = []
+    flatten_and(child, filter, mut conjuncts)
+    let source = child.sources[0].alias ?? child.sources[0].name
+    let by_rowid = false
+    let seeks = for e in conjuncts {
+        let .Bin(eq) = child.exprs[e.raw].kind else { continue }
+        if eq.op != CMP_EQ { continue }
+        let lhs = lookup_inner_name(child, eq.lhs, source, inner)
+        let rhs = lookup_inner_name(child, eq.rhs, source, inner)
+        let (name, other) = match (lhs, rhs) {
+            (.Some(name), .None) => (name, eq.rhs),
+            (.None, .Some(name)) => (name, eq.lhs),
+            _ => continue,
+        }
+        if !(child.exprs[other.raw].kind is .Name(_)) { continue }
+        let col = inner.col_index(name) ?? std.u64.MAX
+        if col == std.u64.MAX || inner.rowid_alias == .Some(col.to_u32()) {
+            by_rowid = true
+            break true
+        }
+        let indexed = for ix in s.indexes {
+            if ix.root >= 2 && ix.predicate.len == 0 && !ix.layout.keys.is_empty() && ix.layout.keys[0].column.to_u64() == col && name_eq(ix.table, inner.name) { break true }
+        } else { false }
+        if indexed { break true }
+    } else { false }
+    if !seeks { return false }
+    let compiled = child.agg_args.is_empty() && !by_rowid
+
+    let rows: u64 = std.u64.MAX
+    if q.sources.len() == 1 && is_base_table_source(q.sources[0], env) && s.table_index(q.sources[0].name) is .Some(oi) && !s.tables[oi].without_rowid {
+        rows = sampled_rows(mut p, s.tables[oi].root)?
+        // Too many lookups cost a few times as much as the scan. A needless scan grows with the table.
+        if q.filter is .Some { rows /= if compiled { 16 } else { 4 } }
+    }
+    if q.filter is .None && !q.distinct && q.agg_args.is_empty() && q.group_by.is_empty() && !has_win_syntax(q) && q.limit is .Some(n) { rows = std.num.min(rows, n.saturating_add(q.offset)) }
+    let cost: u64 = if compiled { 12 } else { 64 }
+    rows.saturating_mul(cost) < sampled_rows(mut p, inner.root)?
+}
