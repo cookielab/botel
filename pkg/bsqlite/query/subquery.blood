@@ -1540,6 +1540,7 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
     let saved_min_nt = env.min_non_trig_depth
     let saved_min_d = env.min_outer_depth
     let saved_orefs = env.outer_refs.len()
+    let any_unstable = env.unstable
     env.describe_only = true
     let saved_temp_desc: Vec<TempDescEntry> = enter_temp_desc(mut env)
     env.cte_cache_floor = std.num.max(saved_floor, env.bindings.len())
@@ -1550,9 +1551,12 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
             let is_empty_in: bool = q.subqueries[i].empty_in
             if !q.subqueries[i].per_row && !is_empty_in { continue }
             if spec_work_exhausted(env) { fail Error.ResourceLimit }
-            let sub_orefs: u64 = env.outer_refs.len()
+            // Collect the references of this subquery by themselves.
+            let earlier_refs = std.mem.replace(mut env.outer_refs, [])
+            let sub_orefs: u64 = 0
             env.statements = saved_stmts
             env.used_outer = false
+            env.unstable = false
             env.min_non_trig_depth = std.u32.MAX
             env.min_outer_depth = std.u32.MAX
             let saved_ei_td: Option<Vec<TempDescEntry>> = if is_empty_in { .Some(enter_temp_desc(mut env)) } else { .None }
@@ -1586,6 +1590,20 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
                     }
                 }
             }
+            let refs = std.mem.replace(mut env.outer_refs, move earlier_refs)
+            env.retained -= refs.len() * 8
+            let reads: Vec<u32> = []
+            for pair in refs {
+                if pair.0 == cur_depth {
+                    reads.push(pair.1)
+                    // Whether such a value is JSON or text depends on another column, see build_row_outer_scopes.
+                    let ci = pair.1.to_u64()
+                    if ci + 2 < t.cols.len && t.cols[ci].is_json_tvf_val { reads.push(pair.1 + 2) }
+                }
+                push_outer_ref(mut env, pair)?
+            }
+            q.subqueries[i].reads = if env.unstable || step_res is .Err(_) { .None } else { .Some(move reads) }
+            any_unstable = any_unstable || env.unstable
             if saved_ei_td is .Some(td) { restore_temp_desc(mut env, move td) }
             if env.statements > saved_stmts { charge_spec_work(mut env, env.statements - saved_stmts) }
             env.statements = saved_stmts
@@ -1599,6 +1617,7 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
     env.describe_only = saved_desc
     env.cte_cache_floor = saved_floor
     env.used_nondet = saved_nondet
+    env.unstable = any_unstable
     env.statements = saved_stmts
     let need: Vec<bool> = Vec.filled(t.cols.len, false)
     let kept: Vec<(u32, u32)> = []
@@ -2546,6 +2565,73 @@ priv fn sub_needed_for_proj(mut q: Query, row: RowView, target: ExprId, done: [b
     .Need
 }
 
+/// The latest result of a per-row subquery and the outer values it came from. Rows of a join often repeat them.
+priv struct RowResult {
+    priv key: Vec<OwnedVal>,
+    priv rel: Option<Relation> = .None,
+    /// Where the set is in `Query.sets` for the current row. Between rows it is in `set`.
+    priv set_id: Option<u64> = .None,
+    priv set: Option<Membership> = .None,
+    /// Charged to `Scope.retained` for as long as the result is kept.
+    priv bytes: u64,
+}
+
+priv fn drop_row_result(mut slot: Option<RowResult>, mut retained: u64) {
+    if std.mem.replace(mut slot, .None) is .Some(old) { retained -= old.bytes }
+}
+
+priv fn row_key_bytes(key: [OwnedVal]) -> u64 {
+    let bytes = 64u64
+    for v in key { bytes += 32 + binding_bytes(v) }
+    bytes
+}
+
+priv fn row_result_key(sub: Subquery, row: [OwnedVal]) -> Option<Vec<OwnedVal>> {
+    let .Some(reads) = sub.reads else { return .None }
+    let key: Vec<OwnedVal> = Vec.with_capacity(reads.len())
+    for ci in reads {
+        if ci.to_u64() >= row.len { return .None }
+        key.push(row[ci].clone())
+    }
+    .Some(move key)
+}
+
+/// Bind the kept result if the subquery would read the same values for this row.
+priv fn reuse_row_result(mut q: Query, si: u64, row: [OwnedVal], mut kept: Option<RowResult>) -> bool fails { Error } {
+    let .Some(reads) = q.subqueries[si].reads else { return false }
+    let .Some(last) = kept else { return false }
+    for i in 0..reads.len() { if !owned_same(last.key[i], row[reads[i]]) { return false } }
+    let target = q.subqueries[si].target
+    let kind = q.subqueries[si].kind
+    if last.rel is .Some(rel) {
+        bind_result(mut q, target, kind, rel)?
+        return true
+    }
+    let .Membership(probe, negated) = kind else { return false }
+    if last.set is .None { return false }
+    let .Some(held) = std.mem.replace(mut kept, .None) else { return false }
+    let .Some(set) = std.mem.replace(mut held.set, .None) else { return false }
+    held.set_id = .Some(q.sets.len())
+    q.exprs[target.raw].kind = .SetTest(SetTest { probe, id: q.sets.len().to_u32(), kind: .In(negated) })
+    q.sets.push(move set)
+    kept = .Some(move held)
+    true
+}
+
+/// Take the sets that later rows can use out of the state that is about to be reset. Only integers do not refer to
+/// literals of the row.
+priv fn keep_row_sets(mut q: Query, base_sets: u64, mut kept: Vec<Option<RowResult>>) {
+    while q.sets.len() > base_sets {
+        let at = q.sets.len() - 1
+        let .Ok(set) = try q.sets.pop() else { return }
+        let owner = for i in 0..kept.len() { if kept[i] is .Some(r) && r.set_id == .Some(at) { break i } } else { continue }
+        let .Some(held) = std.mem.replace(mut kept[owner], .None) else { return }
+        held.set_id = .None
+        if set.int_set.active { held.set = .Some(move set) }
+        kept[owner] = .Some(move held)
+    }
+}
+
 priv fn reset_per_row_state(
     mut q: Query,
     mut env: Scope,
@@ -2710,6 +2796,8 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     for pe in saved_e { if pe.depth + 1 > cur_depth { cur_depth = pe.depth + 1 } }
     let min_seen: u32 = std.u32.MAX
     let min_nt_seen: u32 = std.u32.MAX
+    let kept: Vec<Option<RowResult>> = []
+    for _ in q.subqueries { kept.push(.None) }
     let loop_res = try {
         let row_bytes = std.bytes.Bytes.new()
         let lend_vals: Vec<Val> = Vec.with_capacity(t.cols.len)
@@ -2775,6 +2863,8 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                             q.exprs[target.raw].json_lit = .None
                             continue
                         }
+                if reuse_row_result(mut q, si, cvals, mut kept[si])? { continue }
+                drop_row_result(mut kept[si], mut env.retained)
                 if env.correlated_execs >= MAX_CORRELATED_EXECS { fail Error.ResourceLimit }
                 env.correlated_execs += 1
                 env.used_outer = false
@@ -2807,8 +2897,19 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                     let idx_res = try { index_set(q.facts[lookup.probe.raw], lookup, q.lits.view_of(), mut q.sets[lookup.id], mut env.retained)? }
                     set_charge += env.retained - before_idx
                     if idx_res is .Err(ie) { fail ie }
+                    if row_result_key(q.subqueries[si], cvals) is .Some(key) {
+                        let bytes = env.retained - before_idx + row_key_bytes(key)
+                        charge(mut env.retained, bytes)?
+                        kept[si] = .Some(RowResult { key, set_id: .Some(sid), bytes })
+                    }
                 } else {
                     bind_result(mut q, target, kind, srel)?
+                    if row_result_key(q.subqueries[si], cvals) is .Some(key) {
+                        // EXISTS needs no value, and the others are clamped to one row.
+                        let bytes = srel.retained + row_key_bytes(key)
+                        charge(mut env.retained, bytes)?
+                        kept[si] = .Some(RowResult { key, rel: .Some(move srel), bytes })
+                    }
                 }
                     }
                 }
@@ -2820,9 +2921,11 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             for ci in 0..q.cols.len() { let _ = pin_absorbed_consts(mut q, q.cols[ci].expr, mut pinned, 0) }
             for oi in 0..q.order.len() { let _ = pin_absorbed_consts(mut q, q.order[oi].expr, mut pinned, 0) }
             emit(mut p, q, rv, no_tail(), mut acc, mut out)?
+            keep_row_sets(mut q, base_sets, mut kept)
             reset_per_row_state(mut q, mut env, mut pinned, base_lits, base_sets, mut set_charge, saved_orefs)
         }
     }
+    for slot in mut kept { drop_row_result(mut slot, mut env.retained) }
     if env.statements > max_stmts { max_stmts = env.statements }
     if env.spec_work > max_spec { max_spec = env.spec_work }
     reset_per_row_state(mut q, mut env, mut pinned, base_lits, base_sets, mut set_charge, saved_orefs)

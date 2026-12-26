@@ -252,6 +252,8 @@ priv struct Subquery {
     priv per_row: bool = false,
     priv empty_in: bool = false,
     priv scope_ref: ScopeRef = .Empty,
+    /// For a per-row subquery: the columns of the outer row it reads, or `.None` if its result can differ for equal ones.
+    priv reads: Option<Vec<u32>> = .None,
 }
 
 /// Computed bottom-up in expression order. A parent cannot refer to a later node.
@@ -343,6 +345,7 @@ pub struct Query {
     /// True when a `LIMIT`/`OFFSET` arena (or validated trigger subquery) calls a non-`INNOCUOUS` function.
     priv has_untrusted: bool = false,
     priv outer_refs: Vec<(u32, u32)> = [],
+    priv reads_outer_rowid: bool = false,
     priv per_row_need_cols: Vec<bool> = [],
     priv outer_track: Vec<OuterTrackSite> = [],
     priv sites: Vec<TokenSite> = [],
