@@ -104,6 +104,33 @@ test "lists services with recent child-span activity even when the root started 
     }
 }
 
+test "lists services in order across the index seek limit and counts each name once" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let expected: Vec<str> = [""]
+            for i in 100..230 { expected.push("app-$i") }
+            expected.push("žluť")
+            for name in expected {
+                let _ = sql"
+                    INSERT INTO logs (service_name, severity_text, timestamp_ms, body, attributes_json, resource_json)
+                    VALUES ($name, 'INFO', $NOW, '', '{}', '{}')
+                ".exec()?
+            }
+            let _ = ingest("app-229", [span_json("t", "s", "", "op", 0, 1, "")])?
+            let _ = ingest("東京", [span_json("t", "child", "s", "op", 0, 1, "")])?
+            expected.push("東京")
+            assert list_services(NOW, false)? == expected
+            sql.exec_script("UPDATE logs SET timestamp_ms = $NOW + 1 WHERE service_name IN ('app-100', 'app-228')")?
+            assert list_services(NOW + 1, true)? == ["app-100", "app-228"]
+            assert list_services(NOW + 2, true)?.is_empty()
+        }
+    }
+}
+
 test "returns trace details through the query worker when spans share empty event arrays" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

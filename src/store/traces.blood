@@ -34,10 +34,34 @@ priv const SPAN_COLUMNS: str = "trace_id, span_id, parent_span_id, service_name,
 /// Names of the services with a log, or a span that started, at `since_ms` or later, and those with only metrics or errors if
 /// they are wanted. It looks at spans, not traces, because a long trace can still get new spans after its root is too old.
 pub fn list_services(since_ms: i64, with_others: bool) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    // Seek to each next name in the service/time indexes, then check its newest record. After a bounded prefix
+    // scan the rest in order so that a different name on every record doesn't cost two seeks per record.
+    let seeks: i64 = 128
     sql.column<str>(sql"
-        SELECT service_name FROM spans WHERE start_time_ms >= $since_ms
+        WITH RECURSIVE span_names(name, n) AS (
+            SELECT (SELECT min(service_name) FROM spans), 1
+            WHERE EXISTS (SELECT 1 FROM spans WHERE start_time_ms >= $since_ms)
+            UNION ALL
+            SELECT (SELECT min(service_name) FROM spans WHERE service_name > span_names.name), n + 1
+            FROM span_names WHERE name IS NOT NULL AND n < $seeks
+        ), log_names(name, n) AS (
+            SELECT (SELECT min(service_name) FROM logs), 1
+            WHERE EXISTS (SELECT 1 FROM logs WHERE timestamp_ms >= $since_ms)
+            UNION ALL
+            SELECT (SELECT min(service_name) FROM logs WHERE service_name > log_names.name), n + 1
+            FROM log_names WHERE name IS NOT NULL AND n < $seeks
+        )
+        SELECT name AS service_name FROM span_names
+        WHERE EXISTS (SELECT 1 FROM spans WHERE service_name = span_names.name AND start_time_ms >= $since_ms)
         UNION
-        SELECT service_name FROM logs WHERE timestamp_ms >= $since_ms
+        SELECT service_name FROM spans
+        WHERE service_name > (SELECT name FROM span_names WHERE n = $seeks) AND start_time_ms >= $since_ms
+        UNION
+        SELECT name FROM log_names
+        WHERE EXISTS (SELECT 1 FROM logs WHERE service_name = log_names.name AND timestamp_ms >= $since_ms)
+        UNION
+        SELECT service_name FROM logs
+        WHERE service_name > (SELECT name FROM log_names WHERE n = $seeks) AND timestamp_ms >= $since_ms
         UNION
         SELECT service_name FROM metrics WHERE $with_others AND last_time_ms >= $since_ms
         UNION
