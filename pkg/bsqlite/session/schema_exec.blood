@@ -436,8 +436,15 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
         drop_effects(mut s, edit)?
         if apply_schema_edit(mut s, edit)? {
             advance_layout(mut s)?
-            let next = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+            // Index and FTS creation already loaded the new schema to fill
+            // their trees. Keep that catalog if its epoch is still current.
+            if edit is .CreateIndex | .CreateFts {
+                fresh_catalog(mut s)?
+            } else {
+                s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
+            }
             if keep {
+                let .Some(next) = s.catalog else { fail Error.Corrupt }
                 match move before {
                     .Some(old) => {
                         let kept = preserve_classes_with_key(
@@ -448,7 +455,6 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
                     .None => s.facts.current = .Unavailable,
                 }
             } else { s.facts.current = .Unavailable }
-            s.catalog = .Some(move next)
             check_session(mut s, .Statement)?
         }
     }
