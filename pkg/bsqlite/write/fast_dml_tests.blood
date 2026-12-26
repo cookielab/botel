@@ -6060,7 +6060,8 @@ test "zero-byte virtual reload on warmed writer and WAL refresh error lock clean
                 }
                 assert r0 == ABI_ROW && vals[0] == 100u64
                 assert call_child(s1, .Step) == ABI_DONE && !w15_read_lock_held(rdb)
-                let _ = w.exec("PRAGMA journal_mode=WAL; UPDATE t SET v = 500 WHERE id = 1;")?
+                // Without a change of the schema the reader keeps its catalog and reads nothing here.
+                let _ = w.exec("PRAGMA journal_mode=WAL; UPDATE t SET v = 500 WHERE id = 1; CREATE TABLE extra(x);")?
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: k })
                 let rc = provide { FixedClockLayer } {
                     bind_and_step_batch_child(s1, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, b1.view_of(), 1u32 | (4u32 << 16u32), mut tags, mut vals, mut bytes, mut app, mut bat)

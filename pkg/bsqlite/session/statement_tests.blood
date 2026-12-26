@@ -1786,7 +1786,7 @@ test "PRAGMA trusted_schema ignores layout-only changes and expires on semantic 
         }
         let sem_before = db.session.semantics
         let exp_before = db.session.expire
-        let ref_res = try refresh_session_state(mut db.session, db.session.pager.lease.access, true)
+        let ref_res = try refresh_session_state(mut db.session, db.session.pager.lease.access, true, RestampMark { epoch: db.session.pager.schema_epoch, cookie: 0, current: false })
         let sem_after = db.session.semantics
         let exp_after = db.session.expire
         let c0 = db.session.pager.observed.compiles

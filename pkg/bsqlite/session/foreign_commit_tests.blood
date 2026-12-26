@@ -1,0 +1,40 @@
+namespace bsqlite
+
+test "plans survive another connection's commit until the schema changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("foreign-commit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("t.db")?
+        {
+            let first = Database.open_writer(path, "")?
+            defer Database.close(move first)
+            let _ = first.exec("PRAGMA journal_mode = WAL")?
+            let _ = first.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v); CREATE INDEX t_v ON t(v); INSERT INTO t VALUES(1, 'one')")?
+        }
+        let a = Database.open_writer(path, "")?
+        defer Database.close(move a)
+        let b = Database.open(path)?
+        defer Database.close(move b)
+        assert ex_cell(mut b, "SELECT id FROM t WHERE v = 'one'")? == "1"
+        let loaded = b.session.layout
+
+        let st = b.prepare("SELECT count(*) FROM t WHERE v = ?1")?
+        let ran = try {
+            for n in 2..12 {
+                let _ = a.exec("INSERT INTO t VALUES($n, 'new')")?
+                st.bind(1, OwnedVal.text("new"))?
+                assert st.step(mut b)? == .Row && st.column(0)? is .Int(got) && got == (n - 1).to_i64()
+                st.reset(mut b)?
+            }
+        }
+        checked_finish(move st, mut b)?
+        if ran is .Err(e) { fail e }
+        assert b.session.layout == loaded
+
+        // The index moves to another root and the column gets another meaning.
+        let _ = a.exec("DROP INDEX t_v; CREATE TABLE filler(x); ALTER TABLE t RENAME COLUMN v TO w; CREATE INDEX t_w ON t(w); DELETE FROM t WHERE id < 5")?
+        assert (try b.query("SELECT v FROM t")) is .Err(_)
+        assert ex_cell(mut b, "SELECT count(*) FROM t WHERE w = 'new'")? == "7"
+        assert b.session.layout != loaded
+    }
+}
