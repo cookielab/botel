@@ -33,6 +33,8 @@ priv struct FtsPending {
     priv mark: Option<FtsMark> = .None,
     priv saved: Option<Box<FtsBatch>> = .None,
     priv batch: bool = false,
+    /// The triggers of a running DELETE may add their `'delete'` commands to `prior`.
+    priv deletes: bool = false,
 }
 
 priv fn fts_write_batch(mut p: Pager, cat: Catalog, b: FtsBatch, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
@@ -56,7 +58,8 @@ priv fn fts_spill(mut p: Pager, cat: Catalog, mut f: FtsPending, mut facts: Evid
 
 // VALUES cannot read the index. A direct insert has no trigger steps and
 // a duplicate external rowid flushes the batch before appending. Commands,
-// deletes, trigger writes and V2 origin accounting keep their eager order.
+// trigger writes and V2 origin accounting keep their eager order, except for
+// fts_batches_deletes.
 priv fn fts_batch_slot(cat: Catalog, prog: Program) -> Option<u64> fails { Error } {
     let .Insert(ins) = prog.body else { return .None }
     let .Virtual(id) = ins.target else { return .None }
@@ -70,20 +73,50 @@ priv fn fts_batch_slot(cat: Catalog, prog: Program) -> Option<u64> fails { Error
     .Some(slot)
 }
 
-priv fn fts_begin_dml(mut p: Pager, cat: Catalog, prog: Program, mut f: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+/// Whether the triggers of a DELETE only add fixed rows to FTS5 tables, so nothing can read an index before it ends.
+priv fn fts_batches_deletes(cat: Catalog, state: RuleState, prog: Program) -> bool fails { Error } {
+    let .Delete(m) = prog.body else { return false }
+    let .Table(table) = m.target else { return false }
+    let .Some(objects) = cat.objects else { return false }
+    if m.returning is .Some { return false }
+    if state.foreign_keys {
+        for rule in objects.references {
+            if rule.owner == table || (rule.resolved is .Some(key) && key.table == table) { return false }
+        }
+    }
+    let target = table_object(cat, table)?
+    let fires = false
+    for rule in objects.triggers {
+        if !fires_for(rule, target, .Delete, []) { continue }
+        fires = true
+        let at = for i in 0..state.cache.units.len() { if state.cache.units[i].line == rule.line { break i } } else { return false }
+        let unit = state.cache.units[at]
+        if unit.condition is .Some(when) && when.arena.subqueries.len() != 0 { return false }
+        for step in unit.steps {
+            if step.verb != .Insert || !(step.target is .Some(.Virtual(_))) || trigger_single_values_kind(step) == 0 { return false }
+        }
+    }
+    fires
+}
+
+priv fn fts_begin_dml(mut p: Pager, cat: Catalog, state: RuleState, prog: Program, mut f: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     let slot = if f.batch { fts_batch_slot(cat, prog)? } else { Option<u64>.None }
+    f.deletes = f.batch && fts_batches_deletes(cat, state, prog)?
     f.batch = slot is .Some
-    if !f.batch && f.prior.bytes == 0 { return }
+    if !f.batch && !f.deletes && f.prior.bytes == 0 { return }
     f.mark = .Some(FtsMark {
         bytes: f.prior.bytes, keys: f.prior.terms.ids.len(),
         posts: f.prior.terms.posts.len(), avg: f.prior.avg.clone(),
     })
-    if slot is .Some(i) && i == f.prior.slot { return }
-    if f.prior.bytes != 0 { fts_spill(mut p, cat, mut f, mut facts, mut tmp)? }
+    // A DELETE can look for its rows in an index.
+    if f.prior.bytes == 0 { return }
+    if slot is .Some(i) && i == f.prior.slot && !f.prior.terms.delete { return }
+    fts_spill(mut p, cat, mut f, mut facts, mut tmp)?
 }
 
 priv fn fts_finish_statement(mut f: FtsPending, accept: bool) {
     f.batch = false
+    f.deletes = false
     // A compile failure can cancel a statement before fts_begin_dml.
     let .Some(m) = std.mem.replace(mut f.mark, .None) else { return }
     if accept { f.saved = .None; return }

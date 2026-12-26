@@ -148,3 +148,33 @@ test "fts5: external content update and delete triggers see pending inserts" {
         assert fts_t_str_at(mut db, "SELECT hex(block) FROM f_data WHERE id=1", 0, 0)? == "0102"
     }
 }
+
+test "fts5: deletes through a trigger write one segment and keep their order with inserts" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, """
+            CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+            CREATE VIRTUAL TABLE f USING fts5(x, content='t', content_rowid='id');
+            CREATE TRIGGER t_delete AFTER DELETE ON t WHEN old.id <> 6 BEGIN
+                INSERT INTO f(f, rowid, x) VALUES('delete', old.id, old.x);
+            END;
+            INSERT INTO t VALUES(1,'alpha'),(2,''),(3,'alpha beta'),(4,'beta'),(5,'alpha'),(6,'stays'),(7,'alpha');
+            INSERT INTO f(rowid, x) VALUES(1,'alpha'),(2,''),(3,'alpha beta'),(4,'beta'),(5,'alpha'),(6,'stays'),(7,'alpha');
+            """)?
+        fts_t_exec(mut db, "DELETE FROM t WHERE id < 5")?
+        // One of all inserts and one of all deletes.
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f_idx WHERE length(term)=0")? == 2
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'alpha' ORDER BY rowid", [])?.view_of(), [5, 7])
+        fts_t_exec(mut db, "INSERT INTO f(f, rank) VALUES('integrity-check', 0)")?
+
+        // The same rows leave, come back with other text and leave again within one transaction.
+        fts_t_exec(mut db, "BEGIN; DELETE FROM t WHERE id = 5; INSERT INTO t VALUES(5,'gamma'); INSERT INTO f(rowid, x) VALUES(5,'gamma')")?
+        fts_t_exec(mut db, "SAVEPOINT s; DELETE FROM t WHERE id = 7; ROLLBACK TO s; DELETE FROM t WHERE id IN (5, 6); INSERT INTO t VALUES(8,'gamma'); INSERT INTO f(rowid, x) VALUES(8,'gamma'); COMMIT")?
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'gamma' ORDER BY rowid", [])?.view_of(), [8])
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'alpha' ORDER BY rowid", [])?.view_of(), [7])
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f_docsize")? == 3
+        fts_t_exec(mut db, "INSERT INTO f(f) VALUES('rebuild'); DELETE FROM t")?
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'alpha'")? == 0
+    }
+}

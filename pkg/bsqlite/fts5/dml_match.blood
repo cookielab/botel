@@ -170,6 +170,44 @@ priv fn fts_insert_row(
     (id, bytes)
 }
 
+/// Take one row out of an external or contentless index: its tokens become delete postings in `terms`. Returns their
+/// size, or `.None` when an external index does not have the row.
+priv fn fts_delete_row(
+    mut p: Pager, ft: FtsTable, sh: FtsShadows, row: WriteRow,
+    mut avg: FtsAvg, mut terms: FtsTerms, mut tmp: TreeWork,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let ncols = ft.cols.len()
+    if !fts_rowid_exists(mut p, sh.docsize, row.id, mut tmp.decode)? {
+        if ft.content is .External { return .None }
+        fail Error.Corrupt
+    }
+    let lens: Vec<u64> = Vec.with_capacity(ncols)
+    let bytes = fts_build_doc_terms(ft.tokenizer, row.id, row.vals.view_of(), ncols, mut terms, mut lens)?
+    if avg.n_row < 1 { fail Error.Corrupt }
+    for ci in 0..ncols {
+        if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
+        avg.sums[ci] -= lens[ci]
+    }
+    avg.n_row -= 1
+    fts_del_rowid(mut p, sh.docsize, row.id, mut tmp)?
+    .Some(bytes)
+}
+
+/// Make `pending.prior` a batch of this index that holds only deletes or only inserts, as a segment does.
+priv fn fts_open_batch(mut p: Pager, cat: Catalog, fi: u64, delete: bool, mut pending: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if pending.prior.setup is .Some(_) && (pending.prior.slot != fi || pending.prior.terms.delete != delete) {
+        fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
+    }
+    if pending.prior.setup is .Some(_) { return }
+    let ft = cat.schema.fts[fi]
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+    pending.prior.slot = fi
+    pending.prior.avg = fts_read_avg(mut p, sh, ft.cols.len(), mut tmp.decode)?
+    pending.prior.setup = .Some(Box.new(FtsSetup { sh, cfg }))
+    pending.prior.terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete }
+}
+
 /// Apply one `INSERT` (normal row insert, `'delete'`, or `'pgsz'` command) to an
 /// FTS5 virtual table. Returns the rowid for counter updates (`0` for commands).
 priv fn fts_apply_insert(
@@ -192,14 +230,7 @@ priv fn fts_apply_insert(
             fts_rowid_exists(mut p, old.view().sh.docsize, row.id, mut tmp.decode)? {
             fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
         }
-        if pending.prior.setup is .None {
-            let sh = fts_open_shadows_cat(cat, ft)?
-            let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
-            pending.prior.slot = fi
-            pending.prior.avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
-            pending.prior.setup = .Some(Box.new(FtsSetup { sh, cfg }))
-            pending.prior.terms.ids = std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key)
-        }
+        fts_open_batch(mut p, cat, fi, false, mut pending, mut facts, mut tmp)?
         let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
         let ctx = ctx_box.view()
         let before = p.mutation
@@ -211,6 +242,19 @@ priv fn fts_apply_insert(
         }
         return id
     }
+    let is_delete = cmd is .Text(name) && name_eq(std.text.from_utf8_slice(name.view_of()) ?? "", "delete")
+    if pending.deletes && is_delete && !automatic && ft.content is .External | .Contentless {
+        fts_open_batch(mut p, cat, fi, true, mut pending, mut facts, mut tmp)?
+        let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
+        let ctx = ctx_box.view()
+        let before = p.mutation
+        pending.prior.bytes += fts_delete_row(mut p, ft, ctx.sh, row, mut pending.prior.avg, mut pending.prior.terms, mut tmp)? ?? 0
+        fts_advance_facts(cat, ctx.sh, before, p.mutation, mut facts)
+        if pending.prior.bytes >= FTS_BATCH_BYTES { fts_spill(mut p, cat, mut pending, mut facts, mut tmp)? }
+        return 0
+    }
+    // What follows writes at once, so it has to come after everything pending.
+    if pending.prior.bytes != 0 { fts_spill(mut p, cat, mut pending, mut facts, mut tmp)? }
     let sh = fts_open_shadows_cat(cat, ft)?
     let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
     let before_rev = p.mutation
@@ -252,24 +296,9 @@ priv fn fts_apply_insert(
             } else if name_eq(cs, "delete") {
                 if ft.content is .Normal | .ContentlessDelete { fail Error.Sql { at: 0 } }
                 if !automatic {
-                    let id = row.id
-                    if !fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
-                        if ft.content is .External { return 0 }
-                        fail Error.Corrupt
-                    }
-                    let lens: Vec<u64> = Vec.with_capacity(ncols)
                     let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-                    let _ = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
                     let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
-                    if avg.n_row < 1 { fail Error.Corrupt }
-                    let ci: u64 = 0
-                    while ci < ncols {
-                        if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
-                        avg.sums[ci] -= lens[ci]
-                        ci += 1
-                    }
-                    avg.n_row -= 1
-                    fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
+                    if fts_delete_row(mut p, ft, sh, row, mut avg, mut terms, mut tmp)? is .None { return 0 }
                     fts_write_avg(mut p, sh, avg, mut tmp)?
                     fts_append_terms(mut p, sh, cfg, terms, mut tmp)?
                 }
