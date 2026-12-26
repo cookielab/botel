@@ -417,7 +417,9 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     // deduplicated rowids to the pull cursor (falling back to a lazy table pull
     // if an unforced probe hits `probe_budget`), avoiding eager `MAX_RETAINED` buffering.
     let want_pull = mode.pull && mode.depth == 0 && q.stream && ids.len == 0 && !q.has_per_row_sub
-    let can_pull = want_pull && !(q.row_order is .Some && index is .Some)
+    let members: Option<Vec<i64>> = if p.fast_paths && ids.len == 0 && t.root >= 2 && !(env.pass is .Describe) && !env.describe_only &&
+        member_path(s, q, t, q.sources[0].name, index) is .Some(path) { member_rowids(mut p, s, q, t, path)? } else { .None }
+    let can_pull = want_pull && !(q.row_order is .Some && index is .Some) && members is .None
     // A prepared read binds its cursor source once. Nested results still
     // need the execution scope, so they describe only.
     if env.pass is .Describe && (!can_pull || q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0) {
@@ -467,6 +469,15 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     apply_slot_demand(mut q, t)
     if want_pull && !can_pull && t.root != 0 && !t.without_rowid {
         let table: Option<u64> = if t.root > 1 { s.table_index(q.sources[0].name) } else { .None }
+        if move members is .Some(rowids) {
+            let range = RowRange {}
+            if q.filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
+            if range.lo > range.hi || rowids.len() == 0 { return Outcome { rows: 0, plan: Plan.RowidRange(range), peak_rows: 0 } }
+            if q.row_order == .Some(true) { rowids.reverse() }
+            rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
+            rel.rowids = move rowids
+            return Outcome { rows: 0, plan: Plan.RowidRange(range), peak_rows: 0 }
+        }
         let probed = probe_physical_index(mut p, q, t, s, index)?
         match move probed {
             .Empty(range) => return Outcome { rows: 0, plan: Plan.RowidRange(range), peak_rows: 0 },
@@ -496,6 +507,13 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     }
     if q.has_per_row_sub {
         return run_correlated_rows(mut p, mut q, t, s, mut env, run_ids, index, mode, mut rel, mut out)?
+    }
+    if move members is .Some(rowids) {
+        if q.row_order == .Some(true) { rowids.reverse() }
+        let acc = accumulator_with_key(q, mode.header, env.hash_key)
+        let b = scan_buffers(p)
+        scan_rowids(mut p, rowids.view_of(), q, t, false, mut b, mut acc, mut out)?
+        return finish(p.progress, q, t, .RowidRange(RowRange {}), mode, move acc, mut rel, mut out)?
     }
     run_plan(mut p, mut q, t, s, mut env, run_ids, index, mode, mut rel, mut out)?
 }
