@@ -1,0 +1,30 @@
+namespace bsqlite
+
+test "joins with constant key terms find the same rows with and without an index" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE s(trace TEXT NOT NULL, span TEXT NOT NULL, parent TEXT, name TEXT, PRIMARY KEY(trace, span));
+            CREATE TABLE a(trace TEXT NOT NULL, span TEXT NOT NULL, key TEXT NOT NULL, value, PRIMARY KEY(trace, span, key));
+            CREATE INDEX s_even ON s(name) WHERE name LIKE 'n1%';
+            INSERT INTO s WITH RECURSIVE i(x) AS (VALUES(0) UNION ALL SELECT x + 1 FROM i WHERE x < 1999)
+            SELECT 't' || (x / 20), 's' || (x % 20), CASE WHEN x % 20 THEN 's' || (x % 20 / 2) END, 'n' || (x % 13) FROM i;
+            INSERT INTO a SELECT trace, span, 'op', CASE WHEN name = 'n1' THEN NULL ELSE name END FROM s WHERE name <> 'n2';
+            INSERT INTO a SELECT trace, span, 'n' || (rowid % 5), rowid FROM s;
+            """)?
+        // The `+` keeps each comparison from using an index.
+        for (fast, slow) in [
+            // Outer rows without a match stay, with NULL for a match that holds NULL too.
+            ("SELECT group_concat(s.rowid || ifnull(a.value, '-') || ifnull(a.key, '-')) FROM s LEFT JOIN a ON a.trace = s.trace AND a.span = s.span AND a.key = 'op' WHERE s.name LIKE 'n1%'",
+             "SELECT group_concat(s.rowid || ifnull(a.value, '-') || ifnull(a.key, '-')) FROM s LEFT JOIN a ON +a.trace = s.trace AND +a.span = s.span AND +a.key = 'op' WHERE s.name LIKE 'n1%'"),
+            ("SELECT count(*), sum(a.value) FROM s INDEXED BY s_even JOIN a ON a.trace = s.trace AND a.span = s.span AND a.key = 'n3' WHERE s.name LIKE 'n1%'",
+             "SELECT count(*), sum(a.value) FROM s JOIN a ON +a.trace = s.trace AND +a.span = s.span AND +a.key = 'n3' WHERE s.name LIKE 'n1%'"),
+            // The first table gets its keys from the outer query.
+            ("SELECT group_concat(o.rowid) FROM s o WHERE EXISTS (SELECT 1 FROM s c JOIN s p ON p.trace = c.trace AND p.span = c.parent WHERE c.trace = o.trace AND c.span = o.parent AND p.name = 'n5')",
+             "SELECT group_concat(o.rowid) FROM s o WHERE EXISTS (SELECT 1 FROM s c JOIN s p ON +p.trace = c.trace AND +p.span = c.parent WHERE +c.trace = o.trace AND +c.span = o.parent AND p.name = 'n5')"),
+            ("SELECT group_concat((WITH RECURSIVE up(span) AS (SELECT o.span UNION SELECT s.parent FROM up CROSS JOIN s ON s.trace = o.trace AND s.span = up.span WHERE s.parent IS NOT NULL) SELECT count(*) FROM up)) FROM s o WHERE o.trace IN ('t3', 't7')",
+             "SELECT group_concat((WITH RECURSIVE up(span) AS (SELECT o.span UNION SELECT s.parent FROM up CROSS JOIN s ON +s.trace = o.trace AND +s.span = up.span WHERE s.parent IS NOT NULL) SELECT count(*) FROM up)) FROM s o WHERE o.trace IN ('t3', 't7')"),
+        ] { assert ex_cell(mut db, fast)? == ex_cell(mut db, slow)? }
+    }
+}

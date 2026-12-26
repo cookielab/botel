@@ -900,7 +900,9 @@ priv fn try_build_index_step_many(q: Query, schema: Schema, tidx: u64, hint: Ind
     if keys.len == 0 { return .None }
     let table: Table = schema.tables[tidx]
     let .Some(pm) = find_best_join_probe(schema, table, hint, keys) else { return .None }
-    if !(hint is .Force) && !should_use_join_probe(pm, keys.len, outer_est, inner_est) { return .None }
+    let joined = 0u64
+    for k in keys { if !k.literal { joined += 1 } }
+    if !(hint is .Force) && !should_use_join_probe(pm, joined, outer_est, inner_est) { return .None }
     if pm.target is .Rowid {
         let ki: u64 = pm.key_idxs[0].to_u64()
         let k: JoinKey = keys[ki]
@@ -1031,7 +1033,7 @@ priv fn plan_fixed(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env:
                 }
                 let idx_step: Option<(JoinStep, Vec<u64>)> = if tidx is .Some(ti) {
                     let original = step_keys.len()
-                    if hint is .Force && all_safe { add_literal_keys(q, t, i, starts[i], mut step_keys) }
+                    add_literal_keys(q, t, i, starts[i], single_exprs.view_of(), mut step_keys)
                     let result = try_build_index_step_many(q, schema, ti, hint, step_keys.view_of(), step_on_flags.view_of(), on_mode, outer_est, ests[i].est_rows)?
                     step_keys.truncate(original)
                     move result
