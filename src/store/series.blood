@@ -536,12 +536,13 @@ priv struct TimeRow {
 /// About how many times of all applications are in memory. Those of one step can need twice as many.
 priv const MAX_TIMES: i64 = 200_000
 
-/// The applications that send `metric`, with the times in `periods`.
-priv fn list_apps(metric: botel.Metric, window: Window, periods: Vec<i64>) -> Apps needs { sql.Db } fails { sql.Error, TooLarge } {
-    let apps = Apps { all: std.Map.new(), of_metrics: std.Map.new(), unknown: App.new(0, [], std.i64.MAX, window) }
-    if periods.is_empty() { return apps }
-    let table = apps_table(metric.service_name, periods[0])
-    let rows = sql"WITH $table SELECT id, app, last_ms FROM apps WHERE ${is_metric(metric)}".query_as<AppRow>()?
+/// Earlier exports tell us the pace of each application, when a counter began and when a delta series was silent.
+priv fn export_times(metric: botel.Metric, window: Window, periods: Vec<i64>, table: sql.Query, rows: Vec<AppRow>) -> std.Map<i64, Vec<i64>> needs { sql.Db } fails { sql.Error, TooLarge } {
+    // A gauge only needs the last export if every application is still awaited even at the shortest pace.
+    if metric.type == "gauge" && metric.temporality is .None {
+        let fastest = Pace {}
+        if rows.all({ row => row.last_ms <= window.now_ms && !fastest.is_overdue(window.now_ms - row.last_ms) }) { return std.Map.new() }
+    }
     let length_ms = (periods[periods.len() - 1] - periods[0] + 1) * PERIOD_MS
     let grain_ms = std.num.clamp(length_ms * rows.len().to_i64() / MAX_TIMES, 1, window.step_ms)
     // The last hour says how often they send.
@@ -567,6 +568,16 @@ priv fn list_apps(metric: botel.Metric, window: Window, periods: Vec<i64>) -> Ap
         found.push(times[i].time_ms)
         if i + 1 == times.len() || times[i + 1].app != times[i].app { sent.insert(times[i].app, std.mem.take(mut found)) }
     }
+    sent
+}
+
+/// The applications that send `metric`, with the times in `periods`.
+priv fn list_apps(metric: botel.Metric, window: Window, periods: Vec<i64>) -> Apps needs { sql.Db } fails { sql.Error, TooLarge } {
+    let apps = Apps { all: std.Map.new(), of_metrics: std.Map.new(), unknown: App.new(0, [], std.i64.MAX, window) }
+    if periods.is_empty() { return apps }
+    let table = apps_table(metric.service_name, periods[0])
+    let rows = sql"WITH $table SELECT id, app, last_ms FROM apps WHERE ${is_metric(metric)}".query_as<AppRow>()?
+    let sent = export_times(metric, window, periods, table, rows)?
     for row in rows {
         apps.of_metrics.insert(row.id, row.app)
         if !apps.all.contains(row.app) { apps.all.insert(row.app, App.new(row.app, sent.remove(row.app) ?? [], row.last_ms, window)) }

@@ -296,6 +296,27 @@ priv fn completeness(filter: SeriesFilter) -> str needs { sql.Db, std.sys.Clock 
     "${(complete.ns / botel.NS_PER_MS - ZERO) / 1000}: ${std.text.join([ "${point.stats.last ?? point.stats.increase ?? 0.0}" for point in group.points ], " ")}"
 }
 
+test "gauge completeness follows the latest export of each resource, even from another metric" {
+    provide { std.sys.Host, sqlite.Sys } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let other = label("process.pid", "2")
+            send_points("gauge", "\"x\":0", counter(UNKNOWN, [(290, 10)]), label("process.pid", "1"))?
+            send_points("gauge", "\"x\":0", counter(UNKNOWN, [(200, 20), (100, 4)]), other)?
+            send_points("sum", MONOTONIC, counter(0, [(149, 1), (209, 2)]), other)?
+            // Exactly 90 s since the other resource sent anything. A millisecond later its pace matters.
+            let expected = "209: 4.0 4.0 20.0 15.0"
+            assert completeness(five_minutes())? == expected
+            assert completeness(SeriesFilter { now_ms: ZERO + 299_001, ..five_minutes() })? == expected
+            // A future export counts neither for completeness nor for the values.
+            send_points("gauge", "\"x\":0", counter(UNKNOWN, [(350, 30)]), other)?
+            assert completeness(five_minutes())? == expected
+        }
+    }
+}
+
 test "steps are complete up to the earliest last export of the processes that are still awaited" {
     provide { std.sys.Host, sqlite.Sys } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
