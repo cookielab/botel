@@ -697,6 +697,32 @@ priv fn collect_deferred_targets(mut p: Pager, cat: Catalog, table: TableId, ali
     let defaults = ss_defaults_at(t, p.sql.now_ns)?
     let c = open_cursor(p, primary, .Current, .Asc)
     let at = first(mut p, primary, mut c)?
+    if at is .Some(pos) && p.fast_paths && base_q.filter is .Some && !has_corr_filter && !t.without_rowid {
+        // The set in the filter is the same for every row, so its members can name the rows.
+        let row = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut e.decode)?
+        let filter = resolve_dml_subset_with_key(mut p, cat, t, alias, base_q, row, mut cache, true, in_filter, hash_key)?
+        let tref = TableRef { root: t.root, ..writable_ref(t) }
+        let path = member_path(cat.schema, filter, tref, t.name, .None)
+        if path is .Some(MemberPath { index: .Some(i), .. }) && !facts.trusted {
+            let root = cat.schema.indexes[i].root
+            for sid in cat.tables[table.raw].secondaries {
+                let ix = cat.trees[sid.raw]
+                if ix.root.raw == root { mu_certify_index(mut p, cat, table, ix, mut facts, mut tmp)? }
+            }
+        }
+        if path is .Some(found) && member_rowids(mut p, cat.schema, filter, tref, found)? is .Some(rowids) {
+            for id in rowids {
+                let .Some(data) = tr_rowid_path(mut p, primary, id, mut tmp.path)? else { continue }
+                load_payload(mut p, .Current, data, mut e.decode.bytes)?
+                let old = mu_decode(primary, t, defaults.view_of(), id, mut e.decode)?
+                if !mu_matches(filter, t, old, mut e.result, live_sql(p))? { continue }
+                mu_locator(primary, old, mut e.row)?
+                spool_row(mut p.work, mut work.targets, e.row.view_of())?
+            }
+            return
+        }
+        resolved_filter = .Some(move filter)
+    }
     while at is .Some(pos) {
         let row = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut e.decode)?
         let keep: bool = if base_q.filter is .Some {

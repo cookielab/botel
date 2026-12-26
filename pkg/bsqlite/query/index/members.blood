@@ -1,0 +1,95 @@
+/// Seeks for `column IN (set)`: the members of a set that is already known name the rows to read.
+namespace bsqlite
+
+/// A conjunct that only lets through rows whose probe is in a set.
+priv fn required_member(q: Query, e: ExprId, accept: SetTest -> bool) -> Option<SetTest> {
+    match q.exprs[e.raw].kind {
+        .And(a, b) => match required_member(q, a, accept) {
+            .Some(found) => .Some(found),
+            .None => required_member(q, b, accept),
+        },
+        .SetTest(x) => if x.kind is .In(false) | .SelfIn(false) && accept(x) { .Some(x) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The integers of a set in ascending order, or `.None` when there are more than `cap`.
+priv fn int_set_members(set: IntSet, cap: u64) -> Option<Vec<i64>> {
+    if set.len > cap { return .None }
+    let found: Vec<i64> = Vec.with_capacity(set.len)
+    if set.bits.len() != 0 {
+        for w in 0..set.bits.len() {
+            let rest = set.bits[w]
+            while rest != 0 {
+                found.push(set.min.wrapping_add((w * 64 + rest.trailing_zeros()).to_i64()))
+                rest &= rest - 1
+            }
+        }
+    } else {
+        for i in 0..set.keys.len() { if set.occ[i] != 0 { found.push(set.keys[i]) } }
+        found.sort_unstable()
+    }
+    .Some(move found)
+}
+
+/// Members of `set` as index keys: distinct and not NULL.
+priv fn member_keys(set: Membership, aff: Affinity, cap: u64) -> Option<Vec<Val>> {
+    if set.int_set.active {
+        // An index of another affinity can hold the number in a different form.
+        if !(aff is .Integer) { return .None }
+        let .Some(ints) = int_set_members(set.int_set, cap) else { return .None }
+        return .Some([Val.Int(n) for n in ints])
+    }
+    if !(aff is .Text) || !(set.probe_mode is .Direct) || set.errs.len() != 0 || set.index.len() > cap { return .None }
+    let found: Vec<Val> = []
+    for at in set.index.values_view() {
+        if at >= set.keys.len() || !is_text(set.keys[at]) { return .None }
+        found.push(set.keys[at])
+    }
+    .Some(move found)
+}
+
+/// The set that can name the rows of `q`, and the index by which it does. Without an index its members are rowids.
+@derive(Copy)
+priv struct MemberPath { priv set: u32, priv index: Option<u64> }
+
+priv fn member_path(s: Schema, q: Query, t: TableRef, name: str, index: Option<IndexPlan>) -> Option<MemberPath> {
+    let .Some(filter) = q.filter else { return .None }
+    if t.root < 2 || t.without_rowid || q.sets.len() == 0 || q.sources.len() > 1 || q.defer_key_err || q.defer_filter is .Some ||
+        (index is .Some(ix) && ix.unique_eq) { return .None }
+    let only_table = q.sources.len() == 1 && q.sources[0].hint is .Table
+    if q.sources.len() == 1 && q.sources[0].hint is .Force { return .None }
+    let rowid_set = required_member(q, filter) { x => q.sets[x.id].int_set.active && is_rowid_expr(q, t, x.probe) }
+    if rowid_set is .Some(x) { return .Some(MemberPath { set: x.id, index: .None }) }
+    if only_table || (index is .Some(ix) && !(ix.access is .All)) { return .None }
+    for i in 0..s.indexes.len() {
+        let ix = s.indexes[i]
+        if ix.root < 2 || ix.predicate.len != 0 || ix.layout.keys.is_empty() || !name_eq(ix.table, name) { continue }
+        let key = ix.layout.keys[0]
+        if key.coll is .Unknown || key.column.to_u64() >= t.cols.len { continue }
+        let on_key = required_member(q, filter) { x => q.exprs[x.probe.raw].kind is .Col(ci) && ci == key.column && q.sets[x.id].coll == key.coll }
+        if on_key is .Some(x) { return .Some(MemberPath { set: x.id, index: .Some(i) }) }
+    }
+    .None
+}
+
+/// The rowids to visit, ascending, when the set names at most a fraction of the table. Each row still has to pass the
+/// filter, and a rowid of the set can be missing from the table.
+priv fn member_rowids(mut p: Pager, s: Schema, q: Query, t: TableRef, path: MemberPath) -> Option<Vec<i64>> needs { std.sys.Fs } fails { Error } {
+    let few = estimate_table_rows(mut p, t.root)? / 4
+    let .Some(i) = path.index else { return int_set_members(q.sets[path.set].int_set, few) }
+    let ix = s.indexes[i]
+    let key = ix.layout.keys[0]
+    let aff = column_affinity(t, key.column)
+    let cap = std.num.min(probe_budget(p), few)
+    let .Some(keys) = member_keys(q.sets[path.set], aff, cap / 4) else { return .None }
+    let found: Vec<i64> = []
+    for value in keys {
+        let edge = Edge { value, inclusive: true }
+        let plan = IndexPlan { root: ix.root, arity: ix.layout.arity, access: .Bounded(key, aff, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }) }
+        index_rowids(mut p, plan, q.lits.view_of(), cap, mut found)?
+        if found.len() >= cap { return .None }
+    }
+    found.sort_unstable()
+    .Some(move found)
+}
