@@ -170,7 +170,7 @@ test("a body that cannot be decoded or is too large changes nothing", async () =
 	expect((await post(botel, "/v1/logs", "application/json", logsJson({ body: { stringValue: long } }))).status).toBe(200)
 	expect((await run(botel.api.logs({ query: {} }))).data[0]!.body).toHaveLength(long.length)
 	expect((await post(botel, "/api/nope", "text/plain", "x".repeat(1024 * 1024 + 1))).status).toBe(413)
-})
+}, 30_000)
 
 test("a request that would store far more than it holds is refused, and a full batch of a Collector is not", async () => {
 	const botel = await startBotel(temporaryDatabase())

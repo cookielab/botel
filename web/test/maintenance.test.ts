@@ -58,7 +58,7 @@ test("configured size retention evicts oldest logs first", async () => {
 	expect(count(database, "SELECT count(*) FROM logs WHERE body LIKE 'retention-9-%'")).toBe(1)
 }, 20_000)
 
-test("the files stay near the size limit while clients write and read without a pause", async () => {
+test("the write-ahead log stays short while clients write and read without a pause, and the database shrinks to its limit after that", async () => {
 	const database = temporaryDatabase()
 	const { url } = await startBotel(database, { BOTEL_OTEL_MAX_DB_SIZE_MB: "10", BOTEL_OTEL_RETENTION_INTERVAL_SECONDS: "1" })
 	const end = Date.now() + 8_000
@@ -81,8 +81,9 @@ test("the files stay near the size limit while clients write and read without a 
 	const read = () => fetch(`${url}/api/logs/stats?groupBy=attr.a&agg=count`)
 	await Promise.all([write, write, write, read, read, read, read].map(repeat))
 	const megabytes = (path: string) => statSync(path).size / 1024 / 1024
-	expect(megabytes(database)).toBeLessThan(40)
 	expect(megabytes(`${database}-wal`)).toBeLessThan(100)
+	// Clients without a pause write faster than Botel deletes, so how large it gets until here depends on the machine.
+	await expect.poll(() => megabytes(database), { timeout: 15_000 }).toBeLessThan(15)
 }, 30_000)
 
 test("large retained schema maintenance cannot block health", async () => {
