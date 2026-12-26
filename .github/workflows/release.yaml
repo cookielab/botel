@@ -149,5 +149,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          mise-tasks/release-notes "$VERSION" >"$RUNNER_TEMP/notes.md"
+          scripts/release-notes "$VERSION" >"$RUNNER_TEMP/notes.md"
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
