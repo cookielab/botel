@@ -595,7 +595,7 @@ priv fn fd_insert_head(cat: Catalog, ins: InsertProgram) -> Option<(TableId, Vec
     let t = cat.schema.tables[table.raw]
     let rules = cat.tables[table.raw]
     let primary = cat.trees[rules.primary.raw]
-    if t.autoincrement is .Some || t.generated.len() != 0 || rules.checks.len() != 0 { return .None }
+    if t.generated.len() != 0 || rules.checks.len() != 0 { return .None }
     if t.cols.len() == 0 || t.cols.len() > FD_MAX_COLS || primary.slots.len() > FD_MAX_COLS { return .None }
     for i in 0..ins.targets.len() {
         match ins.targets[i] {
@@ -729,6 +729,7 @@ priv fn fast_upsert_plan(cat: Catalog, ins: InsertProgram) -> Option<FastDml> {
     let t = cat.schema.tables[table.raw]
     let rules = cat.tables[table.raw]
     let primary = cat.trees[rules.primary.raw]
+    if t.autoincrement is .Some { return .None }
     let arm = up.arms[0]
     let (kind, unique_tree): (UpsertKind, TreeId) = if t.without_rowid {
         if !(primary.kind is .Clustered) || rules.secondaries.len() != 0 { return .None }

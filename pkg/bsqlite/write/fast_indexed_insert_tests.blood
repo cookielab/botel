@@ -1,0 +1,91 @@
+namespace bsqlite
+
+/// Runs one insert with its fast plan in `a` and as ordinary DML in `b`. Both must agree on the outcome and the counters.
+/// Returns whether the fast plan wrote the row.
+priv fn fx_both(mut a: Database, mut b: Database, sql: str, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = a.prepare(sql)?
+    let ran = try {
+        for i in 0..values.len { st.bind((i + 1).to_u32(), values[i].clone())? }
+        if fd_try(mut st, mut a)? { true } else { let _ = fd_step(mut st, mut a)?; false }
+    }
+    checked_finish(move st, mut a)?
+    let expected = try b.exec_params(sql, values)
+    assert ran.is_ok() == expected.is_ok()
+    assert a.changes() == b.changes() && a.last_insert_rowid() == b.last_insert_rowid()
+    ran is .Ok(true)
+}
+
+test "fast INSERT into indexed tables matches ordinary DML" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_memory_rw()?
+        defer Database.close(move a)
+        let b = Database.open_memory_rw()?
+        defer Database.close(move b)
+        // Small pages split often. The trigger is for deletes only, so inserts stay eligible.
+        let schema = """
+            PRAGMA page_size = 512;
+            CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT NOT NULL, b INTEGER, c REAL, UNIQUE(a, b));
+            CREATE INDEX t_c ON t(c DESC, a);
+            CREATE INDEX t_part ON t(b) WHERE c > 10 AND a LIKE 'k1%';
+            CREATE INDEX t_expr ON t(substr(a, 1, 3), octet_length(a), b);
+            CREATE TABLE gone(id);
+            CREATE TRIGGER t_delete AFTER DELETE ON t BEGIN INSERT INTO gone VALUES(old.id); END;
+            INSERT INTO t(a, b, c) VALUES('first', 0, 0);
+            """
+        let _ = a.exec(schema)?
+        let _ = b.exec(schema)?
+        b.session.pager.fast_paths = false
+        let insert = "INSERT OR IGNORE INTO t(a, b, c) VALUES(?1, ?2, ?3)"
+        assert fd_kind(mut a, insert)? == 8
+        let _ = a.exec("BEGIN")?
+        let _ = b.exec("BEGIN")?
+        let x: u64 = 7
+        let fast: u64 = 0
+        for i in 0..600 {
+            x = fd_next(x)
+            let key = OwnedVal.text("k${x % 40}${std.text.repeat("p", x % 30)}")
+            let number: OwnedVal = if x % 11 == 0 { .Null } else { .Int((x % 25).to_i64()) }
+            // A whole number is stored as an integer and must still index as REAL.
+            if fx_both(mut a, mut b, insert, [move key, move number, .Real((x % 23).to_f64())])? { fast += 1 }
+            if i == 300 {
+                let _ = a.exec("SAVEPOINT s; DELETE FROM t WHERE id % 3 = 0; ROLLBACK TO s; DELETE FROM t WHERE id > 200; RELEASE s")?
+                let _ = b.exec("SAVEPOINT s; DELETE FROM t WHERE id % 3 = 0; ROLLBACK TO s; DELETE FROM t WHERE id > 200; RELEASE s")?
+            }
+        }
+        assert fast > 300
+
+        // What ordinary DML has to decide: conflicts, NOT NULL, a rowid below the end, and records that overflow.
+        let plain = "INSERT INTO t(a, b, c) VALUES(?1, ?2, ?3)"
+        assert !fx_both(mut a, mut b, plain, [OwnedVal.text("first"), .Int(0), .Int(1)])?
+        assert !fx_both(mut a, mut b, plain, [.Null, .Int(0), .Int(1)])?
+        assert !fx_both(mut a, mut b, plain, [OwnedVal.text(std.text.repeat("long", 400)), .Int(1), .Int(99)])?
+        assert !fx_both(mut a, mut b, "INSERT INTO t(id, a, b) VALUES(?1, ?2, ?3)", [.Int(-5), OwnedVal.text("low"), .Int(1)])?
+        assert fx_both(mut a, mut b, "INSERT INTO t(id, a, b) VALUES(?1, ?2, ?3)", [.Int(5000), OwnedVal.text("high"), .Int(1)])?
+        assert fx_both(mut a, mut b, plain, [OwnedVal.text("next"), .Null, .Null])?
+        let _ = a.exec("COMMIT")?
+        let _ = b.exec("COMMIT")?
+
+        assert fd_ok(mut a)? && fd_ok(mut b)?
+        for query in [
+            "SELECT group_concat(id || a || ifnull(b, '-') || ifnull(c, '-')) FROM (SELECT * FROM t ORDER BY id)",
+            "SELECT group_concat(id || a) FROM (SELECT id, a FROM t INDEXED BY t_c ORDER BY c DESC, a, id)",
+            "SELECT group_concat(id) FROM (SELECT id FROM t INDEXED BY t_part WHERE c > 10 AND a LIKE 'k1%' ORDER BY b, id)",
+            "SELECT group_concat(id) FROM (SELECT id FROM t WHERE substr(a, 1, 3) = 'k12' ORDER BY id)",
+            "SELECT group_concat(name || seq) FROM sqlite_sequence",
+        ] { assert fd_same(mut a, mut b, query)? }
+    }
+}
+
+test "fast INSERT into indexed tables leaves rows with work to do to ordinary DML" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a, p REFERENCES p(id)); CREATE INDEX t_a ON t(a); CREATE TABLE seen(a)")?
+        let _ = db.exec("PRAGMA foreign_keys = ON; BEGIN")?
+        assert (try db.exec_params("INSERT INTO t VALUES(?1, ?2)", [.Int(1), .Int(9)])) is .Err(.Constraint)
+        let _ = db.exec("COMMIT; PRAGMA foreign_keys = OFF; CREATE TRIGGER t_insert AFTER INSERT ON t BEGIN INSERT INTO seen VALUES(new.a); END; BEGIN")?
+        let _ = db.exec_params("INSERT INTO t VALUES(?1, ?2)", [.Int(2), .Null])?
+        let _ = db.exec("COMMIT")?
+        assert b10e_read_i64(mut db, "SELECT a FROM seen")? == 2
+    }
+}

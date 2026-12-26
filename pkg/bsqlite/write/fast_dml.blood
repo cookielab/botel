@@ -17,6 +17,7 @@ namespace bsqlite
 priv enum FastDml {
     Insert(FastInsert),
     WrInsert(FastWrInsert),
+    IndexedInsert(FastIndexedInsert),
     Upsert(FastUpsert),
     Update(FastUpdate),
     UpdateChecked(Box<FastUpdateChecked>),
@@ -146,7 +147,8 @@ priv fn fast_dml_plan(cat: Catalog, prog: Program, units: [TriggerUnit]) -> Opti
         .Insert(ins) => {
             if ins.upsert is .Some { return fast_upsert_plan(cat, ins) }
             if fast_insert_plan(cat, prog) is .Some(plan) { return .Some(.Insert(move plan)) }
-            fast_wr_insert_plan(cat, ins)
+            if fast_wr_insert_plan(cat, ins) is .Some(plan) { return .Some(move plan) }
+            fast_indexed_insert_plan(cat, ins)
         }
         .Update(m) => {
             if fast_update_plan(cat, m) is .Some(plan) { return .Some(move plan) }
@@ -350,6 +352,10 @@ priv fn fd_route(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal
         .WrInsert(plan) => {
             let .Insert(ins) = prog.body else { return false }
             fast_wr_insert(mut s, plan, ins, values)?
+        }
+        .IndexedInsert(plan) => {
+            let .Insert(ins) = prog.body else { return false }
+            fast_indexed_insert(mut s, plan, ins, values)?
         }
         .Upsert(plan) => {
             let .Insert(ins) = prog.body else { return false }
