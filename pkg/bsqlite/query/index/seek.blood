@@ -229,7 +229,7 @@ priv fn seek_page_int_range(page: [u8], meta: u64, lo_v: i64, hi_v: i64) -> u64 
     pack_res(lo, hi, hi_ord)
 }
 
-priv fn seek_page_comp_int2(page: [u8], meta: u64, eq0: i64, lo_v: i64, hi_v: i64) -> u64 {
+priv fn seek_page_comp_int2(page: [u8], meta: u64, eq0: i64, lo_v: i64, hi_v: i64, target: [u8]) -> u64 {
     let u = page.len
     let count = meta & 0xffff
     let content = (meta >> 16) & 0xfffff
@@ -261,6 +261,17 @@ priv fn seek_page_comp_int2(page: [u8], meta: u64, eq0: i64, lo_v: i64, hi_v: i6
         let v0 = page_int_inline(page, start + hlen, t0, w0)
         if v0 != eq0 {
             if (v0 < eq0) != eq0_desc { lo = mid + 1 } else { hi = mid; hi_ord = 1 }
+        } else if (fl & SF_BLOB_EQ) != 0u8 {
+            // Only short, local BLOBs have a one-byte serial type. Resume the
+            // general comparison at the same bounds for other storage classes.
+            let t1 = page[start + 2]
+            if t1 < 12 || t1 >= 128 || (t1 & 1) != 0 { return pack_res(lo, hi, 4) }
+            let w1 = ((t1 - 12) >> 1).to_u64()
+            if w1 > rem - w0 || (hlen == 3 && w0 + w1 != rem) { return pack_res(lo, hi, 4) }
+            let off = start + hlen + w0
+            let ord = apply_desc(std.slice.cmp<u8>(page[off..(off + w1)], target), rng_desc)
+            if ord is .Less { lo = mid + 1 }
+            else { hi = mid; hi_ord = if ord is .Equal { 0 } else { 1 } }
         } else if !has_range {
             hi = mid; hi_ord = 0
         } else {
@@ -438,7 +449,7 @@ priv fn seek_descend(mut c: IndexCursor, mut p: Pager, start_pgno: u32, lits: [u
     let t_len = 0u64
     let t0 = 0u64
     let t_tail = 0u64
-    if m == 1u8 || m == 2u8 {
+    if m == 1u8 || m == 2u8 || (m == 5u8 && (fl & SF_BLOB_EQ) != 0u8) {
         let so = c.seek_t_off.to_u64()
         let sl = c.seek_t_len.to_u64()
         if so > lits.len || sl > lits.len - so {
@@ -448,7 +459,7 @@ priv fn seek_descend(mut c: IndexCursor, mut p: Pager, start_pgno: u32, lits: [u
         }
         t_off = so
         t_len = sl
-        if sl >= 8 {
+        if sl >= 8 && m != 5u8 {
             let w0 = std.bytes.load_u64_be(lits, so)
             let wt = std.bytes.load_u64_be(lits, so + sl - 8)
             if m == 1u8 {
@@ -492,7 +503,7 @@ priv fn seek_descend(mut c: IndexCursor, mut p: Pager, start_pgno: u32, lits: [u
             } else if m == 3u8 {
                 seek_page_int_eq(page, meta, eq0)
             } else if m == 5u8 {
-                seek_page_comp_int2(page, meta, eq0, lo_v, hi_v)
+                seek_page_comp_int2(page, meta, eq0, lo_v, hi_v, target)
             } else if m == 4u8 {
                 seek_page_int_range(page, meta, lo_v, hi_v)
             } else {

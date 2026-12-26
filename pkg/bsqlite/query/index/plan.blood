@@ -546,6 +546,7 @@ priv const SF_HAS_HI: u8 = 8u8
 priv const SF_HI_INC: u8 = 16u8
 priv const SF_HAS_RANGE: u8 = 32u8
 priv const SF_RNG_DESC: u8 = 64u8
+priv const SF_BLOB_EQ: u8 = 128u8
 
 priv const PF_DESC: u8 = 1u8
 priv const PF_ROWID1: u8 = 2u8
@@ -658,6 +659,21 @@ priv fn store_seek_plan(mut c: IndexCursor, pl: IndexPlan) {
             store_seek_plan_general(mut c, pl)
         }
         .Composite(s) => {
+            if s.eq_count == 2 && !s.has_range && s.like_byte == 0 &&
+                s.eq_affs[0] is .Integer && s.eq_affs[1] is .Blob && s.eq_keys[0].coll is .Binary && s.eq_keys[1].coll is .Binary &&
+                s.eq_vals[0] is .Lit(.Int(v)) && s.eq_vals[1] is .Lit(.LitBlob { off, len }) {
+                c.seek_mode = 5u8
+                c.seek_flags = SF_BLOB_EQ
+                if s.eq_keys[0].desc { c.seek_flags |= SF_DESC }
+                if s.eq_keys[1].desc { c.seek_flags |= SF_RNG_DESC }
+                c.seek_eq = v
+                c.seek_t_off = off
+                c.seek_t_len = len
+                c.seek_aff = .Integer
+                c.seek_col0 = s.eq_keys[0].column
+                c.seek_rng_col = s.eq_keys[1].column
+                return
+            }
             if s.like_byte == 0 && s.eq_count == 1 && !(s.eq_affs[0] is .Real) && s.eq_keys[0].coll is .Binary && s.eq_vals[0] is .Lit(.Int(v0)) {
                 let fl: u8 = if s.eq_keys[0].desc { SF_DESC } else { 0u8 }
                 if !s.has_range {
@@ -730,6 +746,12 @@ priv fn rebuild_seek_plan(c: IndexCursor) -> IndexPlan {
         sp.eq_keys[0] = IndexKey { column: c.seek_col0, coll: .Binary, desc }
         sp.eq_affs[0] = c.seek_aff
         sp.eq_vals[0] = .Lit(.Int(c.seek_eq))
+        if (fl & SF_BLOB_EQ) != 0u8 {
+            sp.eq_count = 2
+            sp.eq_keys[1] = IndexKey { column: c.seek_rng_col, coll: .Binary, desc: (fl & SF_RNG_DESC) != 0u8 }
+            sp.eq_affs[1] = .Blob
+            sp.eq_vals[1] = .Lit(.LitBlob { off: c.seek_t_off, len: c.seek_t_len })
+        }
         if sp.has_range {
             sp.range_key = IndexKey { column: c.seek_rng_col, coll: .Binary, desc: (fl & SF_RNG_DESC) != 0u8 }
             sp.range_aff = c.seek_rng_aff
