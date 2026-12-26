@@ -1,0 +1,53 @@
+namespace botel.server
+
+/// A weight in thousandths, as in Accept-Encoding: gzip;q=0.8.
+priv fn weight(parameter: str) -> u64 {
+    let q = parameter.trim()
+    if !q.starts_with("q=") { return 0 }
+    let value = q[2..]
+    if value is "1" | "1." | "1.0" | "1.00" | "1.000" { return 1000 }
+    if !value.starts_with("0.") || value.len() > 5 { return 0 }
+    std.num.parse_u64("${value[2..]}${"0".repeat(5 - value.len())}") ?? 0
+}
+
+/// Include repeated field lines. A named encoding takes precedence over *.
+priv fn encodings(req: http.Request) -> (u64, u64) {
+    let (gzip, identity, other): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
+    let lines = req.head.headers
+    let rx = req.rx.view_of()
+    while (try http.header_in(rx, lines, "accept-encoding")).ok() is .Some(span) {
+        let end = span.off + span.len
+        let text = http.text(rx, span.off.to_u64(), end.to_u64()) ?? ""
+        for part in std.text.ascii_lower_str(text).split(",") {
+            let item = part.split(";")
+            let q: u64 = match item.len() { 1 => 1000, 2 => weight(item[1]), _ => 0 }
+            match item[0].trim() {
+                "gzip" => gzip = .Some(std.num.min(gzip ?? 1000, q)),
+                "identity" => identity = .Some(std.num.min(identity ?? 1000, q)),
+                "*" => other = .Some(std.num.min(other ?? 1000, q)),
+                _ => (),
+            }
+        }
+        lines.len -= end - lines.off
+        lines.off = end
+    }
+    // Identity is acceptable by default, but has no explicit preference.
+    (gzip ?? other ?? 0, identity ?? if other == .Some(0) { 0 } else { 1 })
+}
+
+priv fn trace_response(req: http.Request, move response: http.Response) -> http.Response {
+    let size = response.body.as_bytes().len
+    // Bound the input to gzip so the largest answers never require a second large buffer.
+    if response.status != 200 || size < 64 * 1024 || size > SMALL_READ { return response }
+    let (gzip, identity) = encodings(req)
+    if gzip == 0 && identity == 0 { return http.Response.status(406).with_header("Vary", "Accept-Encoding") }
+    response = response.with_header("Vary", "Accept-Encoding")
+    if gzip < identity { return response }
+    // Local URLs usually have bandwidth to spare. The worker only knows the requested host.
+    let host = host_name(req.header("host") ?? "")
+    if identity > 0 && (is_local_name(host) || host.starts_with("127.") || host == "[::1]") { return response }
+    let packed = std.compress.gzip.compress_level(response.body.as_bytes(), 1)
+    if packed.len() >= size && identity > 0 { return response }
+    response.body = .Bytes(packed)
+    response.with_header("Content-Encoding", "gzip")
+}
