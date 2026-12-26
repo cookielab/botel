@@ -2874,7 +2874,7 @@ BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
     uint32_t out_bytes = 0u;
     int32_t out_status = BS_DRAIN_INELIGIBLE;
     uint32_t bflags = flags;
-    if (stmt->has_seen_row && stmt->readonly && on == BS_ROW_NONE &&
+    if (!db->locked && stmt->has_seen_row && stmt->readonly && on == BS_ROW_NONE &&
         (unsigned int)(stmt->ncol - 1) < BS_BATCH_MAX_COLS) {
         b = bs_ensure_batch(stmt);
         if (BS_LIKELY(b != NULL)) {
@@ -3016,13 +3016,13 @@ BS_COLD static int bs_step_err(sqlite3_stmt *stmt, int32_t rc) {
     return bs_record_err(stmt->db, stmt->handle, rc);
 }
 
-/* Serialized connections keep error state outside fast_flags. Only combine
- * binds and step for multi-parameter writes with no rows to drain. */
+/* Serialized connections keep error state outside fast_flags. Combine
+ * binds and step under the lock, leaving row delivery to the normal cursor. */
 static inline int bs_can_batch_locked(const sqlite3_stmt *stmt) {
     const sqlite3 *db = stmt->db;
     uint8_t flags = bs_fast_flags(db);
     return flags == 0 || (flags == BS_FLAG_LOCKED && stmt->nparam > 1 &&
-                          !stmt->readonly && stmt->ncol == 0 &&
+                          (stmt->readonly || stmt->ncol == 0) &&
                           !db->trapped && !db->poisoned && !db->errmsg_dirty);
 }
 

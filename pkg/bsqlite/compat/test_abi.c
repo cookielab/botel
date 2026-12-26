@@ -2256,7 +2256,7 @@ int main(void) {
         }
     }
 
-    /* Serialized writes send all parameters with the step under the db lock. */
+    /* Serialized statements send all parameters with the step under the db lock. */
     {
         sqlite3 *tdb = NULL;
         sqlite3_stmt *tst = NULL;
@@ -2277,11 +2277,21 @@ int main(void) {
         CHECK_EQ_INT((int)g_mock_bas_last_flags, 2);
         CHECK_EQ_INT((int)g_mock_bas_last_count, 4);
         CHECK_EQ_INT(sqlite3_finalize(tst), SQLITE_OK);
-        CHECK_EQ_INT(sqlite3_close(tdb), SQLITE_OK);
         g_mock_split_semi = 0;
-        g_mock_nparam = 1;
+        g_mock_nparam = 2;
         g_mock_ncol = 1;
         g_mock_ro = 1;
+        CHECK_EQ_INT(sqlite3_prepare_v2(tdb, "SELECT ?1 = ?2", -1, &tst, NULL), SQLITE_OK);
+        for (int i = 0; i < 2; i++) {
+            CHECK_EQ_INT(sqlite3_bind_int64(tst, 1, i), SQLITE_OK);
+            CHECK_EQ_INT(sqlite3_bind_blob(tst, 2, "key", 3, SQLITE_TRANSIENT), SQLITE_OK);
+            CHECK_EQ_INT(sqlite3_step(tst), SQLITE_ROW);
+            CHECK_EQ_INT((int)g_mock_bas_last_count, 2);
+            CHECK_EQ_INT(sqlite3_reset(tst), SQLITE_OK);
+        }
+        CHECK_EQ_INT(sqlite3_finalize(tst), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_close(tdb), SQLITE_OK);
+        g_mock_nparam = 1;
     }
 
     /* Pending-bind & deferred-reset trap/malformed-descriptor checks (NOMUTEX). */
