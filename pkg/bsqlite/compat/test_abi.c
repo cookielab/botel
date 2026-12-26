@@ -1260,6 +1260,12 @@ int32_t bsqlite_trusted_schema(uint64_t db, int32_t val, uint32_t force_expire, 
     return BSQLITE_OK;
 }
 
+int32_t bsqlite_progress(uint64_t db, uint64_t ctx) {
+    (void)db;
+    (void)ctx;
+    return BSQLITE_OK;
+}
+
 int32_t bsqlite_busy_timeout(uint64_t db, int64_t ms) {
     (void)db;
     if (g_trap == TRAP_BUSY_TIMEOUT) return BSQLITE_TRAP;
@@ -2248,6 +2254,34 @@ int main(void) {
                 }
             }
         }
+    }
+
+    /* Serialized writes send all parameters with the step under the db lock. */
+    {
+        sqlite3 *tdb = NULL;
+        sqlite3_stmt *tst = NULL;
+        g_mock_split_semi = 1;
+        g_mock_nparam = 4;
+        g_mock_ncol = 0;
+        g_mock_ro = 0;
+        g_mock_bas_calls = 0;
+        CHECK_EQ_INT(sqlite3_open_v2(":memory:", &tdb,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_prepare_v2(tdb, "INSERT INTO t VALUES(?,?,?,?)", -1, &tst, NULL), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_bind_int64(tst, 1, 42), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_bind_text(tst, 2, "text", -1, SQLITE_TRANSIENT), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_bind_double(tst, 3, 0.5), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_bind_null(tst, 4), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_step(tst), SQLITE_DONE);
+        CHECK_EQ_INT(g_mock_bas_calls, 1);
+        CHECK_EQ_INT((int)g_mock_bas_last_flags, 2);
+        CHECK_EQ_INT((int)g_mock_bas_last_count, 4);
+        CHECK_EQ_INT(sqlite3_finalize(tst), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_close(tdb), SQLITE_OK);
+        g_mock_split_semi = 0;
+        g_mock_nparam = 1;
+        g_mock_ncol = 1;
+        g_mock_ro = 1;
     }
 
     /* Pending-bind & deferred-reset trap/malformed-descriptor checks (NOMUTEX). */
