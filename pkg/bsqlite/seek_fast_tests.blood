@@ -2457,6 +2457,14 @@ test "index fast seek: unforced parameterized queries and rebuild_seek_plan colu
             if run is .Err(e) { fail e }
         }
 
+        let _ = db.exec("CREATE TABLE pairs(a INTEGER, b BLOB); CREATE INDEX pair ON pairs(a, b DESC); INSERT INTO pairs VALUES(1, x'00'), (1, x'00ff'), (1, x''), (2, x'00'), (1, zeroblob(5000))")?
+        let pair_sql = "SELECT rowid FROM pairs WHERE a = ? AND b = ?"
+        assert ix_rows(mut db, pair_sql, [.Int(1), .Blob([0])])? == "1\n"
+        assert ix_rows(mut db, pair_sql, [.Int(1), .Blob([0, 255])])? == "2\n"
+        assert ix_rows(mut db, pair_sql, [.Int(1), .Blob([])])? == "3\n"
+        assert ix_rows(mut db, pair_sql, [.Int(1), .Blob(Vec.filled(5000, 0u8))])? == "5\n"
+        assert ix_rows(mut db, pair_sql, [.Int(2), .Blob([0, 255])])? == ""
+
         // Verify store_seek_plan + rebuild_seek_plan preserve original column IDs across modes 1..=5.
         ix_write_leaf1("/col_rt.db", b"\x04\x03\x0f\x09\x61")?
         let pg = test_pager("/col_rt.db", 4)?
@@ -2493,6 +2501,19 @@ test "index fast seek: unforced parameterized queries and rebuild_seek_plan colu
         assert ic.seek_mode == 5u8
         assert match rebuild_seek_plan(ic).access {
             .Composite(rs) => rs.eq_keys[0].column == 13 && !rs.has_range,
+            _ => false,
+        }
+
+        let pair = sp0
+        pair.eq_count = 2
+        pair.eq_keys[1] = IndexKey { column: 4, coll: .Binary, desc: true }
+        pair.eq_affs[1] = .Blob
+        pair.eq_vals[1] = .Lit(.LitBlob { off: 2, len: 16 })
+        store_seek_plan(mut ic, IndexPlan { root: 2, arity: 2, access: .Composite(pair) })
+        assert ic.seek_mode != 0
+        assert match rebuild_seek_plan(ic).access {
+            .Composite(rs) => rs.eq_count == 2 && rs.eq_keys[1].column == 4 && rs.eq_keys[1].desc &&
+                rs.eq_vals[1] is .Lit(.LitBlob { off, len }) && off == 2 && len == 16,
             _ => false,
         }
 
