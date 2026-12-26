@@ -515,6 +515,8 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     if q.value_rows.len() > 1 && !(mode.destination is .Typed) {
         q.skip_proj = 0
     }
+    if p.fast_paths && (q.has_per_row_sub || run_ids.len > 0) &&
+        run_on_first_rows(mut p, mut q, t, s, mut env, run_ids, index, mode, mut rel, mut out)? is .Some(done) { return done }
     if q.has_per_row_sub {
         return run_correlated_rows(mut p, mut q, t, s, mut env, run_ids, index, mode, mut rel, mut out)?
     }

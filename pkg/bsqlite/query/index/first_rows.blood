@@ -21,6 +21,7 @@ priv fn order_walk(s: Schema, q: Query, t: TableRef, index: Option<IndexPlan>) -
     for i in 0..s.indexes.len() {
         let ix = s.indexes[i]
         if ix.root < 2 || ix.layout.keys.is_empty() || !name_eq(ix.table, q.sources[0].name) { continue }
+        if q.sources[0].hint is .Force(name) && !name_eq(name, ix.name) { continue }
         if ix.predicate.len != 0 && !partial_index_implied(s, ix, q, t) { continue }
         let plan = IndexPlan { tail: .Rowid, root: ix.root, arity: ix.layout.arity, access: .All }
         let exact = q.filter is .None
@@ -79,21 +80,30 @@ priv fn sampled_rows(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails 
     fail Error.Corrupt
 }
 
+/// Whether the rows of the result are the first ones in some order.
+priv fn wants_first_rows(q: Query, t: TableRef) -> bool {
+    q.limit is .Some(limit) && limit != 0 && q.order.len() != 0 && q.row_order is .None && q.group_by.len() == 0 && !q.distinct && !q.has_agg &&
+        !has_win(q) && !q.stream && q.having is .None && q.bad_limit is .None && !q.defer_key_err && q.defer_filter is .None &&
+        q.arms.len() == 0 && q.value_rows.len() == 0 && !has_clock_defaults(q, t)
+}
+
 /// The rowids of all rows that can be in the result of an ordered query with a limit, ascending. The caller still filters,
 /// sorts and cuts them, so the result is the same as from the whole table. `.None` when no index has the order, or when
 /// the walk passes too much of the table to be worth it. The plan names the index that was read.
 priv fn first_rows(mut p: Pager, s: Schema, q: Query, t: TableRef, index: Option<IndexPlan>) -> Option<(Vec<i64>, Plan)> needs { std.sys.Fs } fails { Error } {
-    let .Some(limit) = q.limit else { return .None }
-    if limit == 0 || q.order.len() == 0 || t.root < 2 || t.without_rowid || q.sources.len() != 1 || !(q.sources[0].hint is .Auto) ||
-        q.row_order is .Some || q.group_by.len() != 0 || q.distinct || q.has_agg || has_win(q) || q.stream || q.having is .Some ||
-        q.bad_limit is .Some || q.defer_key_err || q.defer_filter is .Some || q.has_per_row_sub || q.arms.len() != 0 ||
-        q.value_rows.len() != 0 || has_clock_defaults(q, t) { return .None }
+    if !wants_first_rows(q, t) || t.root < 2 || t.without_rowid || q.sources.len() != 1 || !(q.sources[0].hint is .Auto) || q.has_per_row_sub { return .None }
     if index is .Some(ix) && (ix.unique_eq || trim_index_order(s, q, t, ix, probe_budget(p)) is .Some) { return .None }
-    let want = limit.saturating_add(q.offset)
+    let want = (q.limit ?? 0).saturating_add(q.offset)
     let budget = std.num.max(64u64, sampled_rows(mut p, t.root)? / 16)
     if want >= budget { return .None }
     let .Some(walk) = order_walk(s, q, t, index) else { return .None }
+    let .Some((found, _)) = walk_order(mut p, q, t, walk, want, budget, !walk.exact)? else { return .None }
+    .Some((move found, index_plan(walk.plan)))
+}
 
+/// The first `want` rows of the walk that pass the filter, plus all that are equal to the last one, and whether these are
+/// all rows. `.None` after passing more than `budget` rows.
+priv fn walk_order(mut p: Pager, q: Query, t: TableRef, walk: OrderWalk, want: u64, budget: u64, check: bool) -> Option<(Vec<i64>, bool)> needs { std.sys.Fs } fails { Error } {
     let lits: [u8] = q.lits.view_of()
     let plan = walk.plan
     let c = IndexCursor.open_borrowed(p, plan.root, if walk.reverse { .None } else { .Some(plan) })
@@ -103,13 +113,18 @@ priv fn first_rows(mut p: Pager, s: Schema, q: Query, t: TableRef, index: Option
     let now: Vec<OwnedVal> = Vec.filled(walk.first + walk.colls.len(), OwnedVal.Null)
     let last: Vec<OwnedVal> = []
     let passed: u64 = 0
+    let all = false
     loop {
         let at: Option<u64> = .None
         if walk.reverse { at = c.prev(mut p, plan, lits)? } else { at = c.next(mut p, lits)? }
-        let .Some(i) = at else { break }
+        let .Some(i) = at else {
+            all = true
+            break
+        }
         let (ord, rowid) = c.entry(mut p, i, plan, lits, [], mut now)?
         if !(ord is .Equal) {
             if ord is .Greater == walk.reverse { fail .Corrupt }
+            all = true
             break
         }
         let .Some(id) = rowid else { fail .Corrupt }
@@ -123,7 +138,7 @@ priv fn first_rows(mut p: Pager, s: Schema, q: Query, t: TableRef, index: Option
         }
         passed += 1
         if passed > budget { return .None }
-        if !walk.exact && q.filter is .Some(fe) {
+        if check && q.filter is .Some(fe) {
             let .Some(hit) = seek_cell(mut p, t.root, id, mut b.page)? else { fail .Corrupt }
             let page = b.page.view_range(0, usable(p))
             let tail = load_row(mut p, page, hit.cell, q, mut b.rec, mut b.bytes)?
@@ -144,5 +159,102 @@ priv fn first_rows(mut p: Pager, s: Schema, q: Query, t: TableRef, index: Option
     }
     found.sort_unstable()
     for k in 1..found.len() { if found[k] == found[k - 1] { fail .Corrupt } }
-    .Some((move found, index_plan(plan)))
+    .Some((move found, all))
+}
+
+/// The conditions that only read the first table of `q`, with the columns numbered as in that table. Conditions on sets
+/// are left out, because `q` lends its sets to nobody here.
+priv fn driver_query(q: Query, t: TableRef, table: Table, joined: bool) -> Query {
+    let width = table.cols.len() + 1
+    let own = q.clone()
+    own.sources.truncate(1)
+    own.filter = .None
+    if q.filter is .Some(fe) {
+        let conjuncts: Vec<ExprId> = []
+        flatten_and(q, fe, mut conjuncts)
+        for e in conjuncts {
+            let from: Vec<u64> = []
+            if joined && (!collect_sources(q, t, q.sources.len(), e, mut from) || from.len() != 1 || from[0] != 0) { continue }
+            let by_set = for i in 0..q.exprs.len() { if q.exprs[i].kind is .SetTest(_) && expr_reaches(q, e, expr_id(i), 0) { break true } } else { false }
+            if by_set { continue }
+            own.filter = .Some(if own.filter is .Some(before) { push_node(mut own, .And(before, e)) } else { e })
+            while own.facts.len() < own.exprs.len() { own.facts.push(ExprFacts {}) }
+        }
+    }
+    if !joined { return own }
+    for i in 0..q.exprs.len() {
+        match q.exprs[i].kind {
+            .Col(ci) => own.exprs[i].kind = if ci.to_u64() >= width { .Lit(.Null) } else if ci == 0 { .Rowid } else { .Col(ci - 1) },
+            .CmpCol(x) => own.exprs[i].kind = if x.col.to_u64() >= width || x.col == 0 { .Lit(.Null) } else { .CmpCol(CmpCol { col: x.col - 1, ..x }) },
+            _ => (),
+        }
+    }
+    own
+}
+
+/// Run an ordered query with a limit on the first rows of its first table only, and on more of them until the limit is
+/// reached. This is for filters that need subqueries and for tables added by LEFT JOIN, which only the full query can
+/// check. All rows of the other tables are still there, so the first rows of the result do not change.
+priv fn run_on_first_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Option<Outcome> needs { std.sys.Fs } fails { Error } {
+    if !(mode.destination is .Typed) || !wants_first_rows(q, t) || rel.rows.len() != 0 || rel.order_keys.len() != 0 || q.sources[0].hint is .Table { return .None }
+    for i in 1..q.sources.len() { if !(q.sources[i].join is .Left) || !(q.sources[i].tvf_kind is .None) { return .None } }
+    // One condition that a join cannot check early keeps it from using any, and with them the rowids.
+    if ids.len != 0 {
+        let conditions: Vec<ExprId> = []
+        if q.filter is .Some(fe) { flatten_and(q, fe, mut conditions) }
+        for source in q.sources { if source.on is .Some(on) { flatten_and(q, on, mut conditions) } }
+        for e in conditions {
+            let from: Vec<u64> = []
+            if !collect_sources(q, t, q.sources.len(), e, mut from) { return .None }
+        }
+    }
+    let at = if ids.len == 0 { if t.root < 2 { return .None } else { s.table_index(q.sources[0].name) } } else { env.tables[ids[0]].outer }
+    let .Some(ti) = at else { return .None }
+    let table = s.tables[ti]
+    if table.without_rowid || table.root < 2 { return .None }
+    let limit = q.limit ?? 0
+    let count = limit.saturating_add(q.offset).saturating_mul(2).saturating_add(8)
+    let most = sampled_rows(mut p, table.root)? / 4
+    if count > most { return .None }
+
+    // Sets can be large, so they move along instead of being copied for each attempt.
+    let sets = std.mem.replace(mut q.sets, [])
+    let own = driver_query(q, t, table, ids.len != 0)
+    let own_t = if ids.len == 0 { t } else { table_ref_of(table) }
+    let own_index = if ids.len == 0 { index } else { choose_index(s, own, own_t)? }
+    let walk: Option<OrderWalk> = if own_index is .Some(ix) && ix.unique_eq { .None } else { order_walk(s, own, own_t, own_index) }
+    while count <= most && walk is .Some(path) {
+        let .Some((found, all)) = walk_order(mut p, own, own_t, path, count, count.saturating_mul(4), false)? else { break }
+        let part = q.clone()
+        part.sources[0].hint = .Auto
+        let has_null = false
+        let before: u64 = env.retained
+        let .Some(set) = try_build_int_set_with_key([Val.Int(id) for id in found], env.hash_key, mut has_null, mut env.retained) else { break }
+        // The run may leave other charges behind, such as the rows of a CTE.
+        let set_bytes = env.retained - before
+        defer { env.retained -= set_bytes }
+        part.sets = std.mem.replace(mut sets, [])
+        let earlier = part.sets.len()
+        let rowid = push_node(mut part, if ids.len == 0 { .Rowid } else { .Col(0) })
+        part.facts.push(ExprFacts { aff: .Integer, need: 1 })
+        let named = push_node(mut part, .SetTest(SetTest { probe: rowid, id: earlier.to_u32(), kind: .In(false) }))
+        part.facts.push(ExprFacts { need: 1 })
+        part.sets.push(Membership { keys: [], payload: [], index: std.SecureMap.with_key<Vec<u8>, u64>(env.hash_key), int_set: set, aff: .Integer, coll: .Binary, inner_first: false, hash_key: env.hash_key })
+        if part.filter is .Some(fe) {
+            part.filter = .Some(push_node(mut part, .And(named, fe)))
+            part.facts.push(ExprFacts { need: std.num.max(1u64, part.facts[fe.raw].need) })
+        } else { part.filter = .Some(named) }
+        let got = rel.clone()
+        let done = if part.has_per_row_sub { run_correlated_rows(mut p, mut part, t, s, mut env, ids, .None, mode, mut got, mut out)? }
+            else { run_plan(mut p, mut part, t, s, mut env, ids, .None, mode, mut got, mut out)? }
+        if all || std.num.max(got.rows.len(), got.ordered.slots.len()) >= limit {
+            rel = move got
+            return .Some(done)
+        }
+        part.sets.truncate(earlier)
+        sets = std.mem.replace(mut part.sets, [])
+        count = count.saturating_mul(4)
+    }
+    q.sets = move sets
+    .None
 }

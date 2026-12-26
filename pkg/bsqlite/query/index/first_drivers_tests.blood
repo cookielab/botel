@@ -1,0 +1,36 @@
+namespace bsqlite
+
+test "a page over LEFT JOIN or a filter with a subquery reads only its first rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        // Four rows share each value of a, every ninth is NULL.
+        let _ = db.exec("""
+            CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, body TEXT);
+            CREATE TABLE j(id INTEGER PRIMARY KEY, t INTEGER, v INTEGER);
+            CREATE INDEX t_a ON t(a DESC) WHERE b <> 'x'; CREATE INDEX t_ba ON t(b, a); CREATE INDEX j_t ON j(t);
+            INSERT INTO t WITH RECURSIVE i(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM i WHERE x < 4000)
+            SELECT x, iif(x % 9, x / 4, NULL), char(97 + x % 4), printf('%0200d', x) FROM i;
+            INSERT INTO j SELECT id, id * 3, a FROM t WHERE id <= 1300;
+            """)?
+        for (sql, reads) in [
+            ("SELECT t.id, j.v FROM t LEFT JOIN j ON j.t = t.id WHERE t.b <> 'x' ORDER BY t.a DESC, t.id LIMIT 20", 400u64),
+            ("SELECT t.id, j.v FROM t INDEXED BY t_a LEFT JOIN j ON j.t = t.id WHERE t.b <> 'x' AND j.v IS NULL ORDER BY t.a DESC, j.v, t.id LIMIT 9 OFFSET 5", 400u64),
+            ("SELECT id FROM t WHERE b = 'c' AND NOT EXISTS (SELECT 1 FROM j WHERE j.t = t.id) ORDER BY a DESC, id LIMIT 15", 400u64),
+            ("SELECT id, (SELECT v FROM j WHERE j.t = t.id) FROM t WHERE b <> 'x' ORDER BY a DESC, id LIMIT 15", 400u64),
+            // The rows are at the other end, so it takes more than one attempt.
+            ("SELECT t.id, j.v FROM t LEFT JOIN j ON j.t = t.id WHERE t.b <> 'x' AND t.id < 3700 AND j.v < 1200 ORDER BY t.a DESC, t.id LIMIT 5", 2000u64),
+            ("SELECT id FROM t WHERE b <> 'x' AND EXISTS (SELECT 1 FROM j WHERE j.t = t.id AND j.v < 3) ORDER BY a DESC, id LIMIT 5", 2000u64),
+            // The materialized rows of a CTE outlive an attempt.
+            ("WITH w AS MATERIALIZED (SELECT t, v FROM j WHERE v % 2) SELECT t.id FROM t WHERE b <> 'x' AND t.id NOT IN (SELECT t FROM w WHERE w.v > t.a - 900) ORDER BY a DESC, id LIMIT 5", 2000u64),
+        ] {
+            let page = "SELECT count(*) || ':' || group_concat(id) FROM ($sql)"
+            db.session.pager.fast_paths = false
+            let want = ex_cell(mut db, page)?
+            db.session.pager.fast_paths = true
+            let start = db.session.pager.requests
+            assert ex_cell(mut db, page)? == want
+            assert db.session.pager.requests - start < reads
+        }
+    }
+}

@@ -2777,7 +2777,17 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         let scan_mode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
         let scan_index = if q.filter is .Some { choose_index(s, q_scan, t)? } else { index }
         q_scan.has_per_row_sub = false
-        run_plan(mut p, mut q_scan, t, s, mut env, ids, scan_index, scan_mode, mut mat, mut msink)?
+        let named: Option<Vec<i64>> = .None
+        if p.fast_paths && ids.len == 0 && t.root >= 2 {
+            if member_path(s, q_scan, t, q_scan.sources[0].name, scan_index) is .Some(path) { named = member_rowids(mut p, s, q_scan, t, path)? }
+            if named is .None && first_rows(mut p, s, q_scan, t, scan_index)? is .Some((rows, _)) { named = .Some(move rows) }
+        }
+        if move named is .Some(rows) {
+            let found = accumulator_with_key(q_scan, false, env.hash_key)
+            let b = scan_buffers(p)
+            scan_rowids(mut p, rows.view_of(), q_scan, t, false, mut b, mut found, mut msink)?
+            finish(p.progress, q_scan, t, .RowidRange(RowRange {}), scan_mode, move found, mut mat, mut msink)?
+        } else { run_plan(mut p, mut q_scan, t, s, mut env, ids, scan_index, scan_mode, mut mat, mut msink)? }
     }
     let mat_charge: u64 = mat.retained
     if mat_charge > 0 { charge(mut env.retained, mat_charge)? }
