@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 clang -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION \
-    ../sqlite/vendor/sqlite3.c pkg/bsqlite/oracle/rows.c -lm -o "$tmp/rows"
+    ../pkg/sqlite/vendor/sqlite3.c pkg/bsqlite/oracle/rows.c -lm -o "$tmp/rows"
 blood build --dev bsqlitecli.main -o "$tmp/bsqlite"
 
 awk -v dir="$tmp" '
