@@ -3016,6 +3016,16 @@ BS_COLD static int bs_step_err(sqlite3_stmt *stmt, int32_t rc) {
     return bs_record_err(stmt->db, stmt->handle, rc);
 }
 
+/* Serialized connections keep error state outside fast_flags. Only combine
+ * binds and step for multi-parameter writes with no rows to drain. */
+static inline int bs_can_batch_locked(const sqlite3_stmt *stmt) {
+    const sqlite3 *db = stmt->db;
+    uint8_t flags = bs_fast_flags(db);
+    return flags == 0 || (flags == BS_FLAG_LOCKED && stmt->nparam > 1 &&
+                          !stmt->readonly && stmt->ncol == 0 &&
+                          !db->trapped && !db->poisoned && !db->errmsg_dirty);
+}
+
 BS_NOINLINE static int bs_step_slow(sqlite3_stmt *stmt) {
     if (!stmt) return SQLITE_MISUSE;
     sqlite3 *db = stmt->db;
@@ -3036,6 +3046,11 @@ BS_NOINLINE static int bs_step_slow(sqlite3_stmt *stmt) {
             if (locked) (void)pthread_mutex_unlock(&db->db_mtx.mtx);
             return frc;
         }
+    }
+    if (locked && (stmt->pending_flags & BS_PEND_BINDS) && bs_can_batch_locked(stmt)) {
+        int ret = bs_step_pending_fast(stmt, stmt->on_row);
+        bs_unlock(db);
+        return ret;
     }
     if (BS_UNLIKELY(stmt->pending_flags != 0)) {
         int frc = bs_flush_pending_stmt_locked(stmt);
@@ -3615,13 +3630,15 @@ BS_EXPORT int sqlite3_exec(sqlite3 *db, const char *sql, sqlite3_callback xCallb
 BS_NOINLINE static int bs_bind_null_slow(sqlite3_stmt *stmt, int idx) {
     if (BS_UNLIKELY(!stmt)) return SQLITE_MISUSE;
     sqlite3 *db = stmt->db;
-    if (bs_fast_flags(db) == 0 && !stmt->has_bind_dtors && !stmt->has_large_bind) {
+    bs_lock(db);
+    if (bs_can_batch_locked(stmt) && !stmt->has_bind_dtors && !stmt->has_large_bind) {
         int br = bs_pbind_try_scalar(stmt, idx, (uint8_t)BSQLITE_NULL, 0u);
-        if (br == 1) return SQLITE_OK;
-        if (br < 0) return -br;
+        if (br != 0) {
+            bs_unlock(db);
+            return br == 1 ? SQLITE_OK : -br;
+        }
     }
     bs_bind_dtor old_dtor = {NULL, NULL};
-    bs_lock(db);
     if (BS_UNLIKELY(db->trapped)) {
         bs_unlock(db);
         return SQLITE_INTERNAL;
@@ -3682,14 +3699,15 @@ BS_EXPORT int sqlite3_bind_null(sqlite3_stmt *stmt, int idx) {
 BS_NOINLINE static int bs_bind_i64_slow(sqlite3_stmt *stmt, int idx, sqlite3_int64 val) {
     if (!stmt) return SQLITE_MISUSE;
     sqlite3 *db = stmt->db;
-    if (bs_fast_flags(db) == 0 && !stmt->has_bind_dtors && !stmt->has_large_bind) {
+    bs_lock(db);
+    if (bs_can_batch_locked(stmt) && !stmt->has_bind_dtors && !stmt->has_large_bind) {
         int br = bs_pbind_try_scalar(stmt, idx, (uint8_t)BSQLITE_INTEGER, (uint64_t)(int64_t)val);
-        if (br == 1) return SQLITE_OK;
-        if (br < 0) return -br;
+        if (br != 0) {
+            bs_unlock(db);
+            return br == 1 ? SQLITE_OK : -br;
+        }
     }
-    uint8_t locked = db->locked;
     bs_bind_dtor old_dtor = {NULL, NULL};
-    if (locked) (void)pthread_mutex_lock(&db->db_mtx.mtx);
     int ret;
     if (BS_UNLIKELY(db->trapped)) {
         ret = SQLITE_INTERNAL;
@@ -3712,7 +3730,7 @@ BS_NOINLINE static int bs_bind_i64_slow(sqlite3_stmt *stmt, int idx, sqlite3_int
             ret = bs_stmt_err(stmt, rc);
         }
     }
-    if (locked) (void)pthread_mutex_unlock(&db->db_mtx.mtx);
+    bs_unlock(db);
     bs_run_dtor_entry(old_dtor);
     return ret;
 }
@@ -3745,15 +3763,17 @@ BS_EXPORT int sqlite3_bind_int(sqlite3_stmt *stmt, int idx, int val) {
 BS_NOINLINE static int bs_bind_dbl_slow(sqlite3_stmt *stmt, int idx, double val) {
     if (BS_UNLIKELY(!stmt)) return SQLITE_MISUSE;
     sqlite3 *db = stmt->db;
-    if (bs_fast_flags(db) == 0 && !stmt->has_bind_dtors && !stmt->has_large_bind) {
+    bs_lock(db);
+    if (bs_can_batch_locked(stmt) && !stmt->has_bind_dtors && !stmt->has_large_bind) {
         uint64_t bits = 0u;
         memcpy(&bits, &val, sizeof(bits));
         int br = bs_pbind_try_scalar(stmt, idx, (uint8_t)BSQLITE_FLOAT, bits);
-        if (br == 1) return SQLITE_OK;
-        if (br < 0) return -br;
+        if (br != 0) {
+            bs_unlock(db);
+            return br == 1 ? SQLITE_OK : -br;
+        }
     }
     bs_bind_dtor old_dtor = {NULL, NULL};
-    bs_lock(db);
     if (BS_UNLIKELY(db->trapped)) {
         bs_unlock(db);
         return SQLITE_INTERNAL;
@@ -3884,15 +3904,17 @@ BS_NOINLINE static int bs_bind_bytes_ex_slow(sqlite3_stmt *stmt, int idx, const 
         return SQLITE_MISUSE;
     }
     sqlite3 *db = stmt->db;
-    if (!is_zeroblob && bs_fast_flags(db) == 0 &&
+    bs_lock(db);
+    if (!is_zeroblob && bs_can_batch_locked(stmt) &&
         !stmt->has_bind_dtors && !stmt->has_large_bind && !bs_is_custom_dtor(xDel)) {
         int br = bs_pbind_try_bytes(stmt, idx, data, len,
                                     is_text ? (uint8_t)BSQLITE_TEXT : (uint8_t)BSQLITE_BLOB);
-        if (br == 1) return SQLITE_OK;
-        if (br < 0) return -br;
+        if (br != 0) {
+            bs_unlock(db);
+            return br == 1 ? SQLITE_OK : -br;
+        }
     }
     bs_bind_dtor old_dtor = {NULL, NULL};
-    bs_lock(db);
     int ret = bs_bind_bytes_locked(stmt, idx, data, len, is_text, is_zeroblob,
                                    data, xDel, &old_dtor);
     bs_unlock(db);
