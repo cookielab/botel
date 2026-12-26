@@ -73,7 +73,7 @@ depends = ["packages", "assets"]
 run = [
   "uname -m",
   "blood check",
-  "blood lint src sqlite bench",
+  "blood lint src pkg/sqlite bench",
   "blood test",
 ]
 

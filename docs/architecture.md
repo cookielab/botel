@@ -27,7 +27,7 @@ The same program and schema on both engines, with 12,800 spans:
 
 - Motel's size cap counts pages in use. `bsqlite` cannot merge its full-text index, so dead entries would push out live data. With the C library, both prototypes stayed bounded over 100 replacement rounds and passed `integrity_check`.
 - Queries, row decoding and transactions still use Blood's `sql` package. Moving to `bsqlite` later replaces one layer and the reclaim code.
-- SQLite 3.55.0. `sqlite/vendor/sqlite3.c` is the unchanged amalgamation, and Blood compiles it as one of the `c_sources` of `sqlite`.
+- SQLite 3.55.0. `pkg/sqlite/vendor/sqlite3.c` is the unchanged amalgamation, and Blood compiles it as one of the `c_sources` of `sqlite`.
 - Blood 0.0.23 doesn't cache the object of `sqlite3.c`, although it caches those of other C files. Its search for `__DATE__` and `__TIME__` gives up on a file that contains the words `ignored` and `diagnostic` and an `#ifdef` between the arguments of a call. So a build compiles SQLite twice and `blood test` four times. With nothing changed, a build takes 10 s instead of 1 s, and `blood test` 27 s instead of 8 s (arm64, Debian 13 in Docker).
 - Flags: `-O2 -DSQLITE_THREADSAFE=2 -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION`.
 
@@ -59,7 +59,8 @@ src/        package botel
   daemon/  mcp/  tui/
   sentry/     envelope parsing and mapping (4.1), errors in short (4.3)
   telemetry/  self-observation (2.1)
-sqlite/     package sqlite: FFI, pool, sql.Db layer
+pkg/        helper packages
+  sqlite/     FFI, pool, sql.Db layer
 bench/      package bench: ingest and retention benchmarks
 web/        pnpm package: API contract, app, end-to-end tests
 ```

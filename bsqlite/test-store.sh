@@ -7,23 +7,23 @@ trap 'rm -rf "$tmp"' EXIT
 BLOOD=$(mise which blood)
 export BLOOD
 compat=$PWD/bsqlite/pkg/bsqlite/compat
-mkdir -p "$tmp/sqlite/lib"
+mkdir -p "$tmp/pkg/sqlite/lib"
 cp -R workspace.blood package.blood package.lock src bench "$tmp/"
-cp sqlite/*.blood "$tmp/sqlite/"
+cp pkg/sqlite/*.blood "$tmp/pkg/sqlite/"
 # Replace only the native linkage in the temporary package. The vendor
 # directory is absent, so a changed manifest cannot silently test SQLite.
 sed '/common: Link {/,/^        }/c\
         common: Link { libs: ["botel_sqlite3", "m"], lib_dirs: ["lib"] }
-' sqlite/package.blood > "$tmp/sqlite/package.blood"
+' pkg/sqlite/package.blood > "$tmp/pkg/sqlite/package.blood"
 
 case $(uname -s) in
     Linux)
-        lib="$tmp/sqlite/lib/libbotel_sqlite3.so"
+        lib="$tmp/pkg/sqlite/lib/libbotel_sqlite3.so"
         ln -s "$lib" "$tmp/libsqlite3.so.0"
         export LD_LIBRARY_PATH="$tmp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         ;;
     Darwin)
-        lib="$tmp/sqlite/lib/libbotel_sqlite3.dylib"
+        lib="$tmp/pkg/sqlite/lib/libbotel_sqlite3.dylib"
         ln -s "$lib" "$tmp/libsqlite3.0.dylib"
         export DYLD_LIBRARY_PATH="$tmp${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
         ;;

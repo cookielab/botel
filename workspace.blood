@@ -1,5 +1,5 @@
 Workspace {
-    members: [".", "bench", "sqlite"]
+    members: [".", "bench", "pkg/sqlite"]
     grants: [
         Grant { via: ["log.otlp", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
         Grant { via: ["http", "schedule"], caps: [.Clock] }

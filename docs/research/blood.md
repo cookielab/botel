@@ -22,7 +22,7 @@ Researched 2026-12-22 against Blood 0.0.19 (`anomalyco/blood` at `dd1c870d`, rel
 - Probed on 0.0.23: `if x is .Some(y) { y.push(..) }` is refused if `x` is used afterwards, because `y` is a copy. Then change a clone and assign that: `let z = y.clone()`, change `z`, then `x = .Some(z)`.
 - Probed: a C pointer declared as a handle struct stops the program with `assertion_failed` when C returns null, also through an out-parameter. Declare it as `Option` where null is possible.
 - Probed on 0.0.23: a forked task cannot use `std.sys.Env` or another service that isn't `shareable`, also through a function that it calls. Read the environment before.
-- Probed on 0.0.23: a layer for a `shareable` service can own a channel, as `File.Open` in `sqlite/pool.blood` does, but it cannot borrow one through a parameter. The layer of a service that isn't `shareable` can, and one task can use it.
+- Probed on 0.0.23: a layer for a `shareable` service can own a channel, as `File.Open` in `pkg/sqlite/pool.blood` does, but it cannot borrow one through a parameter. The layer of a service that isn't `shareable` can, and one task can use it.
 - Probed on 0.0.23: `match` doesn't copy the payload of an enum that the function owns, also when an arm returns it. A payload of a borrowed one can be read, and the compiler asks for a `.clone()` to keep it.
 - Probed on 0.0.23: cancelling a task ends a request of `http.ClientFetch` that waits for an answer, and since 0.0.23 also `std.sys.Net.connect`, but not `std.sys.Dns`, which is `getaddrinfo` and can take 10 s. `log.otlp` allows 5 s for connecting and has no setting for it, but a layer around `std.sys.Net` can shorten that.
 - No way to embed files in a binary was found, so web assets ship beside it.
