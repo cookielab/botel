@@ -1,0 +1,29 @@
+namespace bsqlite
+
+test "correlated subqueries follow the outer values that change and repeat for those that do not" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE g(id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE m(id INTEGER PRIMARY KEY, g INTEGER, name TEXT);
+            INSERT INTO g VALUES(1, 'a'), (2, 'b'), (3, NULL), (4, 'a');
+            INSERT INTO m WITH RECURSIVE i(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM i WHERE x < 40) SELECT x, x % 4 + 1, char(97 + x % 3) FROM i;
+            """)?
+        for (sql, want) in [
+            // A set of integers, one of texts, and one that is empty for some groups. Each group sees 40 rows of m.
+            ("SELECT group_concat(n) FROM (SELECT count(*) AS n FROM g CROSS JOIN m ON m.id IN (SELECT id FROM m i WHERE i.g = g.id LIMIT 5) GROUP BY g.id)", "5,5,5,5"),
+            ("SELECT group_concat(n) FROM (SELECT count(*) AS n FROM g CROSS JOIN m ON m.name IN (SELECT i.name FROM g i WHERE i.id = g.id) GROUP BY g.id)", "13,14,13"),
+            ("SELECT group_concat(n) FROM (SELECT count(*) AS n FROM g CROSS JOIN m ON m.id NOT IN (SELECT id FROM m i WHERE i.g = g.id AND g.id > 2) GROUP BY g.id)", "40,40,30,30"),
+            // A scalar with a NULL, and values that go back to an earlier one.
+            ("SELECT group_concat(v) FROM (SELECT (SELECT ifnull(i.name, '-') FROM g i WHERE i.id = g.id) AS v FROM g CROSS JOIN m WHERE m.id < 3)", "a,a,b,b,-,-,a,a"),
+            ("SELECT group_concat(v) FROM (SELECT (SELECT count(*) FROM g i WHERE i.name = m.name) AS v FROM m WHERE m.id < 8)", "1,0,2,1,0,2,1"),
+            ("SELECT group_concat(v) FROM (SELECT EXISTS (SELECT 1 FROM m i WHERE i.g = g.id AND i.id > 38) AS v FROM g CROSS JOIN m WHERE m.id < 3)", "1,1,0,0,0,0,1,1"),
+            // The hidden rowid of an outer row, through a nested subquery too.
+            ("SELECT group_concat(v) FROM (SELECT (SELECT g.rowid * 10 + m.rowid) AS v FROM g CROSS JOIN m WHERE m.id < 3)", "11,12,21,22,31,32,41,42"),
+            ("SELECT group_concat(v) FROM (SELECT (SELECT (SELECT m.rowid)) AS v FROM g CROSS JOIN m WHERE m.id < 3 AND g.id < 3)", "1,2,1,2"),
+            // Not deterministic, so it has to run for each row.
+            ("SELECT count(DISTINCT v) > 30 FROM (SELECT (SELECT random() + g.id) AS v FROM g CROSS JOIN m WHERE g.id = 1)", "1"),
+        ] { assert ex_cell(mut db, sql)? == want }
+    }
+}

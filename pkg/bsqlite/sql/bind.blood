@@ -499,7 +499,7 @@ priv fn apply_outer_bind(mut q: Query, i: u64, ov: OuterBind) fails { Error } {
     q.uses_outer = true
     if !ov.from_trigger && ov.depth < q.min_non_trig_depth { q.min_non_trig_depth = ov.depth }
     if ov.depth < q.min_outer_depth { q.min_outer_depth = ov.depth }
-    if ov.parent_col != std.u32.MAX { q.outer_refs.push((ov.depth, ov.parent_col)) }
+    if ov.parent_col != std.u32.MAX { q.outer_refs.push((ov.depth, ov.parent_col)) } else { q.reads_outer_rowid = true }
     if q.sites.len() > 0 && ov.track_table is .Some(ti) {
         q.outer_track.push(OuterTrackSite { expr: i.to_u32(), table: ti, col: ov.track_col, aliased: ov.track_aliased })
     }

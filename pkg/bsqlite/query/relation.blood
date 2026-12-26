@@ -58,6 +58,9 @@ priv struct Scope {
     priv min_non_trig_depth: u32 = std.u32.MAX,
     priv min_outer_depth: u32 = std.u32.MAX,
     priv outer_refs: Vec<(u32, u32)> = [],
+    /// Whether a described query can give another result for equal `outer_refs`: it is not deterministic, matches a
+    /// full-text index, or reads the hidden rowid of an outer row.
+    priv unstable: bool = false,
     priv fragments: Vec<ReadFragment> = [],
     priv tracking: bool = false,
     priv resolved: Vec<BoundUse> = [],
