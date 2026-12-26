@@ -89,3 +89,31 @@ test "fast INSERT into indexed tables leaves rows with work to do to ordinary DM
         assert b10e_read_i64(mut db, "SELECT a FROM seen")? == 2
     }
 }
+
+test "indexed INSERT evaluates max(rowid) from the current table edge on every step" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT); CREATE INDEX by_k ON t(k); BEGIN")?
+        let sql = "INSERT INTO t(k, id) VALUES(?1, (SELECT max(coalesce(max(id), 0), 0) + 1 FROM t))"
+        let st = db.prepare(sql)?
+        let run = try {
+            for i in 1..4 {
+                st.bind(1, .Int(i.to_i64()))?
+                assert fd_try(mut st, mut db)?
+                assert db.last_insert_rowid() == i.to_i64()
+            }
+            let _ = db.exec("DELETE FROM t; INSERT INTO t VALUES(-5, 0)")?
+            st.bind(1, .Int(4))?
+            assert fd_try(mut st, mut db)?
+            assert db.last_insert_rowid() == 1
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT id FROM t INDEXED BY by_k WHERE k = 4")? == 1
+        assert fd_ok(mut db)?
+        for other in ["SELECT max(id) + 1 FROM t WHERE k = 0", "SELECT max(k) + 1 FROM t", "SELECT max(id) + 1 FROM t LIMIT 0"] {
+            assert fd_kind(mut db, "INSERT INTO t VALUES(($other), ?1)")? == 0
+        }
+    }
+}

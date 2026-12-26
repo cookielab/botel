@@ -5,15 +5,67 @@ priv const FD_MAX_INDEXES: u64 = 16
 
 /// Prepared single-row INSERT that appends to a rowid table with secondary
 /// indexes, including partial, expression and unique ones.
-priv struct FastIndexedInsert { table: TableId, defaults: Vec<OwnedVal> }
+priv struct FastIndexedInsert { table: TableId, defaults: Vec<OwnedVal>, edge: Option<Box<EdgeInsert>> }
+
+/// A single VALUES row with a scalar expression over max(rowid) in the rowid
+/// slot. The ordinary SELECT program stays intact for fallback.
+priv struct EdgeInsert { tuple: InsertProgram, expr: Query }
+
+priv fn edge_insert(cat: Catalog, ins: InsertProgram, src: Query, fragments: [ReadFragment]) -> Option<Box<EdgeInsert>> {
+    let .Table(table) = ins.target else { return .None }
+    if ins.returning is .Some || src.value_rows.len() != 1 || src.arms.len() != 0 || src.ctes.len() != 0 ||
+        src.subqueries.len() != 1 || fragments.len != 1 || src.value_rows[0].len() != ins.targets.len() { return .None }
+    let sub = src.subqueries[0]
+    if !(sub.kind is .ScalarValue) || sub.row_count != 0 || fragments[0].base != sub.base { return .None }
+    let fields: Vec<ValueField> = []
+    let found = false
+    for i in 0..ins.targets.len() {
+        let e = src.value_rows[0][i]
+        if ins.targets[i] is .Rowid && e == sub.target {
+            // Coerce the other slots as usual. Fill the rowid after the descent.
+            fields.push(.Literal(.Null))
+            found = true
+        } else {
+            let .Extension(n) = src.exprs[e.raw].kind else { return .None }
+            fields.push(.Slot(src.operands[n].slot))
+        }
+    }
+    if !found { return .None }
+    let t = cat.schema.tables[table.raw]
+    let q = fragments[0].query.clone()
+    if q.sources.len() != 1 || q.cols.len() != 1 || q.agg_args.len() != 1 || q.filter is .Some || q.having is .Some ||
+        q.group_by.len() != 0 || q.order.len() != 0 || q.has_limit || q.arms.len() != 0 || q.ctes.len() != 0 ||
+        q.subqueries.len() != 0 || q.operands.len() != 0 || has_win_syntax(q) { return .None }
+    let source = q.sources[0]
+    if !name_eq(source.name, t.name) || source.sql.len != 0 || !(source.tvf_kind is .None) || !(source.hint is .Auto) { return .None }
+    let agg = q.agg_args[0]
+    let .Some(arg) = agg.arg else { return .None }
+    if !(agg.func is .Max) || agg.filter is .Some || q.has_ordered_agg { return .None }
+    let view = writable_ref(t)
+    if (try bind_query(mut q, view)) is .Err || !is_rowid_expr(q, view, arg) { return .None }
+    // No other columns or volatile functions: a rejected append can run again.
+    for i in 0..q.exprs.len() {
+        if i == arg.raw.to_u64() { continue }
+        match q.exprs[i].kind {
+            .Lit(_) | .Agg(_) | .Bin(_) | .Neg(_) | .Positive(_) => (),
+            .Call(call) => if !(call.func is .Coalesce | .Greatest | .Least) { return .None },
+            _ => return .None,
+        }
+    }
+    let tuple = InsertProgram { target: ins.target, policy: ins.policy, targets: ins.targets.clone(), input: .Values,
+        returning: .None, tuples: ValueList { fields, expressions: [] } }
+    .Some(Box.new(EdgeInsert { tuple, expr: q }))
+}
 
 /// Where one index entry goes, found before anything changes. The entry is
 /// `InsertScratch.keys[start..end]`.
 @derive(Copy)
 priv struct IndexLanding { tree: TreeId, start: u64, end: u64, page: PageId, slot: u32, node: Node, ticket: Ticket }
 
-priv fn fast_indexed_insert_plan(cat: Catalog, ins: InsertProgram) -> Option<FastDml> {
-    let .Some((table, defaults)) = fd_insert_head(cat, ins) else { return .None }
+priv fn fast_indexed_insert_plan(cat: Catalog, ins: InsertProgram, fragments: [ReadFragment]) -> Option<FastDml> {
+    let edge = if ins.input is .Select(src) { edge_insert(cat, ins, src, fragments) } else { Option<Box<EdgeInsert>>.None }
+    let head = if edge is .Some(e) { fd_insert_head(cat, e.view().tuple) } else { fd_insert_head(cat, ins) }
+    let .Some((table, defaults)) = head else { return .None }
     let t = cat.schema.tables[table.raw]
     let rules = cat.tables[table.raw]
     if t.without_rowid || !(cat.trees[rules.primary.raw].kind is .Rowids) { return .None }
@@ -23,7 +75,7 @@ priv fn fast_indexed_insert_plan(cat: Catalog, ins: InsertProgram) -> Option<Fas
         if ix.slots.len() > FD_MAX_COLS || t.cols.len() + ix.expressions.len() > FD_MAX_COLS { return .None }
         if ix.unique is .Terms(n) && (n == 0 || n.to_u64() > ix.order.len() || !tr_order_is_prefix(ix, n)) { return .None }
     }
-    .Some(.IndexedInsert(FastIndexedInsert { table, defaults }))
+    .Some(.IndexedInsert(FastIndexedInsert { table, defaults, edge }))
 }
 
 /// Like `needs_events`, for a statement that only inserts and never replaces.
@@ -135,6 +187,14 @@ priv fn fast_indexed_insert(mut s: Session, fast: FastIndexedInsert, plan: Inser
             s.insert.mark = .None
             tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
         }
+    }
+    if fast.edge is .Some(computed) {
+        let q = computed.view().expr
+        let maximum: Val = if edge.last is .Some(n) { .Int(n) } else { .Null }
+        let row = RowView { table: writable_ref(t), payload: [], types: [], offsets: [], rowid: 0, values: [], aggs: [maximum] }
+        s.insert.tmp.clear()
+        let .Ok(.Int(id)) = try eval_expr(q, row, q.cols[0].expr, mut s.insert.tmp) else { return false }
+        hidden = .Some(id)
     }
     let autoinc = t.autoincrement is .Some
     let seq: SeqCache = .Unknown
