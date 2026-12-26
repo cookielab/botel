@@ -144,13 +144,12 @@ export const Waterfall = Html.component({
 			const rows = Tree.visibleRows(spans, ends, $.model.collapsed)
 			if (rows.length === 0) return $.model
 			const index = selected === null ? -1 : (indexes.get(selected) ?? -1)
-			// The ancestor that hides the selected span stands in for it.
-			const row = rows.findLastIndex((visible) => visible <= index)
+			const row = rows.rowOf(index)
 			const goTo = (target: number) => {
 				const to = Math.max(0, Math.min(rows.length - 1, target))
 				return $.evolve({
 					scrollTo: (last) => ({ target: VirtualListScrollTarget.Index({ index: to }), align: "nearest" as const, id: Number(last?.id ?? 0) + 1 }),
-				}).emit(WaterfallEvents.Selected({ spanId: spans[rows[to]!]!.spanId }))
+				}).emit(WaterfallEvents.Selected({ spanId: spans[rows.spanAt(to)]!.spanId }))
 			}
 			switch (key) {
 				case "ArrowDown":
@@ -169,14 +168,14 @@ export const Waterfall = Html.component({
 					return goTo(rows.length - 1)
 			}
 			if (row < 0) return goTo(0)
-			const at = rows[row]!
+			const at = rows.spanAt(row)
 			const { spanId } = spans[at]!
 			const isParent = ends[at]! > at + 1
 			const isCollapsed = $.model.collapsed.has(spanId)
 			if (key === "ArrowRight") return !isParent ? $.model : isCollapsed ? toggle(spanId) : goTo(row + 1)
 			if (isParent && !isCollapsed) return toggle(spanId)
 			const parent = parents[at]!
-			return parent < 0 ? $.model : goTo(rows.indexOf(parent))
+			return parent < 0 ? $.model : goTo(rows.rowOf(parent))
 		}
 
 		return WaterfallMessage.match(message, {
@@ -199,7 +198,7 @@ export const Waterfall = Html.component({
 		const marks = Tree.ticks(view, Math.max(2, Math.min(8, Math.floor(model.width / 100))))
 		const selectedIndex = selected === null ? undefined : indexes.get(selected)
 		// Where the keys go on from: the selected row, or the collapsed one that hides it.
-		const activeRow = selectedIndex === undefined ? -1 : rows.findLastIndex((index) => index <= selectedIndex)
+		const activeRow = selectedIndex === undefined ? -1 : rows.rowOf(selectedIndex)
 
 		const bar = (span: TraceSpanItem) => {
 			const start = span.startTime.getTime() - startedAt
@@ -335,13 +334,13 @@ export const Waterfall = Html.component({
 							tabindex: "0",
 							"aria-label": "Spans. Up and down move, left and right collapse and expand, plus and minus zoom",
 							// Only the rows in view are drawn.
-							"aria-activedescendant": virtualList.items.includes(activeRow) ? `span-${rows[activeRow]}` : undefined,
+							"aria-activedescendant": virtualList.items.includes(activeRow) ? `span-${rows.spanAt(activeRow)}` : undefined,
 						})
 						.class("min-h-0 flex-1 overflow-y-scroll [scrollbar-gutter:stable] focus-visible:-outline-offset-2")
 						.on("keydown", ({ key, ctrl, meta, alt }) => (!ctrl && !meta && !alt && KEYS.has(key) ? WaterfallMessage.PressedKey({ key }) : undefined), { preventDefault: true })
 						.children(
 							virtualList.list(h.div).attr("role", "rowgroup").children(
-								virtualList.items.map((item) => virtualList.item({ element: row(rows[item]!), index: item })),
+								virtualList.items.map((item) => virtualList.item({ element: row(rows.spanAt(item)), index: item })),
 							),
 						),
 			}),
