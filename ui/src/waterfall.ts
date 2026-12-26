@@ -44,11 +44,18 @@ export const treeOf = (spans: ReadonlyArray<TraceSpanItem>) => {
 	return { ends, parents }
 }
 
-/** The indices of the spans that no collapsed ancestor hides. */
+/** Map between visible rows and span indices. A collapsed ancestor stands in for any span it hides. */
 export const visibleRows = (spans: ReadonlyArray<TraceSpanItem>, ends: ReadonlyArray<number>, collapsed: ReadonlySet<string>) => {
+	if (collapsed.size === 0) {
+		return { length: spans.length, spanAt: (row: number) => row, rowOf: (index: number) => index }
+	}
 	const rows: Array<number> = []
 	for (let index = 0; index < spans.length; index = collapsed.has(spans[index]!.spanId) ? ends[index]! : index + 1) rows.push(index)
-	return rows
+	return {
+		length: rows.length,
+		spanAt: (row: number) => rows[row]!,
+		rowOf: (index: number) => rows.findLastIndex((visible) => visible <= index),
+	}
 }
 
 /** The services of a trace in the order in which they start, so each keeps its color while the trace grows. */

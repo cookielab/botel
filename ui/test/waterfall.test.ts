@@ -79,8 +79,11 @@ test("the active row for screen readers is one that is drawn", () =>
 		const play = yield* mount(nested, "template")
 		yield* play.expect(grid).toHaveAttribute("aria-activedescendant", "span-3")
 		yield* play.click(HtmlLocator.role("button", { name: "Collapse 1 span below" }))
+		yield* play.mounted(TrackTimeline, WaterfallMessage.Zoomed({ anchor: 0.5, factor: 0.5 }))
 		yield* play.expect(row("render")).toHaveAttribute("id", "span-2")
 		yield* play.expect(grid).toHaveAttribute("aria-activedescendant", "span-2")
+		yield* play.click(HtmlLocator.role("button", { name: "Expand 1 span below" }))
+		yield* play.expect(grid).toHaveAttribute("aria-activedescendant", "span-3")
 	})))
 
 test("zoom keeps its anchor, clips the bars and can be moved and reset", () =>
