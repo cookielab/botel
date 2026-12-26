@@ -22,7 +22,7 @@ mise doesn't install Blood's system dependencies: Xcode Command Line Tools on ma
 
 Blood keeps what it has built in `~/.cache/blood`, or in the folder that `BLOOD_CACHE_DIR` names. A clean `mise run ci` puts 740 MB there: 560 MB in `v1/ws/`, which has a store for every checkout, and 150 MB in `objs/`, which all of them share.
 
-- Blood keeps `objs/` below 10 GiB, or as many as `BLOOD_CACHE_MAX_GB` says. `blood cache prune --max-gb 0` empties it, and also deletes a part of the store of the checkout that it runs in and the downloaded packages. `mise run packages` brings those back.
+- Blood keeps `objs/` below 10 GiB, or as many as `BLOOD_CACHE_MAX_GB` says. `blood cache prune --max-gb 0` empties it, and also deletes a part of the store of the checkout that it runs in and the downloaded packages. `mise run deps:blood` brings those back.
 - **Nothing frees the rest of `v1/ws/`.** Delete the folder of a checkout that is gone. This names the checkout of each: `grep -oH '"physical_path":"[^"]*"' ~/.cache/blood/v1/ws/*/origin`.
 - If others may write to `~/.cache/blood`, Blood says so and uses `/tmp` instead, which can be in memory. Versions before 0.0.23 could create it like that. `chmod go-w ~/.cache/blood` corrects it.
 - Those versions kept their stores in `.blood/` in the checkout. Blood no longer reads them, so they can go.
@@ -39,14 +39,14 @@ For SQLite's own checks as well, add `-DSQLITE_DEBUG`, `-DSQLITE_ENABLE_API_ARMO
 
 Other packages need more:
 
-- `src/server` fails until `build/web` exists. `mise run assets` makes it.
+- `src/server` fails until `build/web` exists. `mise run build:assets` makes it.
 - `src/store` needs SQLite without `-DSQLITE_DEBUG` on a slow machine. With it, "live rows survive when only entries of deleted rows exceed the size limit" fails on the arm64 machine with `sql.Error.Timeout`, because a statement takes longer than its deadline of 8 s. It passes on the faster amd64 one, and here with a longer `deadline` in `pkg/sqlite/pool.blood`.
 - `src/store` needs 4.2 GB of memory.
 - `src/store` always exits with 2, because two property tests run only in the VM. Nothing failed if the last line says `failed=0` and `refused=2`.
 
 ## Archive
 
-`mise run archive` packs `build/botel-<version>-linux-<arch>.tar.gz` for the architecture that it runs on. A program needs the glibc that it was linked with, or a newer one, so on a newer system than Debian 13 the task refuses. CI builds the one for amd64 and keeps it for 7 days. This builds one from the last commit, in the same image:
+`mise run release:archive` packs `build/botel-<version>-linux-<arch>.tar.gz` for the architecture that it runs on. A program needs the glibc that it was linked with, or a newer one, so on a newer system than Debian 13 the task refuses. CI builds the one for amd64 and keeps it for 7 days. This builds one from the last commit, in the same image:
 
 ```sh
 mkdir -p build
@@ -54,7 +54,7 @@ git archive HEAD | docker run -i --rm -v "$(command -v mise)":/usr/local/bin/mis
   node:26-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a bash -ec '
     mkdir /botel && cd /botel && tar -x
     apt-get update && apt-get install -y --no-install-recommends clang lld
-    mise trust && mise run archive && cp build/botel-*.tar.gz /out/'
+    mise trust && mise run release:archive && cp build/botel-*.tar.gz /out/'
 ```
 
 `tests/archive.sh` uses an archive in an empty container:
@@ -66,7 +66,7 @@ docker run --rm -v "$PWD":/botel:ro debian:trixie-slim bash -c '/botel/tests/arc
 ## Release
 
 1. Raise `VERSION` in `src/server/server.blood` and wait until CI has passed on `main`.
-2. Read what `mise run release-notes <version>` prints.
+2. Read what `mise run release:notes <version>` prints.
 3. Run the workflow [Release](https://github.com/cookielab/botel/actions/workflows/release.yaml) on `main`, there or with `gh workflow run release.yaml`.
 
 It builds and uses the archive and the image on both architectures, pushes the image to Docker Hub, Amazon ECR Public and GitHub, and then creates the tag and the release. If it fails, run it again. [The spec](specs/5.1-releases.md) says more. The names of the secrets are `DOCKERHUB_USERNAME`, `DOCKERHUB_PASSWORD` and `AWS_ROLE_ARN`.

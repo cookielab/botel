@@ -10,7 +10,7 @@ export default defineConfig({
 		{ name: "woff2-only", enforce: "pre", transform: (code, id) => (id.endsWith(".css") ? code.replace(/, *url\([^)]*\.woff\) *format\(["']woff["']\)/g, "") : undefined) },
 	],
 	server: { proxy: { "/api": botel, "/openapi.json": botel } },
-	// `mise run assets` empties the directory, because it puts more than the app there.
+	// `mise run build:assets` empties the directory, because it puts more than the app there.
 	build: {
 		outDir: "../build/web",
 		emptyOutDir: false,

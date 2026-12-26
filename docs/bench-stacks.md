@@ -6,7 +6,7 @@ On Linux, use the [Botel build tools](../README.md#build-from-source),
 local Docker Compose and readable [cgroup v2 counters](https://docs.kernel.org/admin-guide/cgroup-v2.html).
 
 ```sh
-mise run bench-stacks
+mise run bench:stacks
 ```
 
 This builds Botel, installs [Motel's locked packages](../bench/motel/package-lock.json)
@@ -23,10 +23,10 @@ Previous runs stay in place. A failed or interrupted run can leave a partial CSV
 
 - Append `traces`, `logs`, `metrics` or `mixed` to run a single workload.
 - Set `BENCH_ROUNDS` to a positive integer to change the number of rounds.
-  `BENCH_ROUNDS=1 mise run bench-stacks metrics` is a quick check. With
+  `BENCH_ROUNDS=1 mise run bench:stacks metrics` is a quick check. With
   only 16 timed writes per server, p95 and p99 both equal the slowest write.
 - For comparisons, use the same idle host, CPU set, workloads and round
-  count. On the board below, use `BENCH_CPUSET=4-7 mise run bench-stacks`
+  count. On the board below, use `BENCH_CPUSET=4-7 mise run bench:stacks`
   to pin both the Node client and containers. This option needs `taskset`.
   Choose cores available on your machine or leave the variable unset.
   Compare the saved summaries, then check the CSV for individual slow
@@ -47,7 +47,7 @@ The earlier JSON timings are a separate baseline.
 
 ### Mixed stack CPU and RAM
 
-Run `mise run bench-stacks mixed` to compare Botel, Grafana LGTM and the
+Run `mise run bench:stacks mixed` to compare Botel, Grafana LGTM and the
 three Victoria services together. The client sends 20 cycles of one batch
 each of spans, logs and metrics, in that order. Each trial writes 30,720
 records, then runs the trace lookup, span search, log search and metric
@@ -215,5 +215,5 @@ or persistence across restarts.
 On 2026-12-25 the host ran Linux 6.18.68 arm64, Docker 29.10.2,
 Compose 5.8.1 and Node.js 26.15.1. Botel was built from `a1653e5` with
 Blood 0.0.23. The board has two types of CPU core. We used
-`BENCH_CPUSET=4-7 mise run bench-stacks` to keep the client and containers
+`BENCH_CPUSET=4-7 mise run bench:stacks` to keep the client and containers
 on the four Cortex-A76 cores.

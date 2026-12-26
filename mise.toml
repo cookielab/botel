@@ -6,18 +6,54 @@ pnpm = "12.26.0"
 [task_config]
 includes = ["scripts"]
 
-[tasks.packages]
+# --- Dependencies (internal) ---
+
+[tasks."deps:blood"]
+hide = true
 description = "Fetch the locked Blood packages"
 run = "blood pkg fetch"
 
-[tasks.web-packages]
+[tasks."deps:ui"]
+hide = true
 description = "Install the locked packages of ui/"
 dir = "ui"
+sources = ["package.json", "pnpm-lock.yaml"]
+outputs = ["node_modules/.modules.yaml"]
 run = "pnpm install --frozen-lockfile"
 
-[tasks.assets]
+[tasks."deps:motel"]
+hide = true
+description = "Install the locked Motel benchmark dependencies"
+sources = ["bench/motel/package.json", "bench/motel/package-lock.json"]
+outputs = ["bench/motel/node_modules/.package-lock.json"]
+run = "npm ci --prefix bench/motel --ignore-scripts --no-audit --no-fund --prefer-offline"
+
+# --- Build ---
+
+[tasks."build:assets"]
+hide = true
 description = "Build the web app and the other files that the server reads from build/web"
-depends = ["web-packages"]
+depends = ["deps:ui"]
+sources = [
+  "ui/package.json",
+  "ui/pnpm-lock.yaml",
+  "ui/tsconfig.json",
+  "ui/index.html",
+  "ui/vite.config.ts",
+  "ui/src/**/*",
+  "skills/botel-debug/SKILL.md",
+  "skills/botel-debug/references/effect.md",
+  "docs/blood-apps.md",
+  "docs/sentry-apps.md",
+]
+outputs = [
+  "build/web/index.html",
+  "build/web/openapi.json",
+  "build/web/debug.md",
+  "build/web/effect.md",
+  "build/web/blood.md",
+  "build/web/sentry.md",
+]
 run = [
   "rm -rf build/web",
   "cd ui && pnpm run build",
@@ -30,12 +66,25 @@ run = [
 
 [tasks.build]
 description = "Build build/botel and the files it serves"
-depends = ["packages", "assets"]
+depends = ["deps:blood", "build:assets"]
+sources = ["src/**/*", "pkg/**/*", "package.blood", "package.lock", "workspace.blood"]
+outputs = ["build/botel"]
 run = ["mkdir -p build", "blood build botel.main -o build/botel"]
 
-[tasks.web]
-description = "Typecheck ui/ and run its tests against build/botel, some of them in the browser that Playwright pins. WEB_SHARD=1/2 runs half of them"
-depends = ["web-packages"]
+# --- Tests & CI ---
+
+[tasks."test:blood"]
+description = "Check, lint and test the Blood code"
+depends = ["deps:blood", "build:assets"]
+run = [
+  "blood check",
+  "blood lint src pkg/sqlite bench",
+  "blood test",
+]
+
+[tasks."test:ui"]
+description = "Typecheck ui/ and run its tests against build/botel (WEB_SHARD=1/2 shards Vitest)"
+depends = ["build", "deps:ui"]
 dir = "ui"
 run = [
   "pnpm typecheck",
@@ -43,49 +92,37 @@ run = [
   "pnpm test --exclude test/bloodApp.test.ts ${WEB_SHARD:+--shard=$WEB_SHARD}",
 ]
 
-# By itself, because it compiles an app on all cores, and the tests of `web` have limits of time.
-[tasks.guide-app]
+# Separate from test:ui because compiling a Blood app saturates all cores and can trip UI test timeouts.
+[tasks."test:guide-app"]
 description = "Build the app in the guide for Blood apps and run it against build/botel"
-depends = ["web-packages"]
+depends = ["build", "deps:ui"]
 dir = "ui"
 run = "pnpm test bloodApp"
 
+[tasks.ci]
+description = "Run every gate (CI runs these in parallel jobs)"
+run = [
+  { task = "test:blood" },
+  { task = "build" },
+  { task = "test:smoke" },
+  { task = "test:ui" },
+  { task = "test:guide-app" },
+]
+
+# --- Benchmarks ---
+
 [tasks.bench]
-description = "Measure ingest and search, and check that a hundred rounds of retention leave nothing behind"
-depends = ["packages"]
+description = "Measure ingest and search, and check 100 rounds of retention"
+depends = ["deps:blood"]
 run = ["mkdir -p build", "blood build bench.main -o build/bench", "build/bench"]
 
-[tasks.motel-packages]
-description = "Install the locked Motel benchmark dependencies"
-run = "npm ci --prefix bench/motel --ignore-scripts --no-audit --no-fund --prefer-offline"
-
-[tasks.bench-motel]
+[tasks."bench:motel"]
 description = "Compare Botel and Motel ingest and search over HTTP"
-depends = ["build", "motel-packages"]
+depends = ["build", "deps:motel"]
 tools = { bun = "1.5.0" }
 run = 'PATH="$PWD/bench/motel/node_modules/.bin:$PATH" node bench/motel.mts'
 
-[tasks.bench-stacks]
+[tasks."bench:stacks"]
 description = "Benchmark OTLP latency, throughput, CPU and RAM in Docker Compose"
-depends = ["build", "motel-packages"]
+depends = ["build", "deps:motel"]
 run = '${BENCH_CPUSET:+taskset -c "$BENCH_CPUSET"} node bench/stacks.mts'
-
-[tasks.blood]
-description = "Check, lint and test the Blood code"
-depends = ["packages", "assets"]
-run = [
-  "uname -m",
-  "blood check",
-  "blood lint src pkg/sqlite bench",
-  "blood test",
-]
-
-[tasks.ci]
-description = "Run every gate. CI runs the same ones beside each other"
-run = [
-  { task = "blood" },
-  { task = "build" },
-  { task = "smoke" },
-  { task = "web" },
-  { task = "guide-app" },
-]

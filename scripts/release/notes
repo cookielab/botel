@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Print the notes of a release that has no tag yet: mise run release-notes 1.2.3"
+#MISE description="Print the notes of a release that has no tag yet: mise run release:notes 1.2.3"
 set -euo pipefail
 version="$1"
 
