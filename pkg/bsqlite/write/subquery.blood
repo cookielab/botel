@@ -598,6 +598,45 @@ priv fn match_deferred_filter(mut p: Pager, cat: Catalog, t: Table, alias: Optio
     }
 }
 
+/// Prove the index at `root` complete before its entries decide what a write visits.
+priv fn mu_certify_root(mut p: Pager, cat: Catalog, table: TableId, root: u32, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if facts.trusted { return }
+    for sid in cat.tables[table.raw].secondaries {
+        let ix = cat.trees[sid.raw]
+        if ix.root.raw == root { mu_certify_index(mut p, cat, table, ix, mut facts, mut tmp)? }
+    }
+}
+
+/// 1 MiB of rowids.
+priv const MAX_RANGE_ROWS: u64 = 131_072
+
+/// The rowids, ascending, that an integer range in WHERE leaves of an index. The subqueries of the filter are not resolved
+/// yet, so they take no part. A scan runs a correlated one for every row, so then any range is better. Otherwise it has to
+/// be a small part of the table.
+priv fn mu_range_rowids(mut p: Pager, cat: Catalog, table: TableId, alias: Option<str>, base_q: Query, correlated: bool,
+                   mut facts: Evidence, mut tmp: TreeWork) -> Option<Vec<i64>> needs { std.sys.Fs } fails { Error } {
+    let t = cat.schema.tables[table.raw]
+    let q = base_q.clone()
+    if q.sources.len() == 0 { bind_write_resolved(mut q, t, alias)? }
+    let .Some((tree, range)) = mu_pick_range(cat, p, table, q, facts) else { return .None }
+    let ix = cat.trees[tree.raw]
+    let .Column(column) = ix.slots[0] else { return .None }
+    let bounds = Bounds { lo: .None, hi: .None, equal: false }
+    if range.lo is .Some(b) { bounds.lo = .Some(Edge { value: .Int(b.value), inclusive: b.inclusive }) }
+    if range.hi is .Some(b) { bounds.hi = .Some(Edge { value: .Int(b.value), inclusive: b.inclusive }) }
+    let key = IndexKey { column: column.raw, coll: .Binary, desc: false }
+    let arity = for db_ix in cat.schema.indexes { if db_ix.root == ix.root.raw { break db_ix.layout.arity } } else { return .None }
+    let plan = IndexPlan { root: ix.root.raw, arity, access: .Bounded(key, .Integer, bounds) }
+    let cap = if correlated { MAX_RANGE_ROWS } else { std.num.min(probe_budget(p), estimate_table_rows(mut p, t.root)? / 4) }
+    let found: Vec<i64> = []
+    index_rowids(mut p, plan, [], cap, mut found)?
+    if found.len() >= cap { return .None }
+    // Only now is the index worth proving. Nothing has been decided by it so far.
+    mu_certify_root(mut p, cat, table, ix.root.raw, mut facts, mut tmp)?
+    found.sort_unstable()
+    .Some(move found)
+}
+
 /// Freeze WHERE eligibility before any mutation: seek an authoritative
 /// `WITHOUT ROWID` primary-key prefix or a trusted/certified secondary-index
 /// equality prefix when available, else scan the primary table, resolving only
@@ -697,31 +736,31 @@ priv fn collect_deferred_targets(mut p: Pager, cat: Catalog, table: TableId, ali
     let defaults = ss_defaults_at(t, p.sql.now_ns)?
     let c = open_cursor(p, primary, .Current, .Asc)
     let at = first(mut p, primary, mut c)?
-    if at is .Some(pos) && p.fast_paths && base_q.filter is .Some && !has_corr_filter && !t.without_rowid {
-        // The set in the filter is the same for every row, so its members can name the rows.
-        let row = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut e.decode)?
-        let filter = resolve_dml_subset_with_key(mut p, cat, t, alias, base_q, row, mut cache, true, in_filter, hash_key)?
-        let tref = TableRef { root: t.root, ..writable_ref(t) }
-        let path = member_path(cat.schema, filter, tref, t.name, .None)
-        if path is .Some(MemberPath { index: .Some(i), .. }) && !facts.trusted {
-            let root = cat.schema.indexes[i].root
-            for sid in cat.tables[table.raw].secondaries {
-                let ix = cat.trees[sid.raw]
-                if ix.root.raw == root { mu_certify_index(mut p, cat, table, ix, mut facts, mut tmp)? }
+    if at is .Some(pos) && p.fast_paths && base_q.filter is .Some && !t.without_rowid {
+        let named: Option<Vec<i64>> = .None
+        if !has_corr_filter {
+            // The set in the filter is the same for every row, so its members can name the rows.
+            let row = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut e.decode)?
+            let filter = resolve_dml_subset_with_key(mut p, cat, t, alias, base_q, row, mut cache, true, in_filter, hash_key)?
+            let tref = TableRef { root: t.root, ..writable_ref(t) }
+            if member_path(cat.schema, filter, tref, t.name, .None) is .Some(path) {
+                if path.index is .Some(i) { mu_certify_root(mut p, cat, table, cat.schema.indexes[i].root, mut facts, mut tmp)? }
+                named = member_rowids(mut p, cat.schema, filter, tref, path)?
             }
+            resolved_filter = .Some(move filter)
         }
-        if path is .Some(found) && member_rowids(mut p, cat.schema, filter, tref, found)? is .Some(rowids) {
+        if named is .None { named = mu_range_rowids(mut p, cat, table, alias, base_q, has_corr_filter, mut facts, mut tmp)? }
+        if move named is .Some(rowids) {
             for id in rowids {
                 let .Some(data) = tr_rowid_path(mut p, primary, id, mut tmp.path)? else { continue }
                 load_payload(mut p, .Current, data, mut e.decode.bytes)?
                 let old = mu_decode(primary, t, defaults.view_of(), id, mut e.decode)?
-                if !mu_matches(filter, t, old, mut e.result, live_sql(p))? { continue }
+                if !match_deferred_filter(mut p, cat, t, alias, base_q, old, has_corr_filter, mut resolved_filter, mut cache, in_filter, hash_key, mut e.result)? { continue }
                 mu_locator(primary, old, mut e.row)?
                 spool_row(mut p.work, mut work.targets, e.row.view_of())?
             }
             return
         }
-        resolved_filter = .Some(move filter)
     }
     while at is .Some(pos) {
         let row = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut e.decode)?
