@@ -739,6 +739,9 @@ test "correlated subquery folds safe affinity-bearing outer comparisons for inde
         assert_plan(mut db, s_t, .Text, .Text(own_bytes(b"abc")), .IndexEq)?
         assert_plan(mut db, s_t, .Blob, .Int(1), .IndexEq)?
         assert_plan(mut db, s_t, .Integer, .Int(1), .TableScan)?
+        // A scalar subquery keeps the comparison unfolded to preserve its affinity.
+        let s_sub = "SELECT xt.v FROM xt INDEXED BY xtk WHERE xt.k = (SELECT k FROM xt WHERE v=30)"
+        assert_plan(mut db, s_sub, .Text, .Text(own_bytes(b"abc")), .IndexEq)?
         let s_p = "SELECT xp.v FROM xp WHERE xp.id = o.k AND xp.v = o.k"
         assert_plan(mut db, s_p, .Integer, .Int(2), .RowidSeek(2))?
         let s_rng = "SELECT xi.v FROM xi WHERE xi.k BETWEEN o.k AND o.k"

@@ -453,7 +453,10 @@ priv fn is_strippable_col(t: TableRef, key: IndexKey, aff: Affinity) -> bool {
 }
 
 priv fn extract_bound_val(q: Query, aff: Affinity, allow_params: bool, e: ExprId) -> Option<(BoundVal, bool)> {
-    if folded_comparison_affinity(aff, q.facts[e.raw].aff) != .Some(aff) { return .None }
+    let .Some(cmp) = folded_comparison_affinity(aff, q.facts[e.raw].aff) else { return .None }
+    // A TEXT key compared directly to an already-text value needs no conversion.
+    // Subqueries can leave this comparison unfolded instead of a CmpCol.
+    if cmp != aff && !(aff is .Text && cmp is .Blob && q.exprs[e.raw].kind is .Lit(.LitText)) { return .None }
     match q.exprs[e.raw].kind {
         .Lit(v) => if v is .Null { .None } else { .Some((.Lit(v), true)) },
         .Extension(site) => {
