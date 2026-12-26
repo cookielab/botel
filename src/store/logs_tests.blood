@@ -331,8 +331,12 @@ test "a page is the same whether the newest logs fill it or not" {
                 LogFilter { since_ms: 0, body: .Some("needle") },
                 LogFilter { since_ms: 0, attributes: having([("rare", "${long}yes")], []) },
                 LogFilter { since_ms: 0, attributes: having([("env", "log")], [("rare", "XYES")]) },
+                // The body index alone finds more rows than the probe can hold.
+                LogFilter { since_ms: 0, body: .Some("request"), attributes: having([], [("rare", "yes")]) },
                 LogFilter { since_ms: 0, body: .Some("request needle"), severity: .Some("info"), service: .Some("api"), attributes: having([], [("rare", "yes")]) },
             ]
+            // The body has few matches, but the attributes reject them all.
+            assert bodies(LogFilter { since_ms: 0, body: .Some("needle"), attributes: having([("rare", "${long}no")], []) }, 2)?.is_empty()
             for filter in mut filters {
                 for limit in [1u64, 3, 8, 100] {
                     filter.after = .None
