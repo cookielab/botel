@@ -28,7 +28,8 @@ pub service Api {
     fn search_spans(service: Option<str>, trace_id: Option<str>, operation: Option<str>, parent_operation: Option<str>, status: Option<str>, lookback: Option<str>, limit: Option<str>, req: http.Request) -> http.Response
 
     @http.get(path: "/api/traces/{trace_id}", body_plan: .Worker)
-    fn trace(trace_id: str) -> http.Response
+    @http.request(req)
+    fn trace(trace_id: str, req: http.Request) -> http.Response
 
     @http.get(path: "/api/traces/{trace_id}/spans", body_plan: .Worker)
     fn trace_spans(trace_id: str) -> http.Response
@@ -354,7 +355,9 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             error => database_failure(error),
         }
     }
-    fn trace(trace_id: str) -> http.Response { get_trace(trace_id, max_bytes) }
+    fn trace(trace_id: str, req: http.Request) -> http.Response {
+        trace_response(req, get_trace(trace_id, max_bytes))
+    }
     fn trace_spans(trace_id: str) -> http.Response { get_trace_spans(trace_id, max_bytes) }
     fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
         get_logs(botel.store.LogFilter { since_ms: 0, max_bytes, trace_id: .Some(trace_id.clone()) }, OWN_LOGS, limit, lookback, cursor, req)
