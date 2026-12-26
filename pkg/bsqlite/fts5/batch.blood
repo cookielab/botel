@@ -56,14 +56,13 @@ priv fn fts_spill(mut p: Pager, cat: Catalog, mut f: FtsPending, mut facts: Evid
     }
 }
 
-// VALUES cannot read the index. A direct insert has no trigger steps and
-// a duplicate external rowid flushes the batch before appending. Commands,
-// trigger writes and V2 origin accounting keep their eager order, except for
-// fts_batches_deletes.
+// A direct insert has no trigger steps and a duplicate external rowid
+// flushes the batch before appending. Commands, trigger writes and V2 origin
+// accounting keep their eager order, except for fts_batches_deletes.
 priv fn fts_batch_slot(cat: Catalog, prog: Program) -> Option<u64> fails { Error } {
     let .Insert(ins) = prog.body else { return .None }
     let .Virtual(id) = ins.target else { return .None }
-    if !(ins.input is .Values) || ins.policy is .Some || ins.returning is .Some || ins.upsert is .Some { return .None }
+    if ins.input is .Defaults || ins.policy is .Some || ins.returning is .Some || ins.upsert is .Some { return .None }
     let slot = fts_slot(cat, id)?
     let ft = cat.schema.fts[slot]
     if ft.content is .ContentlessDelete { return .None }
@@ -110,7 +109,9 @@ priv fn fts_begin_dml(mut p: Pager, cat: Catalog, state: RuleState, prog: Progra
     })
     // A DELETE can look for its rows in an index.
     if f.prior.bytes == 0 { return }
-    if slot is .Some(i) && i == f.prior.slot && !f.prior.terms.delete { return }
+    // A SELECT is frozen before the first row is written, but it can read what
+    // earlier statements left in the batch.
+    if slot is .Some(i) && i == f.prior.slot && !f.prior.terms.delete && !(prog.body is .Insert(ins) && ins.input is .Select) { return }
     fts_spill(mut p, cat, mut f, mut facts, mut tmp)?
 }
 
