@@ -1,0 +1,148 @@
+/// `ORDER BY … LIMIT` from the front of an index: only the rows that can be in the result are read.
+namespace bsqlite
+
+/// An index that gives rows in the order that a query wants.
+priv struct OrderWalk {
+    priv plan: IndexPlan,
+    priv reverse: bool,
+    /// The columns of the index key that order the rows: `colls.len()` of them from `first`.
+    priv first: u64,
+    priv colls: Vec<Collation>,
+    /// The rowid is one of the terms, so no two rows are equal.
+    priv total: bool,
+    /// The index alone decides which rows pass the filter.
+    priv exact: bool,
+}
+
+/// The index with the most equal columns before the order, then the one that covers most of the order.
+priv fn order_walk(s: Schema, q: Query, t: TableRef, index: Option<IndexPlan>) -> Option<OrderWalk> {
+    let best: Option<OrderWalk> = .None
+    let best_score: u64 = 0
+    for i in 0..s.indexes.len() {
+        let ix = s.indexes[i]
+        if ix.root < 2 || ix.layout.keys.is_empty() || !name_eq(ix.table, q.sources[0].name) { continue }
+        if ix.predicate.len != 0 && !partial_index_implied(s, ix, q, t) { continue }
+        let plan = IndexPlan { tail: .Rowid, root: ix.root, arity: ix.layout.arity, access: .All }
+        let exact = q.filter is .None
+        if q.filter is .Some(fe) {
+            let strip = ExprStripSet {}
+            if narrow_layout(q, t, ix.layout, fe, false, mut strip) is .Some(access) {
+                plan.access = access
+                exact = expr_all_stripped(q, fe, strip)
+            }
+        }
+        if has_second_phase(plan) { continue }
+        let first = plan_ord_start(plan.access)
+        // A path by equality, or a range over other columns, is likely to find fewer rows than this one passes on its way.
+        if index is .Some(chosen) && !(chosen.access is .All) && chosen.root != ix.root && (plan_ord_start(chosen.access) >= first || first == 0) { continue }
+        let walk = OrderWalk { plan, reverse: false, first, colls: [], total: false, exact }
+        for j in 0..q.order.len() {
+            let term = q.order[j]
+            let at = first + j
+            if at > ix.layout.keys.len() || term.is_ord || !(term.nulls is .Native) { break }
+            let by_rowid = is_rowid_expr(q, t, term.expr)
+            let desc = false
+            if at < ix.layout.keys.len() {
+                let key = ix.layout.keys[at]
+                desc = key.desc
+                if by_rowid != is_rowid_col(t, key.column) { break }
+                if !by_rowid && (!(q.exprs[term.expr.raw].kind is .Col(ci) && ci == key.column) || !fast_col_safe(t, key.column) ||
+                    key.coll is .Unknown || expr_coll(q, term.expr) != key.coll) { break }
+            } else if !by_rowid { break }
+            if j == 0 { walk.reverse = term.desc != desc } else if walk.reverse != (term.desc != desc) { break }
+            if by_rowid { walk.total = true; break }
+            walk.colls.push(ix.layout.keys[at].coll)
+        }
+        if walk.colls.is_empty() && !walk.total { continue }
+        let score = first * 64 + walk.colls.len() * 2 + (if walk.total { 1 } else { 0 })
+        if best is .None || score > best_score { best_score = score; best = .Some(move walk) }
+    }
+    best
+}
+
+/// How many rows a table has, if all its pages are like those on the way to its first leaf. This reads one page for each
+/// level, and unlike `estimate_table_rows` it knows how many rows fit on a leaf.
+priv fn sampled_rows(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rows: u64 = 1
+    let at = root
+    for _ in 0..MAX_BTREE_DEPTH {
+        let t = fetch(mut p, PageId { raw: at }, .Current, .Seek)?
+        let page = page_view(p, t)?[0..usable(p)]
+        let header = page_header_off(at)
+        let h = page_layout(page, header)?
+        if h.kind == PAGE_LEAF_TABLE { return rows.saturating_mul(h.count) }
+        if h.kind != PAGE_INTERIOR_TABLE { fail Error.Corrupt }
+        rows = rows.saturating_mul(h.count + 1)
+        at = if h.count == 0 { page_right_child(page, header)? } else { be32(page, h.cell(page, 0)?)? }
+        if at < 2 || at.to_u64() > page_count(p) { fail Error.Corrupt }
+    }
+    fail Error.Corrupt
+}
+
+/// The rowids of all rows that can be in the result of an ordered query with a limit, ascending. The caller still filters,
+/// sorts and cuts them, so the result is the same as from the whole table. `.None` when no index has the order, or when
+/// the walk passes too much of the table to be worth it. The plan names the index that was read.
+priv fn first_rows(mut p: Pager, s: Schema, q: Query, t: TableRef, index: Option<IndexPlan>) -> Option<(Vec<i64>, Plan)> needs { std.sys.Fs } fails { Error } {
+    let .Some(limit) = q.limit else { return .None }
+    if limit == 0 || q.order.len() == 0 || t.root < 2 || t.without_rowid || q.sources.len() != 1 || !(q.sources[0].hint is .Auto) ||
+        q.row_order is .Some || q.group_by.len() != 0 || q.distinct || q.has_agg || has_win(q) || q.stream || q.having is .Some ||
+        q.bad_limit is .Some || q.defer_key_err || q.defer_filter is .Some || q.has_per_row_sub || q.arms.len() != 0 ||
+        q.value_rows.len() != 0 || has_clock_defaults(q, t) { return .None }
+    if index is .Some(ix) && (ix.unique_eq || trim_index_order(s, q, t, ix, probe_budget(p)) is .Some) { return .None }
+    let want = limit.saturating_add(q.offset)
+    let budget = std.num.max(64u64, sampled_rows(mut p, t.root)? / 16)
+    if want >= budget { return .None }
+    let .Some(walk) = order_walk(s, q, t, index) else { return .None }
+
+    let lits: [u8] = q.lits.view_of()
+    let plan = walk.plan
+    let c = IndexCursor.open_borrowed(p, plan.root, if walk.reverse { .None } else { .Some(plan) })
+    let b = ScanBuffers.empty()
+    let tmp = std.bytes.Bytes.new()
+    let found: Vec<i64> = []
+    let now: Vec<OwnedVal> = Vec.filled(walk.first + walk.colls.len(), OwnedVal.Null)
+    let last: Vec<OwnedVal> = []
+    let passed: u64 = 0
+    loop {
+        let at: Option<u64> = .None
+        if walk.reverse { at = c.prev(mut p, plan, lits)? } else { at = c.next(mut p, lits)? }
+        let .Some(i) = at else { break }
+        let (ord, rowid) = c.entry(mut p, i, plan, lits, [], mut now)?
+        if !(ord is .Equal) {
+            if ord is .Greater == walk.reverse { fail .Corrupt }
+            break
+        }
+        let .Some(id) = rowid else { fail .Corrupt }
+        if found.len() >= want {
+            if walk.total { break }
+            c.columns(mut p, i, mut now)?
+            let tied = for k in 0..walk.colls.len() {
+                if !(compare_owned_term(.Native, false, walk.colls[k], now[walk.first + k], last[walk.first + k]) is .Equal) { break false }
+            } else { true }
+            if !tied { break }
+        }
+        passed += 1
+        if passed > budget { return .None }
+        if !walk.exact && q.filter is .Some(fe) {
+            let .Some(hit) = seek_cell(mut p, t.root, id, mut b.page)? else { fail .Corrupt }
+            let page = b.page.view_range(0, usable(p))
+            let tail = load_row(mut p, page, hit.cell, q, mut b.rec, mut b.bytes)?
+            let row = RowView {
+                table: t, payload: row_payload(page, hit.cell, tail, b.bytes), rowid: id,
+                types: b.rec.types.view_of(), offsets: b.rec.offs.view_of(), aggs: [], values: [], sql: q.sql,
+            }
+            tmp.clear()
+            // The ordinary way decides whether an error in a row counts.
+            let .Ok(passes) = try predicate(q, row, fe, mut tmp) else { return .None }
+            if !(passes is .True) { continue }
+        }
+        found.push(id)
+        if found.len() == want && !walk.total {
+            c.columns(mut p, i, mut now)?
+            last = now.clone()
+        }
+    }
+    found.sort_unstable()
+    for k in 1..found.len() { if found[k] == found[k - 1] { fail .Corrupt } }
+    .Some((move found, index_plan(plan)))
+}

@@ -2481,12 +2481,12 @@ test "unfiltered ORDER BY on an indexed column with LIMIT uses a trimmed index s
             let (ref_bin, _) = isp_query_tsv(mut ro_sc, "SELECT id, tag FROM t NOT INDEXED ORDER BY tag ASC LIMIT 3")?
             assert p_bin is .TableScan && bin == ref_bin
 
-            // Partial index and residual WHERE on an unindexed column are not picked as order-only scans.
+            // A partial index that the query does not imply is not picked. A WHERE on another column is checked on the way.
             let (_, p_part) = isp_query_tsv(mut ro_ix, "SELECT id FROM t ORDER BY gone LIMIT 3")?
             assert p_part is .TableScan
             let (wh, p_wh) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t WHERE gone = 1 ORDER BY rank ASC LIMIT 3")?
             let (ref_wh, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED WHERE gone = 1 ORDER BY rank ASC LIMIT 3")?
-            assert p_wh is .TableScan && wh == ref_wh
+            assert p_wh is .IndexScan && wh == ref_wh
 
             // LIMIT + OFFSET exceeding probe_budget falls back to table scan without wasting probes.
             assert probe_budget(ro_ix.session.pager) == INDEX_PROBE_CAP
@@ -2494,9 +2494,9 @@ test "unfiltered ORDER BY on an indexed column with LIMIT uses a trimmed index s
             let (ref_big, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED ORDER BY rank DESC LIMIT 300")?
             assert p_big is .TableScan && big == ref_big
 
-            // Fallible projection (abs) is not trimmed so skipped rows cannot hide errors.
+            // Only the rows of the result reach a projection that can fail, as in SQLite.
             let (_, p_abs) = isp_query_tsv(mut ro_ix, "SELECT abs(rank) FROM t ORDER BY rank ASC LIMIT 3")?
-            assert p_abs is .TableScan
+            assert p_abs is .IndexScan
 
             // WITHOUT ROWID: secondary index used for ORDER BY rank LIMIT, clustered PK preferred for ORDER BY id LIMIT.
             let (wa, p_wa) = isp_query_tsv(mut ro_ix, "SELECT id, rank, v FROM wr ORDER BY rank ASC LIMIT 3")?
