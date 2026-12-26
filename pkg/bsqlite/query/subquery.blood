@@ -2799,7 +2799,9 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     let min_seen: u32 = std.u32.MAX
     let min_nt_seen: u32 = std.u32.MAX
     let kept: Vec<Option<RowResult>> = []
-    for _ in q.subqueries { kept.push(.None) }
+    let lookups: Vec<LookupState> = []
+    for _ in q.subqueries { kept.push(.None); lookups.push(.Untried) }
+    let lookup_affs: Vec<Affinity> = Vec.filled(q.subqueries.len(), Affinity.None)
     let loop_res = try {
         let row_bytes = std.bytes.Bytes.new()
         let lend_vals: Vec<Val> = Vec.with_capacity(t.cols.len)
@@ -2834,9 +2836,6 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 need_row = if vb > std.u64.MAX - need_row { std.u64.MAX } else { need_row + vb }
             }
             if need_row > 0 { charge(mut env.retained, need_row)?; row_charge = need_row }
-            let (no, ne, _) = build_row_outer_scopes(q, t, rid, cvals, saved_o, saved_e.view_of(), s, false, false)
-            env.outer = move no
-            env.outer_extra = move ne
             env.statements = saved_stmts
             env.spec_work = saved_spec
             let saved_row_td: Vec<TempDescEntry> = enter_temp_desc(mut env)
@@ -2866,6 +2865,28 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                             continue
                         }
                 if reuse_row_result(mut q, si, cvals, mut kept[si])? { continue }
+                if run_ready_lookup(mut p, s, mut lookups[si], rv)? is .Some(value) {
+                    let v = subquery_value(value, mut q.lits)?
+                    q.exprs[target.raw].kind = .Lit(v)
+                    q.exprs[target.raw].json_lit = .None
+                    if q.subqueries[si].kind is .ScalarValue {
+                        q.exprs[target.raw].affinity = lookup_affs[si]
+                        q.exprs[target.raw].hint |= EXPR_HINT_SCALAR_SUB
+                    }
+                    continue
+                }
+                // Only a subquery that runs reads the outer row from here.
+                if env.outer is .None {
+                    let (no, ne, _) = build_row_outer_scopes(q, t, rid, cvals, saved_o, saved_e.view_of(), s, false, false)
+                    env.outer = move no
+                    env.outer_extra = move ne
+                }
+                if lookups[si] is .Tried(tries) && p.fast_paths && mat.rows.len() - ri > LOOKUP_MIN_ROWS {
+                    lookups[si] = match compile_lookup(s, q, t, q.subqueries[si], lookup_affs[si], mut env)? {
+                        .Some(found) => .Ready(Box.new(found)),
+                        .None => if tries < LOOKUP_TRIES { .Tried(tries + 1) } else { .Refused },
+                    }
+                }
                 drop_row_result(mut kept[si], mut env.retained)
                 if env.correlated_execs >= MAX_CORRELATED_EXECS { fail Error.ResourceLimit }
                 env.correlated_execs += 1
@@ -2906,6 +2927,10 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                     }
                 } else {
                     bind_result(mut q, target, kind, srel)?
+                    if lookups[si] is .Untried {
+                        lookups[si] = .Tried(1)
+                        if kind is .ScalarValue { lookup_affs[si] = rel_in_aff(srel, 0) }
+                    }
                     if row_result_key(q.subqueries[si], cvals) is .Some(key) {
                         // EXISTS needs no value, and the others are clamped to one row.
                         let bytes = srel.retained + row_key_bytes(key)

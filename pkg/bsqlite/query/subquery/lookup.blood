@@ -1,0 +1,210 @@
+/// Compiled correlated lookups: `(SELECT expr FROM t WHERE key = outer AND …)` without planning again for each outer row.
+namespace bsqlite
+
+/// A subquery that finds its rows by equality on the first columns of one index. The planner chose the index for the first
+/// row. That holds for all rows, because it goes by the shape of the query and not by the values.
+priv struct RowLookup {
+    /// The key values as projections over the outer row, in index order.
+    priv keys: Query,
+    /// The projection and the conditions that only read the row that was found.
+    priv inner: Query,
+    priv table: u64,
+    priv plan: IndexPlan,
+    priv spec: CompositeSpec,
+    priv exists: bool,
+    priv affinity: Affinity,
+    priv lits: Vec<u8> = [],
+    priv ids: Vec<i64> = [],
+    priv buffers: ScanBuffers,
+    priv tmp: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Compiling costs about as much as running the subquery twice.
+priv const LOOKUP_MIN_ROWS: u64 = 4
+
+/// The planner finds no index for a row with a NULL key, so a later row may still compile.
+priv const LOOKUP_TRIES: u8 = 4
+
+/// The ordinary way runs first, because it reports what is wrong with a query.
+priv enum LookupState { Untried, Tried(u8), Refused, Ready(Box<RowLookup>) }
+
+priv fn run_ready_lookup(mut p: Pager, s: Schema, mut state: LookupState, outer: RowView) -> Option<OwnedVal> needs { std.sys.Fs } fails { Error } {
+    if !(state is .Ready(_)) { return .None }
+    let .Ready(boxed) = std.mem.replace(mut state, .Refused) else { return .None }
+    let lookup = boxed.take()
+    let found = run_lookup(mut p, s, mut lookup, outer)?
+    state = .Ready(Box.new(move lookup))
+    found
+}
+
+/// More rows than this for one key go the ordinary way, which can stop early or sort them.
+priv const LOOKUP_MAX_ROWS: u64 = 64
+
+priv fn lookup_inner_name(q: Query, e: ExprId, source: str, table: Table) -> Option<str> {
+    let node = q.exprs[e.raw]
+    let .Name(span) = node.kind else { return .None }
+    let name = span_str(q.lits.view_of(), span)
+    let is_inner = if node.qualifier is .Some(by) { name_eq(span_str(q.lits.view_of(), by), source) }
+        else { table.col_index(name) is .Some || is_rowid_alias(name) }
+    if is_inner { .Some(name.clone()) } else { .None }
+}
+
+/// Which names an expression has: inner ones, outer ones. `.None` if it has anything that needs more than one row.
+priv fn lookup_scope(q: Query, root: ExprId, source: str, table: Table) -> Option<(bool, bool)> {
+    let (inner, outer) = (false, false)
+    for i in 0..q.exprs.len() {
+        let e = expr_id(i)
+        if !expr_reaches(q, root, e, 0) { continue }
+        match q.exprs[i].kind {
+            .Name(_) => if lookup_inner_name(q, e, source, table) is .Some { inner = true } else { outer = true },
+            .Agg(_) | .Win(_) | .SetTest(_) | .Star | .Extension(_) | .Col(_) | .CmpCol(_) => return .None,
+            .Call(c) if c.func is .Json(_) => return .None,
+            _ => (),
+        }
+    }
+    .Some((inner, outer))
+}
+
+/// Leave only what `roots` need, so that binding does not look for the names of the rest.
+priv fn lookup_keep(mut q: Query, roots: [ExprId]) {
+    for i in 0..q.exprs.len() {
+        let used = for root in roots { if expr_reaches(q, root, expr_id(i), 0) { break true } } else { false }
+        if !used { q.exprs[i] = ExprNode { kind: .Lit(.Null) } }
+    }
+}
+
+/// Compile the subquery `sub` of `parent` over rows of `t`, or `.None` for any shape but this one.
+priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, affinity: Affinity, mut env: Scope) -> Option<RowLookup> fails { Error } {
+    let exists = sub.kind is .Exists
+    if sub.reads is .None || sub.row_count != 0 || sub.kind is .Membership(_, _) || parent.outer is .Some { return .None }
+    let child = parse_subquery(sub, mut env)?
+    if child.sources.len() != 1 || child.cols.len() != 1 || child.cols[0].is_star != exists && child.cols[0].is_star || child.arms.len() != 0 ||
+        child.ctes.len() != 0 || child.subqueries.len() != 0 || child.value_rows.len() != 0 || child.agg_args.len() != 0 || has_win_syntax(child) ||
+        child.group_by.len() != 0 || child.having is .Some || child.order.len() != 0 || child.distinct || child.offset != 0 || child.has_offset ||
+        child.bad_limit is .Some || child.limit == .Some(0) || child.bounds.len() != 0 || child.operands.len() != 0 { return .None }
+    let src = child.sources[0]
+    if src.sql.len != 0 || !(src.tvf_kind is .None) || src.hint is .Table || lookup_cte(env, src.name) is .Some { return .None }
+    let .Some(ti) = s.table_index(src.name) else { return .None }
+    let table = s.tables[ti]
+    let source = src.alias ?? src.name
+    let .Some(filter) = child.filter else { return .None }
+    if table.without_rowid || table.generated.len() != 0 || table.root < 2 { return .None }
+    let inner_ref = table_ref_of(table)
+
+    // The index that the planner takes for the current outer row.
+    let first = parse_subquery(sub, mut env)?
+    first.outer = env.outer.clone()
+    first.outer_extra = env.outer_extra.clone()
+    first.sources[0].is_main_table = true
+    if (try bind_query(mut first, inner_ref)) is .Err(_) { return .None }
+    let .Some(plan) = choose_index(s, first, inner_ref)? else { return .None }
+    let count: u64 = match plan.access {
+        .Bounded(_, _, b) if b.equal => 1,
+        .Composite(spec) if !spec.has_range && spec.like_byte == 0 => spec.eq_count.to_u64(),
+        _ => 0,
+    }
+    if count == 0 || !(plan.tail is .Rowid) { return .None }
+    let at = for i in 0..s.indexes.len() { if s.indexes[i].root == plan.root && name_eq(s.indexes[i].table, table.name) { break i } } else { return .None }
+    let ix = s.indexes[at]
+    if ix.predicate.len != 0 && ix.bound.is_empty() || count > ix.layout.keys.len() { return .None }
+
+    let conjuncts: Vec<ExprId> = []
+    flatten_and(child, filter, mut conjuncts)
+    let taken: Vec<bool> = Vec.filled(conjuncts.len(), false)
+    let values: Vec<ExprId> = []
+    let spec = CompositeSpec { eq_count: count.to_u8() }
+    for k in 0..count {
+        let key = ix.layout.keys[k]
+        let aff = column_affinity(inner_ref, key.column)
+        if !(aff is .Text | .Integer) || is_rowid_col(inner_ref, key.column) { return .None }
+        let value = for c in 0..conjuncts.len() {
+            if taken[c] || !(child.exprs[conjuncts[c].raw].kind is .Bin(_)) { continue }
+            let .Bin(eq) = child.exprs[conjuncts[c].raw].kind else { continue }
+            if eq.op != CMP_EQ { continue }
+            for (column, other) in [(eq.lhs, eq.rhs), (eq.rhs, eq.lhs)] {
+                let .Some(name) = lookup_inner_name(child, column, source, table) else { continue }
+                if table.col_index(name) != .Some(key.column.to_u64()) || child.exprs[column.raw].collate is .Some { continue }
+                let .Some((false, outer)) = lookup_scope(child, other, source, table) else { continue }
+                // The predicate of a partial index was implied with the value of this row. Only a constant stays the same.
+                if outer && ix.predicate.len != 0 && query_reads_col(ix.bound[0], key.column) { return .None }
+                taken[c] = true
+                break
+            }
+            if taken[c] { break if lookup_inner_name(child, eq.lhs, source, table) is .Some { eq.rhs } else { eq.lhs } }
+        } else { return .None }
+        values.push(value)
+        spec.eq_keys[k] = key
+        spec.eq_affs[k] = aff
+    }
+
+    let inner = child.clone()
+    let kept: Vec<ExprId> = if exists { [] } else { [child.cols[0].expr] }
+    let rest: Option<ExprId> = .None
+    for c in 0..conjuncts.len() {
+        if taken[c] { continue }
+        let .Some((_, false)) = lookup_scope(child, conjuncts[c], source, table) else { return .None }
+        kept.push(conjuncts[c])
+        rest = .Some(if rest is .Some(before) { push_node(mut inner, .And(before, conjuncts[c])) } else { conjuncts[c] })
+    }
+    if !exists && !(lookup_scope(child, child.cols[0].expr, source, table) is .Some((_, false))) { return .None }
+    if rest is .Some(r) { kept.push(r) }
+    lookup_keep(mut inner, kept.view_of())
+    if exists { inner.cols = [ProjCol { expr: push_node(mut inner, .Lit(.Int(1))), alias: .None, is_star: false }] }
+    inner.filter = rest
+    inner.limit = .None
+    inner.sources[0].is_main_table = true
+    if (try bind_query(mut inner, inner_ref)) is .Err(_) { return .None }
+    inner.stream = false
+    inner.need_cmp = inner.need
+    apply_slot_demand(mut inner, inner_ref)
+
+    let keys = move child
+    lookup_keep(mut keys, values.view_of())
+    keys.cols = [ProjCol { expr: e, alias: .None, is_star: false } for e in values]
+    keys.filter = .None
+    keys.limit = .None
+    keys.sources = parent.sources.clone()
+    for source in mut keys.sources { source.on = .None; source.tvf_args = []; source.using_cols = [] }
+    if (try bind_query(mut keys, t)) is .Err(_) { return .None }
+    .Some(RowLookup { keys, inner, table: ti, plan, spec, exists, affinity, buffers: ScanBuffers.empty() })
+}
+
+/// The value for one outer row, or `.None` if this row needs the ordinary way.
+priv fn run_lookup(mut p: Pager, s: Schema, mut lk: RowLookup, outer: RowView) -> Option<OwnedVal> needs { std.sys.Fs } fails { Error } {
+    check_progress(p.progress)?
+    let missing: OwnedVal = if lk.exists { .Int(0) } else { .Null }
+    lk.lits.clear()
+    for k in 0..lk.keys.cols.len() {
+        lk.tmp.clear()
+        let v = eval_expr(lk.keys, outer, lk.keys.cols[k].expr, mut lk.tmp)?
+        let value = owned_of(v, outer.buf(lk.keys, lk.tmp))
+        // Nothing equals NULL. A value of another type than the column stores may have to be converted.
+        if value is .Null { return .Some(missing) }
+        let fits = match lk.spec.eq_affs[k] { .Text => value is .Text, _ => value is .Int }
+        if !fits { return .None }
+        lk.spec.eq_vals[k] = .Lit(subquery_value(value, mut lk.lits)?)
+    }
+    let plan = lk.plan
+    plan.access = pack_access(lk.spec)
+    lk.ids.clear()
+    index_rowids(mut p, plan, lk.lits.view_of(), LOOKUP_MAX_ROWS, mut lk.ids)?
+    if lk.ids.len() == LOOKUP_MAX_ROWS { return .None }
+    let table = s.tables[lk.table]
+    let t = table_ref_of(table)
+    for id in lk.ids {
+        let .Some(hit) = seek_cell(mut p, table.root, id, mut lk.buffers.page)? else { fail Error.Corrupt }
+        let page = lk.buffers.page.view_range(0, usable(p))
+        let tail = load_row(mut p, page, hit.cell, lk.inner, mut lk.buffers.rec, mut lk.buffers.bytes)?
+        let row = RowView {
+            table: t, payload: row_payload(page, hit.cell, tail, lk.buffers.bytes), rowid: hit.cell.rowid,
+            types: lk.buffers.rec.types.view_of(), offsets: lk.buffers.rec.offs.view_of(), aggs: [], values: [], sql: outer.sql,
+        }
+        lk.tmp.clear()
+        if lk.inner.filter is .Some(e) && !(predicate(lk.inner, row, e, mut lk.tmp)? is .True) { continue }
+        if lk.exists { return .Some(.Int(1)) }
+        lk.tmp.clear()
+        let v = eval_expr(lk.inner, row, lk.inner.cols[0].expr, mut lk.tmp)?
+        return .Some(owned_of(v, row.buf(lk.inner, lk.tmp)))
+    }
+    .Some(missing)
+}
