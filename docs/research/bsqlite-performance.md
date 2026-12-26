@@ -1,28 +1,57 @@
 # How far bsqlite is from C SQLite
 
-Measured on 2026-12-26 on an AMD EPYC 7742 that other jobs were using too. The
-same Botel binary ran on two shared libraries, so only the engine differs:
-the fork, and Botel's vendored SQLite 3.55.0 as compiled at `115fa293`.
-[The spec](../specs/bsqlite-performance.md) asks for at most twice the time.
+[The goal](../specs/bsqlite-performance.md) is at most twice the time of C
+SQLite 3.55.0 at `115fa293`. We ran the same Botel benchmark binary with
+each shared library on a shared AMD EPYC 7742 on 2026-12-26. All six
+workload medians met the goal. The narrowest margins were on retention
+and metric ingest. Individual runs can still exceed 2×.
 
 | Workload | Before | After | SQLite in C | Ratio now |
 |---|---:|---:|---:|---:|
-| Ingest of 8,000 logs | 2,095 ms | 489 ms | 232 ms | 2.1 |
-| Ingest of 6,400 spans | 4,014 ms | 511 ms | 246 ms | 2.1 |
-| Ingest of 8,000 metric points | 167 ms | 120 ms | 43 ms | 2.8 |
-| Ten rounds of ingest and retention | 31.7 s | 12.4 s | 6.0 s | 2.1 |
-| Ingest and search of spans, all SQL | 5,876 ms | 956 ms | 482 ms | 2.0 |
-| All reads of the store, all SQL | 15,657 ms | 1,352 ms | 845 ms | 1.6 |
+| 8,000 logs | 2,095 ms | 438.2 ms | 234.2 ms | 1.87× |
+| 6,400 spans | 4,014 ms | 471.5 ms | 245.5 ms | 1.92× |
+| 8,000 metric points | 167 ms | 80.78 ms | 41.26 ms | 1.96× |
+| 10 rounds of ingest and retention | 31.7 s | 11.66 s | 5.94 s | 1.96× |
+| Find 100 spans among 12,000 | 21.51 ms | 4.66 ms | 2.89 ms | 1.61× |
+| One pass through all store reads | 5,873 ms | 478.5 ms | 327.4 ms | 1.46× |
 
-Single statements range wider than the sums. Of 47 read queries with their
-values written in, 12 are within twice the time of C, 29 within five times, 4
-within twenty times and 2 above. These two are the lists of AI calls, with 132
-and 152 ms against 2 and 4 ms in C.
+The table uses elapsed time. Ingest and span search exclude setup.
+Earlier reports included inserting 12,000 spans and building the full-text
+indexes in the search time, and summed SQL time across three passes for
+reads. We measured both baselines again with the same timers as the fork.
+
+Individual statements still exceed the target. In a separate replay, 33 of
+47 read queries with literal values took more than twice as long as in C.
+The largest gaps were the two AI call lists. Listing calls took 39.6 ms
+versus 2.4 ms, and filtering by text took 45.5 ms versus 3.6 ms. These
+are medians of nine runs including preparation and fetching the result.
+All 18,276 rows matched in order, storage class and value.
+
+## Prepared statements
+
+A separate run timed each prepared statement with Botel's bound values.
+Times sum all calls to step and finalize for that statement, including
+the warmup. They exclude preparation and binding. We counted only outer
+calls so a statement that uses FTS5 does not pay twice for nested SQL.
+
+| Operation | Calls | bsqlite | SQLite in C | Ratio |
+|---|---:|---:|---:|---:|
+| Create a metric series | 6,000 | 22.5 ms | 12.1 ms | 1.86× |
+| Look up a metric series | 48,000 | 112.2 ms | 43.1 ms | 2.61× |
+| Insert a metric point | 48,000 | 131.1 ms | 58.0 ms | 2.26× |
+| Read the last inserted rowid | 48,000 | 24.4 ms | 7.6 ms | 3.20× |
+| Delete attributes by log ID | 27 | 1,528.1 ms | 378.2 ms | 4.04× |
+| Delete spans by trace ID | 9 | 238.2 ms | 58.3 ms | 4.09× |
+
+The engines scheduled different amounts of FTS maintenance and incremental
+vacuum during retention. Both kept the new rows, dropped expired rows,
+stayed within 10 MiB and passed the final integrity check. One outlier with
+equal call counts was the upsert of `uncompacted_bytes` in the maintenance
+table. Its 36 calls took 119 ms in bsqlite and 0.32 ms in C.
 
 ## What was slow
 
-Nearly all of the gain came from access paths, not from faster code. Many of
-the old paths read a whole table, so they got slower as the database grew:
+Most of the gain came from choosing better indexes and reading fewer rows.
 
 - `ORDER BY … LIMIT` read all rows unless an index answered the whole query.
   It now reads the front of an index, also below a `LEFT JOIN` or a filter
@@ -35,38 +64,65 @@ the old paths read a whole table, so they got slower as the database grew:
 - `INSERT … SELECT` and delete triggers made one FTS5 segment for each row.
 - Each insert into a table with indexes took a savepoint and two searches.
 - The schema was read again after every commit of another connection.
+  Index and FTS creation also loaded the same catalog twice.
+- A scalar maximum in `INSERT … VALUES` forced metric series through the
+  general write path. The insert now reuses the descent to the last rowid.
+- The shim crossed into Blood separately for each bound value and repeated
+  change count. It now batches eligible bindings with the first step and
+  reuses both change counters until a write can change them.
+- Span search planned an ordered lookup and a recursive join separately for
+  every result. It now walks the matching index in order and processes up to
+  32 queued keys at a time for simple recursive joins.
+- Retention copied entire records to evaluate filters on stored values.
 
 ## What is left
 
-- **Recursive queries in a column.** The lists of AI calls run three of them
-  for each call, and the engine plans every one again. They are about
-  four fifths of the remaining difference in these lists.
-- **Metric ingest.** `INSERT INTO metric_series` computes its id with a
-  subquery, which keeps it off the fast path: 22 µs against 2 µs. The lookup of
-  a series takes 3.4 times as long as in C.
+- **Recursive queries in a column.** The AI call lists still plan complex
+  recursive queries for each outer row, including those for the tool count
+  and the beginning of the answer.
+- **Metric ingest.** Looking up series and inserting points still cost more
+  than twice as much in some runs. A shortcut that stopped at a unique
+  match missed replacement rows and malformed successor entries in the
+  engine tests. We discarded it.
 - **A writer verifies the whole database** when it opens it and after every
-  commit of another connection: 95 ms for 44 MB, against 0.4 ms in C, and
-  about 2 s per GB. `DELETE` and `UPDATE` also prove an index against its table
-  before they rely on it. The engine has a trusted mode without both, which
-  opened the same file in 0.7 ms. C SQLite never verifies either. Whether Botel
-  should use that mode is open.
+  commit of another connection. That took 95 ms for 44 MB against 0.4 ms
+  in C, or about 2 s per GB in the fork. `DELETE` and `UPDATE` also prove an
+  index against its table before they rely on it. Trusted mode skips both
+  checks and opened the same file in 0.7 ms. These measurements keep
+  verification on.
 - **Deletes** of many rows take four to five times as long as in C. They still
   use a savepoint and find each index entry from the root.
 - **`UNION`** collects all rows of each part before it drops duplicates.
 - **A correlated lookup with a range or a computed key** is not compiled.
-- **DDL** takes about 1 ms per statement, forty times as long as in C, because
-  each statement builds the schema again. It matters once, for a new database.
+- **DDL** still rebuilds the schema for each new object. Reusing the catalog
+  during index creation reduced instructions for six metric runs including
+  setup by 7.7%. The timer for ingest excludes setup.
 
 ## How to measure again
 
-Build the shim with `compat/build.sh`, and `pkg/sqlite/vendor/sqlite3.c` as a
-shared library with the flags of `pkg/sqlite/package.blood`. Link Botel's
-benchmark against `libsqlite3.so.0` as [test-store.sh](../../pkg/bsqlite/test-store.sh)
-does, and choose the library with `LD_LIBRARY_PATH`. A preloaded library that
-times `sqlite3_step` per SQL text shows which statement is slow, which a CPU
-profile does not.
+The benchmark used the store at `a19bbdb` with ten retention rounds and a
+local read driver. Build the shim with `pkg/bsqlite/compat/build.sh`, compile
+`sqlite/vendor/sqlite3.c` at `115fa293` with that commit's package flags and
+link the benchmark to `libsqlite3.so.0` as
+[test-store.sh](../../pkg/bsqlite/test-store.sh) does. Switch engines with
+`LD_LIBRARY_PATH`.
 
-Mistakes that cost time here:
+Pin both processes to the same CPU and alternate which runs first. Report
+the median of five runs per engine. For retention, use three runs of ten
+rounds each, including the final integrity check. For reads, take the median
+of three passes per run over separate copies of the same fresh fixture.
+It contains 16,000 logs, 16,000 spans including AI traffic and 16,000 metric
+points. Refresh the fixture within an hour so the metric series filter still
+finds data.
+
+Check the result with the original SQLite CLI using
+[test-interop.sh](../../pkg/bsqlite/test-interop.sh). In addition to alternating
+writes, rebuilding indexes and reloading a dump, the CLI checked the
+benchmark files after retention and after killing a writer with an active
+WAL. All 195 store tests passed. The same 29 distinct engine tests failed
+as at the start.
+
+### Measurement pitfalls
 
 - **Queries with values written in.** The first version of the compiled lookups
   refused statements with parameters, so it did nothing for Botel, and
