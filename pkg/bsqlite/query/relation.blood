@@ -502,7 +502,9 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             if src.sql.len != 0 || (!src.in_main && lookup_cte(env, src.name) is .Some) { break true }
         } else { false }
         let lifted: Option<Correlation> = if in_empty_in || (row_context && env.outer is .Some) ||
-            (can_per_row_base && (derived_parent || child.subqueries.len() != 0) && kind is .ScalarValue) { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
+            (can_per_row_base && (derived_parent || child.subqueries.len() != 0) && kind is .ScalarValue) ||
+            (can_per_row_base && env.outer is .None && !(kind is .Membership) && (row_context || q.agg_args.is_empty()) &&
+                seeks_beat_scan(mut p, s, q, child, env)? && (row_context || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))) { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
         let per_row_proj_ok: bool = false
         let checked_proj: bool = lifted is .Some(c) && child.exprs[c.inner.raw].qualifier is .None && can_per_row_base
         let unqual_proj: bool = checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)

@@ -1,0 +1,35 @@
+namespace bsqlite
+
+test "a subquery for few outer rows seeks its rows instead of reading the whole table" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE o(id INTEGER PRIMARY KEY, name TEXT, at INTEGER);
+            CREATE TABLE i(id INTEGER PRIMARY KEY, o INTEGER, name TEXT, v);
+            CREATE INDEX i_o ON i(o); CREATE INDEX i_name ON i(name);
+            INSERT INTO i WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 9000)
+                SELECT x, x % 1500, 'n' || (x % 700), iif(x % 5, 'value ' || x, NULL) FROM n;
+            INSERT INTO o SELECT id, iif(id % 6, name, NULL), id % 13 FROM i WHERE id <= 60;
+            """)?
+        // An aggregate and a rowid run the subquery for each row, so the counter only shows the first three.
+        for (sql, compiled) in [
+            ("SELECT group_concat(ifnull(r, '-')) FROM (SELECT (SELECT v FROM i WHERE i.o = o.id AND i.id > 1600 LIMIT 1) AS r FROM o)", true),
+            ("SELECT group_concat(ifnull(r, '-')) FROM (SELECT (SELECT i.v FROM i WHERE i.name = o.name AND i.v IS NOT NULL) AS r FROM o ORDER BY o.at, o.id LIMIT 9)", true),
+            ("SELECT group_concat(id) FROM (SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.o = o.id AND i.v IS NULL) ORDER BY id)", true),
+            ("SELECT group_concat(r) FROM (SELECT (SELECT count(*) FROM i WHERE i.name = o.name) AS r FROM o ORDER BY o.id LIMIT 7)", false),
+            ("SELECT group_concat(ifnull(r, '-')) FROM (SELECT (SELECT i.name FROM i WHERE i.id = o.id) || (SELECT i.v FROM i WHERE i.id = o.id) AS r FROM o ORDER BY o.id LIMIT 7)", false),
+        ] {
+            db.session.pager.fast_paths = false
+            let want = ex_cell(mut db, sql)?
+            db.session.pager.fast_paths = true
+            let before = db.session.pager.lookups
+            assert ex_cell(mut db, sql)? == want
+            assert (db.session.pager.lookups > before) == compiled
+        }
+        // Reading i once is cheaper than a lookup for each of its own rows.
+        let before = db.session.pager.lookups
+        assert ex_cell(mut db, "SELECT count((SELECT j.v FROM i j WHERE j.name = i.name LIMIT 1)) FROM i")? != "0"
+        assert db.session.pager.lookups == before
+    }
+}
