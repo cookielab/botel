@@ -211,7 +211,7 @@ After updating Botel, run `botel restart`, because `botel start` leaves an older
 | `BOTEL_OTEL_PORT` | Port in base URL | Bind port. |
 | `BOTEL_OTEL_DB_PATH` | `<state_dir>/telemetry.sqlite` | Path to the SQLite database file. |
 | `BOTEL_RUNTIME_DIR` | `$XDG_STATE_HOME/botel` or `~/.local/state/botel` | State directory for the database, logs, and daemon registry. Set a distinct directory and port to run a second isolated daemon. |
-| `BOTEL_URL` | Auto-discovered | Target server URL for `botel mcp` and `pnpm dev` in `web/`. If set to a hostname rather than an IP address, add it to `BOTEL_TRUSTED_HOSTS` on the server. |
+| `BOTEL_URL` | Auto-discovered | Target server URL for `botel mcp` and `pnpm dev` in `ui/`. If set to a hostname rather than an IP address, add it to `BOTEL_TRUSTED_HOSTS` on the server. |
 | `BOTEL_TRUSTED_HOSTS` | Empty | Comma-separated hostnames, such as `shop.test,devbox`, whose browser pages may send Sentry envelopes and under which Botel may be queried. Without this, Botel accepts queries only by IP address or `localhost`. Use `null` for pages without a host, such as local files. Add only hosts you control. |
 | `BOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440` | Lookback window in minutes for `/api/services`, the terminal UI, and CLI commands for services, traces, spans, facets, and metric lists. Log commands have no lookback limit; error commands and `metric-series` accept `lookback=`. |
 | `BOTEL_OTEL_SERVICE_NAME` | `botel-otel-tui` | Default service for CLI query commands when omitted, and initial service opened by the terminal UI instead of the last viewed service. |
@@ -237,7 +237,7 @@ Self-observation records request URLs, including trace IDs and search text. If `
 ## Development
 
 - `mise run ci` runs type checks, linting, unit tests, the build, smoke tests, and Playwright web tests. On Linux, Playwright requires [system libraries](https://playwright.dev/docs/browsers#install-system-dependencies).
-- `pnpm dev` in `web/` runs the frontend dev server against the Botel instance at `BOTEL_URL`, defaulting to `http://127.0.0.1:27686`.
+- `pnpm dev` in `ui/` runs the frontend dev server against the Botel instance at `BOTEL_URL`, defaulting to `http://127.0.0.1:27686`.
 - `mise run bench` benchmarks ingest and search and tests retention over 100 rounds.
 - `mise run bench-motel` compares Botel and Motel over HTTP. See the [results and workload](docs/bench-motel.md).
 - `mise run bench-stacks` compares Botel, Motel, Grafana LGTM, Jaeger, OpenObserve, VictoriaLogs, VictoriaTraces and VictoriaMetrics on Linux with Docker Compose and cgroup v2. Use `mise run bench-stacks mixed` to compare total CPU and RAM for Botel, LGTM and the three Victoria services running together. Each run saves its CSV and Markdown report under `build/bench-stacks/`. See [write percentiles, read latency, CPU and RAM](docs/bench-stacks.md).

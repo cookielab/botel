@@ -25,14 +25,14 @@ cp LICENSE "$root/"
 
 blood="$(mise where blood)"
 cp "$blood"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$root/licenses/blood/"
-cp web/node_modules/effect/{LICENSE,THIRD_PARTY_NOTICES.md} "$root/licenses/effect/"
-cp web/node_modules/tailwindcss/LICENSE "$root/licenses/tailwindcss/"
+cp ui/node_modules/effect/{LICENSE,THIRD_PARTY_NOTICES.md} "$root/licenses/effect/"
+cp ui/node_modules/tailwindcss/LICENSE "$root/licenses/tailwindcss/"
 for part in browser browser-utils conventions core; do
   mkdir "$root/licenses/sentry-$part"
-  cp "web/node_modules/@sentry/browser/../$part/LICENSE" "$root/licenses/sentry-$part/"
+  cp "ui/node_modules/@sentry/browser/../$part/LICENSE" "$root/licenses/sentry-$part/"
 done
-cp web/node_modules/@sentry/browser/../browser-utils/../../web-vitals/LICENSE "$root/licenses/web-vitals/"
-for font in web/node_modules/@fontsource/*; do
+cp ui/node_modules/@sentry/browser/../browser-utils/../../web-vitals/LICENSE "$root/licenses/web-vitals/"
+for font in ui/node_modules/@fontsource/*; do
   mkdir "$root/licenses/${font##*/}"
   cp "$font/LICENSE" "$root/licenses/${font##*/}/"
 done

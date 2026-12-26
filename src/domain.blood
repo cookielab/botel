@@ -1,6 +1,6 @@
 namespace botel
 
-// The JSON shapes of the HTTP API, the same as Motel's. `web/src/domain.ts` describes them for clients.
+// The JSON shapes of the HTTP API, the same as Motel's. `ui/src/domain.ts` describes them for clients.
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")

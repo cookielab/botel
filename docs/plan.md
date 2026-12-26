@@ -5,7 +5,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It had 24 chunks. 
 ## Rules for every chunk
 
 - Write or update the chunk's spec in `docs/specs/` before the code. Check the result against it at the end.
-- `blood check`, `blood lint`, `blood test` and `blood build` pass. Once `web/` exists, so do its typecheck, tests and production build.
+- `blood check`, `blood lint`, `blood test` and `blood build` pass. Once `ui/` exists, so do its typecheck, tests and production build.
 - Run the built binary end to end and put the commands and output in the pull request. UI changes include screenshots.
 - Ported tests keep Motel's names. `docs/parity.md` accounts for all 192 upstream declarations: ported, adapted or dropped with a reason.
 - Tests are never skipped because a tool is missing. A missing tool fails CI.
@@ -19,7 +19,7 @@ Merged from two independent plans, by Opus 5.6 and Astra 6.3. It had 24 chunks. 
 |---|---|---|---|
 | 1.1 | Package, pinned tools, the static SQLite library, `botel server` with `/api/health`, environment config, Forgejo CI | | CI prints its architecture. The binary answers health on arm64 and amd64 |
 | 1.2a | The `sqlite` package: FFI binding, one writer and several readers, the `sql.Db` layer, deadlines | 1.1 | Its tests pass, also with AddressSanitizer. Readers answer while another process holds the write lock, and the writer waits for it |
-| 1.2b | First slice: JSON traces in, summaries and trace detail out. Database access that does not block HTTP. `web/` with the API contract and the end-to-end tests | 1.2a | An OpenTelemetry JS app exports a trace and `curl` reads it back, also after a restart. Health answers during a slow query and while the writer waits for a lock |
+| 1.2b | First slice: JSON traces in, summaries and trace detail out. Database access that does not block HTTP. `ui/` with the API contract and the end-to-end tests | 1.2a | An OpenTelemetry JS app exports a trace and `curl` reads it back, also after a restart. Health answers during a slow query and while the writer waits for a lock |
 | 1.3 | Logs, protobuf for both signals, ID normalisation, basic `/api/logs`, larger body limit | 1.2 | `otlp.test.ts` passes. JSON and protobuf give equal results, including nested key-value lists. OpenTelemetry JS exporters work in both encodings |
 | 1.4 | Retention by age and size, orphan cleanup, summary reconciliation, full-text indexes and their reclaim, ingest benchmarks. With them, Motel's cache, memory map, WAL size and `temp_store = MEMORY` settings and its `PRAGMA optimize` | 1.3 | Index size stays bounded over 100 replace rounds and live rows survive the cap. Reclaim never fails an ingest request |
 | 1.5 | Trace and span search, trace stats, attribute filters, cursors, `openapi.json` generated from the contract, search benchmark | 1.4 | `httpListPolicy.test.ts` and the matching store tests pass. Paging returns every trace once |

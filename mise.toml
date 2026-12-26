@@ -11,8 +11,8 @@ description = "Fetch the locked Blood packages"
 run = "blood pkg fetch"
 
 [tasks.web-packages]
-description = "Install the locked packages of web/"
-dir = "web"
+description = "Install the locked packages of ui/"
+dir = "ui"
 run = "pnpm install --frozen-lockfile"
 
 [tasks.assets]
@@ -20,8 +20,8 @@ description = "Build the web app and the other files that the server reads from 
 depends = ["web-packages"]
 run = [
   "rm -rf build/web",
-  "cd web && pnpm run build",
-  "node web/src/openapi.ts >build/web/openapi.json",
+  "cd ui && pnpm run build",
+  "node ui/src/openapi.ts >build/web/openapi.json",
   "cp skills/botel-debug/SKILL.md build/web/debug.md",
   "cp skills/botel-debug/references/effect.md build/web/effect.md",
   "cp docs/blood-apps.md build/web/blood.md",
@@ -34,9 +34,9 @@ depends = ["packages", "assets"]
 run = ["mkdir -p build", "blood build botel.main -o build/botel"]
 
 [tasks.web]
-description = "Typecheck web/ and run its tests against build/botel, some of them in the browser that Playwright pins. WEB_SHARD=1/2 runs half of them"
+description = "Typecheck ui/ and run its tests against build/botel, some of them in the browser that Playwright pins. WEB_SHARD=1/2 runs half of them"
 depends = ["web-packages"]
-dir = "web"
+dir = "ui"
 run = [
   "pnpm typecheck",
   "pnpm exec playwright install chromium-headless-shell",
@@ -47,7 +47,7 @@ run = [
 [tasks.guide-app]
 description = "Build the app in the guide for Blood apps and run it against build/botel"
 depends = ["web-packages"]
-dir = "web"
+dir = "ui"
 run = "pnpm test bloodApp"
 
 [tasks.bench]

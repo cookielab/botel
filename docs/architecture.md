@@ -63,11 +63,11 @@ pkg/        helper packages
   sqlite/     FFI, pool, sql.Db layer
   bsqlite/    fork of Blood's bsqlite, a workspace of its own that Botel does not use yet
 bench/      package bench: ingest and retention benchmarks
-web/        pnpm package: API contract, app, end-to-end tests
+ui/         pnpm package: API contract, app, end-to-end tests
 ```
 
 - `server`, `query` and `tui` use `store`, which uses `domain` and `sql`. `otlp` and `sentry` both produce the same ingest records. `store` never sees HTTP, and decoders never build SQL.
-- `sqlite` is its own package because the `ffi` grant covers a whole package. `web` is its own because it uses another toolchain, and `bench` because a Blood package has one program. Nothing else earns a boundary.
+- `sqlite` is its own package because the `ffi` grant covers a whole package. `ui` is its own because it uses another toolchain, and `bench` because a Blood package has one program. Nothing else earns a boundary.
 - Directories appear when their first chunk needs them.
 
 Blood limits: outside `main` and tests, only a package with an `ffi` field can provide layers that reach C, so `botel` has an empty one. Layer steps must call plain functions.
@@ -140,7 +140,7 @@ Rejected: one generic table for all signals. It would rewrite phase 1 and lose t
 - Parameters are lenient where Motel is lenient: `limit=0` and `lookback=zz` use the default, but `limit=abc` is a `400`. Errors keep Motel's `{"error": "..."}` shape.
 - A substring has at most 200 characters and is searched in the first 300,000 of a value, because no deadline ends its comparison with one value. Words for the full-text index have no limit. Words in scripts without spaces, such as Japanese, are substrings.
 - CORS is enabled on the Sentry envelope route only, and only for pages on this machine, in private networks, or on hosts in `BOTEL_TRUSTED_HOSTS`. Every request is checked at its head: pages of other origins reach no other route, except that a link may open a page of the web app, and neither does a name that isn't known, because DNS rebinding could make it point here. See [4.1](specs/4.1-sentry-errors.md#what-a-web-page-may-do).
-- `web/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
+- `ui/src/api.ts` is Motel's Effect `HttpApi` definition. It types the web client and generates `openapi.json`, because Blood's renderer leaves out schemas and descriptions. A Blood test compares its paths and parameters with the server's routes, and the end-to-end tests call the binary through the same client.
 - The binary finds its web files in the directory `web` beside its own executable, after following symlinks: `build/web` in the repository, and the same layout in the archive that `mise run archive` packs, see [2.2](specs/2.2-blood-apps.md).
 
 - The pages of the web app are fixed paths that all answer with `index.html`, and every other unknown path is a 404. A Botel that observes itself adds one script to it, see [section 9](#9-self-observation). Assets come from a list that the server reads at the start, so a request never becomes a path in the file system. A content security policy keeps the page from loading anything from elsewhere.
@@ -188,7 +188,7 @@ Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is d
 
 - CLI and TUI call `store` and share `domain` types. TUI queries run in forked tasks and drop results that arrive after the selection has changed. Its structure is in the spec of [1.12](specs/1.12-tui.md#structure).
 - MCP passes the server's JSON through, as tool text and as structured content.
-- An error can have 32 MB, so agents get a brief of at most about 50 KB, over HTTP, MCP and on the command line. `src/sentry/brief.blood` makes it. The web app reads the whole event in `web/src/errors.ts`, because it shows everything. Both take the same frames for those of the application as the groups do.
+- An error can have 32 MB, so agents get a brief of at most about 50 KB, over HTTP, MCP and on the command line. `src/sentry/brief.blood` makes it. The web app reads the whole event in `ui/src/errors.ts`, because it shows everything. Both take the same frames for those of the application as the groups do.
 - The web app uses Effect UI queries over the contract in `api.ts`, and polls to refresh. At most two of its requests wait for the server at a time, and a 503 is tried again. A query for a metric that got a 422 is not repeated by itself. Charts are plain SVG, see [3.2](specs/3.2-web-metrics.md).
 
 ## 8. Tests and CI
@@ -197,7 +197,7 @@ Rejected: CLI and TUI over HTTP. The CLI would stop working when the daemon is d
 |---|---|---|
 | Blood | Decoders, list policy, waterfall, AI transcript, and the store on a real temporary file | `blood test` |
 | TUI | Ported repro suites on `tui.TestApp` | `blood test` |
-| End to end | The built binary with OpenTelemetry JS, Sentry SDKs and an MCP client, and in a pseudo-terminal | Vitest in `web/` |
+| End to end | The built binary with OpenTelemetry JS, Sentry SDKs and an MCP client, and in a pseudo-terminal | Vitest in `ui/` |
 | Browser | Real pages served by the binary | Playwright |
 
 One Mise task, `ci`, runs everything. GitHub Actions runs it in one job on amd64. That job also packs the archive, and a second one uses it in a container without a compiler or Node.js. The author runs the same task on arm64 before pushing. Caches are keyed by architecture, tool versions and lockfiles. Split the job when it becomes too slow.
@@ -206,7 +206,7 @@ One Mise task, `ci`, runs everything. GitHub Actions runs it in one job on amd64
 
 Off by default, since [2.1](specs/2.1-self-observation.md). The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `log.otlp`. Metrics use our own OTLP encoder, since [3.2b](specs/3.2b-own-metrics.md). A background task sends everything to the configured address, by default Botel itself, through bounded queues that drop when full. The address has no name to look up, because nothing can cancel that when the server stops.
 
-The web app reports its errors, page loads and clicks with the Sentry SDK, since [4.3b](specs/4.3b-own-errors.md), always to the server that it is from. The SDK is a file of its own, `web/src/report.ts`, which only the page of a Botel that observes itself in its own database loads. A header of the app names the page load or click that caused a request, and the span of the request goes below it. A `traceparent` is ignored, because Botel doesn't have the spans of other clients.
+The web app reports its errors, page loads and clicks with the Sentry SDK, since [4.3b](specs/4.3b-own-errors.md), always to the server that it is from. The SDK is a file of its own, `ui/src/report.ts`, which only the page of a Botel that observes itself in its own database loads. A header of the app names the page load or click that caused a request, and the span of the request goes below it. A `traceparent` is ignored, because Botel doesn't have the spans of other clients.
 
 What stops loops:
 

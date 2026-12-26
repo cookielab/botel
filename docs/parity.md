@@ -36,7 +36,7 @@ From `httpListPolicy.test.ts`, in `src/server/`: all four.
 
 From `otlp.test.ts`, in `src/otlp/`: all five.
 
-From `daemon.test.ts`, in `web/test/daemon.test.ts`: "does not report a registry-only daemon as healthy", "refuses to adopt a responsive but unmanaged motel server", "starts once, reuses the same daemon, and stops cleanly", "force-kills an identity-verified daemon that ignores graceful shutdown", "repeated ingest does not recursively create Motel telemetry", "cleans a stale registry pid identity without signaling it" and "uses the shared global state dir regardless of caller cwd".
+From `daemon.test.ts`, in `ui/test/daemon.test.ts`: "does not report a registry-only daemon as healthy", "refuses to adopt a responsive but unmanaged motel server", "starts once, reuses the same daemon, and stops cleanly", "force-kills an identity-verified daemon that ignores graceful shutdown", "repeated ingest does not recursively create Motel telemetry", "cleans a stale registry pid identity without signaling it" and "uses the shared global state dir regardless of caller cwd".
 
 From `filterParser.test.ts`, `cachedLoader.test.ts` and `traceSortNav.repro.test.ts`, in `src/tui/`: all of them. The cache of Botel says what must be loaded instead of loading it. The tests of `traceSortNav` read the selected trace from its row, not from the details beside it.
 
@@ -55,7 +55,7 @@ Adapted from `telemetry.test.ts`, in `src/store/`:
 
 - "documents the span lookup route in OpenAPI", "documents the stats routes in OpenAPI", "documents the docs routes in OpenAPI" and "documents the AI routes in OpenAPI", in `src/server/`. One test compares all routes and parameters with the contract.
 
-Adapted from `daemon.test.ts`, in `web/test/health.test.ts`, `logs.test.ts` and `maintenance.test.ts`. They came before the daemon, with 1.2b, 1.3 and 1.4, and start the server directly:
+Adapted from `daemon.test.ts`, in `ui/test/health.test.ts`, `logs.test.ts` and `maintenance.test.ts`. They came before the daemon, with 1.2b, 1.3 and 1.4, and start the server directly:
 
 - "accepts OTLP protobuf log payloads". It also checks that the answer is protobuf.
 - "health responds while ingest readiness waits for a write lock". A request to store a span is what waits, because opening an existing database needs no lock. `daemon.test.ts` has a second one, in which `botel start` waits.
@@ -63,7 +63,7 @@ Adapted from `daemon.test.ts`, in `web/test/health.test.ts`, `logs.test.ts` and 
 - "large retained schema maintenance cannot block health". The start upgrades a version 2 database, because Botel builds indexes only then.
 - "configured size retention evicts oldest logs first".
 
-Adapted from `daemon.test.ts`, in `web/test/daemon.test.ts`:
+Adapted from `daemon.test.ts`, in `ui/test/daemon.test.ts`:
 
 - "does not write response logs for ingest endpoints". Botel logs no requests at all, so the log holds only its first line.
 

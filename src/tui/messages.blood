@@ -1,6 +1,6 @@
 namespace botel.tui
 
-// Reads what was sent to a language model, in any form that an AI SDK gives it. The rules are those of `web/src/messages.ts`,
+// Reads what was sent to a language model, in any form that an AI SDK gives it. The rules are those of `ui/src/messages.ts`,
 // so that both interfaces show the same conversation. What isn't understood is shown as it is.
 
 priv const TEXT_KEYS: [str; 2] = ["text", "content"]
