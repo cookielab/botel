@@ -190,3 +190,27 @@ test "operand_budget deduplicates slots across bitset word boundaries in linear 
         _ => false,
     }
 }
+
+test "a deferred write filter reads the rowid and stored fields together" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/filter", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE); CREATE TABLE keys(k TEXT); INSERT INTO keys VALUES('a')")?
+        let _ = db.exec("INSERT INTO t VALUES(-5,'A'); ALTER TABLE t ADD COLUMN v REAL DEFAULT 2")?
+        let _ = db.exec("INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100) SELECT i,'b',2 FROM n")?
+        let _ = db.exec("INSERT INTO t VALUES(-6,'A',2)")?
+        let sql = "DELETE FROM t WHERE k IN (SELECT k FROM keys) AND v=2"
+        let slow = 0u64
+        for fast in [false, true] {
+            db.session.pager.fast_paths = fast
+            let _ = db.exec("BEGIN")?
+            let before = db.session.pager.requests
+            let _ = db.exec(sql)?
+            let reads = db.session.pager.requests - before
+            if fast { assert reads < slow } else { slow = reads }
+            assert db.changes() == 2
+            assert pr_query_int(mut db, "SELECT min(id) FROM t")? == 1
+            let _ = db.exec("ROLLBACK")?
+        }
+    }
+}

@@ -637,6 +637,23 @@ priv fn mu_range_rowids(mut p: Pager, cat: Catalog, table: TableId, alias: Optio
     .Some(move found)
 }
 
+/// A resolved filter can read the stored fields directly. Short records
+/// still need the writer's defaults for columns added by ALTER TABLE.
+priv fn mu_filter_record(primary: TreeSpec, t: Table, defaults: [OwnedVal], q: Query, id: i64,
+                         mut e: ExecScratch, sql: SqlState) -> bool fails { Error } {
+    let .Some(expr) = q.filter else { fail Error.Corrupt }
+    let payload = e.decode.bytes.view_of()
+    rec_fill(payload, primary.slots.len(), mut e.decode.left)?
+    if payload.len > MAX_BUFFERED_RECORD || e.decode.left.types.len() < primary.slots.len() {
+        let row = mu_decode(primary, t, defaults, id, mut e.decode)?
+        return mu_matches(q, t, row, mut e.result, sql)?
+    }
+    let view = RowView { table: writable_ref(t), payload, rowid: id,
+        types: e.decode.left.types.view_of(), offsets: e.decode.left.offs.view_of(), aggs: [], values: [], sql }
+    e.result.clear()
+    predicate(q, view, expr, mut e.result)? is .True
+}
+
 /// Freeze WHERE eligibility before any mutation: seek an authoritative
 /// `WITHOUT ROWID` primary-key prefix or a trusted/certified secondary-index
 /// equality prefix when available, else scan the primary table, resolving only
@@ -758,6 +775,19 @@ priv fn collect_deferred_targets(mut p: Pager, cat: Catalog, table: TableId, ali
                 if !match_deferred_filter(mut p, cat, t, alias, base_q, old, has_corr_filter, mut resolved_filter, mut cache, in_filter, hash_key, mut e.result)? { continue }
                 mu_locator(primary, old, mut e.row)?
                 spool_row(mut p.work, mut work.targets, e.row.view_of())?
+            }
+            return
+        }
+        if resolved_filter is .Some(filter) && filter.filter is .Some && t.generated.is_empty() {
+            while at is .Some(hit) {
+                let (cell, data) = entry_at(mut p, primary, c, hit)?
+                let .Some(id) = cell.rowid else { fail Error.Corrupt }
+                load_payload(mut p, .Current, data, mut e.decode.bytes)?
+                if mu_filter_record(primary, t, defaults.view_of(), filter, id, mut e, live_sql(p))? {
+                    mu_locator(primary, WriteRow { id, vals: [] }, mut e.row)?
+                    spool_row(mut p.work, mut work.targets, e.row.view_of())?
+                }
+                at = advance(mut p, primary, mut c, mut e.decode)?
             }
             return
         }

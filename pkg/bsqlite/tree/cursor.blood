@@ -253,16 +253,20 @@ priv fn tr_here(p: Pager, spec: TreeSpec, c: Cursor, pos: Place) fails { Error }
     if pos.revision != p.mutation || h.page != pos.page || h.slot != pos.slot || h.height != pos.height { fail Error.Corrupt }
 }
 
-priv fn payload_at(mut p: Pager, spec: TreeSpec, c: Cursor, pos: Place) -> Payload needs { std.sys.Fs } fails { Error } {
+priv fn entry_at(mut p: Pager, spec: TreeSpec, c: Cursor, pos: Place) -> (LocalCell, Payload) needs { std.sys.Fs } fails { Error } {
     tr_here(p, spec, c, pos)?
     let t = fetch(mut p, pos.page, c.at, .Seek)?
     let page = page_view(p, t)?
     let g = p.pool.geometry
     let n = if node_table_tree(spec.kind) { tr_head(page, pos.page, g, spec)? }
         else { tr_index_head(page, pos.page, g, spec)? }
-    let (_, data) = tr_cell_at(page, pos.page, g, n, pos.slot.raw)?
+    let (cell, data) = tr_cell_at(page, pos.page, g, n, pos.slot.raw)?
     let .Some(d) = data else { fail Error.Corrupt }
-    d
+    (cell, d)
+}
+
+priv fn payload_at(mut p: Pager, spec: TreeSpec, c: Cursor, pos: Place) -> Payload needs { std.sys.Fs } fails { Error } {
+    entry_at(mut p, spec, c, pos)?.1
 }
 
 /// The rowid of a table leaf entry.
