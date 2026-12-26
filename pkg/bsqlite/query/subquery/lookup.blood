@@ -8,6 +8,8 @@ priv struct RowLookup {
     priv keys: Query,
     /// The projection and the conditions that only read the row that was found.
     priv inner: Query,
+    /// Whether the subquery does more than `inner` can. Then only a key without rows gives the value.
+    priv partial: bool,
     priv table: u64,
     priv plan: IndexPlan,
     priv spec: CompositeSpec,
@@ -79,9 +81,11 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
     if sub.reads is .None || sub.row_count != 0 || sub.kind is .Membership(_, _) || parent.outer is .Some { return .None }
     let child = parse_subquery(sub, mut env)?
     if child.sources.len() != 1 || child.cols.len() != 1 || child.cols[0].is_star != exists && child.cols[0].is_star || child.arms.len() != 0 ||
-        child.ctes.len() != 0 || child.subqueries.len() != 0 || child.value_rows.len() != 0 || child.agg_args.len() != 0 || has_win_syntax(child) ||
+        child.ctes.len() != 0 || child.value_rows.len() != 0 || child.agg_args.len() != 0 || has_win_syntax(child) ||
         child.group_by.len() != 0 || child.having is .Some || child.order.len() != 0 || child.distinct || child.offset != 0 || child.has_offset ||
         child.bad_limit is .Some || child.limit == .Some(0) || child.bounds.len() != 0 || child.operands.len() != 0 { return .None }
+    // An aggregate has a value for no rows too.
+    for node in child.exprs { if node.kind is .Agg(_) { return .None } }
     let src = child.sources[0]
     if src.sql.len != 0 || !(src.tvf_kind is .None) || src.hint is .Table || lookup_cte(env, src.name) is .Some { return .None }
     let .Some(ti) = s.table_index(src.name) else { return .None }
@@ -90,12 +94,28 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
     let .Some(filter) = child.filter else { return .None }
     if table.without_rowid || table.generated.len() != 0 || table.root < 2 { return .None }
     let inner_ref = table_ref_of(table)
+    let conjuncts: Vec<ExprId> = []
+    let partial = child.subqueries.len() != 0
+    let split: Vec<ExprId> = []
+    flatten_and(child, filter, mut split)
+    for e in split {
+        let nested = for x in child.subqueries { if expr_reaches(child, e, x.target, 0) { break true } } else { false }
+        if !nested { conjuncts.push(e) }
+    }
 
     // The index that the planner takes for the current outer row.
     let first = parse_subquery(sub, mut env)?
     first.outer = env.outer.clone()
     first.outer_extra = env.outer_extra.clone()
     first.sources[0].is_main_table = true
+    if partial {
+        first.subqueries = []
+        first.filter = .None
+        for e in conjuncts { first.filter = .Some(if first.filter is .Some(before) { push_node(mut first, .And(before, e)) } else { e }) }
+        let .Some(root) = first.filter else { return .None }
+        lookup_keep(mut first, [root])
+        first.cols = [ProjCol { expr: push_node(mut first, .Lit(.Int(1))), alias: .None, is_star: false }]
+    }
     if (try bind_query(mut first, inner_ref)) is .Err(_) { return .None }
     let .Some(plan) = choose_index(s, first, inner_ref)? else { return .None }
     let count: u64 = match plan.access {
@@ -108,8 +128,6 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
     let ix = s.indexes[at]
     if ix.predicate.len != 0 && ix.bound.is_empty() || count > ix.layout.keys.len() { return .None }
 
-    let conjuncts: Vec<ExprId> = []
-    flatten_and(child, filter, mut conjuncts)
     let taken: Vec<bool> = Vec.filled(conjuncts.len(), false)
     let values: Vec<ExprId> = []
     let spec = CompositeSpec { eq_count: count.to_u8() }
@@ -137,21 +155,24 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
         spec.eq_affs[k] = aff
     }
 
-    let inner = child.clone()
-    let kept: Vec<ExprId> = if exists { [] } else { [child.cols[0].expr] }
-    let rest: Option<ExprId> = .None
     for c in 0..conjuncts.len() {
-        if taken[c] { continue }
-        let .Some((_, false)) = lookup_scope(child, conjuncts[c], source, table) else { return .None }
-        kept.push(conjuncts[c])
-        rest = .Some(if rest is .Some(before) { push_node(mut inner, .And(before, conjuncts[c])) } else { conjuncts[c] })
+        if !taken[c] && !(lookup_scope(child, conjuncts[c], source, table) is .Some((_, false))) { partial = true }
     }
-    if !exists && !(lookup_scope(child, child.cols[0].expr, source, table) is .Some((_, false))) { return .None }
-    if rest is .Some(r) { kept.push(r) }
-    lookup_keep(mut inner, kept.view_of())
-    if exists { inner.cols = [ProjCol { expr: push_node(mut inner, .Lit(.Int(1))), alias: .None, is_star: false }] }
-    inner.filter = rest
+    if !exists && !partial && !(lookup_scope(child, child.cols[0].expr, source, table) is .Some((_, false))) { partial = true }
+    let inner = child.clone()
+    inner.subqueries = []
     inner.limit = .None
+    inner.filter = .None
+    let kept: Vec<ExprId> = if exists || partial { [] } else { [child.cols[0].expr] }
+    if !partial {
+        for c in 0..conjuncts.len() {
+            if taken[c] { continue }
+            inner.filter = .Some(if inner.filter is .Some(before) { push_node(mut inner, .And(before, conjuncts[c])) } else { conjuncts[c] })
+        }
+        if inner.filter is .Some(rest) { kept.push(rest) }
+    }
+    lookup_keep(mut inner, kept.view_of())
+    if exists || partial { inner.cols = [ProjCol { expr: push_node(mut inner, .Lit(.Int(1))), alias: .None, is_star: false }] }
     inner.sources[0].is_main_table = true
     if (try bind_query(mut inner, inner_ref)) is .Err(_) { return .None }
     inner.stream = false
@@ -160,13 +181,14 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
 
     let keys = move child
     lookup_keep(mut keys, values.view_of())
+    keys.subqueries = []
     keys.cols = [ProjCol { expr: e, alias: .None, is_star: false } for e in values]
     keys.filter = .None
     keys.limit = .None
     keys.sources = parent.sources.clone()
     for source in mut keys.sources { source.on = .None; source.tvf_args = []; source.using_cols = [] }
     if (try bind_query(mut keys, t)) is .Err(_) { return .None }
-    .Some(RowLookup { keys, inner, table: ti, plan, spec, exists, affinity, buffers: ScanBuffers.empty() })
+    .Some(RowLookup { keys, inner, partial, table: ti, plan, spec, exists, affinity, buffers: ScanBuffers.empty() })
 }
 
 /// The value for one outer row, or `.None` if this row needs the ordinary way.
@@ -187,7 +209,8 @@ priv fn run_lookup(mut p: Pager, s: Schema, mut lk: RowLookup, outer: RowView) -
     let plan = lk.plan
     plan.access = pack_access(lk.spec)
     lk.ids.clear()
-    index_rowids(mut p, plan, lk.lits.view_of(), LOOKUP_MAX_ROWS, mut lk.ids)?
+    index_rowids(mut p, plan, lk.lits.view_of(), if lk.partial { 1 } else { LOOKUP_MAX_ROWS }, mut lk.ids)?
+    if lk.partial { return if lk.ids.is_empty() { .Some(missing) } else { .None } }
     if lk.ids.len() == LOOKUP_MAX_ROWS { return .None }
     let table = s.tables[lk.table]
     let t = table_ref_of(table)
