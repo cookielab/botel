@@ -18,6 +18,45 @@ const AiCallsPageMessage = UiSchema.TaggedEnum({
 	Ticked: { now: Schema.Number },
 })
 
+/** h.lazy reuses the row while the call and its displayed age stay the same. */
+const CallRow = <M>(h: Html.H<M>, call: AiCallSummary, ago: string) => {
+	const cell = "border-b border-line/50 px-2 py-2 align-top"
+	const tokens = (count: number | null) => (count === null ? h.span.attr("aria-label", "unknown").class("text-ink-3").children("–") : count.toLocaleString("en-US"))
+	const name = clip(call.functionId ?? call.operation)
+	return h.tr.key(`${call.traceId} ${call.spanId}`).class("relative hover:bg-raised/50 has-focus-visible:bg-raised").children(
+		h.td.class(cell, "pl-4 md:pl-6").children(
+			h.div.class("flex items-center gap-2").children(
+				call.status === "error" && ErrorSign(h),
+				// The link covers the whole row.
+				h.a.attr("href", isToolCall(call) ? AppRoute.Trace.href({ params: { traceId: call.traceId }, search: { span: call.spanId } }) : AppRoute.AiCall.href({ params: { spanId: call.spanId } })).attr("title", name)
+					.class("truncate font-medium after:absolute after:inset-0").children(name),
+				call.functionId !== null && h.span.class("max-w-1/2 shrink-0 truncate text-ink-3").children(clip(call.operation)),
+				call.toolCallCount > 0 && h.span.class("shrink-0 text-ink-3").children(plural(call.toolCallCount, "tool call")),
+			),
+			call.promptPreview !== null && h.p.class("truncate text-ink-2").children(visible(previewOf(call.promptPreview))),
+			call.responsePreview !== null && h.p.class("truncate").children(visible(call.responsePreview)),
+			h.p.class("flex gap-3 text-xs text-ink-3 lg:hidden").children(
+				call.model !== null && h.span.class("truncate").children(clip(call.model)),
+				call.usage.inputTokens !== null && h.span.class("shrink-0 sm:hidden").children(
+					`${call.usage.inputTokens.toLocaleString("en-US")} in`,
+					call.usage.outputTokens !== null && `, ${call.usage.outputTokens.toLocaleString("en-US")} out`,
+				),
+				h.span.class("shrink-0 sm:hidden").children(ago),
+			),
+		),
+		h.td.class(cell, "hidden lg:table-cell").children(
+			h.div.class("truncate").children(clip(call.model ?? "")),
+			h.div.class("truncate text-xs text-ink-3").children(clip(call.provider ?? "")),
+		),
+		h.td.class(cell, "pr-4 text-right tabular-nums sm:pr-2").children(formatDuration(call.durationMs)),
+		h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(tokens(call.usage.inputTokens)),
+		h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(tokens(call.usage.outputTokens)),
+		h.td.class(cell, "hidden pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:table-cell md:pr-6").children(
+			h.time.attrs({ datetime: call.startedAt, title: new Date(call.startedAt).toString() }).children(ago),
+		),
+	)
+}
+
 const AiCallsPageNoDeps = Html.component({
 	name: "AiCallsPage",
 	props: Schema.Struct({ route: AppRoute.subset(["AiCalls"]) }),
@@ -73,8 +112,6 @@ const AiCallsPageNoDeps = Html.component({
 
 		const table = (calls: ReadonlyArray<AiCallSummary>) => {
 			const head = "sticky top-0 z-10 h-9 border-b border-line bg-page px-2 text-left font-normal text-ink-3"
-			const cell = "border-b border-line/50 px-2 py-2 align-top"
-			const tokens = (count: number | null) => (count === null ? h.span.attr("aria-label", "unknown").class("text-ink-3").children("–") : count.toLocaleString("en-US"))
 			return h.table.class("w-full table-fixed border-separate border-spacing-0").children(
 				h.caption.class("sr-only").children("The newest calls to language models. Each row links to its call, or for a tool call to its span"),
 				h.thead(h.tr(
@@ -88,39 +125,7 @@ const AiCallsPageNoDeps = Html.component({
 				h.tbody(calls.map((call) => {
 					const startedAt = new Date(call.startedAt)
 					const ago = now === 0 ? formatTimestamp(startedAt) : formatRelativeTime(startedAt, now)
-					const name = clip(call.functionId ?? call.operation)
-					return h.tr.key(`${call.traceId} ${call.spanId}`).class("relative hover:bg-raised/50 has-focus-visible:bg-raised").children(
-						h.td.class(cell, "pl-4 md:pl-6").children(
-							h.div.class("flex items-center gap-2").children(
-								call.status === "error" && ErrorSign(h),
-								// The link covers the whole row.
-								h.a.attr("href", isToolCall(call) ? AppRoute.Trace.href({ params: { traceId: call.traceId }, search: { span: call.spanId } }) : AppRoute.AiCall.href({ params: { spanId: call.spanId } })).attr("title", name)
-									.class("truncate font-medium after:absolute after:inset-0").children(name),
-								call.functionId !== null && h.span.class("max-w-1/2 shrink-0 truncate text-ink-3").children(clip(call.operation)),
-								call.toolCallCount > 0 && h.span.class("shrink-0 text-ink-3").children(plural(call.toolCallCount, "tool call")),
-							),
-							call.promptPreview !== null && h.p.class("truncate text-ink-2").children(visible(previewOf(call.promptPreview))),
-							call.responsePreview !== null && h.p.class("truncate").children(visible(call.responsePreview)),
-							h.p.class("flex gap-3 text-xs text-ink-3 lg:hidden").children(
-								call.model !== null && h.span.class("truncate").children(clip(call.model)),
-								call.usage.inputTokens !== null && h.span.class("shrink-0 sm:hidden").children(
-									`${call.usage.inputTokens.toLocaleString("en-US")} in`,
-									call.usage.outputTokens !== null && `, ${call.usage.outputTokens.toLocaleString("en-US")} out`,
-								),
-								h.span.class("shrink-0 sm:hidden").children(ago),
-							),
-						),
-						h.td.class(cell, "hidden lg:table-cell").children(
-							h.div.class("truncate").children(clip(call.model ?? "")),
-							h.div.class("truncate text-xs text-ink-3").children(clip(call.provider ?? "")),
-						),
-						h.td.class(cell, "pr-4 text-right tabular-nums sm:pr-2").children(formatDuration(call.durationMs)),
-						h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(tokens(call.usage.inputTokens)),
-						h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(tokens(call.usage.outputTokens)),
-						h.td.class(cell, "hidden pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:table-cell md:pr-6").children(
-							h.time.attrs({ datetime: call.startedAt, title: startedAt.toString() }).children(ago),
-						),
-					)
+					return h.lazy(CallRow, call, ago)
 				})),
 			)
 		}
