@@ -454,7 +454,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
             let filter = request.filter(now_ms(), READ_MS) catch { botel.BadFilter { message } => fail BadParameter { message } }
             // Its memory is bounded by itself, so it needs no turn among the large answers.
             let answer = provide { sqlite.Connection(.SmallReader), botel.telemetry.Statements } { botel.series_answer(filter)? }
-            http.Response.json(200, answer)
+            negotiate_gzip(req, http.Response.json(200, answer))
         } catch {
             BadParameter { message } => failure(400, message),
             botel.store.TooLarge { message } => failure(TOO_LARGE, message),

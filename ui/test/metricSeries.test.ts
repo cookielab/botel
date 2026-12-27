@@ -1,3 +1,6 @@
+import { get, type IncomingMessage } from "node:http"
+import { buffer } from "node:stream/consumers"
+import { gunzipSync } from "node:zlib"
 import { AggregationTemporality, MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics"
 import { OTLPMetricExporter as JsonMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http"
 import { OTLPMetricExporter as ProtobufMetricExporter } from "@opentelemetry/exporter-metrics-otlp-proto"
@@ -109,6 +112,26 @@ test("metrics of Effect give the numbers that were recorded, with the quantiles 
 	const wait = (await groups("wait"))[0]!
 	expect(wait.total).toEqual({ count: 3, average: 2 })
 	expect(wait.points.at(-1)!.quantiles).toEqual([{ quantile: 0, value: 1 }, { quantile: 0.5, value: 2 }, { quantile: 1, value: 3 }])
+})
+
+test("large remote metric series use gzip and decode to the same data as on loopback", async () => {
+	const { url } = await startBotel(temporaryDatabase(), { BOTEL_TRUSTED_HOSTS: "botel.test" })
+	const now = Date.now() - 1000
+	const dataPoints = Array.from({ length: 900 }, (_, i) => ({ timeUnixNano: `${now - i * 1000}000000`, asInt: i }))
+	const body = JSON.stringify({ resourceMetrics: [{ scopeMetrics: [{ metrics: [{ name: "load", gauge: { dataPoints } }] }] }] })
+	expect((await fetch(`${url}/v1/metrics`, { method: "POST", body })).status).toBe(200)
+
+	const series = `${url}/api/metrics/series?name=load&lookback=16m&step=1s`
+	const local = await fetch(series, { headers: { "accept-encoding": "gzip" } })
+	expect(local.headers.get("content-encoding")).toBeNull()
+	const headers = { host: "botel.test", "accept-encoding": "gzip, deflate" }
+	const remote = await new Promise<IncomingMessage>((resolve, reject) => {
+		get(series, { headers }, resolve).on("error", reject)
+	})
+	expect(remote.headers["content-encoding"]).toBe("gzip")
+	expect(remote.headers.vary).toBe("Accept-Encoding")
+	// The time window in meta moves between requests.
+	expect(JSON.parse(gunzipSync(await buffer(remote)).toString()).data).toEqual((await local.json()).data)
 })
 
 test("a query for metrics says what is wrong with it, and an answer how it was cut", async () => {
