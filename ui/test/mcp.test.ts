@@ -253,3 +253,12 @@ test("stdout has one message for each request and nothing else, whatever comes i
 	expect(answers.filter((answer) => answer.result?.isError)).toHaveLength(2)
 	expect(await closed).toEqual([0, null])
 })
+
+test("a fragmented line keeps its UTF-8 bytes and only complete lines get answers", () => {
+	const ids = ["first", "🛶".repeat(65_536), "last"]
+	const input = [...ids, "unfinished"].map((id) => JSON.stringify({ jsonrpc: "2.0", method: "ping", id })).join("\r\n")
+	const { status, stdout } = spawnSync(binary, ["mcp"], { env: environment(temporaryDatabase()), input, encoding: "utf8" })
+	expect(status).toBe(0)
+	const replies = stdout.trimEnd().split("\n").map((line) => JSON.parse(line))
+	expect(replies).toEqual(ids.map((id) => ({ jsonrpc: "2.0", id, result: {} })))
+})
