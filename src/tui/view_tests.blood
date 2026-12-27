@@ -121,7 +121,7 @@ priv fn hostile_details(columns: u16, lines: u16) -> Screen {
     let trace = botel.Trace {
         trace_id: "t0", service_name: "", root_operation_name: "", started_at: "", is_running: true, duration_ms: 7, span_count: 60, error_count: 20, warnings: ["w"], spans,
     }
-    screen.app.on_message(.TraceLoaded { row: row("t0", ""), spans: .Loaded(LoadedTrace.new(trace)), logs: logs.clone() }, screen.now)
+    screen.app.on_message(.TraceLoaded { row: row("t0", ""), spans: .Loaded(LoadedTrace.new(trace)), logs: .Loaded(logs.clone()) }, screen.now)
     screen.app.effects.clear()
     screen
 }

@@ -72,11 +72,17 @@ pub enum Spans {
     Gone,
 }
 
+pub enum TraceLogs {
+    Known,
+    Loaded(Vec<botel.Log>),
+    TooLarge(str),
+}
+
 /// What a task can read from the database.
 pub enum Wanted {
     Traces(Query),
     /// The logs of a trace, and its spans too if they aren't known.
-    Trace { row: Row, with_spans: bool },
+    Trace { row: Row, with_spans: bool, log_ids: Vec<str> },
     /// The conversation of a span.
     Call { trace_id: str, span_id: str },
     Logs(str),
@@ -91,8 +97,7 @@ pub enum Msg {
     Failed(Failure),
     Loaded { query: Query, result: Result<TraceList, str> },
     /// The spans and the logs of a trace, and its row as it is in the database now.
-    /// `logs_problem` says why there are no logs although the trace has some.
-    TraceLoaded { row: Row, spans: Spans, logs: Vec<botel.Log>, logs_problem: Option<str> = .None },
+    TraceLoaded { row: Row, spans: Spans, logs: TraceLogs },
     TraceFailed { row: Row, message: str },
     /// Without a call the database has no such span, or it isn't one.
     CallLoaded { trace_id: str, span_id: str, call: Option<Call> },
@@ -354,7 +359,11 @@ priv fn App.load_trace(mut app: App, is_refresh: bool) {
     if app.loading_traces.contains(row.trace_id) || app.loading_traces.len() == MAX_TRACE_LOADS { return }
     app.loading_traces.push(row.trace_id.clone())
     let with_spans = app.trace.is_old()
-    app.effects.push(.Load(.Trace { row, with_spans }))
+    // A full load must stand alone if the trace was left and reopened while it was in flight.
+    // The store returns newest first, the waterfall shows oldest first.
+    let log_ids: Vec<str> = if with_spans { [] } else { [log.id.clone() for log in app.trace.logs] }
+    log_ids.reverse()
+    app.effects.push(.Load(.Trace { row, with_spans, log_ids }))
 }
 
 /// Ends the loading of the trace of `row`, and says whether it is still the shown one.
@@ -459,9 +468,8 @@ pub fn App.on_message(mut app: App, move msg: Msg, now: u64) {
                 },
             }
         },
-        .TraceLoaded { row, spans, logs, logs_problem } => {
+        .TraceLoaded { row, spans, logs } => {
             if !app.finish_trace(row) { return }
-            app.trace.logs_problem = logs_problem
             let page = app.span_page()
             match move spans {
                 .Known => {

@@ -127,11 +127,21 @@ priv fn OpenTrace.describe(mut open: OpenTrace) {
 }
 
 /// Takes the spans, if they were loaded, the logs, and what the database says about the trace now. The list can have lost it.
-pub fn OpenTrace.take(mut open: OpenTrace, move loaded: Option<LoadedTrace>, move logs: Vec<botel.Log>, row: Row, page: u64) {
+pub fn OpenTrace.take(mut open: OpenTrace, move loaded: Option<LoadedTrace>, move logs: TraceLogs, row: Row, page: u64) {
     open.row = .Some(row.clone())
     open.error = .None
     open.is_gone = false
-    open.logs = logs
+    match move logs {
+        .Known => if loaded is .None { return },
+        .Loaded(rows) => {
+            open.logs = rows
+            open.logs_problem = .None
+        },
+        .TooLarge(message) => {
+            open.logs = []
+            open.logs_problem = .Some(message)
+        },
+    }
     if loaded is .Some(_) {
         let id = match open.selected_span() { .Some(span) => span.span_id.clone(), .None => "" }
         open.loaded = loaded

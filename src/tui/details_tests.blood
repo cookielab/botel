@@ -9,7 +9,7 @@ priv fn take_loads(mut screen: Screen) -> str {
         let .Load(wanted) = effect else { continue }
         found.push(match wanted {
             .Traces(query) => if query.attribute is .Some((key, value)) { "list $key=$value" } else { "list" },
-            .Trace { row, with_spans } => if with_spans { "spans ${row.trace_id}" } else { "logs ${row.trace_id}" },
+            .Trace { row, with_spans, .. } => if with_spans { "spans ${row.trace_id}" } else { "logs ${row.trace_id}" },
             .Call { span_id, .. } => "call $span_id",
             .Logs(service) => "logs of $service",
             .Facets(query) => "facets of ${query.key ?? "keys"}",
@@ -69,7 +69,7 @@ test "the selected span stays on its line when the trace is loaded again, when s
     // Another trace takes its place in the list, and the database no longer has it.
     answer(mut screen, shop_query(), list_of([row("u", "other")]))
     assert selected_id(screen) == id && screen.terminal_app.row(y) == line
-    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Gone, logs: [] }, screen.now)
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Gone, logs: .Known }, screen.now)
     paint(mut screen)
     assert selected_id(screen) == id && screen.terminal_app.row(y) == line && screen.terminal_app.contains("no longer stored")
     // Back in the list the other one is shown.
@@ -84,7 +84,7 @@ test "a selected span that ends up below a collapsed one gives the selection to 
     assert selected_id(screen) == "a" && shown_ids(screen) == "root a d"
 }
 
-test "spans are loaded again only when the trace has changed, and its logs always" {
+test "each refresh checks the logs and reloads spans only when the trace has changed" {
     let screen = show_trace(build_tree())
     let _ = take_loads(mut screen)
     let changed = Row { span_count: 9, ..row("t", "op") }
@@ -92,7 +92,7 @@ test "spans are loaded again only when the trace has changed, and its logs alway
     for (listed, wanted) in [(row("t", "op"), "logs t"), (changed, "spans t"), (running, "spans t")] {
         answer(mut screen, shop_query(), list_of([listed.clone()]))
         assert take_loads(mut screen) == wanted
-        screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: [] }, screen.now)
+        screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: .Loaded([]) }, screen.now)
     }
     // Unless somebody asks.
     send(mut screen, "r")
@@ -153,7 +153,7 @@ test "what is copied cannot control a terminal, and values keep their newlines" 
         trace_id: "", service_name: "", root_operation_name: "", started_at: "", is_running: false, duration_ms: 0, span_count: 1, error_count: 0, warnings: [], spans: [span],
     }
     let logs: Vec<botel.Log> = [log_of("1", HOSTILE, .Some("t$HOSTILE"), .Some("s$HOSTILE"))]
-    screen.app.on_message(.TraceLoaded { row: row("t$HOSTILE", "op"), spans: .Loaded(LoadedTrace.new(trace)), logs: logs.clone() }, screen.now)
+    screen.app.on_message(.TraceLoaded { row: row("t$HOSTILE", "op"), spans: .Loaded(LoadedTrace.new(trace)), logs: .Loaded(logs.clone()) }, screen.now)
     let _ = take_texts(mut screen)
     send(mut screen, "y\ryo\ryjyjyjy")
     let ids = "traceId=tone  two spanId=sone  two"
@@ -304,7 +304,7 @@ test "a trace that the database evicted is found out also when only its logs are
             let screen = open_screen(160, 30)
             answer(mut screen, shop_query(), list_of([row(id, "op")]))
             let trace = botel.Trace { trace_id: "", service_name: "", root_operation_name: "", started_at: "", is_running: false, duration_ms: 1, span_count: 1, error_count: 0, warnings: [], spans: [span_of("s", 0)] }
-            screen.app.on_message(.TraceLoaded { row: row(id, "op"), spans: .Loaded(LoadedTrace.new(trace)), logs: [log_of("1", "kept log", .Some(id.clone()), .Some("s"))] }, screen.now)
+            screen.app.on_message(.TraceLoaded { row: row(id, "op"), spans: .Loaded(LoadedTrace.new(trace)), logs: .Loaded([log_of("1", "kept log", .Some(id.clone()), .Some("s"))]) }, screen.now)
             screen.app.effects.clear()
             send(mut screen, "\r")
             // Newer traces push it out of the list.
@@ -324,7 +324,7 @@ test "a trace that was left and opened again gets its spans, also if only its lo
     assert take_loads(mut screen) == "logs t"
     send(mut screen, "jk")
     let _ = take_loads(mut screen)
-    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: [] }, screen.now)
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: .Known }, screen.now)
     assert take_loads(mut screen) == "spans t"
 }
 
@@ -355,6 +355,45 @@ test "beside the waterfall the attributes keep half of the lines, however many l
 priv fn json_span(trace: str, id: str, parent: str, from: i64, to: Option<i64>, status: u64 = 1) -> str {
     let end = if to is .Some(ms) { ",\"endTimeUnixNano\":\"${ms}000000\"" } else { "" }
     "{\"traceId\":\"$trace\",\"spanId\":\"$id\",\"parentSpanId\":\"$parent\",\"name\":\"op $id\",\"startTimeUnixNano\":\"${from}000000\"$end,\"status\":{\"code\":$status}}"
+}
+
+test "an unchanged trace keeps its logs, but a late log replaces the oldest even at the limit" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-tui")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let config = botel.Config { database_path: dir.join("t.sqlite")?, ..botel.Config.load("/")? }
+        let start = std.sys.Clock.wall().ns / botel.NS_PER_MS - 60_000
+        store_spans(config.database_path, "shop", [json_span("t", "s", "", start, .Some(start + 5))])?
+        let insert = "INSERT INTO logs (trace_id, span_id, service_name, severity_text, timestamp_ms, body, attributes_json, resource_json)"
+        provide { sqlite.File.Open(config.database_path, .{}), sqlite.Connection(.Writer) } {
+            sql.exec_script("
+                $insert WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $TRACE_LOG_LIMIT)
+                SELECT 't', NULL, 'shop', 'INFO', i, 'log ' || i, '{}', '{}' FROM n
+            ")?
+        }
+        let screen = open_screen(160, 30)
+        load_all(mut screen, config)
+        assert screen.terminal_app.contains("1000+ logs") && screen.app.trace.logs[0].body == "log 1"
+
+        answer(mut screen, shop_query(), list_of([row("t", "op")]))
+        let .Load(wanted) = screen.app.effects.pop()? else { fail sql.Error.NotFound }
+        let reply = load(wanted, config)
+        assert reply is .TraceLoaded { spans: .Known, logs: .Known, .. }
+        screen.app.on_message(reply, screen.now)
+        assert screen.app.trace.logs.len() == TRACE_LOG_LIMIT
+
+        // The count and newest ID stay the same. The later arrival wins its timestamp tie.
+        provide { sqlite.File.Open(config.database_path, .{}), sqlite.Connection(.Writer) } {
+            sql.exec_script("$insert VALUES ('t', 's', 'shop', 'INFO', 2, 'late', '{}', '{}')")?
+        }
+        wait(mut screen, 5 * SECOND)
+        load_all(mut screen, config)
+        assert screen.app.trace.logs.len() == TRACE_LOG_LIMIT
+        assert screen.app.trace.logs[0].body == "log 2" && screen.app.trace.logs[1].body == "late"
+        // In the span, move past service.name to the log.
+        send(mut screen, "\r\rjy")
+        assert take_texts(mut screen) == ["late"]
+    }
 }
 
 test "an open trace that newer ones pushed off the list still grows, and is loaded whole only until it has finished" {
@@ -449,12 +488,12 @@ test "a trace whose logs are too large is shown, and says so" {
     let screen = show_trace(build_tree())
     send(mut screen, "\r")
     let message = "The 5 logs have 125 MB. Read a few of them."
-    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: [], logs_problem: .Some(message.clone()) }, screen.now)
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: .TooLarge(message.clone()) }, screen.now)
     paint(mut screen)
     assert screen.terminal_app.contains("logs too large") && selected_id(screen) != ""
     assert screen.app.trace.content.entries.find_index({ entry => entry.section == .Warnings && entry.value == message }) is .Some(_)
     // They fit again.
-    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: [] }, screen.now)
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Known, logs: .Loaded([]) }, screen.now)
     paint(mut screen)
     assert !screen.terminal_app.contains("logs too large")
 }
