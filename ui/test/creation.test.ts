@@ -88,14 +88,14 @@ test("a server waits for another one that is creating the database", async () =>
 	expect(await tracesAfterNextStart(database)).toEqual(["next", "waited"])
 }, 20_000)
 
-/** The start of a journal that a killed program left, whose database had `pages` before. */
-const journal = (pages: number) => {
-	const header = Buffer.alloc(512)
+/** The start of a journal that a killed program left, whose database had `pages` before. Botel's own takes 64 KiB, and SQLite's 512 bytes. */
+const journal = (pages: number, size = 512) => {
+	const header = Buffer.alloc(size)
 	header.set([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
 	// As many records follow, one for each page.
 	header.writeUInt32BE(pages, 8)
 	header.writeUInt32BE(pages, 16)
-	header.writeUInt32BE(512, 20)
+	header.writeUInt32BE(size, 20)
 	header.writeUInt32BE(4096, 24)
 	return header
 }
@@ -112,7 +112,7 @@ const firstPage = (script: string) => {
 const blank = () => firstPage("PRAGMA user_version = 1; PRAGMA user_version = 0")
 
 /** A journal that brings `page` back. In it, the page has its number before it and a checksum behind it. */
-const journalOf = (page: Buffer) => Buffer.concat([journal(1), Buffer.from([0, 0, 0, 1]), page, Buffer.alloc(4)])
+const journalOf = (page: Buffer, size = 512) => Buffer.concat([journal(1, size), Buffer.from([0, 0, 0, 1]), page, Buffer.alloc(4)])
 
 const writeDatabase = (content: Buffer, left?: Buffer) => {
 	const database = temporaryDatabase()
@@ -124,7 +124,7 @@ const writeDatabase = (content: Buffer, left?: Buffer) => {
 
 test("the next start recovers when a server was killed at its first or second write", async () => {
 	// A kill at a random moment rarely hits one of them.
-	for (const left of [journal(0), journalOf(blank())]) {
+	for (const left of [journal(0, 65536), journalOf(blank(), 65536), journal(0), journalOf(blank())]) {
 		expect(await tracesAfterNextStart(writeDatabase(blank(), left))).toEqual(["next"])
 	}
 }, 20_000)
@@ -134,6 +134,8 @@ test("another program's database is refused and not changed, also after its prog
 	const cases = [
 		{ content: view, left: undefined, reason: "it is not a Botel database" },
 		{ content: view, left: journal(0), reason: "attempt to write a readonly database" },
+		{ content: view, left: journal(0, 65536), reason: "attempt to write a readonly database" },
+		{ content: blank(), left: journalOf(view, 65536), reason: "attempt to write a readonly database" },
 		{ content: blank(), left: journalOf(view), reason: "attempt to write a readonly database" },
 		{ content: blank(), left: journal(2), reason: "file is not a database" },
 	]
