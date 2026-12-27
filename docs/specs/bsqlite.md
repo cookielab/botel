@@ -2,8 +2,7 @@
 
 Keep an independently buildable Blood workspace in `pkg/bsqlite/` with the engine,
 CLI, C ABI, compatibility library, upstream tests, license and source revision.
-Leave Botel on its current production driver until the fork passes the store
-suite. The engine must work without linking SQLite. Use SQLite as an independent
+Botel runs on it since [5.12](5.12-bsqlite-driver.md). The engine must work without linking SQLite. Use SQLite as an independent
 oracle for SQL results, persisted indexes, FTS5, page ownership and WAL files.
 
 [The gap report](../research/bsqlite-gaps.md) defines the acceptance cases.
@@ -28,5 +27,4 @@ directions for storage changes, and C tests for interruption and recovery.
    subsecond time as listed in the report.
 
 Unsupported cases must fail explicitly before publishing unsafe changes.
-Finish with Blood checks, lint, focused tests and Botel store tests linked to
-the fork's shim. Compare bounded work and file growth separately from SQL text.
+Finish with Blood checks, lint, focused tests and Botel's store tests. Compare bounded work and file growth separately from SQL text.
