@@ -82,16 +82,21 @@ pub fn list_error_groups(since_ms: i64, service: Option<str>, group_id: Option<s
         sql.opt(service) { text => sql"service_name = ${cut(text)}" },
         sql.opt(group_id) { id => sql"fingerprint = $id" },
     ]
+    // Give bsqlite two columns to join on. With the subquery in ON it scans all events for each group.
     let rows = sql"
         WITH groups AS (
             SELECT fingerprint, count(*) AS count, coalesce(sum(handled = 0), 0) AS unhandled_count, max(timestamp_ms) AS last_ms
             FROM error_events INDEXED BY idx_error_events_fingerprint_time ${sql.where_all(conditions)}
             GROUP BY fingerprint ORDER BY last_ms DESC, fingerprint LIMIT $limit
+        ), latest AS MATERIALIZED (
+            SELECT g.*,
+                (SELECT event_id FROM error_events WHERE fingerprint = g.fingerprint ORDER BY timestamp_ms DESC, event_id DESC LIMIT 1) AS event_id,
+                (SELECT min(timestamp_ms) FROM error_events WHERE fingerprint = g.fingerprint) AS first_ms
+            FROM groups g
         )
         SELECT g.fingerprint, e.service_name, e.type, e.value, e.culprit, e.level, g.count, g.unhandled_count,
-            (SELECT min(timestamp_ms) FROM error_events WHERE fingerprint = g.fingerprint) AS first_ms, g.last_ms, e.event_id, e.page_origin
-        FROM groups g JOIN error_events e
-            ON e.event_id = (SELECT event_id FROM error_events WHERE fingerprint = g.fingerprint ORDER BY timestamp_ms DESC, event_id DESC LIMIT 1)
+            g.first_ms, g.last_ms, e.event_id, e.page_origin
+        FROM latest g JOIN error_events e ON e.event_id = g.event_id
         ORDER BY g.last_ms DESC, g.fingerprint
     ".query_as<GroupRow>()?
     [botel.ErrorGroup {
