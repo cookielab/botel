@@ -198,11 +198,16 @@ pub fn serve(config: botel.Config)
     fails { std.sys.IoError }
 {
     let input = std.bytes.Bytes.new()
-    while std.sys.Stdio.read_in(mut input)? > 0 {
+    loop {
+        // The unfinished line has already been searched for a newline.
+        let scan = input.len()
+        if std.sys.Stdio.read_in(mut input)? == 0 { return }
         let start: u64 = 0
-        while std.bytes.find_byte_opt(input.view_of()[start..], '\n') is .Some(length) {
-            let line = std.text.from_utf8_slice(input.view_of()[start..start + length]) ?? "?"
-            start += length + 1
+        while std.bytes.find_byte_opt(input.view_of()[scan..], '\n') is .Some(length) {
+            let end = scan + length
+            let line = std.text.from_utf8_slice(input.view_of()[start..end]) ?? "?"
+            start = end + 1
+            scan = start
             if line.trim().is_empty() { continue }
             let out = std.bytes.Bytes.new()
             answer(config, line, mut out)
@@ -210,6 +215,7 @@ pub fn serve(config: botel.Config)
             out.push_str("\n")
             std.sys.Stdio.write_out(out)?
         }
+        if start == 0 { continue }
         let rest = std.bytes.Bytes.new()
         rest.push_bytes(input.view_of()[start..])
         input = rest
