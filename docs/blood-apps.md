@@ -234,7 +234,6 @@ For another agent, enter the command `botel` with the argument `mcp`. The agent 
 
 - **The service is missing.** Look at what the app prints on stderr, and compare the address there with the `url` of `botel status`. The commands look back 24 hours. Searches over MCP and HTTP look back one hour, unless they ask for more with `lookback`.
 - **`botel start` says that the port is in use.** Set `BOTEL_OTEL_BASE_URL=http://127.0.0.1:27700` for `botel start`, `botel restart`, `botel span` and `botel` without a command, and `OTEL_EXPORTER_OTLP_ENDPOINT` to the same address for the app. The other commands and the MCP server find the one that runs. To move a server that already runs, use `botel restart`.
-- **An answer names `SQLITE_TMPDIR`.** SQLite needs temporary files for large lists and for requests with tens of thousands of logs, and cannot write to `/var/tmp` or `/tmp`, as in some containers. Set it to a directory that it can write to, and run `botel restart`.
 - **In a container**, the server ends with the container. Run `botel server`, which stays in the foreground, as its main process.
 
 With `BOTEL_OTEL_ENABLED=1`, Botel also records its own requests and metrics, as the service `botel`.

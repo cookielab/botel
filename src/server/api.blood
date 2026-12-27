@@ -128,8 +128,7 @@ priv fn database_failure(error: sql.Error) -> http.Response {
         .Busy => failure(503, "the database is busy"),
         .Timeout => failure(503, "the database took too long"),
         .Usage => failure(TOO_LARGE, botel.store.LONG_NAMES.clone()),
-        // What a query sorts goes there if it is large.
-        .Connection | .Internal => failure(500, "SQLite failed. If its directory for temporary files is full or not writable, set SQLITE_TMPDIR to another one"),
+        .Connection | .Internal => failure(500, "The database failed. Check that its disk has free space"),
         _ => failure(500, "database error: $error"),
     }
 }
@@ -142,7 +141,7 @@ priv fn wanted(value: Option<str>) -> Option<str> { if value is .Some(text) && !
 /// The connection for an answer that may read `max_bytes`.
 priv fn reader(max_bytes: u64) -> sqlite.Access { if max_bytes < botel.store.MAX_READ { .SmallReader } else { .Reader } }
 
-priv fn get_services(lookback_minutes: u64, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, botel.telemetry.Trace } {
+priv fn get_services(lookback_minutes: u64, max_bytes: u64) -> http.Response needs { sqlite.File, std.sys.Fs, std.sys.Clock, botel.telemetry.Trace } {
     try {
         let since = now_ms() - lookback_minutes.to_i64() * MINUTE_MS
         let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_services(since, true)? }
@@ -213,7 +212,7 @@ priv fn trace_filter(since_ms: i64, service: Option<str>, operation: Option<str>
 
 /// A page of the logs that match `filter`, from the time and the attributes in the request.
 priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace }
+    needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, botel.telemetry.Trace }
 {
     try {
         let params = list_params(bounds, limit, lookback, cursor)?
@@ -230,7 +229,7 @@ priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: 
     }
 }
 
-priv fn get_trace(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
+priv fn get_trace(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     try {
         match provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.find_trace(trace_id, now_ms(), max_bytes)? } {
             .Some(data) => http.Response.json(200, Data { data }),
@@ -242,7 +241,7 @@ priv fn get_trace(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite
     }
 }
 
-priv fn get_trace_spans(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
+priv fn get_trace_spans(trace_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     try {
         let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.list_trace_spans(trace_id, now_ms(), max_bytes)? }
         http.Response.json(200, Data { data })
@@ -252,7 +251,7 @@ priv fn get_trace_spans(trace_id: str, max_bytes: u64) -> http.Response needs { 
     }
 }
 
-priv fn get_ai_call(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
+priv fn get_ai_call(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     try {
         match provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.find_ai_call(span_id, max_bytes)? } {
             .Some(data) => http.Response.json(200, Data { data }),
@@ -264,7 +263,7 @@ priv fn get_ai_call(span_id: str, max_bytes: u64) -> http.Response needs { sqlit
     }
 }
 
-priv fn get_span(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
+priv fn get_span(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     try {
         match provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.find_span(span_id, now_ms(), max_bytes)? } {
             .Some(data) => http.Response.json(200, Data { data }),
@@ -276,7 +275,7 @@ priv fn get_span(span_id: str, max_bytes: u64) -> http.Response needs { sqlite.F
     }
 }
 
-priv fn get_error(event_id: str, is_brief: bool, max_bytes: u64) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, botel.telemetry.Trace } {
+priv fn get_error(event_id: str, is_brief: bool, max_bytes: u64) -> http.Response needs { sqlite.File, std.sys.Fs, std.sys.Clock, botel.telemetry.Trace } {
     try {
         match provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } { botel.store.find_error(event_id, max_bytes)? } {
             .Some(data) => if is_brief { http.Response.json(200, Data { data: botel.sentry.brief(data) }) } else { http.Response.json(200, Data { data }) },
@@ -289,7 +288,7 @@ priv fn get_error(event_id: str, is_brief: bool, max_bytes: u64) -> http.Respons
 }
 
 /// Answers that need more than `max_bytes` are `TOO_LARGE`.
-pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
+pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     fn services() -> http.Response { get_services(trace_lookback_minutes, max_bytes) }
     fn traces(service: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response {
         try {

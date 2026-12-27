@@ -5,7 +5,7 @@ priv fn facets(facet_type: FacetType, field: str, key: Option<str>, service: Opt
 }
 
 test "computes facet status without N+1 queries" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -17,7 +17,7 @@ test "computes facet status without N+1 queries" {
 }
 
 test "facets count traces, and attributes that tell them apart come first" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -44,7 +44,7 @@ test "facets count traces, and attributes that tell them apart come first" {
 }
 
 test "every attribute key of a service has values, also if another service sent them" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -63,7 +63,7 @@ test "every attribute key of a service has values, also if another service sent 
 }
 
 test "facets leave out long values, also behind a NUL" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?

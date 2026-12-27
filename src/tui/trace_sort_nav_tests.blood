@@ -7,7 +7,7 @@ namespace botel.tui
 priv const DURATIONS: [i64; 15] = [10, 50, 5, 100, 25, 75, 3, 200, 15, 60, 1, 150, 40, 20, 7]
 priv const SLOWEST: str = "opH opL opD opF opJ opB opM opE opN opI opA opO opC opG opK"
 
-priv fn seed_database(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError, sqlite.OpenFailed, botel.store.WrongDatabase } {
+priv fn seed_database(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.json.Bad, std.sys.IoError, sqlite.OpenFailed, botel.store.WrongDatabase } {
     let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
     let spans: Vec<str> = []
     for i in 0..DURATIONS.len() {
@@ -20,7 +20,7 @@ priv fn seed_database(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Rand
 
 /// The interface with these traces from a real database, after `keys`. Its 20 lines show 15 of them, and `short` ones 7.
 priv fn navigate(keys: str, lines: u16 = 20) -> Screen
-    needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
     fails { sql.Error, std.json.Bad, std.sys.IoError, sqlite.OpenFailed, botel.store.WrongDatabase, botel.InvalidConfig }
 {
     let dir = std.test.TempDir.with_prefix("botel-tui")?
@@ -49,7 +49,7 @@ priv fn selected_operation(screen: Screen) -> str {
 }
 
 test "default sort is 'recent' (most recent first), selection starts at the top" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = navigate("")?
         assert operations(screen) == "opO opN opM opL opK opJ opI opH opG opF opE opD opC opB opA"
         assert selected_operation(screen) == "opO"
@@ -57,7 +57,7 @@ test "default sort is 'recent' (most recent first), selection starts at the top"
 }
 
 test "after `s`, the visible order is `slowest` and selection stays on the same trace" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = navigate("s")?
         assert operations(screen) == SLOWEST
         assert selected_operation(screen) == "opO"
@@ -65,7 +65,7 @@ test "after `s`, the visible order is `slowest` and selection stays on the same 
 }
 
 test "j moves through the SORTED order (not raw data order)" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = navigate("s")?
         for next in ["opC", "opG", "opK"] {
             send(mut screen, "j")
@@ -75,13 +75,13 @@ test "j moves through the SORTED order (not raw data order)" {
 }
 
 test "k moves backward through the sorted order" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         assert selected_operation(navigate("sjjjkkk")?) == "opO"
     }
 }
 
 test "G jumps to the bottom of the sorted list, gg to the top" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = navigate("sG")?
         assert selected_operation(screen) == "opK"
         send(mut screen, "gg")
@@ -90,7 +90,7 @@ test "G jumps to the bottom of the sorted list, gg to the top" {
 }
 
 test "switching sort back to 'recent' restores recency order and keeps selection on the same trace" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = navigate("sggss")?
         assert operations(screen).starts_with("opO opN opM")
         assert selected_operation(screen) == "opH"
@@ -98,7 +98,7 @@ test "switching sort back to 'recent' restores recency order and keeps selection
 }
 
 test "scrolling: selecting a trace near the bottom brings it into view, and changing sort keeps it in view" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = navigate("G", 12)?
         assert operations(screen) == "opG opF opE opD opC opB opA" && selected_operation(screen) == "opA"
         send(mut screen, "s")

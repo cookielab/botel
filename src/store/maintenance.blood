@@ -122,7 +122,7 @@ priv fn repair_summaries(wrong: [str]) needs { sql.Db } fails { sql.Error } {
 }
 
 /// Eviction goes by the summaries, so a trace without one would stay forever.
-priv fn reconcile_summaries(mut progress: Progress, stop: std.sync.WaitFlag) needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+priv fn reconcile_summaries(mut progress: Progress, stop: std.sync.WaitFlag) needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let (last, wrong) = provide { sqlite.Connection(.UpkeepReader) } { scan_summaries(progress.trace_id)? }
     if stop.wait_timeout(0) { return }
     if !wrong.is_empty() { provide { sqlite.Connection(.Upkeep) } { repair_summaries(wrong)? } }
@@ -472,7 +472,7 @@ priv const ROOM_NS: u64 = 1_000_000_000
 /// Makes room after what a page has sent since `started_ns` was stored, so that it cannot send faster than its older data goes.
 /// Otherwise the database would grow far over its limit, and what services have stored would be spread over pages that stay half
 /// empty. It takes as long as it needs, but not much longer than storing did, because other telemetry waits for the same worker.
-pub fn make_room(retention: Retention, started_ns: u64) needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+pub fn make_room(retention: Retention, started_ns: u64) needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let stored_ns = std.sys.Clock.now()
     let end_ns = stored_ns + 2 * stored_ns.saturating_sub(started_ns) + ROOM_NS
     while std.sys.Clock.now() < end_ns {
@@ -706,7 +706,7 @@ priv fn correct_metrics(error: CountError) needs { sql.Db } fails { sql.Error } 
 priv const PAUSE_NS: u64 = 10_000_000
 
 /// Merges the full-text indexes until no entries of deleted rows are left. Returns false if `stop` came first.
-priv fn compact(mut progress: Progress, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+priv fn compact(mut progress: Progress, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let budget = -MERGE_PAGES
     let deleted = provide { sqlite.Connection(.Upkeep) } { deleted_bytes()? }
     while provide { sqlite.Connection(.Upkeep) } { merge_indexes(budget)? } {
@@ -721,7 +721,7 @@ priv fn compact(mut progress: Progress, stop: std.sync.WaitFlag) -> bool needs {
 /// Deletes what is too old or too much, and tidies up after it. It borrows the writer for one short step at a time
 /// and returns early once `stop` is set.
 pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.WaitFlag)
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock }
+    needs { sqlite.File, std.sys.Fs, std.sys.Clock }
     fails { sql.Error }
 {
     if stop.wait_timeout(0) { return }
@@ -773,7 +773,7 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
 priv const LOOKS_PER_SECOND: u64 = 4
 
 /// Waits `seconds` for the next pass and keeps the write-ahead log short meanwhile. Returns true if `stop` came first.
-pub fn rest(seconds: u64, mut progress: Progress, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+pub fn rest(seconds: u64, mut progress: Progress, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let end = std.sys.Clock.now() + seconds * 1_000_000_000
     while std.sys.Clock.now() < end {
         if stop.wait_timeout(1_000_000_000 / LOOKS_PER_SECOND) { return true }

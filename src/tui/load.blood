@@ -97,7 +97,7 @@ priv fn failed(wanted: Wanted, message: str) -> Msg {
 }
 
 /// Reads `wanted` from the database file.
-pub fn load(wanted: Wanted, config: botel.Config) -> Msg needs { sqlite.Sys, std.sys.Clock, std.sys.Random } {
+pub fn load(wanted: Wanted, config: botel.Config) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let path = config.database_path
     try {
         provide { sqlite.File.Open(path, read_only: true, readers: 1, deadline: DEADLINE) } {

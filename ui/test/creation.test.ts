@@ -135,7 +135,7 @@ test("another program's database is refused and not changed, also after its prog
 		{ content: view, left: undefined, reason: "it is not a Botel database" },
 		{ content: view, left: journal(0), reason: "attempt to write a readonly database" },
 		{ content: blank(), left: journalOf(view), reason: "attempt to write a readonly database" },
-		{ content: blank(), left: journal(2), reason: "attempt to write a readonly database" },
+		{ content: blank(), left: journal(2), reason: "file is not a database" },
 	]
 	for (const { content, left, reason } of cases) {
 		const database = writeDatabase(content, left)

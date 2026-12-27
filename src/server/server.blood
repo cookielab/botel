@@ -202,13 +202,13 @@ priv fn reshape(move response: http.Response) -> http.Response {
 /// 100 MB takes 300 MB while it is made.
 priv const SMALL_READ: u64 = 16_000_000
 
-priv fn query(trace_lookback_minutes: u64, max_bytes: u64, mut req: http.Request) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
+priv fn query(trace_lookback_minutes: u64, max_bytes: u64, mut req: http.Request) -> http.Response needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, botel.telemetry.Trace } {
     provide { Api.Live(trace_lookback_minutes, max_bytes), Api.Http.App } { reshape(http.App.handle(mut req)) }
 }
 
 /// Answers a request that reads the database.
 priv fn answer(trace_lookback_minutes: u64, is_full: bool, turn: std.sync.Semaphore, mut req: http.Request) -> http.Response
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, botel.telemetry.Trace }
+    needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, botel.telemetry.Trace }
 {
     if is_full { return failure(503, "clients have not read the last answers yet") }
     let small = query(trace_lookback_minutes, SMALL_READ, mut req)
@@ -231,7 +231,7 @@ priv fn problem(response: http.Response) -> Option<str> {
 
 /// `answer` with a span for the request, and a log if the server failed.
 priv fn observed_answer(outbox: botel.telemetry.Outbox, meta: http.RequestMeta, trace_lookback_minutes: u64, is_full: bool, turn: std.sync.Semaphore, mut req: http.Request) -> http.Response
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.Log }
+    needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
 {
     let span = outbox.start_request(meta, req)
     let context: Option<std.log.SpanContext> = if span is .Some(started) { .Some(started.context.span) } else { .None }
@@ -256,7 +256,7 @@ priv fn signal_name(meta: http.RequestMeta) -> str {
 
 /// Runs the database routes on a worker thread. Requests with telemetry get no span.
 pub layer Worker(trace_lookback_minutes: u64, retention: botel.store.Retention, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, outbox: botel.telemetry.Outbox): http.WorkerHandler
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log }
+    needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let is_full = held.with({ mut held => held.unread() }) > MAX_UNREAD
@@ -323,7 +323,7 @@ priv fn read_files() -> std.Map<str, Vec<u8>> needs { std.sys.Process, std.sys.F
 /// The schema version of the file at `path`, or 0 if it is missing, empty or unfinished. Fails if it isn't a Botel database.
 /// It never changes the database itself, which opening it for writing would. SQLite may create or change `-wal` and `-shm`
 /// beside it.
-priv fn check_existing(path: str) -> i64 needs { sqlite.Sys, std.sys.Fs, std.sys.Clock }
+priv fn check_existing(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase }
 {
     if !std.sys.Fs.exists(path)? || botel.store.is_unfinished(path) { return 0 }
@@ -340,7 +340,7 @@ priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// Runs maintenance every `interval_seconds` until `stop` is set. What fails is tried again the next time.
 priv fn run_maintenance(retention: botel.store.Retention, interval_seconds: u64, stop: std.sync.WaitFlag)
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Stdio }
+    needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
     let progress = botel.store.Progress {}
     loop {
@@ -360,7 +360,7 @@ priv fn run_maintenance(retention: botel.store.Retention, interval_seconds: u64,
 
 /// Reads how large the database is every few seconds until `stop` is set, if Botel observes itself. The file doesn't say it,
 /// because new data is in the write-ahead log first, and a pass of maintenance can take long.
-priv fn watch_size(outbox: botel.telemetry.Outbox, stop: std.sync.WaitFlag) needs { sqlite.File, sqlite.Sys, std.sys.Clock } {
+priv fn watch_size(outbox: botel.telemetry.Outbox, stop: std.sync.WaitFlag) needs { sqlite.File, std.sys.Fs, std.sys.Clock } {
     if !outbox.is_on { return }
     loop {
         // If it cannot be read, the last size stays.
@@ -377,7 +377,7 @@ priv fn say(text: str) needs { std.sys.Stdio, std.Log } {
 
 /// Opens the database and serves its routes until `pools` close. Stops the server if that fails.
 priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, outbox: botel.telemetry.Outbox, handle: http.ServerHandle)
-    needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.Log }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.Log }
     fails { ServerFailed }
 {
     errdefer {
@@ -419,7 +419,7 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
         botel.store.WrongDatabase { message } => fail ServerFailed { message: "cannot use $path: $message" },
         sql.Error.Busy => fail ServerFailed { message: "cannot set up $path: another program is writing to it" },
         // SQLite's error for a full disk is one of these.
-        sql.Error.Internal => fail ServerFailed { message: "cannot set up $path: SQLite failed. Check that the disk has free space" },
+        sql.Error.Internal => fail ServerFailed { message: "cannot set up $path: the database failed. Check that the disk has free space" },
         error => fail ServerFailed { message: "cannot set up $path: $error" },
     }
 }
@@ -443,7 +443,7 @@ priv const LAST_SEND_NS: u64 = 1_000_000_000
 
 /// Runs the reactor and the database until the server stops.
 priv fn run_server(move server: http.BoundServer, signals: std.sys.SignalWatcher, config: botel.Config, workers: u64, pools: Pools, held: std.sync.Mutex<Held>, turn: std.sync.Semaphore, outbox: botel.telemetry.Outbox, handle: http.ServerHandle, health: Health, assets: Assets)
-    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.Log }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.Log }
     fails { ServerFailed }
 {
     say("listening on ${config.host.text()}:${handle.port()}")
@@ -458,7 +458,7 @@ priv fn run_server(move server: http.BoundServer, signals: std.sys.SignalWatcher
 /// Serves until SIGINT or SIGTERM, then finishes the open requests. The socket opens before the database, and
 /// requests that need the database wait for it.
 pub fn serve(move config: botel.Config)
-    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, std.Log }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, std.Log }
     fails { std.sys.IoError, http.WorkerLimitExceeded, ServerFailed }
 {
     let signals = std.sys.Signals.open([.Int, .Term])?

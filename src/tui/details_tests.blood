@@ -295,7 +295,7 @@ test "a key in a trace of 10,000 spans copies none of them" {
 }
 
 test "a trace that the database evicted is found out also when only its logs are asked for, and keeps them" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-tui")?
         defer std.test.TempDir.close_quiet(move dir)
         let config = botel.Config { database_path: dir.join("t.sqlite")?, ..botel.Config.load("/")? }
@@ -358,7 +358,7 @@ priv fn json_span(trace: str, id: str, parent: str, from: i64, to: Option<i64>, 
 }
 
 test "an open trace that newer ones pushed off the list still grows, and is loaded whole only until it has finished" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-tui")?
         defer std.test.TempDir.close_quiet(move dir)
         // The list has room for one.

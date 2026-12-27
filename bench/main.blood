@@ -91,7 +91,7 @@ priv fn metrics(count: u64, now_ms: i64) -> [botel.store.ResourceMetrics; 1] {
 priv enum Signal { Logs, Traces, Metrics }
 
 /// Prints the median of the runs after the first, each on a new database, the way Motel's script does.
-priv fn bench_ingest(name: str, signal: Signal) needs { sqlite.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+priv fn bench_ingest(name: str, signal: Signal) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase }
 {
     let times: Vec<u64> = []
@@ -147,7 +147,7 @@ priv fn search_trace(index: u64, start_ms: i64) -> [botel.store.ResourceSpans; 1
 }
 
 /// Prints the median of the searches after the first.
-priv fn bench_search() needs { sqlite.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+priv fn bench_search() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, botel.store.TooLarge, Broken }
 {
     let dir = std.test.TempDir.with_prefix("botel-bench")?
@@ -185,12 +185,12 @@ priv const ROUNDS: u64 = 100
 priv const ROUND_LOGS: u64 = 4000
 priv const ROUND_TRACES: u64 = 20
 
-priv fn number(query: sql.Query) -> i64 needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+priv fn number(query: sql.Query) -> i64 needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sqlite.Connection(.Reader) } { query.scalar<i64>()? }
 }
 
 /// Rows of the two indexes with long texts that contain `word`.
-priv fn found(word: str) -> (i64, i64) needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+priv fn found(word: str) -> (i64, i64) needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     (
         number(sql"SELECT count(*) FROM log_body_fts WHERE log_body_fts MATCH $word")?,
         number(sql"SELECT count(*) FROM span_attr_fts WHERE span_attr_fts MATCH $word")?,
@@ -204,7 +204,7 @@ priv struct Broken {
 
 /// Stores new data and lets the old expire, again and again. The database must stay within its size limit, all new
 /// rows must stay although the limit is close, and no old text may be found.
-priv fn run_rounds(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio }
+priv fn run_rounds(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken }
 {
     let stop = std.sync.WaitFlag.new()
@@ -239,7 +239,7 @@ priv fn run_rounds(path: str) needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.T
     }
 }
 
-priv fn bench_retention() needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+priv fn bench_retention() needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken }
 {
     let dir = std.test.TempDir.with_prefix("botel-bench")?
@@ -248,7 +248,7 @@ priv fn bench_retention() needs { sqlite.Sys, std.sys.Clock, std.sys.Clock.TestC
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let problem = try {
             bench_ingest("ingest_logs", .Logs)?
             bench_ingest("ingest_traces", .Traces)?

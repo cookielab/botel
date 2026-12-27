@@ -250,7 +250,7 @@ pub fn check_version(path: str) needs { sql.Db } fails { sql.Error, store.WrongD
 }
 
 /// Answers `command` from the database file, with or without a server.
-priv fn read_database(command: Command, config: Config) -> str needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QueryFailed, BadFilter } {
+priv fn read_database(command: Command, config: Config) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { QueryFailed, BadFilter } {
     let path = config.database_path
     try {
         if !std.sys.Fs.exists(path)? { fail QueryFailed { message: "there is no database at $path. Run botel start and send telemetry to it" } }

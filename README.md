@@ -45,7 +45,7 @@ mkdir -p ~/.local/bin && ln -s "$PWD/build/botel" ~/.local/bin/botel
 botel start
 ```
 
-The first build compiles SQLite from source and takes about a minute. Keep `build/web` next to the `botel` executable, because the server loads the web UI, OpenAPI schema, and agent docs from `web` beside its binary. Ensure `~/.local/bin` is in your `PATH`.
+The first build takes about a minute. Keep `build/web` next to the `botel` executable, because the server loads the web UI, OpenAPI schema, and agent docs from `web` beside its binary. Ensure `~/.local/bin` is in your `PATH`.
 
 ## Sending telemetry
 

@@ -20,7 +20,7 @@ priv fn having(exact: [(str, str)], contains: [(str, str)]) -> botel.AttributeFi
 }
 
 test "filters traces by attr.* fields" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -36,7 +36,7 @@ test "filters traces by attr.* fields" {
 }
 
 test "searches spans by operation, parent operation, and attr filters" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -58,7 +58,7 @@ test "searches spans by operation, parent operation, and attr filters" {
 }
 
 test "aggregates trace stats by operation" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -70,7 +70,7 @@ test "aggregates trace stats by operation" {
 }
 
 test "searches trace summaries with status filter" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -83,7 +83,7 @@ test "searches trace summaries with status filter" {
 }
 
 test "searches trace summaries with attribute filters" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -95,7 +95,7 @@ test "searches trace summaries with attribute filters" {
 }
 
 test "searches trace summaries with operation filter" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -107,7 +107,7 @@ test "searches trace summaries with operation filter" {
 }
 
 test "searches spans by traceId" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -119,7 +119,7 @@ test "searches spans by traceId" {
 }
 
 test "searches spans with attrContains substring filter" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -132,7 +132,7 @@ test "searches spans with attrContains substring filter" {
 }
 
 test "searches spans with attrContains case-insensitively" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -144,7 +144,7 @@ test "searches spans with attrContains case-insensitively" {
 }
 
 test "computes traceStats count via SQL" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -156,7 +156,7 @@ test "computes traceStats count via SQL" {
 }
 
 test "computes traceStats error_rate via SQL" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -170,7 +170,7 @@ test "computes traceStats error_rate via SQL" {
 }
 
 test "operations match by the start of their words, or by substring if there are none" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -210,7 +210,7 @@ test "operations match by the start of their words, or by substring if there are
 }
 
 test "words are found in every language" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -266,7 +266,7 @@ test "words are found in every language" {
 }
 
 test "attribute values match as a whole and wildcards match themselves" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -293,7 +293,7 @@ test "attribute values match as a whole and wildcards match themselves" {
 }
 
 test "a page of spans is the same whether the newest fill it or not" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -311,7 +311,7 @@ test "a page of spans is the same whether the newest fill it or not" {
 }
 
 test "operation search includes an earlier row ID that wins a tie by start time" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -328,7 +328,7 @@ test "operation search includes an earlier row ID that wins a tie by start time"
 }
 
 test "a page starts after the cursor, also among equal times and while traces arrive" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -357,7 +357,7 @@ test "a page starts after the cursor, also among equal times and while traces ar
 }
 
 test "statistics match values computed by hand" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -383,7 +383,7 @@ test "statistics match values computed by hand" {
 }
 
 test "a running trace counts with its time so far" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -397,7 +397,7 @@ test "a running trace counts with its time so far" {
 }
 
 test "a span whose parent is missing says so" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -413,7 +413,7 @@ test "a span whose parent is missing says so" {
 }
 
 test "spans of one trace share the lookups that place them" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -439,7 +439,7 @@ test "spans of one trace share the lookups that place them" {
 }
 
 /// Commits `script` on the writer right before statement number `at`, as a request does that arrives in between.
-priv layer Meanwhile(at: u64, script: str): sql.Db needs { sql.Db, sqlite.File, sqlite.Sys, std.sys.Clock } {
+priv layer Meanwhile(at: u64, script: str): sql.Db needs { sql.Db, sqlite.File, std.sys.Fs, std.sys.Clock } {
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
@@ -454,7 +454,7 @@ priv layer Meanwhile(at: u64, script: str): sql.Db needs { sql.Db, sqlite.File, 
 }
 
 test "a stored span is found whatever is committed between two statements" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -476,7 +476,7 @@ test "a stored span is found whatever is committed between two statements" {
 }
 
 test "a span comes with its place in the trace, or not at all if it goes meanwhile" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?

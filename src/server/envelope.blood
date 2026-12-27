@@ -54,7 +54,7 @@ priv fn sent_key(req: http.Request) -> Option<str> {
 }
 
 /// Stores what is in an envelope. What it refuses by itself doesn't fail the envelope, because SDKs drop all of it then.
-priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held>, retention: botel.store.Retention, mut counts: EnvelopeCounts) -> http.Response needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn receive_envelope(req: http.Request, conn: u64, held: std.sync.Mutex<Held>, retention: botel.store.Retention, mut counts: EnvelopeCounts) -> http.Response needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     try {
         match unpack(req, conn, held, ["gzip", "deflate", "zstd", "br"])? {
             .Some(body) => post_envelope(req, body, retention, mut counts)?,
@@ -126,14 +126,14 @@ priv fn Telemetry.add(mut telemetry: Telemetry, type: botel.sentry.ItemType, pay
 }
 
 /// Stores all that was added.
-priv fn Telemetry.store(telemetry: Telemetry, mut counts: EnvelopeCounts) needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+priv fn Telemetry.store(telemetry: Telemetry, mut counts: EnvelopeCounts) needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError } {
     if !telemetry.spans.is_empty() { counts.traces.stored = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_spans(telemetry.spans)? } }
     if !telemetry.logs.is_empty() { counts.logs.stored = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_logs(telemetry.logs)? } }
     if !telemetry.metrics.is_empty() { counts.metrics.stored = provide { sqlite.Connection(.PatientWriter) } { botel.store.ingest_metrics(telemetry.metrics)? } }
 }
 
 priv fn post_envelope(req: http.Request, body: [u8], retention: botel.store.Retention, mut counts: EnvelopeCounts) -> http.Response
-    needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { botel.sentry.Malformed, sql.Error, std.sys.IoError }
 {
     let started_ns = std.sys.Clock.now()

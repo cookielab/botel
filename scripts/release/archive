@@ -17,7 +17,7 @@ fi
 
 name="botel-$("$stage/botel" --version)-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 root="$stage/$name"
-mkdir -p "$root/skills" "$root/licenses"/{blood,effect,tailwindcss,web-vitals}
+mkdir -p "$root/skills" "$root/licenses"/{blood,bsqlite,effect,tailwindcss,web-vitals}
 mv "$stage/botel" "$root/"
 cp -r build/web "$root/"
 cp -r skills/botel-debug "$root/skills/"
@@ -25,6 +25,7 @@ cp LICENSE "$root/"
 
 blood="$(mise where blood)"
 cp "$blood"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$root/licenses/blood/"
+cp pkg/bsqlite/LICENSE "$root/licenses/bsqlite/"
 cp ui/node_modules/effect/{LICENSE,THIRD_PARTY_NOTICES.md} "$root/licenses/effect/"
 cp ui/node_modules/tailwindcss/LICENSE "$root/licenses/tailwindcss/"
 for part in browser browser-utils conventions core; do
@@ -37,8 +38,7 @@ for font in ui/node_modules/@fontsource/*; do
   cp "$font/LICENSE" "$root/licenses/${font##*/}/"
 done
 cat >"$root/licenses/README.md" <<END
-Botel contains the standard library and packages of Blood, and SQLite, which is in the public domain. The web app contains
-Effect, Sentry's SDK for browsers, styles from Tailwind CSS and the IBM Plex fonts. The SDK contains Google's web-vitals, also in a
+Botel contains the standard library and packages of Blood, and a changed version of its package bsqlite. The web app contains Effect, Sentry's SDK for browsers, styles from Tailwind CSS and the IBM Plex fonts. The SDK contains Google's web-vitals, also in a
 changed form, under the Apache License 2.0, and a part of escape-string-regexp, Copyright (c) Sindre Sorhus, under the MIT License.
 END
 

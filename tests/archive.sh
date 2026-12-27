@@ -72,21 +72,6 @@ echo "- terminal"
 has "$(cat ~/screen)" checkout
 has "$(cat ~/screen)" 'ended with 0'
 
-echo "- without a directory for temporary files"
-key="$(printf 'k%.0s' {1..200})"
-# In parts, because a much larger request needs such a file too.
-for part in 1 2 3 4; do
-  awk -v key="$key$part" -v now="$now" -v resource="$resource" -v trace="$trace" 'BEGIN {
-    printf "{\"resourceSpans\":[{%s,\"scopeSpans\":[{\"spans\":[", resource
-    for (i = 0; i < 5000; i++) printf "%s{\"traceId\":\"%s\",\"spanId\":\"%s-%d\",\"name\":\"many\",\"startTimeUnixNano\":\"%d000000000\",\"endTimeUnixNano\":\"%d000000000\",\"attributes\":[{\"key\":\"%s-%d\",\"value\":{\"intValue\":1}}]}", i ? "," : "", trace, substr(key, 200), i, now, now, key, i
-    printf "]}]}]}"
-  }' | send traces
-done
-keys="$url/api/facets?type=traces&field=attribute_keys"
-has "$(curl -sS "$keys")" SQLITE_TMPDIR
-SQLITE_TMPDIR="$HOME" botel restart </dev/null >/dev/null
-has "$(curl -fsS "$keys")" "$key"
-
 echo "- stop"
 has "$(botel stop)" '"running": false'
 if curl -s -o /dev/null "$url/"; then fail "it still answers"; fi

@@ -23,7 +23,7 @@ priv fn error(number: u64, group: str, at: i64, payload: str = "{}") -> ErrorRec
 priv fn store_errors(move errors: Vec<ErrorRecord>) needs { sql.Db } fails { sql.Error } { for one in move errors { let _ = ingest_error(one)? } }
 
 test "groups count what is in the time asked for and show the latest error" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
@@ -39,7 +39,7 @@ test "groups count what is in the time asked for and show the latest error" {
 }
 
 test "an error that is sent again is stored once, and paging returns each once" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
@@ -66,7 +66,7 @@ test "an error that is sent again is stored once, and paging returns each once" 
 }
 
 test "lists cut long texts, and one error has all that was sent, up to a limit" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
@@ -86,7 +86,7 @@ test "lists cut long texts, and one error has all that was sent, up to a limit" 
 }
 
 test "an error knows its neighbors, its trace and the page that sent it" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
@@ -116,7 +116,7 @@ test "an error knows its neighbors, its trace and the page that sent it" {
 }
 
 test "every list of errors is found by an index" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {

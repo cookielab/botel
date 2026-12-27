@@ -51,7 +51,7 @@ priv fn summary_of(id: str) -> botel.TraceSummary needs { sql.Db } fails { sql.E
 }
 
 test "lists trace summaries without loading spans" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -82,7 +82,7 @@ priv fn check_summaries() needs { sql.Db, std.test.Asserts } fails { sql.Error }
 }
 
 test "appending children gives the same summaries as reading every span" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -129,7 +129,7 @@ test "appending children gives the same summaries as reading every span" {
 }
 
 test "lists trace summaries filtered by service" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -143,7 +143,7 @@ test "lists trace summaries filtered by service" {
 }
 
 test "lists services with recent child-span activity even when the root started earlier" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -161,7 +161,7 @@ test "lists services with recent child-span activity even when the root started 
 }
 
 test "lists services in order across the index seek limit and counts each name once" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -188,7 +188,7 @@ test "lists services in order across the index seek limit and counts each name o
 }
 
 test "returns trace details through the query worker when spans share empty event arrays" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -208,7 +208,7 @@ test "returns trace details through the query worker when spans share empty even
 }
 
 test "looks up a span directly by spanId" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -225,7 +225,7 @@ test "looks up a span directly by spanId" {
 }
 
 test "uses the canonical earliest root when directly looking up a later root span" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -241,7 +241,7 @@ test "uses the canonical earliest root when directly looking up a later root spa
 }
 
 test "lists spans for a trace" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -257,7 +257,7 @@ test "lists spans for a trace" {
 }
 
 test "children whose parent is missing hang below a stand-in" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -295,7 +295,7 @@ priv fn found_operations(word: str) -> i64 needs { sql.Db } fails { sql.Error } 
 }
 
 test "a running span grows until its end arrives" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -325,7 +325,7 @@ test "a running span grows until its end arrives" {
 }
 
 test "a span that ends before it starts has ended and took no time" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -346,7 +346,7 @@ test "a span that ends before it starts has ended and took no time" {
 }
 
 test "a span sent again is found by its new text only" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -366,7 +366,7 @@ test "a span sent again is found by its new text only" {
 }
 
 test "spans whose parents form a circle are all shown once" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -384,7 +384,7 @@ test "spans whose parents form a circle are all shown once" {
 }
 
 test "a batch that fails changes nothing" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?

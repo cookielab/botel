@@ -54,7 +54,7 @@ priv fn call_groups(group_by: AiGroup, aggregate: AiAggregate) -> Vec<str> needs
 }
 
 test "searches AI calls and returns compact summaries" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -76,7 +76,7 @@ test "searches AI calls and returns compact summaries" {
 }
 
 test "dedupes nested doStream spans from AI summaries" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -88,7 +88,7 @@ test "dedupes nested doStream spans from AI summaries" {
 }
 
 test "filters AI calls by model" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -101,7 +101,7 @@ test "filters AI calls by model" {
 }
 
 test "filters AI calls by sessionId" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -114,7 +114,7 @@ test "filters AI calls by sessionId" {
 }
 
 test "searches AI calls by text content" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -129,7 +129,7 @@ test "searches AI calls by text content" {
 }
 
 test "matches AI calls via words in the response text" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -144,7 +144,7 @@ test "matches AI calls via words in the response text" {
 }
 
 test "matches AI calls case-insensitively and with partial words" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -156,7 +156,7 @@ test "matches AI calls case-insensitively and with partial words" {
 }
 
 test "ignores FTS special characters without syntax errors" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -168,7 +168,7 @@ test "ignores FTS special characters without syntax errors" {
 }
 
 test "filters AI calls by operation type" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -182,7 +182,7 @@ test "filters AI calls by operation type" {
 }
 
 test "filters AI calls by service, trace, provider, function, status and duration" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -201,7 +201,7 @@ test "filters AI calls by service, trace, provider, function, status and duratio
 }
 
 test "gets AI call detail with full payloads" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -226,7 +226,7 @@ test "gets AI call detail with full payloads" {
 }
 
 test "returns null for non-AI span in getAiCall" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -238,7 +238,7 @@ test "returns null for non-AI span in getAiCall" {
 }
 
 test "tool calls below a step belong to the call" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -266,7 +266,7 @@ test "tool calls below a step belong to the call" {
 }
 
 test "previews are cut after 200 characters, and content that isn't JSON stays text" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -295,7 +295,7 @@ test "previews are cut after 200 characters, and content that isn't JSON stays t
 }
 
 test "aggregates AI call stats by model" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -312,7 +312,7 @@ test "aggregates AI call stats by model" {
 }
 
 test "aggregates AI call stats by status" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -367,7 +367,7 @@ priv fn agent_span(end: i64, move more: Vec<(str, str)>) -> str {
 }
 
 test "a gen_ai agent is one call with the answer of its last step" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -394,7 +394,7 @@ test "a gen_ai agent is one call with the answer of its last step" {
 }
 
 test "the parts of a gen_ai agent count until it arrives, and give it their tokens" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -412,7 +412,7 @@ test "the parts of a gen_ai agent count until it arrives, and give it their toke
 }
 
 test "each token count of a gen_ai agent is its own or the sum of its parts" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -445,7 +445,7 @@ test "the instructions of a gen_ai call are kept without a list of messages" {
 }
 
 test "gen_ai spans are parts only of an agent or of the same operation" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -510,6 +510,7 @@ priv fn letters(mut t: std.Tape) -> str {
     text
 }
 
+@tag("vm")
 test "previews of gen_ai answers are true beginnings, wherever they are cut" (seed: u64, mut t: std.Tape) {
     for _ in 0..200 {
         let texts: Vec<str> = []
@@ -523,6 +524,7 @@ test "previews of gen_ai answers are true beginnings, wherever they are cut" (se
     }
 }
 
+@tag("vm")
 test "no messages of a gen_ai span stop the server" (seed: u64, mut t: std.Tape) {
     let pieces: [str; 12] = [TEXT_PART, TEXT_PART, "\"", "\\", "\\u", "\\ud83d", "}", ",", "]", "[{\"parts\":[", "\u{e9}", "\u{1f600}"]
     for _ in 0..200 {
@@ -540,7 +542,7 @@ test "no messages of a gen_ai span stop the server" (seed: u64, mut t: std.Tape)
 }
 
 test "traces are found by the texts of their AI calls" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -557,7 +559,7 @@ test "traces are found by the texts of their AI calls" {
 }
 
 test "lists of AI calls read no other spans and no whole texts" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
