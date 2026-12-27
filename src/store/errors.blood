@@ -171,13 +171,28 @@ pub fn list_errors(filter: ErrorFilter, limit: u64) -> Vec<botel.ErrorEvent> nee
     let since_ms = filter.since_ms
     let conditions = [
         sql"timestamp_ms >= $since_ms",
-        sql.opt(filter.after) { last => sql"(timestamp_ms, event_id) < (${last.0}, ${last.1})" },
         sql.opt(filter.trace_id) { id => sql"trace_id = $id" },
         sql.opt(filter.span_id) { id => sql"span_id = $id" },
         sql.opt(filter.group_id) { id => sql"fingerprint = $id" },
         sql.opt(filter.service) { text => sql"service_name = ${cut(text)}" },
     ]
-    let rows = sql"SELECT ${sql.frag(ERROR_COLUMNS)} FROM error_events ${sql.where_all(conditions)} ORDER BY timestamp_ms DESC, event_id DESC LIMIT $limit".query_as<ErrorRow>()?
+    let query = sql"SELECT ${sql.frag(ERROR_COLUMNS)} FROM error_events ${sql.where_all(conditions)}"
+    let order = sql"ORDER BY timestamp_ms DESC, event_id DESC"
+    let rows = if filter.trace_id is .None && filter.after is .Some((at, id)) {
+        // bsqlite can seek each range but scans from the start for a tuple comparison.
+        sql.tx { mut tx =>
+            let page = tx.query_as<ErrorRow>(sql"$query AND timestamp_ms = $at AND event_id < $id ORDER BY event_id DESC LIMIT $limit")?
+            if page.len() < limit {
+                let older = tx.query_as<ErrorRow>(sql"$query AND timestamp_ms < $at $order LIMIT ${limit - page.len()}")?
+                for row in move older { page.push(row) }
+            }
+            page
+        }?
+    } else {
+        // Keep the trace index for sparse matches even when many events share a timestamp.
+        let after = sql.opt(filter.after) { last => sql"AND (timestamp_ms, event_id) < (${last.0}, ${last.1})" }
+        sql"$query $after $order LIMIT $limit".query_as<ErrorRow>()?
+    }
     let errors: Vec<botel.ErrorEvent> = []
     for row in move rows { errors.push(to_error(row)) }
     errors

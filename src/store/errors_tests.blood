@@ -65,6 +65,23 @@ test "an error that is sent again is stored once, and paging returns each once" 
     }
 }
 
+test "a filtered page finishes a timestamp before taking older errors up to the limit" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let cursor = error(5, "a", 0)
+            store_errors([cursor.clone(), error(4, "other", 0), error(3, "a", 0), error(9, "other", -1), error(8, "a", -1), error(7, "a", -1), error(6, "a", -2)])?
+            let filter = ErrorFilter { since_ms: NOW - 1, after: .Some((NOW, cursor.event_id)), group_id: .Some("a") }
+            let page = list_errors(filter, 2)?
+            assert [ e.value.clone() ?? "" for e in page ] == ["message 3", "message 8"]
+            let rest = list_errors(filter, 10)?
+            assert [ e.value.clone() ?? "" for e in rest ] == ["message 3", "message 8", "message 7"]
+        }
+    }
+}
+
 test "lists cut long texts, and one error has all that was sent, up to a limit" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
