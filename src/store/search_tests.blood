@@ -35,6 +35,45 @@ test "filters traces by attr.* fields" {
     }
 }
 
+test "trace attributes pick one span and page past ties and gaps in start order" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let both = with_attributes([("tenant", "acme"), ("region", "us-east")])
+            let _ = ingest("api", [
+                span_json("a", "s", "", "op", 50, 60, both),
+                span_json("b", "s", "", "op", 50, 60, both),
+                span_json("split", "s", "", "op", 50, 60, with_attributes([("tenant", "acme")])),
+                span_json("split", "child", "s", "op", 51, 52, with_attributes([("region", "us-east")])),
+                span_json("error", "s", "", "op", 51, 60, ",\"status\":{\"code\":2}$both"),
+                span_json("old", "s", "", "op", 1, 2, both),
+            ])?
+            let _ = ingest("worker", [span_json("worker", "s", "", "op", 52, 60, both)])?
+            // Arrive last, but fall between the tied traces and the older match.
+            let _ = ingest("api", [span_json("gap$i", "s", "", "op", 10, 20, "") for i in 0..25])?
+            let filter = TraceFilter {
+                since_ms: 0, service: .Some("api"), status: .Some(.Ok),
+                attributes: having([("tenant", "acme")], [("region", "EAST")]),
+            }
+            assert [t.trace_id.clone() for t in search_traces(filter, 2, NOW)?] == ["b", "a"]
+            filter.after = .Some((NOW + 50, "b"))
+            assert [t.trace_id.clone() for t in search_traces(filter, 1, NOW)?] == ["a"]
+            assert [t.trace_id.clone() for t in search_traces(filter, 2, NOW)?] == ["a", "old"]
+
+            let single = TraceFilter { since_ms: 0, attributes: having([("tenant", "acme")], []) }
+            assert [t.trace_id.clone() for t in search_traces(single, 3, NOW)?] == ["worker", "error", "split"]
+            // A large trace might match. It must neither slip into the page nor be skipped.
+            let _ = ingest("api", [span_json("large", "s$i", "", "op", 60, 70, "") for i in 0..40])?
+            assert [t.trace_id.clone() for t in search_traces(single, 1, NOW)?] == ["worker"]
+            let _ = ingest("api", [span_json("large", "last", "", "op", 60, 70, both)])?
+            assert [t.trace_id.clone() for t in search_traces(single, 1, NOW)?] == ["large"]
+        }
+    }
+}
+
 test "searches spans by operation, parent operation, and attr filters" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
