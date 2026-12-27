@@ -221,6 +221,13 @@ pub fn Database.is_in_transaction(db: Database) -> bool { in_transaction(db.sess
 @inline
 pub fn Database.is_poisoned(db: Database) -> bool { db.session.pager.phase is .Poisoned }
 
+/// Whether the file is read through the rollback journal of a program that was killed. The next write brings back what the
+/// journal holds, which can be an empty database.
+pub fn Database.has_leftover_journal(db: Database) -> bool {
+    let snap = db.session.pager.snap
+    snap.base is .Recovered || (snap.base is .Virtual && snap.main_bytes != 0)
+}
+
 /// Returns the [[ConstraintKind]] of the most recent failed operation on `db`, or `None` if
 /// the last operation succeeded or failed with a non-constraint error.
 pub fn Database.last_constraint_kind(db: Database) -> Option<ConstraintKind> {
