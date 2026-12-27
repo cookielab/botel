@@ -38,6 +38,45 @@ const rounds = ([at, pause]: readonly [at: number | null, pause: number]) =>
 
 const SEVERITIES = ["FATAL", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
 
+// The search draft changes on every keystroke. Only the results and expanded rows affect the table body.
+const LogRows = (h: Html.H<typeof LogsPageMessage.Type>, items: ReadonlyArray<LogItem>, open: ReadonlySet<string>) =>
+	h.tbody(
+		items.map((log, index) => {
+			const previous = items[index - 1]
+			const cell = "border-b border-line/50 px-2 py-1.5 align-top"
+			const isOpen = open.has(log.id)
+			const day = formatDay(log.timestamp)
+			const fact = (name: string, value: string | null) =>
+				value !== null && h.div.key(name).class("flex min-w-0 gap-1.5").children(h.dt.class("shrink-0 text-ink-3").children(name), h.dd.class("min-w-0 wrap-anywhere").children(clip(value)))
+			const traceLink = log.traceId !== null &&
+				h.a.attr("href", AppRoute.Trace.href({ params: { traceId: log.traceId }, search: { span: log.spanId ?? undefined } })).class("text-teal hover:underline").children("Trace")
+			return h.tr.key(log.id).class(isOpen && "bg-raised/50").children(
+				h.td.class(cell, "pl-2 text-ink-3 tabular-nums md:pl-4").children(
+					// Only where another day begins, because the last 24 hours have two at most.
+					(previous === undefined || formatDay(previous.timestamp) !== day) && h.div.class("pl-3.5 text-xs text-ink-3").children(day),
+					h.button.attrs({ type: "button", "aria-expanded": `${isOpen}`, "aria-label": `${formatTimestamp(log.timestamp)}, details` })
+						.class("flex items-center gap-1.5 rounded-sm hover:text-ink").on("click", LogsPageMessage.ClickedLog({ id: log.id }))
+						.children(Chevron(h, isOpen), formatTimestamp(log.timestamp)),
+				),
+				h.td.class(cell).children(h.span.class("block max-w-16 truncate").children(Severity(h, clip(log.severityText)))),
+				h.td.class(cell, "hidden truncate text-ink-2 md:table-cell").attr("title", clip(log.serviceName)).children(clip(log.serviceName)),
+				h.td.class(cell, "whitespace-pre-wrap wrap-anywhere").children(
+					h.div(LongText(h, log.body)),
+					h.div.class("flex gap-4 md:hidden").children(h.span.class("truncate text-ink-3").children(clip(log.serviceName)), h.span.class("sm:hidden").children(traceLink)),
+					isOpen && h.div.class("my-2 border-l-2 border-line pl-3").children(
+						h.dl.class("mb-2 flex flex-wrap gap-x-5 gap-y-0.5").children(
+							fact("Scope", log.scopeName),
+							fact("Trace ID", log.traceId),
+							fact("Span ID", log.spanId),
+						),
+						Attributes(h, log.attributes),
+					),
+				),
+				h.td.class(cell, "hidden pr-4 text-right sm:table-cell md:pr-6").children(traceLink),
+			)
+		}),
+	)
+
 const LogsPageNoDeps = Html.component({
 	name: "LogsPage",
 	props: Schema.Struct({ route: AppRoute.subset(["Logs"]) }),
@@ -101,44 +140,11 @@ const LogsPageNoDeps = Html.component({
 			)
 		}
 
-		const row = (log: LogItem, previous: LogItem | undefined) => {
-			const cell = "border-b border-line/50 px-2 py-1.5 align-top"
-			const isOpen = open.has(log.id)
-			const day = formatDay(log.timestamp)
-			const fact = (name: string, value: string | null) =>
-				value !== null && h.div.key(name).class("flex min-w-0 gap-1.5").children(h.dt.class("shrink-0 text-ink-3").children(name), h.dd.class("min-w-0 wrap-anywhere").children(clip(value)))
-			const traceLink = log.traceId !== null &&
-				h.a.attr("href", AppRoute.Trace.href({ params: { traceId: log.traceId }, search: { span: log.spanId ?? undefined } })).class("text-teal hover:underline").children("Trace")
-			return h.tr.key(log.id).class(isOpen && "bg-raised/50").children(
-				h.td.class(cell, "pl-2 text-ink-3 tabular-nums md:pl-4").children(
-					// Only where another day begins, because the last 24 hours have two at most.
-					(previous === undefined || formatDay(previous.timestamp) !== day) && h.div.class("pl-3.5 text-xs text-ink-3").children(day),
-					h.button.attrs({ type: "button", "aria-expanded": `${isOpen}`, "aria-label": `${formatTimestamp(log.timestamp)}, details` })
-						.class("flex items-center gap-1.5 rounded-sm hover:text-ink").on("click", LogsPageMessage.ClickedLog({ id: log.id }))
-						.children(Chevron(h, isOpen), formatTimestamp(log.timestamp)),
-				),
-				h.td.class(cell).children(h.span.class("block max-w-16 truncate").children(Severity(h, clip(log.severityText)))),
-				h.td.class(cell, "hidden truncate text-ink-2 md:table-cell").attr("title", clip(log.serviceName)).children(clip(log.serviceName)),
-				h.td.class(cell, "whitespace-pre-wrap wrap-anywhere").children(
-					h.div(LongText(h, log.body)),
-					h.div.class("flex gap-4 md:hidden").children(h.span.class("truncate text-ink-3").children(clip(log.serviceName)), h.span.class("sm:hidden").children(traceLink)),
-					isOpen && h.div.class("my-2 border-l-2 border-line pl-3").children(
-						h.dl.class("mb-2 flex flex-wrap gap-x-5 gap-y-0.5").children(
-							fact("Scope", log.scopeName),
-							fact("Trace ID", log.traceId),
-							fact("Span ID", log.spanId),
-						),
-						Attributes(h, log.attributes),
-					),
-				),
-				h.td.class(cell, "hidden pr-4 text-right sm:table-cell md:pr-6").children(traceLink),
-			)
-		}
-
 		const list = ({ items, more }: { readonly items: ReadonlyArray<LogItem>; readonly more: Component.InfiniteData<typeof ListLogs>["more"] }) => {
 			const head = "sticky top-0 z-10 h-9 border-b border-line bg-page px-2 text-left font-normal text-ink-3"
 			return h.div(
-				h.table.class("w-full table-fixed border-separate border-spacing-0").children(
+				// Keep edits in the search field from repainting the table. An opaque background preserves text smoothing.
+				h.table.class("isolate w-full table-fixed border-separate border-spacing-0 bg-page").children(
 					h.caption.class("sr-only").children("The newest logs"),
 					h.thead(h.tr(
 						h.th.attr("scope", "col").class(head, "w-28 pl-5.5 md:w-32 md:pl-7.5").children("Time"),
@@ -147,7 +153,7 @@ const LogsPageNoDeps = Html.component({
 						h.th.attr("scope", "col").class(head).children("Message"),
 						h.th.attr("scope", "col").class(head, "hidden w-20 sm:table-cell").children(h.span.class("sr-only").children("Trace")),
 					)),
-					h.tbody(items.map((log, index) => row(log, items[index - 1]))),
+					h.lazy(LogRows, items, open),
 				),
 				h.div.class("flex flex-wrap items-center gap-4 px-4 py-4 text-ink-2 md:px-6").children(
 					more._tag === "End"
