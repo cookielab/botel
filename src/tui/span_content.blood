@@ -96,6 +96,9 @@ pub struct SpanContent {
     pub offset: u64 = 0,
     /// The width that `lines` are for. With 0 they are to be made.
     priv width: u64 = 0,
+    /// Entries before this index are fully wrapped, using the same time zone for all headings.
+    priv next_entry: u64 = 0,
+    priv zone: i64 = 0,
     /// The lines of the pane when they were last laid out.
     priv page: u64 = 0,
     /// The selected one must come to the screen, because it was folded or unfolded.
@@ -191,38 +194,42 @@ pub fn SpanContent.update(mut content: SpanContent, move entries: Vec<Entry>) {
     content.width = 0
 }
 
-/// The lines of all entries.
-priv fn entry_lines(entries: [Entry], width: u64, zone: i64) -> Vec<SpanLine> {
-    let lines: Vec<SpanLine> = []
-    let section: Option<Section> = .None
-    for i in 0..entries.len() {
+/// Wrap whole entries through the selection and up to the bottom of the requested page.
+priv fn SpanContent.wrap_entries(mut content: SpanContent, bottom: u64 = 0) {
+    if content.width == 0 || content.is_chat() { return }
+    let width = content.width
+    let entries = content.entries
+    for i in content.next_entry..entries.len() {
+        if i > content.selected && content.lines.len() >= bottom { break }
+        content.next_entry = i + 1
         let entry = entries[i]
-        if section != .Some(entry.section) {
-            section = .Some(entry.section)
-            if i > 0 { lines.push(SpanLine { kind: .Empty }) }
+        if i == 0 || entries[i - 1].section != entry.section {
+            if i > 0 { content.lines.push(SpanLine { kind: .Empty }) }
             let count: u64 = 1
             while i + count < entries.len() && entries[i + count].section == entry.section { count += 1 }
-            lines.push(SpanLine { kind: .Title, text: if entry.section == .Span { entry.section.title() } else { "${entry.section.title()} ($count)" } })
+            content.lines.push(SpanLine { kind: .Title, text: if entry.section == .Span { entry.section.title() } else { "${entry.section.title()} ($count)" } })
         }
-        let heading = entry.heading(zone)
+        let heading = entry.heading(content.zone)
         // A warning is only its text.
-        if !heading.is_empty() { for text in wrap(one_line(heading), width - 2, 4) { lines.push(SpanLine { kind: .Key, entry: .Some(i), text: text.clone() }) } }
+        if !heading.is_empty() { for text in wrap(one_line(heading), width - 2, 4) { content.lines.push(SpanLine { kind: .Key, entry: .Some(i), text: text.clone() }) } }
         if !entry.value.is_empty() || entry.section == .Tags {
-            for text in wrap(if entry.value.is_empty() { "(empty)" } else { entry.value }, width - 2, MAX_VALUE_LINES) { lines.push(SpanLine { kind: .Value, entry: .Some(i), text: text.clone() }) }
+            for text in wrap(if entry.value.is_empty() { "(empty)" } else { entry.value }, width - 2, MAX_VALUE_LINES) { content.lines.push(SpanLine { kind: .Value, entry: .Some(i), text: text.clone() }) }
         }
         for (key, value) in entry.attributes {
-            for text in wrap("${one_line(key)}: $value", width - 4, MAX_VALUE_LINES) { lines.push(SpanLine { kind: .Attribute, entry: .Some(i), text: text.clone() }) }
+            for text in wrap("${one_line(key)}: $value", width - 4, MAX_VALUE_LINES) { content.lines.push(SpanLine { kind: .Attribute, entry: .Some(i), text: text.clone() }) }
         }
     }
-    lines
 }
 
 /// Makes the lines for a pane of `cells` and `page` lines, unless they are there.
 pub fn SpanContent.lay_out(mut content: SpanContent, cells: u64, page: u64, zone: i64) {
     let width = std.num.max(cells, 8)
     if content.width != width {
-        content.lines = if content.is_chat() { chat_lines(content.chat.call.chunks, content.chat.chosen, width) } else { entry_lines(content.entries, width, zone) }
         content.width = width
+        content.zone = zone
+        content.next_entry = 0
+        content.lines = if content.is_chat() { chat_lines(content.chat.call.chunks, content.chat.chosen, width) } else { [] }
+        content.wrap_entries()
         if content.is_unsettled || !content.is_selection_visible(page) { content.reveal(page) }
         content.is_unsettled = false
     }
@@ -232,6 +239,7 @@ pub fn SpanContent.lay_out(mut content: SpanContent, cells: u64, page: u64, zone
         // One that is longer than the pane stays where somebody reads it.
         if to - from <= page || !content.is_selection_visible(page) { content.reveal(page) }
     }
+    content.wrap_entries(content.offset + page)
     content.offset = std.num.min(content.offset, content.lines.len().saturating_sub(page))
 }
 
@@ -266,13 +274,15 @@ pub fn SpanContent.move_by(mut content: SpanContent, by: i64, page: u64) {
     let count = content.count()
     if count == 0 { return }
     content.selected = std.num.clamp(content.selected.to_i64().saturating_add(by), 0, count.to_i64() - 1).to_u64()
+    content.wrap_entries()
     content.reveal(page)
 }
 
 /// Moves the lines, and selects the nearest entry that is on the screen then.
 pub fn SpanContent.scroll_by(mut content: SpanContent, by: i64, page: u64) {
-    let most = content.lines.len().saturating_sub(page)
-    content.offset = std.num.clamp(content.offset.to_i64() + by, 0, most.to_i64()).to_u64()
+    let offset = std.num.max(content.offset.to_i64() + by, 0).to_u64()
+    content.wrap_entries(offset + page)
+    content.offset = std.num.min(offset, content.lines.len().saturating_sub(page))
     if content.is_selection_visible(page) { return }
     let nearest: Option<u64> = .None
     for i in content.offset..std.num.min(content.offset + page, content.lines.len()) {

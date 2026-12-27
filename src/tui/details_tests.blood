@@ -271,6 +271,19 @@ test "a value that is longer than the screen can be read to its end, and a reloa
     assert screen.terminal_app.contains("▸ last")
 }
 
+test "paging past the first screen of tags selects the first visible one and End reaches the span" {
+    let tags = r#"{"a":"1","b":"2","c":"3","d":"四","e":"5","f":"6","g":"seventh","h":"8"}"#
+    let screen = show_trace([span_of("s", 0, .None, tags)], 80, 16)
+    send(mut screen, "\r\r")
+    // Eight lines fit, through the key of the fourth tag.
+    assert screen.terminal_app.contains("TAGS (8)") && !screen.terminal_app.contains("四")
+    send(mut screen, "\x04y")
+    assert screen.terminal_app.contains("▸ d") && screen.terminal_app.contains("seventh")
+    assert take_texts(mut screen) == ["四"]
+    send(mut screen, "\x1b[F")
+    assert screen.terminal_app.contains("▸ started")
+}
+
 test "the wheel moves the rows below the mouse, and a click opens a span" {
     let screen = show_trace(many_spans(60, "op"), 160, 20)
     // The waterfall is on the right.
