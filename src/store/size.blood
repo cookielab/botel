@@ -33,7 +33,7 @@ pub struct Found {
 }
 
 /// Fails if `found` has over `limit` bytes. `what` it is and `advice` how to get less are for the message. `<n>` in the advice
-/// becomes how many rows of this size may be read. A page reads one more, to see whether it is the last.
+/// becomes how many rows of this size may be read. Some lists read one more row to see whether the page is the last.
 pub fn Found.check(found: Found, limit: u64, what: str, advice: str) fails { TooLarge } {
     let bytes = found.bytes + found.rows * READ_ROW_BYTES
     if bytes <= limit { return }

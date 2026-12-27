@@ -31,7 +31,14 @@ test "a trace, a list, a span or a call with more bytes than the limit is refuse
             assert both[4] == "" && both[5] == ""
             for message in refusals(600_000)? { assert message != "" }
             // One at a time they fit.
-            assert search_logs(LogFilter { since_ms: 0, max_bytes: 610_000 }, 1)?.len() == 1
+            let filter = LogFilter { since_ms: 0, max_bytes: 610_000 }
+            assert search_logs(filter, 1)?.len() == 1
+            // A page counts only the log it returns. At the same timestamp the larger ID comes first.
+            let (page, truncated) = search_log_page(filter, 1)?
+            assert truncated && page.len() == 1 && page[0].id == "2"
+            filter.after = .Some((NOW, 2))
+            let (last, more) = search_log_page(filter, 1)?
+            assert !more && last.len() == 1 && last[0].id == "1"
         }
     }
 }

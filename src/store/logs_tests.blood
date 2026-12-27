@@ -342,9 +342,10 @@ test "a page is the same whether the newest logs fill it or not" {
                     filter.after = .None
                     let seen: Vec<str> = []
                     loop {
-                        let page = search_logs(filter, limit)?
+                        let (page, truncated) = search_log_page(filter, limit)?
                         for entry in page { seen.push(entry.body.clone()) }
-                        if page.len() < limit { break }
+                        assert page.len() <= limit && truncated == (seen.len() < 8)
+                        if !truncated { break }
                         let last = page[page.len() - 1].clone()
                         filter.after = .Some((std.time.parse_rfc3339(last.timestamp)?.ns / botel.NS_PER_MS, std.num.parse_i64(last.id)?))
                     }
