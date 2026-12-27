@@ -3,7 +3,8 @@
 Imported from [Blood at 4f1f5c7](https://github.com/anomalyco/blood/tree/4f1f5c7422eca9eb875983041877acf238437243)
 under the [MIT license](LICENSE). The [engine](README.md), [command-line
 client](cli/) and [C shim](compat/) share a separate
-workspace so testing the fork does not change Botel's production driver.
+workspace, so that Botel's checks don't run their tests. Botel's own workspace
+has only the engine, as a member.
 In Blood's repository the client is in `apps/bsqlite`. Paths such as
 `pkg/bsqlite/oracle` in the engine's documentation start at Botel's root.
 
@@ -29,7 +30,6 @@ this directory with Clang and Bash available.
 
 ```sh
 ./test-gaps.sh
-./test-store.sh
 SQLITE3=path/to/sqlite3 ./test-interop.sh
 ```
 
@@ -39,12 +39,11 @@ After each turn the original checks the file and both must read the same.
 
 [The SQL comparison](test-gaps.sh) extracts the 23 examples directly from
 the gap report and runs each on fresh in-memory databases. It builds the
-reference program with FTS5 from Botel’s vendored SQLite amalgamation.
+reference program with FTS5 from [SQLite's amalgamation](oracle/sqlite3.c).
 
-[The store check](test-store.sh) builds the shim, checks interruption and
-connection reuse in C, and runs Botel’s unchanged store tests in a temporary
-directory. Only the copy’s native linkage changes. The test omits
-Botel’s production C source. Both scripts remove their temporary files on exit.
+Botel's store tests, `blood test src/store --release` from Botel's root, run on
+the engine without the shim. [test_progress.c](compat/test_progress.c) checks
+interruption and connection reuse in C.
 
 The native tests also exercise suspended FTS merges, incremental vacuum,
 expression indexes and correlated plans. Run them from this workspace with
@@ -55,5 +54,4 @@ blood test transaction_tests.blood
 ```
 
 See [supported SQL and limits](README.md#file-format-and-sql-support)
-before using the fork with other workloads. The compatibility checks exercise
-Botel’s store and leave production driver selection unchanged.
+before using the fork with other workloads.

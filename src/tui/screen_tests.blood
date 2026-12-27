@@ -46,7 +46,7 @@ priv fn take_queries(mut screen: Screen) -> Vec<Query> {
 }
 
 /// Loads all that the interface wants from the database, until it wants nothing more.
-priv fn load_all(mut screen: Screen, config: botel.Config) needs { sqlite.Sys, std.sys.Clock, std.sys.Random } {
+priv fn load_all(mut screen: Screen, config: botel.Config) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     loop {
         let wanted: Vec<Wanted> = []
         for effect in std.mem.take(mut screen.app.effects) { if effect is .Load(one) { wanted.push(one.clone()) } }
@@ -79,7 +79,7 @@ priv fn list_of(rows: [Row]) -> TraceList {
 
 /// Stores spans, which are in the JSON of OTLP, in a new database.
 priv fn store_spans(path: str, service: str, spans: [str])
-    needs { sqlite.Sys, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { sql.Error, std.json.Bad, std.sys.IoError, sqlite.OpenFailed, botel.store.WrongDatabase }
 {
     let body = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"$service\"}}]},\"scopeSpans\":[{\"spans\":[${std.text.join([span.clone() for span in spans], ",")}]}]}]}"

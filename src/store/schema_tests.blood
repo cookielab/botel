@@ -12,7 +12,7 @@ priv fn refusal(script: str) -> str needs { sql.Db } fails { sql.Error } {
     }
 }
 
-priv fn number(query: sql.Query) -> i64 needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+priv fn number(query: sql.Query) -> i64 needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sqlite.Connection(.Reader) } { query.scalar<i64>()? }
 }
 
@@ -30,7 +30,7 @@ priv fn finish_old() needs { sql.Db } fails { sql.Error } {
 }
 
 /// How many operation names, log bodies and AI attributes contain `word`.
-priv fn found(word: str) -> [i64; 3] needs { sqlite.File, sqlite.Sys, std.sys.Clock } fails { sql.Error } {
+priv fn found(word: str) -> [i64; 3] needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     [
         number(sql"SELECT count(*) FROM span_operation_fts WHERE span_operation_fts MATCH $word")?,
         number(sql"SELECT count(*) FROM log_body_fts WHERE log_body_fts MATCH $word")?,
@@ -39,7 +39,7 @@ priv fn found(word: str) -> [i64; 3] needs { sqlite.File, sqlite.Sys, std.sys.Cl
 }
 
 /// Fails if the database is damaged or a full-text index doesn't match its table.
-priv fn check_integrity() needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.test.Asserts } fails { sql.Error } {
+priv fn check_integrity() needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { sql.Error } {
     provide { sqlite.Connection(.Writer) } {
         assert sql"PRAGMA integrity_check".scalar<str>()? == "ok"
         sql.exec_script("
@@ -58,7 +58,7 @@ priv fn ai_span(trace: str, word: str, start: i64) -> str {
 }
 
 test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -73,7 +73,7 @@ test "creates fresh DBs with auto_vacuum=INCREMENTAL" {
 }
 
 test "incrementally backfills historical AI FTS content" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -96,7 +96,7 @@ test "incrementally backfills historical AI FTS content" {
 }
 
 test "a database whose version was set back is repaired" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         for version in 1..3 {
@@ -124,7 +124,7 @@ test "a database whose version was set back is repaired" {
 }
 
 test "gen_ai spans from before version 7 are listed" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -142,7 +142,7 @@ test "gen_ai spans from before version 7 are listed" {
 }
 
 test "traces that never finished before version 8 expire, and running ones stay" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -170,7 +170,7 @@ test "traces that never finished before version 8 expire, and running ones stay"
 }
 
 test "a database of version 8 keeps its data and stores metrics" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
@@ -192,7 +192,7 @@ test "a database of version 8 keeps its data and stores metrics" {
 }
 
 test "a database of version 9 keeps its data and stores errors" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
@@ -213,7 +213,7 @@ test "a database of version 9 keeps its data and stores errors" {
 }
 
 test "a database of version 10 keeps its data, which counts as not from pages" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
@@ -237,7 +237,7 @@ test "a database of version 10 keeps its data, which counts as not from pages" {
 }
 
 test "a database of version 11 keeps its errors, whose pages nobody knows" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
@@ -254,7 +254,7 @@ test "a database of version 11 keeps its errors, whose pages nobody knows" {
 }
 
 test "a database with other content is refused" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let cases: Vec<(str, str)> = [

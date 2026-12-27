@@ -21,7 +21,7 @@ priv const SPANS: [(str, str, str, i64, i64); 13] = [
 
 /// The interface with this trace from a real database, after `keys`.
 priv fn open_waterfall(columns: u16, keys: str) -> Screen
-    needs { sqlite.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
     fails { sql.Error, std.json.Bad, std.sys.IoError, sqlite.OpenFailed, botel.store.WrongDatabase, botel.InvalidConfig }
 {
     let dir = std.test.TempDir.with_prefix("botel-tui")?
@@ -55,7 +55,7 @@ priv fn waterfall_body(screen: Screen) -> str {
 }
 
 test "collapse → expand cycle preserves the visible span list" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = open_waterfall(160, "\rjj")?
         let before = waterfall_body(screen)
         for (_, _, name, _, _) in SPANS { assert before.contains(name) }
@@ -69,7 +69,7 @@ test "collapse → expand cycle preserves the visible span list" {
 }
 
 test "a SINGLE collapse/expand cycle does not drift the visible list" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = open_waterfall(160, "\rjjhl\x1b[27u\x1b[27u\rjj")?
         let before = waterfall_body(screen)
         send(mut screen, "hl")
@@ -78,7 +78,7 @@ test "a SINGLE collapse/expand cycle does not drift the visible list" {
 }
 
 test "repeated h/l cycles do not drift the visible list" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = open_waterfall(160, "\rjj")?
         let before = waterfall_body(screen)
         send(mut screen, "hlhlhlhlhl")
@@ -87,7 +87,7 @@ test "repeated h/l cycles do not drift the visible list" {
 }
 
 test "fills the full-width trace details pane in narrow mode" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let screen = open_waterfall(96, "\r")?
         assert screen.terminal_app.row(5) == "─".repeat(96)
         let root = screen.terminal_app.row(6)

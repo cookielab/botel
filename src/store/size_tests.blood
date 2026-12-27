@@ -13,7 +13,7 @@ priv fn refusals(max_bytes: u64) -> Vec<str> needs { sql.Db, std.sys.Random } fa
 }
 
 test "a trace, a list, a span or a call with more bytes than the limit is refused" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -37,7 +37,7 @@ test "a trace, a list, a span or a call with more bytes than the limit is refuse
 }
 
 test "texts in any column count as JSON has them, where a control character takes six bytes" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -63,7 +63,7 @@ test "texts in any column count as JSON has them, where a control character take
 }
 
 test "a substring is found only in the first 300,000 characters, and long values are grouped by their beginning" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -83,7 +83,7 @@ test "a substring is found only in the first 300,000 characters, and long values
 }
 
 test "names that a list repeats for each span count each time" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -107,7 +107,7 @@ test "the advice has a limit that fits" {
 }
 
 test "texts that only JSON makes too large are refused like large ones, not like names" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?

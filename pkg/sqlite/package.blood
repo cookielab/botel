@@ -1,13 +1,10 @@
-/// SQLite's C library, compiled from `vendor/sqlite3.c` and linked statically, and the `sql.Db` layer over it.
+/// The pool of connections and the `sql.Db` layer over `bsqlite`.
 Package {
     name: "sqlite"
-    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
-    ffi: Ffi {
-        symbols: ["sqlite3_*", "botel_sqlite_past_deadline", "memcpy"]
-        common: Link {
-            c_sources: ["vendor/sqlite3.c"]
-            c_flags: ["-O2", "-DSQLITE_THREADSAFE=2", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_DQS=0", "-DSQLITE_OMIT_LOAD_EXTENSION"]
-            libs: ["m"]
-        }
-    }
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
 }

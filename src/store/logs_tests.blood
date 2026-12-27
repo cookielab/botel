@@ -57,7 +57,7 @@ priv fn seed_severities() needs { sql.Db, std.sys.Random } fails { sql.Error, st
 }
 
 test "each log of a batch keeps its own attributes" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -76,7 +76,7 @@ test "each log of a batch keeps its own attributes" {
 }
 
 test "lists logs by service, trace and span, newest first" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -109,7 +109,7 @@ test "lists logs by service, trace and span, newest first" {
 }
 
 test "filters logs by spanId" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -121,7 +121,7 @@ test "filters logs by spanId" {
 }
 
 test "filters logs by severity" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -134,7 +134,7 @@ test "filters logs by severity" {
 }
 
 test "filters logs by severity case-insensitively" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -147,7 +147,7 @@ test "filters logs by severity case-insensitively" {
 }
 
 test "filters INFO, Info and info without changing returned severity text" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -162,7 +162,7 @@ test "filters INFO, Info and info without changing returned severity text" {
 }
 
 test "groups severity variants in SQL stats" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -174,7 +174,7 @@ test "groups severity variants in SQL stats" {
 }
 
 test "groups severity variants in attribute-filtered stats" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -186,7 +186,7 @@ test "groups severity variants in attribute-filtered stats" {
 }
 
 test "indexes case-insensitive severity searches" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -200,7 +200,7 @@ test "indexes case-insensitive severity searches" {
 }
 
 test "groups severity facets without changing persisted text" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -214,7 +214,7 @@ test "groups severity facets without changing persisted text" {
 }
 
 test "searches log body case-insensitively" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -226,7 +226,7 @@ test "searches log body case-insensitively" {
 }
 
 test "searches logs with attrContains substring filter" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -238,7 +238,7 @@ test "searches logs with attrContains substring filter" {
 }
 
 test "combines severity and body filters" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -250,7 +250,7 @@ test "combines severity and body filters" {
 }
 
 test "aggregates log stats by severity" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -262,7 +262,7 @@ test "aggregates log stats by severity" {
 }
 
 test "computes logStats with SQL aggregation" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -275,7 +275,7 @@ test "computes logStats with SQL aggregation" {
 }
 
 test "bodies match by the start of their words, or by substring if there are none" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -311,7 +311,7 @@ test "bodies match by the start of their words, or by substring if there are non
 }
 
 test "a page is the same whether the newest logs fill it or not" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -359,7 +359,7 @@ test "a page is the same whether the newest logs fill it or not" {
 }
 
 test "values that differ only after a NUL are different" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -382,7 +382,7 @@ test "values that differ only after a NUL are different" {
 }
 
 test "log statistics group by scope and attribute, and an own attribute wins" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -398,7 +398,7 @@ test "log statistics group by scope and attribute, and an own attribute wins" {
 }
 
 test "a stored log is found whatever is committed between two statements" {
-    provide { std.sys.Host, sqlite.Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?

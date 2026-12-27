@@ -6,16 +6,16 @@ priv fn count() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*
 
 priv fn insert(x: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO t VALUES($x)".exec()? }
 
-priv fn count_as_reader() -> i64 needs { File, Sys, std.sys.Clock } fails { sql.Error } {
+priv fn count_as_reader() -> i64 needs { File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { Connection(.Reader) } { count()? }
 }
 
-priv fn insert_as_writer(x: i64) needs { File, Sys, std.sys.Clock } fails { sql.Error } {
+priv fn insert_as_writer(x: i64) needs { File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { Connection(.Writer) } { insert(x)? }
 }
 
 test "a new database gets its settings before the first table" {
-    provide { std.sys.Host, Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -35,7 +35,7 @@ test "a new database gets its settings before the first table" {
 }
 
 test "a read-only open neither creates a file nor changes one" {
-    provide { std.sys.Host, Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -59,7 +59,7 @@ test "a read-only open neither creates a file nor changes one" {
 }
 
 test "a file that cannot be used fails with SQLite's message" {
-    provide { std.sys.Host, Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("notes.txt")?
@@ -73,8 +73,25 @@ test "a file that cannot be used fails with SQLite's message" {
     }
 }
 
+test "a file is not read through the journal of a killed program" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { File.Open(path, .{}), Connection(.Writer) } { sql.exec_script("CREATE TABLE t(x)")? }
+        // It says that the file was empty before.
+        let journal = std.bytes.Bytes.new()
+        journal.push_bytes([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+        for number in [0u32, 0, 0, 512, 4096] { journal.push_u32_be(number) }
+        while journal.len() < 512 { journal.push_byte(0) }
+        std.sys.Fs.write("$path-journal", std.bytes.Bytes.into_vec(move journal))?
+        let message = try { provide { File.Open(path, read_only: true) } { "opened" } } catch { OpenFailed { message } => message }
+        assert message == "attempt to write a readonly database"
+    }
+}
+
 test "a transaction left open is rolled back when the scope ends" {
-    provide { std.sys.Host, Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -112,7 +129,7 @@ priv fn nested() -> i64 needs { sql.Db } fails { sql.Error } {
 }
 
 test "transactions commit, roll back and nest" {
-    provide { std.sys.Host, Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -127,7 +144,7 @@ test "transactions commit, roll back and nest" {
 }
 
 test "a transaction ID works only while its transaction is open" {
-    provide { std.sys.Host, Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -158,7 +175,7 @@ test "a transaction ID works only while its transaction is open" {
 }
 
 test "a commit that fails can still be rolled back" {
-    provide { std.sys.Host, Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -172,7 +189,7 @@ test "a commit that fails can still be rolled back" {
 }
 
 test "borrowing waits its time and then fails with Busy" {
-    provide { std.sys.Host, Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -192,7 +209,7 @@ test "borrowing waits its time and then fails with Busy" {
     }
 }
 
-priv fn hold_writer(taken: std.sync.WaitFlag) needs { File, Sys, std.sys.Clock } fails { sql.Error } {
+priv fn hold_writer(taken: std.sync.WaitFlag) needs { File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { Connection(.Writer) } {
         taken.notify_all()
         std.sys.Clock.sleep(std.time.millis(200))
@@ -200,7 +217,7 @@ priv fn hold_writer(taken: std.sync.WaitFlag) needs { File, Sys, std.sys.Clock }
 }
 
 test "a patient writer waits as long as somebody else has the connection" {
-    provide { std.sys.Host, Sys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -222,7 +239,7 @@ test "a patient writer waits as long as somebody else has the connection" {
 }
 
 test "a statement that fails gives its connection back" {
-    provide { std.sys.Host, Sys } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -234,8 +251,40 @@ test "a statement that fails gives its connection back" {
     }
 }
 
+/// The disk, whose next sync fails if `fails` is set.
+priv layer FailingSync(fails: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let is_failing = std.sync.Shared.with(fails) { flag => flag.swap(false, .Relaxed) }
+        if is_failing { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "a writer that the engine gave up is replaced" {
+    let fails = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move fails)
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } { provide { FailingSync(fails) } {
+            provide { File.Open("/t.sqlite", .{}) } {
+                provide { Connection(.Writer) } {
+                    // Every commit copies its pages into the file, which needs a sync.
+                    sql.exec_script("CREATE TABLE t(x); INSERT INTO t VALUES(1); PRAGMA wal_autocheckpoint = 1")?
+                    std.sync.Shared.with(fails) { flag => flag.store(true, .Relaxed) }
+                    assert (try insert(2)) is .Err(sql.Error.Connection)
+                    assert (try insert(3)) is .Err(_)
+                }
+                insert_as_writer(4)?
+                // The second row was in the log before the sync failed.
+                assert count_as_reader()? == 3
+            }
+        } }
+    }
+}
+
 test "parallel tasks share the pool" {
-    provide { std.sys.Host, Sys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?
@@ -258,7 +307,7 @@ test "parallel tasks share the pool" {
 // The pool's half of Motel's "health responds while ingest readiness waits for a write lock". A second pool stands
 // in for the other process, because SQLite locks connections against each other the same way.
 test "a reader answers while another process holds the write lock, and the writer waits for it" {
-    provide { std.sys.Host, Sys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.with_prefix("botel-sqlite")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("t.sqlite")?

@@ -60,7 +60,7 @@ priv const PROGRAM_WORKERS: u64 = 2
 
 /// Does jobs until there are no more to come.
 priv fn work(jobs: std.sync.Channel<Job>, messages: std.sync.Channel<Msg>, waker: terminal.Waker, config: botel.Config)
-    needs { sqlite.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, terminal.TermWakeSys }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, terminal.TermWakeSys }
 {
     while (try jobs.recv()).ok() is .Some(job) {
         let answer: Msg = match job {
@@ -150,7 +150,7 @@ pub fn has_terminal() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) 
 /// Shows the interface until it is closed, and then ends the process, because queries and the start of the daemon can
 /// take longer than somebody wants to wait. The daemon goes on.
 pub fn run(config: botel.Config)
-    needs { sqlite.Sys, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys }
 {
     let options = tui.RunConfig {}
     let runtime: tui.Runtime<Msg> = tui.Runtime.new(80, 24, .Dark, terminal.caps_from_env(), options)
