@@ -63,7 +63,7 @@ priv fn load_spans(mut screen: Screen, spans: [botel.Span], logs: [botel.Log]) {
         warnings: [],
         spans: [span.clone() for span in spans],
     }
-    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Loaded(LoadedTrace.new(trace)), logs: [log.clone() for log in logs] }, screen.now)
+    screen.app.on_message(.TraceLoaded { row: row("t", "op"), spans: .Loaded(LoadedTrace.new(trace)), logs: .Loaded([log.clone() for log in logs]) }, screen.now)
     paint(mut screen)
 }
 

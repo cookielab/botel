@@ -37,10 +37,10 @@ priv const FACET_LIMIT: u64 = 200
 /// Any age, as in Motel.
 priv const ALL_LOGS: i64 = std.i64.MIN
 
-priv fn read_trace(asked: Row, with_spans: bool) -> Msg needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, botel.store.TooLarge } {
+priv fn read_trace(asked: Row, with_spans: bool, log_ids: [str]) -> Msg needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, botel.store.TooLarge } {
     let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
     // Before the spans, so that those that arrive in between make the next one differ.
-    let .Some(summary) = botel.store.find_summary(asked.trace_id, now_ms)? else { return .TraceLoaded { row: asked.clone(), spans: .Gone, logs: [] } }
+    let .Some(summary) = botel.store.find_summary(asked.trace_id, now_ms)? else { return .TraceLoaded { row: asked.clone(), spans: .Gone, logs: .Known } }
     let spans: Spans = if with_spans {
         match move botel.store.find_trace(asked.trace_id, now_ms, botel.store.MAX_READ)? {
             .Some(trace) => .Loaded(LoadedTrace.new(trace)),
@@ -49,16 +49,18 @@ priv fn read_trace(asked: Row, with_spans: bool) -> Msg needs { sql.Db, std.sys.
     } else {
         .Known
     }
-    let logs_problem: Option<str> = .None
-    let logs = botel.store.search_logs(botel.store.LogFilter { since_ms: ALL_LOGS, trace_id: .Some(asked.trace_id.clone()) }, TRACE_LOG_LIMIT) catch {
-        botel.store.TooLarge { message } => {
-            logs_problem = .Some(message)
-            []
-        },
+    let updated = botel.store.refresh_trace_logs(asked.trace_id, TRACE_LOG_LIMIT, log_ids) catch {
+        botel.store.TooLarge { message } => return .TraceLoaded { row: to_row(summary), spans, logs: .TooLarge(message) },
         error => fail error,
     }
-    logs.reverse()
-    .TraceLoaded { row: to_row(summary), spans, logs, logs_problem }
+    let logs: TraceLogs = match move updated {
+        .None => .Known,
+        .Some(rows) => {
+            rows.reverse()
+            .Loaded(rows)
+        },
+    }
+    .TraceLoaded { row: to_row(summary), spans, logs }
 }
 
 priv fn list_facets(query: FacetQuery, config: botel.Config) -> Vec<botel.Facet> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -71,7 +73,7 @@ priv fn list_facets(query: FacetQuery, config: botel.Config) -> Vec<botel.Facet>
 priv fn read(wanted: Wanted, config: botel.Config) -> Msg needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, botel.store.TooLarge } {
     match wanted {
         .Traces(query) => .Loaded { query: query.clone(), result: .Ok(list_traces(query, config)?) },
-        .Trace { row, with_spans } => read_trace(row, with_spans)?,
+        .Trace { row, with_spans, log_ids } => read_trace(row, with_spans, log_ids)?,
         .Call { trace_id, span_id } => {
             // Another trace can have a span with the same ID.
             let call: Option<Call> = match botel.store.find_ai_call(span_id, botel.store.MAX_READ)? { .Some(detail) if detail.trace_id == trace_id => .Some(Call.new(detail)), _ => .None }

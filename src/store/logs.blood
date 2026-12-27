@@ -155,6 +155,25 @@ priv fn search_logs_in_tx(filter: LogFilter, limit: u64) -> Vec<botel.Log> needs
     read_logs(filter, matching_log_ids(filter, limit)?)?
 }
 
+/// Logs are immutable and their IDs are never reused. Compare the whole page for late arrivals and deletions.
+priv fn same_logs(ids: [i64], known: [str]) -> bool {
+    if known.is_empty() || ids.len() != known.len() { return false }
+    for i in 0..ids.len() { if "${ids[i]}" != known[i] { return false } }
+    true
+}
+
+/// The newest logs of a trace, unless the caller has the same IDs in the same order, newest first.
+/// An empty `known` requests a full read, including after a size error.
+pub fn refresh_trace_logs(trace_id: str, limit: u64, known: [str]) -> Option<Vec<botel.Log>> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
+    let filter = LogFilter { since_ms: std.i64.MIN, trace_id: .Some(trace_id.clone()) }
+    sql.tx { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let ids = matching_log_ids(filter, limit)?
+            if same_logs(ids, known) { .None } else { .Some(read_logs(filter, ids)?) }
+        }
+    }?
+}
+
 /// A page of logs and whether another matching log follows.
 pub fn search_log_page(filter: LogFilter, limit: u64) -> (Vec<botel.Log>, bool) needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     // All statements must see the same logs, including the extra ID that tells us there is another page.
