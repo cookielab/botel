@@ -760,6 +760,13 @@ test "attributes make groups and filters, and those of the resource count unless
             assert metric_attributes("m", .Some("api"), .None, [], ZERO + 3_600_000, 20)?.is_empty()
             let matching = [ "${a.key} ${std.text.join([ "${v.value}:${v.count}" for v in a.values ], ",")}" for a in metric_attributes("m", .Some("api"), .None, [(odd.clone(), "x"), ("host", "two")], ZERO, 20)? ]
             assert matching == ["route /a:1,/b:1", "$odd x:2", "host two:2", "service.name api:2"]
+            // Only the point decides a match when both have the key, but both contribute to the counts.
+            let overridden = metric_attributes("m", .None, .Some("host"), [("host", "three")], ZERO, 2)?
+            assert overridden.len() == 1 && overridden[0].value_count == 3
+            assert [ "${v.value}:${v.count}" for v in overridden[0].values ] == ["three:2", "one:1"]
+            let inherited = metric_attributes("m", .None, .Some("host"), [("host", "two")], ZERO, 2)?
+            assert inherited.len() == 1 && inherited[0].value_count == 1 && inherited[0].values[0].count == 3
+            assert metric_attributes("m", .None, .None, [("missing", "x")], ZERO, 2)?.is_empty()
         }
     }
 }

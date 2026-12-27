@@ -908,8 +908,13 @@ priv struct ValueRow {
 pub fn metric_attributes(name: str, service: Option<str>, key: Option<str>, attributes: [(str, str)], since_ms: i64, limit: u64) -> Vec<botel.MetricAttribute> needs { sql.Db } fails { sql.Error } {
     let is_metric = sql.and_all([sql"name = ${cut(name)}", sql"last_time_ms >= $since_ms", sql.opt(service) { text => sql"service_name = ${cut(text)}" }])
     let keys: Vec<str> = []
-    let conditions = match_attributes(attributes, mut keys)
-    conditions.push(sql"s.last_period >= ${period_of(since_ms)}")
+    let conditions: Vec<sql.Query> = [sql"s.last_period >= ${period_of(since_ms)}"]
+    for (attr, value) in attributes {
+        // Quote the whole key as one JSON path component, even when it contains dots or quotes.
+        let path = "$$.${std.json.encode(attr)}"
+        conditions.push(sql"coalesce(json_extract(s.attributes_json, $path), m.${sql.frag("r${keys.len()}")}) = $value")
+        keys.push(attr.clone())
+    }
     let matches = sql.and_all(conditions)
     let of_key = sql.opt(key) { text => sql"AND a.key = $text" }
     let rows = sql"
