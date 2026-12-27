@@ -59,6 +59,64 @@ test "retention cleans orphan log indexes even when no logs are deleted" {
     }
 }
 
+test "checking log attributes leaves the writer free and revisits gaps after wrapping" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let progress = Progress {}
+        let last = std.i64.MAX
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, readers: 1, writer_wait: std.time.millis(50)) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                sql.exec_script("
+                    INSERT INTO logs (id, service_name, severity_text, timestamp_ms, body, attributes_json, resource_json)
+                    VALUES (${last - 2}, 'api', 'info', $NOW, 'first', '{}', '{}'),
+                           (${last - 1}, 'api', 'info', $NOW, 'middle', '{}', '{}'),
+                           ($last, 'api', 'info', $NOW, 'last', '{}', '{}');
+                    INSERT INTO log_attributes SELECT id, 'key', 'value' FROM logs
+                ")?
+                delete_orphans(mut progress)?
+                assert progress.log_id == last
+                sql.exec_script("DELETE FROM logs WHERE id = ${last - 1}")?
+                delete_orphans(mut progress)?
+                assert progress.log_id == 0
+                // The repair needs the writer. Retry the same range once it is free.
+                assert (try delete_orphans(mut progress)) is .Err(sql.Error.Busy)
+                assert progress.log_id == 0
+            }
+            delete_orphans(mut progress)?
+            assert progress.log_id == last
+            provide { sqlite.Connection(.Reader) } {
+                assert sql.column<i64>(sql"SELECT log_id FROM log_attributes ORDER BY log_id")? == [last - 2, last]
+            }
+        }
+    }
+}
+
+test "orphan cleanup finishes the last log in a batch and leaves the next for later" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let progress = Progress {}
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                sql.exec_script("
+                    INSERT INTO log_attributes
+                    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= $CHECK_ROWS)
+                    SELECT 1, i, 'value' FROM n;
+                    INSERT INTO log_attributes VALUES (2, 'later', 'value')
+                ")?
+            }
+            delete_orphans(mut progress)?
+            assert progress.log_id == 1
+            assert number(sql"SELECT count(*) FROM log_attributes")? == 1
+            delete_orphans(mut progress)?
+            assert number(sql"SELECT count(*) FROM log_attributes")? == 0
+        }
+    }
+}
+
 test "incremental_vacuum reclaims pages back to the OS after deletes" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
