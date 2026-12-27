@@ -49,9 +49,10 @@ test("a request to the API becomes a trace with its statements, without their va
 			"url.path": "/api/traces/search", "url.query": "service=secret-name&attr.tenant=secret-tenant", "user_agent.original": "test",
 		},
 	})
-	expect(statements.length).toBeGreaterThan(0)
-	for (const { operationName, kind, depth, tags } of statements) {
-		expect([operationName, kind, depth]).toEqual(["SELECT trace_summaries", "client", 1])
+	// With no matches the attribute probe falls back to the full trace search.
+	expect(statements.map(({ operationName }) => operationName).sort()).toEqual(["SELECT span_attributes", "SELECT trace_summaries"])
+	for (const { kind, depth, tags } of statements) {
+		expect([kind, depth]).toEqual(["client", 1])
 		expect(tags).toMatchObject({ "db.system.name": "sqlite", "db.query.text": expect.stringContaining("?"), "db.response.returned_rows": "0" })
 		expect(tags["db.query.text"]).not.toContain("secret")
 	}
