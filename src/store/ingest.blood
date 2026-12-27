@@ -189,8 +189,9 @@ priv fn write_summary(tx: sql.Tx, trace_id: str) needs { sql.Db } fails { sql.Er
     ")?
 }
 
-/// Keep both names if the first parent is a root and every input is a new child. COUNT skips
-/// NULL parents, so a root, a duplicate or an ignored insert makes the whole trace fall back.
+/// Any existing root fixes both names, even if several roots tie. Try the first parent, then
+/// the first span in trace time order. If neither is a root, rebuild rather than search further.
+/// COUNT skips NULL parents, so a root, a duplicate or an ignored insert forces a rebuild too.
 /// As for full-text search, the rows after `last_span` are exactly those just inserted.
 priv fn append_summary(tx: sql.Tx, trace_id: str, parent: str, last_span: i64, count: u64) -> bool needs { sql.Db } fails { sql.Error } {
     tx.exec(sql"
@@ -204,8 +205,9 @@ priv fn append_summary(tx: sql.Tx, trace_id: str, parent: str, last_span: i64, c
             max(t.ended_at_ms, max(max(s.start_time_ms, s.end_time_ms))) - min(t.started_at_ms, min(s.start_time_ms)),
             t.span_count + count(*), t.error_count + sum(s.status = 'error'), t.page_bytes + sum(s.page_bytes)
         FROM trace_summaries t CROSS JOIN spans s
-        WHERE t.trace_id = $trace_id AND s.rowid > $last_span AND EXISTS (
-            SELECT 1 FROM spans WHERE trace_id = $trace_id AND span_id = $parent AND parent_span_id IS NULL
+        WHERE t.trace_id = $trace_id AND s.rowid > $last_span AND (
+            EXISTS (SELECT 1 FROM spans WHERE trace_id = $trace_id AND span_id = $parent AND parent_span_id IS NULL)
+            OR (SELECT parent_span_id IS NULL FROM spans WHERE trace_id = $trace_id ORDER BY start_time_ms LIMIT 1)
         )
         GROUP BY t.trace_id HAVING count(s.parent_span_id) = $count
     ")? == 1
