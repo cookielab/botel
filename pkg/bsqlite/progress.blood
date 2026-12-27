@@ -23,17 +23,37 @@ pub fn CancelSignal.close(move signal: CancelSignal) {
     while !std.hot.try_box_drop<bool>(id) {}
 }
 
+/// What can stop a running statement.
+@derive(Copy)
+priv struct Progress {
+    /// The ID of a cancel signal, or 0.
+    signal: u64 = 0,
+    /// The time by `std.perf.now_ns`, or 0.
+    deadline_ns: u64 = 0,
+}
+
 pub fn Database.set_cancel_signal(mut db: Database, signal: CancelSignal) {
-    db.session.pager.progress = signal.id
+    db.session.pager.progress.signal = signal.id
 }
 
 pub fn Database.clear_cancel_signal(mut db: Database) {
-    db.session.pager.progress = 0
+    db.session.pager.progress.signal = 0
+}
+
+/// Statements that still run once `time` has passed fail with `Interrupted`, until `clear_deadline`. The engine looks at the
+/// clock where it looks for a cancel signal, but not while it sorts.
+pub fn Database.set_deadline(mut db: Database, time: std.time.Duration) {
+    db.session.pager.progress.deadline_ns = std.perf.now_ns() + time.ns.to_u64()
+}
+
+pub fn Database.clear_deadline(mut db: Database) {
+    db.session.pager.progress.deadline_ns = 0
 }
 
 @inline
-priv fn check_progress(progress: u64) needs { std.sys.Fs } fails { Error } {
-    if progress != 0 && (std.hot.try_with_box<bool, bool>(progress, |flag: bool| -> bool { flag }) ?? true) {
+priv fn check_progress(progress: Progress) needs { std.sys.Fs } fails { Error } {
+    if progress.signal != 0 && (std.hot.try_with_box<bool, bool>(progress.signal, |flag: bool| -> bool { flag }) ?? true) {
         fail Error.Interrupted
     }
+    if progress.deadline_ns != 0 && std.perf.now_ns() >= progress.deadline_ns { fail Error.Interrupted }
 }

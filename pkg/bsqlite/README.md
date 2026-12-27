@@ -87,7 +87,9 @@ query. A concurrent caller can use `signal.cancel()` while the database is
 busy. Scans, aggregation, sorting, FTS5 matching and recursive queues check
 the signal and return `Error.Interrupted`. Call `db.clear_cancel_signal()`
 before reuse and `CancelSignal.close(move signal)` to release the token.
-Signals are single-use. The C shim also supports progress handlers and
+Signals are single-use. `db.set_deadline(time)` needs no other caller: statements
+that still run after `time` fail with `Error.Interrupted` until
+`db.clear_deadline()`. A sort isn't interrupted by a deadline. The C shim also supports progress handlers and
 interrupts inside a step. Individual I/O calls cannot be interrupted.
 
 Connection settings include `query_only`, `journal_size_limit` and

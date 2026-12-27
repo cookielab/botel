@@ -3338,6 +3338,19 @@ test "cancel signals stop pending reads and permit connection reuse" {
     }
 }
 
+test "a deadline stops running statements until it is cleared" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n"
+        db.set_deadline(std.time.millis(5))
+        assert (try db.query(endless)) is .Err(.Interrupted)
+        db.clear_deadline()
+        let long = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000) SELECT count(*) FROM n"
+        assert db.query(long)?.rows[0].vals[0] is .Int(300000)
+    }
+}
+
 test "recursive joins share a scan across queued rows and preserve breadth-first order" {
     provide { std.sys.MemFs } {
         let db = Database.open_memory_rw()?
