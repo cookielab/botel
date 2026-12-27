@@ -191,12 +191,22 @@ pub fn find_error(event_id: str, max_bytes: u64) -> Option<botel.ErrorDetail> ne
         found.check(max_bytes, "The error has", "It can't be read in parts.")?
         match tx.query_opt<ErrorRow>(sql"SELECT ${sql.frag(ERROR_COLUMNS)} FROM error_events WHERE event_id = $event_id")? {
             .Some(row) => .Some(botel.ErrorDetail {
+                // bsqlite scans the group for tuple comparisons. Seek by ID within this millisecond first, then by time.
                 links: tx.query_one<botel.ErrorLinks>(sql"
                     SELECT
-                        (SELECT n.event_id FROM error_events n WHERE n.fingerprint = e.fingerprint AND (n.timestamp_ms, n.event_id) > (e.timestamp_ms, e.event_id) ORDER BY n.timestamp_ms, n.event_id LIMIT 1) AS newer_event_id,
-                        (SELECT o.event_id FROM error_events o WHERE o.fingerprint = e.fingerprint AND (o.timestamp_ms, o.event_id) < (e.timestamp_ms, e.event_id) ORDER BY o.timestamp_ms DESC, o.event_id DESC LIMIT 1) AS older_event_id,
-                        EXISTS (SELECT 1 FROM spans WHERE trace_id = e.trace_id) AS is_trace_stored
-                    FROM error_events e WHERE e.event_id = $event_id
+                        coalesce(
+                            (SELECT event_id FROM error_events WHERE fingerprint = ${row.fingerprint} AND timestamp_ms = ${row.timestamp_ms}
+                                AND event_id > $event_id ORDER BY event_id LIMIT 1),
+                            (SELECT event_id FROM error_events WHERE fingerprint = ${row.fingerprint} AND timestamp_ms > ${row.timestamp_ms}
+                                ORDER BY timestamp_ms, event_id LIMIT 1)
+                        ) AS newer_event_id,
+                        coalesce(
+                            (SELECT event_id FROM error_events WHERE fingerprint = ${row.fingerprint} AND timestamp_ms = ${row.timestamp_ms}
+                                AND event_id < $event_id ORDER BY event_id DESC LIMIT 1),
+                            (SELECT event_id FROM error_events WHERE fingerprint = ${row.fingerprint} AND timestamp_ms < ${row.timestamp_ms}
+                                ORDER BY timestamp_ms DESC, event_id DESC LIMIT 1)
+                        ) AS older_event_id,
+                        EXISTS (SELECT 1 FROM spans WHERE trace_id = ${row.trace_id}) AS is_trace_stored
                 ")?,
                 error: to_error(row),
                 event: found.take(try tx.scalar<str>(sql"SELECT payload_json FROM error_events WHERE event_id = $event_id"), max_bytes, "The error has", "It can't be read in parts.")?,
