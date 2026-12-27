@@ -91,8 +91,10 @@ priv fn web_page(assets: Assets) -> http.Response {
 }
 
 /// A file from `web/assets`. Its name has a hash of its content, so browsers may keep it.
-priv fn hashed_asset(assets: Assets, name: str) -> http.Response {
-    let .Some(bytes) = (try assets.files.get(name)).ok() else { return http.Response.status(404) }
+priv fn hashed_asset(assets: Assets, req: http.Request) -> http.Response {
+    let name = req.param(0) ?? ""
+    if name.ends_with(".gz") { return http.Response.status(404) }
+    let .Some(bytes) = assets.files.get_view(name) else { return http.Response.status(404) }
     let content_type = match std.path.extension(name) ?? "" {
         "js" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -100,9 +102,21 @@ priv fn hashed_asset(assets: Assets, name: str) -> http.Response {
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
     }
-    http.Response.bytes(200, bytes.clone())
+    // Vite compresses scripts and styles at build time. The reactor only copies the chosen bytes.
+    let response = http.Response.status(200)
         .with_content_type(content_type)
         .with_header("Cache-Control", "public, max-age=31536000, immutable")
+    if assets.files.get_view("$name.gz") is .Some(packed) {
+        let (gzip, identity) = encodings(req)
+        if gzip == 0 && identity == 0 { return http.Response.status(406).with_header("Vary", "Accept-Encoding") }
+        response = response.with_header("Vary", "Accept-Encoding")
+        if prefers_gzip(req, gzip, identity) {
+            response.body = .Bytes(packed.to_owned())
+            return response.with_header("Content-Encoding", "gzip")
+        }
+    }
+    response.body = .Bytes(bytes.to_owned())
+    response
 }
 
 priv fn no_room() -> http.Response { failure(503, "the server is receiving too much at once").with_header("Retry-After", "1") }
@@ -158,7 +172,7 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, out
             _ if meta.match_status != 200 => http.Response.status(meta.match_status),
             OPENAPI_ROUTE => asset(assets.openapi, "openapi.json", "application/json"),
             id if id >= PAGE_ROUTES => web_page(assets),
-            ASSET_ROUTE => hashed_asset(assets, req.param(0) ?? ""),
+            ASSET_ROUTE => hashed_asset(assets, req),
             PREFLIGHT_ROUTE => http.Response.no_content()
                 .with_header("Access-Control-Allow-Methods", "POST")
                 .with_header("Access-Control-Allow-Headers", "*")

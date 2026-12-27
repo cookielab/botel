@@ -35,6 +35,13 @@ priv fn encodings(req: http.Request) -> (u64, u64) {
     (gzip ?? other ?? 0, identity ?? if other == .Some(0) { 0 } else { 1 })
 }
 
+priv fn prefers_gzip(req: http.Request, gzip: u64, identity: u64) -> bool {
+    if gzip < identity { return false }
+    // Local URLs usually have bandwidth to spare. We only know the requested host.
+    let host = host_name(req.header("host") ?? "")
+    identity == 0 || !(is_local_name(host) || host.starts_with("127.") || host == "[::1]")
+}
+
 priv fn negotiate_gzip(req: http.Request, move response: http.Response) -> http.Response {
     let size = response.body.as_bytes().len
     // Bound the input to gzip so the largest answers never require a second large buffer.
@@ -42,10 +49,7 @@ priv fn negotiate_gzip(req: http.Request, move response: http.Response) -> http.
     let (gzip, identity) = encodings(req)
     if gzip == 0 && identity == 0 { return http.Response.status(406).with_header("Vary", "Accept-Encoding") }
     response = response.with_header("Vary", "Accept-Encoding")
-    if gzip < identity { return response }
-    // Local URLs usually have bandwidth to spare. The worker only knows the requested host.
-    let host = host_name(req.header("host") ?? "")
-    if identity > 0 && (is_local_name(host) || host.starts_with("127.") || host == "[::1]") { return response }
+    if !prefers_gzip(req, gzip, identity) { return response }
     let packed = std.compress.gzip.compress_level(response.body.as_bytes(), 1)
     if packed.len() >= size && identity > 0 { return response }
     response.body = .Bytes(packed)
