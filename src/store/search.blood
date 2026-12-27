@@ -214,9 +214,42 @@ priv fn trace_has_attributes(filters: botel.AttributeFilters) -> sql.Query {
     sql"EXISTS (SELECT 1 FROM spans WHERE spans.trace_id = trace_summaries.trace_id AND $attributes)"
 }
 
+/// On ASCII names unicode61 folds case and splits at every non-alphanumeric byte.
+/// The leading space in the query gives the first word the same boundary as later ones.
+priv fn operation_glob(text: str) -> Option<str> {
+    if text.len() < 2 || text.len() > 128 { return .None }
+    for i in 0..text.len() { if !std.text.is_ascii_alnum(text.byte(i)) { return .None } }
+    .Some("*[^a-z0-9]${std.text.ascii_lower_str(text)}*")
+}
+
 priv fn query_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<SummaryRow> needs { sql.Db } fails { sql.Error } {
     let order = sql"ORDER BY started_at_ms DESC, trace_id DESC"
     let has_filters = !filter.attributes.exact.is_empty() || !filter.attributes.contains.is_empty()
+    // Only probe when the time or service index can find the newest candidates directly.
+    if limit <= 128 && !has_filters && filter.ai_text.is_none() && filter.status.is_none() && filter.min_duration_ms.is_none()
+        && filter.operation is .Some(text) && operation_glob(text) is .Some(pattern) {
+        // Check all spans of the newest traces before collecting every matching span in the index.
+        // A 2 marks a large trace or a long, non-ASCII or NUL-containing name. Any such uncertainty
+        // or a short page sends the whole search to the full-text index.
+        let rows = sql"
+            WITH newest AS (
+                SELECT id, CASE WHEN span_count > 32 THEN 2 ELSE (
+                    SELECT max(CASE
+                        WHEN octet_length(operation_name) > 1024 OR length(operation_name) != octet_length(operation_name) THEN 2
+                        ELSE (' ' || lower(operation_name)) GLOB $pattern END)
+                    FROM spans WHERE spans.trace_id = t.trace_id
+                ) END AS hit
+                FROM (
+                    SELECT rowid AS id, trace_id, span_count FROM trace_summaries
+                    WHERE ${in_trace_columns(filter, now_ms)} $order LIMIT ${limit * 2}
+                ) t
+            )
+            SELECT ${sql.frag(SUMMARY_ROW)} FROM trace_summaries WHERE rowid IN (
+                SELECT id FROM newest WHERE hit = 1 AND NOT EXISTS (SELECT 1 FROM newest WHERE hit = 2)
+            ) $order LIMIT $limit
+        ".query_as<SummaryRow>()?
+        if rows.len() == limit { return rows }
+    }
     // The CLI can ask for millions of traces. Bound the work even for those requests.
     if limit <= 128 && has_filters && filter.operation.is_none() && filter.ai_text.is_none() {
         // Check four traces per result before collecting every matching span. Keep large traces as possible
