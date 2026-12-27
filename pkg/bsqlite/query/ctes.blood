@@ -193,9 +193,8 @@ priv fn recursive_rows(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
         }
         if next == result.rows.len() && next != 0 { break }
         check_progress(p.progress)?
-        if next >= 100_000 { fail Error.ResourceLimit }
         env.tables[table].rows.clear()
-        let end = std.num.min(result.rows.len(), std.num.min(next + width, 100_000u64))
+        let end = std.num.min(result.rows.len(), next + width)
         for i in next..end { env.tables[table].rows.push(result.rows[i].clone()) }
         env.statements = start
         let more = recursive_step(mut p, s, mut env, step, depth, table, next, mut end)?
