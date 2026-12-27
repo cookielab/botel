@@ -62,6 +62,8 @@ test("older logs come with the cursor and stay in place until Refresh, also afte
 			yield* play.expect(row(2)).toExist()
 
 			yield* TestClock.adjust("3 seconds")
+			yield* play.click(HtmlLocator.role("button", text(/details/)))
+			yield* play.type(search, "draft")
 			fails = true
 			yield* play.click(more)
 			yield* play.expect(HtmlLocator.role("alert")).toHaveText(/Can't load more logs/)
@@ -70,6 +72,8 @@ test("older logs come with the cursor and stay in place until Refresh, also afte
 			yield* play.click(more)
 			expect(logsOnly(server).at(-1)).toBe("shop older")
 			yield* play.expect(row(90)).toExist()
+			yield* play.expect(row(2)).toHaveText(/db 2/)
+			yield* play.expect(search).toHaveValue("draft")
 			yield* play.expect(more).toBeAbsent()
 
 			const asked = logsOnly(server).length
