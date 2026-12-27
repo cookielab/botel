@@ -1,0 +1,79 @@
+namespace bsqlite
+
+priv fn fe_open() -> Database needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_memory_rw()?
+    let made = try {
+        let _ = db.exec("""
+            CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT NOT NULL, n INTEGER, z INTEGER, v INTEGER);
+            CREATE INDEX t_kz ON t(k, z DESC); CREATE INDEX t_n ON t(n DESC);
+            INSERT INTO t WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM c WHERE i < 12000)
+                SELECT i, 'k' || (i % 5), CASE WHEN i % 7 THEN i * 7919 % 12001 END, i, i FROM c;
+            """)?
+    }
+    if made is .Err(e) { Database.close(move db); fail e }
+    db
+}
+
+test "a covering index in the order of the query ends at the limit" {
+    provide { std.sys.MemFs } {
+        let db = fe_open()?
+        defer Database.close(move db)
+        for tail in [
+            "k FROM t % ORDER BY k LIMIT 1", "k FROM t % ORDER BY k DESC LIMIT 2", "k, z FROM t % ORDER BY k, z DESC LIMIT 3 OFFSET 2",
+            "k, z FROM t % ORDER BY k DESC, z LIMIT 4", "k, z FROM t % WHERE k > 'k1' ORDER BY k, z DESC LIMIT 5",
+            "k, z FROM t % WHERE k = 'k2' ORDER BY z LIMIT 5", "n FROM t % ORDER BY n LIMIT 3", "n FROM t % ORDER BY n DESC LIMIT 3",
+            "min(k) FROM t %", "max(k) FROM t %", "min(k) FROM t % WHERE k > 'k3'",
+        ] {
+            let start = db.session.pager.requests
+            let got = tpd_fmt(db.query("SELECT ${tail.replace("%", "")}")?)
+            assert db.session.pager.requests - start < 15
+            assert got == tpd_fmt(db.query("SELECT ${tail.replace("%", "NOT INDEXED")}")?)
+        }
+        // More than a probe may collect, from both ends.
+        for tail in ["k, z FROM t % ORDER BY k, z DESC LIMIT 9000", "k, z FROM t % ORDER BY k DESC, z LIMIT 9000 OFFSET 100"] {
+            assert tpd_fmt(db.query("SELECT ${tail.replace("%", "")}")?) == tpd_fmt(db.query("SELECT ${tail.replace("%", "NOT INDEXED")}")?)
+        }
+    }
+}
+
+test "EXISTS and LIMIT without an order read only the first matching entries" {
+    provide { std.sys.MemFs } {
+        let db = fe_open()?
+        defer Database.close(move db)
+        // The larger the table, the more entries a probe may collect.
+        let _ = db.exec("CREATE TABLE w(id INTEGER PRIMARY KEY, k TEXT, pad BLOB); INSERT INTO w SELECT id, k, zeroblob(900) FROM t; CREATE INDEX w_k ON w(k)")?
+        for (sql, want) in [
+            ("SELECT EXISTS (SELECT 1 FROM w WHERE k >= 'k1')", "1"),
+            ("SELECT count(*) FROM (SELECT length(pad) FROM w WHERE k = 'k2' LIMIT 3 OFFSET 1)", "3"),
+            ("SELECT EXISTS (SELECT 1 FROM t WHERE n >= 0)", "1"),
+            ("SELECT EXISTS (SELECT 1 FROM t WHERE k = 'k2' AND z > 11990)", "1"),
+            ("SELECT EXISTS (SELECT 1 FROM t WHERE k = 'k2' AND z > 12000)", "0"),
+            ("SELECT count(*) FROM (SELECT v FROM t WHERE k = 'k2' LIMIT 3 OFFSET 1)", "3"),
+            ("SELECT group_concat(v) FROM (SELECT v FROM t WHERE k = 'k2' AND z < 20 LIMIT 9)", "17,12,7,2"),
+        ] {
+            let start = db.session.pager.requests
+            assert ex_cell(mut db, sql)? == want
+            assert db.session.pager.requests - start < 15
+        }
+        // A condition that the index doesn't decide still counts.
+        assert ex_cell(mut db, "SELECT count(*) FROM (SELECT v FROM t WHERE k = 'k2' AND v % 1000 = 2 LIMIT 5)")? == "5"
+        assert ex_cell(mut db, "SELECT EXISTS (SELECT 1 FROM t WHERE k = 'k2' AND v < 0)")? == "0"
+    }
+}
+
+test "a comparison with NULL reads no rows, unless the rest of the filter can fail" {
+    provide { std.sys.MemFs } {
+        let db = fe_open()?
+        defer Database.close(move db)
+        for (filter, want) in [
+            ("v > NULL", "0"), ("NULL = v AND k = 'k1'", "0"), ("k > (SELECT NULL) AND n >= 5", "0"), ("v <> (SELECT v FROM t WHERE id < 0)", "0"),
+        ] {
+            let start = db.session.pager.requests
+            assert ex_cell(mut db, "SELECT count(*) FROM (SELECT id FROM t WHERE $filter LIMIT 20000)")? == want
+            assert db.session.pager.requests - start < 15
+        }
+        assert ex_cell(mut db, "SELECT count(*) FROM (SELECT id FROM t WHERE v IS NOT NULL AND (v > NULL OR v < 4) LIMIT 100)")? == "3"
+        assert ex_cell(mut db, "SELECT count(*) FROM (SELECT id FROM t WHERE n IS NULL LIMIT 20000)")? == "1714"
+        assert (try db.query("SELECT id FROM (SELECT id FROM t WHERE abs(v - 9223372036854775807 - 2) > 0 AND v > NULL LIMIT 100)")) is .Err(_)
+    }
+}
