@@ -179,6 +179,8 @@ pub fn run(config: botel.Config)
             { mut session, mut v =>
                 let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
                 draw(mut session.app, now_ms, zone_offset(now_ms), mut v)
+                // A resize can reveal a trace even when refresh is paused and no key follows.
+                if !session.app.effects.is_empty() { let _ = act(mut session, jobs, traces, programs, alarms, config) }
             },
             { mut session, move msg =>
                 if msg is .Due { session.alarm = .None }

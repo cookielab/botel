@@ -179,6 +179,8 @@ pub struct App {
     priv facet_loader: CachedLoader<FacetQuery, Vec<botel.Facet>> = CachedLoader {},
     /// The IDs of the traces that are being loaded.
     priv loading_traces: Vec<str> = [],
+    /// The list has no room for a preview. Load the selection when it does, or on Enter.
+    priv is_trace_deferred: bool = false,
     /// Where `Tab` was pressed.
     priv before_logs: Place = .Traces,
     /// The query that `list` answers.
@@ -261,6 +263,7 @@ pub fn App.resize(mut app: App, columns: u64, lines: u64) {
     if app.columns == columns && app.lines == lines { return }
     app.columns = columns
     app.lines = lines
+    if app.is_trace_deferred { app.load_trace(true) }
     app.reveal()
     app.reveal_span()
     let log_page = app.log_page()
@@ -349,8 +352,10 @@ priv fn App.follow_list(mut app: App, is_refresh: bool) {
 
 /// Asks for the shown trace if nothing is known about it, or after a refresh for what may have changed.
 priv fn App.load_trace(mut app: App, is_refresh: bool) {
-    let .Some(row) = app.trace.row.clone() else { return }
     if app.trace.loaded is .Some(_) && !is_refresh { return }
+    app.is_trace_deferred = app.trace.row is .Some(_) && !app.trace.is_entered && app.layout_of(.Traces).trace is .None
+    if app.is_trace_deferred { return }
+    let .Some(row) = app.trace.row.clone() else { return }
     if app.loading_traces.contains(row.trace_id) || app.loading_traces.len() == MAX_TRACE_LOADS { return }
     app.loading_traces.push(row.trace_id.clone())
     let with_spans = app.trace.is_old()
@@ -616,6 +621,7 @@ priv fn App.enter_trace(mut app: App) {
     app.place = .Waterfall
     app.is_filter_open = false
     app.trace.enter()
+    if app.is_trace_deferred { app.load_trace(true) }
     app.reveal_span()
 }
 

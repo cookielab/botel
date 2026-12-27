@@ -100,6 +100,29 @@ test "spans are loaded again only when the trace has changed, and its logs alway
     assert take_loads(mut screen).contains("spans t")
 }
 
+test "a list without a preview loads only the trace opened with Enter" {
+    let screen = open_screen(80, 16)
+    let _ = take_loads(mut screen)
+    answer(mut screen, shop_query(), list_of([row("a", "one"), row("b", "two")]))
+    send(mut screen, "/two\rj")
+    assert take_loads(mut screen).is_empty()
+    send(mut screen, "y")
+    assert take_texts(mut screen) == ["traceId=b"]
+    send(mut screen, "\r")
+    assert screen.app.place == .Waterfall && take_loads(mut screen) == "spans b"
+}
+
+test "a list without a preview refreshes the selected trace when the preview fits again" {
+    let screen = show_trace(build_tree(), 100, 16)
+    screen.terminal_app.resize(80, 16)
+    paint(mut screen)
+    answer(mut screen, shop_query(), list_of([Row { span_count: 9, ..row("t", "op") }]))
+    assert take_loads(mut screen).is_empty()
+    screen.terminal_app.resize(80, 24)
+    paint(mut screen)
+    assert take_loads(mut screen) == "spans t"
+}
+
 test "only two traces are loaded at once, and then the one that is selected" {
     let screen = open_screen(160, 30)
     let rows: Vec<Row> = [row("t$i", "op$i") for i in 0..9]
