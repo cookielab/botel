@@ -409,6 +409,24 @@ priv fn math_int_or_real(v: Val, buf: Buf) -> Option<Val> {
     .None
 }
 
+/// The exact remainder of `x / y` with the sign of `x`, for `y` other than zero. `%` would call `fmod` of the C library, whose
+/// version in newer ones keeps the program from running with glibc before 2.38.
+priv fn real_remainder(x: f64, y: f64) -> f64 {
+    let left = std.f64.abs(x)
+    let step = std.f64.abs(y)
+    // Also infinity in `y`. In `x` it gives NaN.
+    if left < step { return x }
+    if left - left != 0.0 { return left - left }
+    let part = step
+    while part <= left / 2.0 { part *= 2.0 }
+    // Neither halving nor these subtractions round.
+    while part >= step {
+        if left >= part { left -= part }
+        part /= 2.0
+    }
+    if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) { -left } else { left }
+}
+
 priv fn eval_math(q: Query, row: RowView, f: MathFn, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     if f is .Pi { return Val.Real(std.f64.PI) }
     if f is .Atan2 || f is .Mod || f is .Pow || (f is .Log && args.len == 2) {
@@ -422,7 +440,7 @@ priv fn eval_math(q: Query, row: RowView, f: MathFn, args: [ExprId], mut tmp: st
         if f is .Pow { return math_result(std.f64.pow(x, y)) }
         if f is .Mod {
             if y == 0.0 { return Val.Null }
-            return math_result(x % y)
+            return math_result(real_remainder(x, y))
         }
         // log(base, x)
         if x <= 0.0 || x == 1.0 || y <= 0.0 { return Val.Null }
