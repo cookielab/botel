@@ -49,10 +49,10 @@ test "formats log page metadata and emits a cursor" {
         attributes: "{}",
     }
     let params = list_params(LOG_LIST, .Some("10"), .Some("120m"), .None)?
-    let only = log_page([log], params)
+    let only = log_page([log], params, false)
     assert only.meta.limit == 10 && only.meta.lookback == "2h" && only.meta.returned == 1 && !only.meta.truncated
     assert list_params(LOG_LIST, .None, .None, only.meta.next_cursor)?.after("log") == .Some((1200, "12"))
-    assert log_page([], params).meta.next_cursor is .None
+    assert log_page([], params, false).meta.next_cursor is .None
 }
 
 test "keeps aggregate log queries bounded to twenty groups by default" {

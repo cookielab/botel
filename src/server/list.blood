@@ -133,6 +133,10 @@ priv fn page<T>(move items: Vec<T>, params: ListParams, cursor_of: |T| -> Option
     let data = items
     let truncated = data.len() > params.limit
     data.truncate(params.limit)
+    make_page(data, params, truncated, cursor_of)
+}
+
+priv fn make_page<T>(move data: Vec<T>, params: ListParams, truncated: bool, cursor_of: |T| -> Option<Cursor>) -> Page<T> {
     let next_cursor: Option<str> = .None
     if data.len() > 0 && cursor_of(data[data.len() - 1]) is .Some(cursor) { next_cursor = .Some(cursor.encode()) }
     let meta = ListMeta {
@@ -149,6 +153,6 @@ priv fn trace_page(move traces: Vec<botel.TraceSummary>, params: ListParams) -> 
     page(traces, params) { trace => .Some(Cursor { kind: "trace", at: trace.started_at.clone(), id: trace.trace_id.clone() }) }
 }
 
-priv fn log_page(move logs: Vec<botel.Log>, params: ListParams) -> Page<botel.Log> {
-    page(logs, params) { log => .Some(Cursor { kind: "log", at: log.timestamp.clone(), id: log.id.clone() }) }
+priv fn log_page(move logs: Vec<botel.Log>, params: ListParams, truncated: bool) -> Page<botel.Log> {
+    make_page(logs, params, truncated) { log => .Some(Cursor { kind: "log", at: log.timestamp.clone(), id: log.id.clone() }) }
 }

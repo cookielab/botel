@@ -220,8 +220,8 @@ priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: 
         filter.body = wanted_words("body", filter.body)?
         filter.attributes = attribute_filters(req)?
         if params.after("log") is .Some((time_ms, id)) && (try std.num.parse_i64(id)).ok() is .Some(number) { filter.after = .Some((time_ms, number)) }
-        let found = provide { sqlite.Connection(reader(filter.max_bytes)), botel.telemetry.Statements } { botel.store.search_logs(filter, params.limit + 1)? }
-        negotiate_gzip(req, http.Response.json(200, log_page(found, params)))
+        let (logs, truncated) = provide { sqlite.Connection(reader(filter.max_bytes)), botel.telemetry.Statements } { botel.store.search_log_page(filter, params.limit)? }
+        negotiate_gzip(req, http.Response.json(200, log_page(logs, params, truncated)))
     } catch {
         BadParameter { message } => failure(400, message),
         botel.store.TooLarge { message } => failure(TOO_LARGE, message),
