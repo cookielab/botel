@@ -153,19 +153,25 @@ priv fn trace_duration(now_ms: i64) -> sql.Query {
     sql"CASE WHEN active_span_count > 0 THEN max(0, $now_ms - started_at_ms) ELSE duration_ms END"
 }
 
-/// The `WHERE` for `trace_summaries`.
-priv fn where_traces(filter: TraceFilter, now_ms: i64) -> sql.Query {
-    let since_ms = filter.since_ms
-    let attributes = ids_with(filter.attributes, "trace_id, span_id", "span_attributes")
-    let ai_words = Words.of(filter.ai_text ?? "")
-    sql.where_all([
-        sql"started_at_ms >= $since_ms",
+/// Conditions on the trace summary alone.
+priv fn in_trace_columns(filter: TraceFilter, now_ms: i64) -> sql.Query {
+    sql.and_all([
+        sql"started_at_ms >= ${filter.since_ms}",
         sql.opt(filter.after) { last => sql"(started_at_ms, trace_id) < (${last.0}, ${last.1})" },
         sql.opt(filter.service) { name => sql"service_name = $name" },
         sql.opt(filter.status) { status => if status == .Error { sql"error_count > 0" } else { sql"error_count = 0" } },
         sql.opt(filter.min_duration_ms) { least => sql"${trace_duration(now_ms)} >= $least" },
+    ])
+}
+
+/// The `WHERE` for `trace_summaries`.
+priv fn where_traces(filter: TraceFilter, now_ms: i64) -> sql.Query {
+    let attributes = ids_with(filter.attributes, "trace_id, span_id", "span_attributes")
+    let ai_words = Words.of(filter.ai_text ?? "")
+    sql.where_all([
+        in_trace_columns(filter, now_ms),
         // No span starts before its trace.
-        sql.opt(filter.operation) { text => sql"trace_id IN (SELECT trace_id FROM spans WHERE start_time_ms >= $since_ms AND ${names_operation(Words.of(text))})" },
+        sql.opt(filter.operation) { text => sql"trace_id IN (SELECT trace_id FROM spans WHERE start_time_ms >= ${filter.since_ms} AND ${names_operation(Words.of(text))})" },
         if attributes.is_empty() { attributes } else { sql"trace_id IN (SELECT trace_id FROM ($attributes))" },
         // Without a word it has no effect, as in Motel. The TUI sends it letter by letter.
         if ai_words.has_word { trace_says(ai_words) } else { sql"" },
@@ -198,11 +204,39 @@ pub fn find_summary(trace_id: str, now_ms: i64) -> Option<botel.TraceSummary> ne
     }
 }
 
+/// Check one trace at a time. For a single key the trace ID suffices. The `+` keeps the lookup on that ID.
+priv fn trace_has_attributes(filters: botel.AttributeFilters) -> sql.Query {
+    if filters.exact.len() == 1 && filters.contains.is_empty() {
+        let (key, value) = filters.exact[0]
+        return sql"EXISTS (SELECT 1 FROM span_attributes a WHERE a.trace_id = trace_summaries.trace_id AND +a.key = $key AND a.value = $value)"
+    }
+    let attributes = has_attributes(filters, sql"SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)}")
+    sql"EXISTS (SELECT 1 FROM spans WHERE spans.trace_id = trace_summaries.trace_id AND $attributes)"
+}
+
+priv fn query_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<SummaryRow> needs { sql.Db } fails { sql.Error } {
+    let order = sql"ORDER BY started_at_ms DESC, trace_id DESC"
+    let has_filters = !filter.attributes.exact.is_empty() || !filter.attributes.contains.is_empty()
+    // The CLI can ask for millions of traces. Bound the work even for those requests.
+    if limit <= 128 && has_filters && filter.operation.is_none() && filter.ai_text.is_none() {
+        // Check four traces per result before collecting every matching span. Keep large traces as possible
+        // matches without walking all their spans. Only a full page of confirmed matches is final.
+        let max_spans: i64 = 32
+        let rows = sql"
+            SELECT ${sql.frag(SUMMARY_ROW)} FROM (
+                SELECT ${sql.frag(SUMMARY_ROW)},
+                    CASE WHEN span_count > $max_spans THEN 1 ELSE ${trace_has_attributes(filter.attributes)} END AS possible
+                FROM trace_summaries WHERE ${in_trace_columns(filter, now_ms)} $order LIMIT ${limit * 4}
+            ) WHERE possible $order LIMIT $limit
+        ".query_as<SummaryRow>()?
+        if rows.len() == limit && rows.all({ row => row.span_count <= max_spans }) { return rows }
+    }
+    sql"SELECT ${sql.frag(SUMMARY_ROW)} FROM trace_summaries ${where_traces(filter, now_ms)} $order LIMIT $limit".query_as<SummaryRow>()?
+}
+
 /// Traces, newest first.
 pub fn search_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<botel.TraceSummary> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"
-        SELECT ${sql.frag(SUMMARY_ROW)} FROM trace_summaries ${where_traces(filter, now_ms)} ORDER BY started_at_ms DESC, trace_id DESC LIMIT $limit
-    ".query_as<SummaryRow>()?
+    let rows = query_traces(filter, limit, now_ms)?
     let summaries: Vec<botel.TraceSummary> = []
     for row in move rows { summaries.push(to_summary(row, now_ms)) }
     summaries
