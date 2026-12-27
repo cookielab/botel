@@ -254,6 +254,7 @@ test "tool calls below a step belong to the call" {
                 span_json("t", "tool-2", "inner-step", "ai.toolCall", 5, 10, ""),
                 span_json("t", "tool-3", "call", "ai.toolCall", 50, 60, with_attributes([("ai.toolCall.name", "bash")])),
                 span_json("t", "other", "step-1", "fetch", 6, 10, ""),
+                span_json("another-trace", "tool-4", "step-1", "ai.toolCall", 7, 10, ""),
             ])?
             let counts = ["${call.span_id} ${call.tool_call_count}" for call in search_ai_calls(AiFilter { since_ms: 0, operation: .Some("generate") }, 20)?]
             assert counts == ["inner 1", "call 2"]
@@ -573,6 +574,9 @@ test "lists of AI calls read no other spans and no whole texts" {
             let details = [step.detail.clone() for step in answers]
             assert details.contains("SEARCH span_attributes USING COVERING INDEX idx_span_attributes_ai_answer (trace_id=? AND span_id=? AND key=?)")
             assert details.contains("SEARCH part USING INDEX idx_spans_ai_parents (trace_id=? AND parent_span_id=?)")
+            let tools = sql"EXPLAIN QUERY PLAN SELECT (${with_inside()} SELECT count(*) FROM ${tool_calls()}) FROM spans ${sql.frag(WITH_OPERATION)}".query_as<PlanStep>()?
+            let lookups = [step.detail.clone() for step in tools]
+            assert lookups.contains("SEARCH t USING INDEX idx_spans_ai_parents (trace_id=? AND parent_span_id=?)")
         }
     }
 }

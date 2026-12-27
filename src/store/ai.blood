@@ -69,15 +69,18 @@ priv fn is_whole() -> sql.Query {
 }
 
 /// Begins a query with the table `inside`, which has the span in `spans` and all its parts with their `gen_ai` operation.
-priv fn with_inside() -> sql.Query {
+priv fn with_inside() -> sql.Query { with_inside_from(sql"") }
+
+/// The detail query supplies its own span. In a summary the outer query already has it.
+priv fn with_inside_from(source: sql.Query) -> sql.Query {
     // `CROSS JOIN` keeps SQLite from going through the whole trace for each part.
     sql"
-        WITH RECURSIVE inside(span_id, operation) AS (
-            SELECT spans.span_id, op.value
+        WITH RECURSIVE inside(trace_id, span_id, operation) AS (
+            SELECT spans.trace_id, spans.span_id, op.value $source
             UNION
-            SELECT part.span_id, o.value
+            SELECT part.trace_id, part.span_id, o.value
             FROM inside CROSS JOIN spans part INDEXED BY idx_spans_ai_parents
-            ON part.trace_id = spans.trace_id AND part.parent_span_id = inside.span_id AND ${sql.frag(IS_AI_SPAN)}
+            ON part.trace_id = inside.trace_id AND part.parent_span_id = inside.span_id AND ${sql.frag(IS_AI_SPAN)}
             LEFT JOIN span_attributes o ON o.trace_id = part.trace_id AND o.span_id = part.span_id AND o.key = 'gen_ai.operation.name'
             WHERE part.operation_name LIKE 'ai.%.do%' OR ${is_part("o.value", "inside.operation")}
         )
@@ -148,15 +151,15 @@ priv fn matching_calls(filter: AiFilter) -> sql.Query {
     sql"spans INDEXED BY idx_spans_ai_calls ${sql.frag(WITH_OPERATION)} $conditions"
 }
 
-/// The tool calls `t` of the span in `spans`, directly below it or below one of its parts, for a `FROM`. No other table
-/// beside it may have an `operation_name`.
+/// Tools directly below this call or one of its parts, for a `FROM` after `with_inside`.
 priv fn tool_calls() -> sql.Query {
+    // Look up children of each distinct part instead of scanning the trace for every call.
     sql"
-        spans t INDEXED BY idx_spans_ai_parents WHERE ${sql.frag(IS_AI_SPAN)} AND t.trace_id = spans.trace_id
-        AND t.parent_span_id IN (${with_inside()} SELECT span_id FROM inside)
-        AND (t.operation_name LIKE 'ai.toolCall%' OR EXISTS (
+        inside CROSS JOIN spans t INDEXED BY idx_spans_ai_parents
+        ON t.trace_id = inside.trace_id AND t.parent_span_id = inside.span_id AND ${sql.frag(IS_AI_SPAN)}
+        WHERE t.operation_name LIKE 'ai.toolCall%' OR EXISTS (
             SELECT 1 FROM span_attributes o WHERE o.trace_id = t.trace_id AND o.span_id = t.span_id AND o.key = 'gen_ai.operation.name' AND o.value = 'execute_tool'
-        ))
+        )
     "
 }
 
@@ -270,7 +273,7 @@ priv fn query_ai_calls(wanted: sql.Query) -> Vec<botel.AiCallSummary> needs { sq
             ${start_of("ai.response.text")} AS response_start,
             ${answer(ANSWER_START, "INDEXED BY idx_span_attributes_ai_answer")} AS answer_start,
             ${either(["ai.response.finishReason", "gen_ai.response.finish_reasons"])} AS finish_reason,
-            (SELECT count(*) FROM ${tool_calls()}) AS tool_call_count,
+            (${with_inside()} SELECT count(*) FROM ${tool_calls()}) AS tool_call_count,
             ${tokens(INPUT_TOKENS)} AS input_tokens,
             ${tokens(OUTPUT_TOKENS)} AS output_tokens,
             ${attribute("ai.usage.totalTokens")} AS total_tokens,
@@ -364,7 +367,7 @@ pub fn find_ai_call(span_id: str, max_bytes: u64) -> Option<botel.AiCallDetail> 
 priv fn find_ai_call_in_tx(span_id: str, max_bytes: u64) -> Option<botel.AiCallDetail> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     let calls = query_ai_calls(sql"SELECT rowid FROM spans WHERE span_id = $span_id AND ${sql.frag(IS_AI_SPAN)} LIMIT 1")?
     let .Some(call) = (try calls.pop()).ok() else { return .None }
-    let this = sql"spans.trace_id = ${call.trace_id} AND spans.span_id = $span_id"
+    let source = sql"FROM spans ${sql.frag(WITH_OPERATION)} WHERE spans.trace_id = ${call.trace_id} AND spans.span_id = $span_id"
     let (what, advice) = ("The texts of the call have", "The attributes of its span have them too, and /api/ai/calls has how they begin.")
     let stored = sql"SELECT 1 AS rows, coalesce(sum(octet_length(value)), 0) AS bytes FROM span_attributes WHERE trace_id = ${call.trace_id} AND span_id = $span_id".query_one<Found>()?
     stored.check(max_bytes, what, advice)?
@@ -379,7 +382,7 @@ priv fn find_ai_call_in_tx(span_id: str, max_bytes: u64) -> Option<botel.AiCallD
             ${attribute("ai.response.msToFirstChunk")} AS ms_to_first_chunk,
             ${attribute("ai.response.msToFinish")} AS ms_to_finish,
             ${attribute("ai.response.avgOutputTokensPerSecond")} AS tokens_per_second
-        FROM spans ${sql.frag(WITH_OPERATION)} WHERE $this
+        $source
     "
     let content = stored.take(try read_content.query_one<AiContentRow>(), max_bytes, what, advice)?
     let read = Found { rows: 1, bytes: 0 }
@@ -388,12 +391,13 @@ priv fn find_ai_call_in_tx(span_id: str, max_bytes: u64) -> Option<botel.AiCallD
     }
     read.check(max_bytes, what, advice)?
     let tool_calls = sql"
+        ${with_inside_from(source)}
         SELECT
             coalesce((
                 SELECT value FROM span_attributes a WHERE a.trace_id = t.trace_id AND a.span_id = t.span_id AND a.key IN ('ai.toolCall.name', 'gen_ai.tool.name')
             ), t.operation_name) AS name,
             t.span_id AS span_id, t.status AS status, CAST(t.duration_ms AS INTEGER) AS duration_ms
-        FROM (SELECT ${call.trace_id} AS trace_id, $span_id AS span_id) spans ${sql.frag(WITH_OPERATION)} CROSS JOIN ${tool_calls()} ORDER BY t.start_time_ms, t.rowid
+        FROM ${tool_calls()} ORDER BY t.start_time_ms, t.rowid
     ".query_as<botel.AiToolCall>()?
     let logs_problem: Option<str> = .None
     let logs = search_logs_in_tx(LogFilter { since_ms: std.i64.MIN, trace_id: .Some(call.trace_id.clone()), span_id: .Some(span_id.clone()), max_bytes }, AI_CALL_LOGS) catch {
