@@ -404,6 +404,18 @@ priv fn operation_page(query: str, columns: sql.Query, limit: u64) -> Option<str
     ".scalar<Option<str>>()?
 }
 
+/// A JSON list of candidate row IDs if the first exact attribute has a rare prefix.
+priv fn few_span_ids(attributes: botel.AttributeFilters) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(pair) = attributes.exact.get_view(0) else { return .None }
+    // Binding the prefix lets the database seek by both parts of the index.
+    let prefix = sql"SELECT substr(${pair.1}, 1, 64)".scalar<str>()?
+    let matches = sql"FROM span_attributes a WHERE key = ${pair.0} AND substr(value, 1, 64) = $prefix"
+    // As for logs, give up at 256 matches, before looking up any spans.
+    if sql"SELECT EXISTS(SELECT 1 $matches LIMIT 1 OFFSET 255)".scalar<u64>()? != 0 { return .None }
+    let span = sql"SELECT rowid FROM spans WHERE ${sql.frag(OF_SPAN)}"
+    .Some(sql"SELECT json_group_array(($span)) $matches".scalar<str>()?)
+}
+
 /// Spans, newest first.
 pub fn search_spans(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<botel.SpanItem> needs { sql.Db, std.sys.Random } fails { sql.Error, TooLarge } {
     // The statements must see the same spans, as in `search_logs`.
@@ -440,12 +452,20 @@ priv fn search_spans_in_tx(filter: SpanFilter, limit: u64, now_ms: i64) -> Vec<b
     ])
     let rows: Vec<SpanRow> = []
     let is_complete = false
-    // A filter that many spans match fills the page from the newest ones. Collecting all matches can take seconds then.
     if !attributes.is_empty() && filter.operation is .None {
+        let of_span = sql"SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)}"
+        let matches = has_attributes(filter.attributes, of_span)
+        if few_span_ids(filter.attributes)? is .Some(ids) {
+            if ids == "[]" { return [] }
+            // A prefix can match several values, so recheck every filter on the same span.
+            let candidates = sql"rowid IN (SELECT value FROM json_each($ids))"
+            rows = query_spans([candidates, in_columns, in_names, matches], limit, filter.max_bytes)?
+            return place_spans(rows, now_ms, filter.max_bytes)?
+        }
+        // A filter that many spans match fills the page from the newest ones. Collecting all matches can take seconds then.
         let most = limit * NEWEST_PER_ROW
         let newest = sql"SELECT rowid FROM spans WHERE $in_columns ORDER BY start_time_ms DESC, rowid LIMIT $most"
-        let of_span = sql"SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)}"
-        rows = query_spans([sql"rowid IN ($newest)", in_names.clone(), has_attributes(filter.attributes, of_span)], limit, filter.max_bytes)?
+        rows = query_spans([sql"rowid IN ($newest)", in_names.clone(), matches], limit, filter.max_bytes)?
         is_complete = rows.len() == limit || sql"SELECT count(*) FROM ($newest)".scalar<u64>()? < most
     }
     if !is_complete {

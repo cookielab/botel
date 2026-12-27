@@ -272,18 +272,21 @@ test "attribute values match as a whole and wildcards match themselves" {
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             set_up()?
-            let long = "x".repeat(100)
+            let long = "ž".repeat(100)
             let _ = ingest("api", [
-                span_json("t", "a", "", "op", 3, 4, with_attributes([("v", "${long}a"), ("rate", "50%")])),
-                span_json("t", "b", "", "op", 2, 4, with_attributes([("v", "${long}b"), ("rate", "505"), ("path", "a\\\\b_c")])),
+                span_json("t", "a", "", "op", 3, 4, with_attributes([("v", "${long}a"), ("rate", "50%"), ("id", "a\0x")])),
+                span_json("t", "b", "", "op", 2, 4, with_attributes([("v", "${long}b"), ("rate", "505"), ("id", "a\0y"), ("path", "a\\\\b_c")])),
             ])?
             // The first 64 characters are the same.
             assert span_ids(SpanFilter { since_ms: 0, attributes: having([("v", "${long}b")], []) })? == ["b"]
-            assert span_ids(SpanFilter { since_ms: 0, attributes: having([("v", "x".repeat(64))], []) })?.is_empty()
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([("v", "ž".repeat(64))], []) })?.is_empty()
             assert span_ids(SpanFilter { since_ms: 0, attributes: having([], [("rate", "0%")]) })? == ["a"]
             assert span_ids(SpanFilter { since_ms: 0, attributes: having([], [("path", "\\B_")]) })? == ["b"]
             assert span_ids(SpanFilter { since_ms: 0, attributes: having([], [("path", "__c")]) })?.is_empty()
-            // A page that the newest spans fill.
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([("id", "a\0x")], []) })? == ["a"]
+            assert span_ids(SpanFilter { since_ms: NOW + 3, attributes: having([("id", "a\0y")], []) })?.is_empty()
+            // Both values occur in this trace, but on different spans.
+            assert span_ids(SpanFilter { since_ms: 0, attributes: having([("id", "a\0x"), ("rate", "505")], []) })?.is_empty()
             for attributes in [having([("rate", "505")], []), having([("v", "${long}b")], [("path", "\\B_"), ("rate", "5")])] {
                 let page = search_spans(SpanFilter { since_ms: 0, attributes: attributes.clone() }, 1, NOW)?
                 assert page.len() == 1 && page[0].span.span_id == "b"
@@ -299,12 +302,14 @@ test "a page of spans is the same whether the newest fill it or not" {
         let path = dir.join("t.sqlite")?
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             set_up()?
+            // All spans have env=local. The first 256 matches cannot decide the page.
+            let _ = ingest("api", [span_json("other", "s$i", "", "op", 0, 100, "") for i in 0..256])?
             // The search looks at 20 spans for each one wanted. `edge` has exactly that many, and `more` one older.
             let _ = ingest("api", [span_json("edge", "e$i", "", "op", i.to_i64(), 100, with_attributes([("i", "$i")])) for i in 1..=20])?
             let _ = ingest("api", [span_json("more", "m$i", "", "op", i.to_i64(), 100, with_attributes([("i", "$i")])) for i in 0..=20])?
-            let oldest = SpanFilter { since_ms: 0, trace_id: .Some("more"), attributes: having([("i", "0")], []) }
+            let oldest = SpanFilter { since_ms: 0, trace_id: .Some("more"), attributes: having([("env", "local"), ("i", "0")], []) }
             assert search_spans(oldest, 1, NOW)?.len() == 1 && search_spans(oldest, 2, NOW)?.len() == 1
-            let last = SpanFilter { since_ms: 0, trace_id: .Some("edge"), attributes: having([("i", "1")], []) }
+            let last = SpanFilter { since_ms: 0, trace_id: .Some("edge"), attributes: having([("env", "local"), ("i", "1")], []) }
             assert search_spans(last, 1, NOW)?.len() == 1 && search_spans(last, 2, NOW)?.len() == 1
         }
     }
@@ -462,9 +467,9 @@ test "a stored span is found whatever is committed between two statements" {
             // With a limit of 2 the search looks at 40 spans first. Only the oldest of 41 matches.
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
-                let _ = ingest("api", [span_json("t", "s$i", "", "op", i.to_i64(), 100, with_attributes([("i", "$i")])) for i in 0..=40])?
+                let _ = ingest("api", [span_json("t", "s$i", "", "op", i.to_i64(), 100, with_attributes([("i", ":$i")])) for i in 0..=40])?
             }
-            let filter = SpanFilter { since_ms: 0, trace_id: .Some("t"), status: .Some(.Ok), attributes: having([("i", "0")], []) }
+            let filter = SpanFilter { since_ms: 0, trace_id: .Some("t"), status: .Some(.Ok), attributes: having([], [("i", ":0")]) }
             for at in 1u64..=5 {
                 provide { sqlite.Connection(.Writer) } { sql.exec_script("UPDATE spans SET status = 'ok'")? }
                 provide { sqlite.Connection(.Reader), Meanwhile(at, "UPDATE spans SET status = 'error' WHERE span_id IN ('s39', 's40')") } {
