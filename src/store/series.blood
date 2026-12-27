@@ -861,6 +861,11 @@ priv fn next_series(mut group: Group, mut streams: Vec<Stream>, series: [SeriesR
     place += 1
     if place < series.len && series[place].group_name == name { return }
     let done = std.mem.replace(mut group, Group.new(window))
+    // A histogram ranks by its rounded count. Ties keep the earlier group, so these steps need no percentiles.
+    if reading.type is .Histogram && groups.len() == limit && (shown(done.whole.amount) ?? 0.0) <= groups[limit - 1].size() {
+        if done.cells.any({ cell => cell.is_known }) { found += 1 }
+        return
+    }
     if done.finish(name, window, reading) is .Some(finished) {
         found += 1
         keep_largest(mut groups, finished, limit)

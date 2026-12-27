@@ -554,6 +554,27 @@ priv fn histogram(start: i64, time: i64, count: i64, sum: str, counts: str, boun
     point(start, time, "\"count\":$count,\"sum\":$sum,\"bucketCounts\":[$counts],\"explicitBounds\":[$bounds]")
 }
 
+test "the largest histogram wins on rounded count, and only groups with known steps are left out" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // One third falls in the window. The counts for b and c round to the same number, so b stays ahead of c.
+            let counts: Vec<(str, i64)> = [("a", 3), ("b", 300_000_000_000), ("c", 300_000_000_001), ("zero", 0)]
+            for (host, count) in counts {
+                send_points("histogram", CUMULATIVE, histogram(-120, 60, count, "0", "$count,0,0,0"), label("host", host))?
+            }
+            send_points("histogram", CUMULATIVE, histogram(UNKNOWN, 60, 1, "0", "1,0,0,0"), label("host", "unknown"))?
+            let found = metric_series(SeriesFilter { group_by: .Some("host"), limit: 1, ..five_minutes() })?
+            let groups = found[0].groups
+            assert found[0].left_out == 3 && groups.len() == 1
+            assert groups[0].group == .Some("b") && groups[0].total.count == .Some(100_000_000_000.0)
+            assert groups[0].points[0].stats.p50 == .Some(5.0)
+        }
+    }
+}
+
 test "percentiles come from the increase of the buckets, and one in the last bucket is a lower bound" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
