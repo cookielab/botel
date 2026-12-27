@@ -108,7 +108,10 @@ test "an error knows its neighbors, its trace and the page that sent it" {
                 at = found.links.older_event_id.clone()
             }
             assert chain == [ids[0].clone(), ids[1].clone(), ids[3].clone()]
-            assert list_error_groups(0, .None, .Some("a"), 1)?[0].page_origin == .Some("http://localhost:3000")
+            // The groups tie at NOW, and so do the two newest events of "a".
+            let groups = list_error_groups(NOW, .None, .None, 1)?
+            assert groups.len() == 1 && groups[0].group_id == "a" && groups[0].count == 2
+            assert groups[0].last_event_id == ids[0] && groups[0].page_origin == .Some("http://localhost:3000")
             assert list_services(0, true)? == ["shop", "worker"] && list_services(0, false)? == ["shop"]
             assert list_services(NOW + 1, true)?.is_empty()
         }
