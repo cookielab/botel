@@ -22,8 +22,9 @@ mise doesn't install Blood's system dependencies: Xcode Command Line Tools on ma
 
 Blood keeps what it has built in `~/.cache/blood`, or in the folder that `BLOOD_CACHE_DIR` names. A clean `mise run ci` puts 740 MB there: 560 MB in `v1/ws/`, which has a store for every checkout, and 150 MB in `objs/`, which all of them share.
 
-- Blood keeps `objs/` below 10 GiB, or as many as `BLOOD_CACHE_MAX_GB` says. `blood cache prune --max-gb 0` empties it, and also deletes a part of the store of the checkout that it runs in and the downloaded packages. `mise run deps:blood` brings those back.
-- **Nothing frees the rest of `v1/ws/`.** Delete the folder of a checkout that is gone. This names the checkout of each: `grep -oH '"physical_path":"[^"]*"' ~/.cache/blood/v1/ws/*/origin`.
+- Blood keeps all of it below 10 GiB, or as many as `BLOOD_CACHE_MAX_GB` says. Since 0.0.25 that includes `v1/ws/`, so a build above the limit deletes the stores of other checkouts that nobody uses at that moment. They come back with the next build there.
+- `blood cache prune --max-gb 0` empties it, also for all other checkouts, and deletes the downloaded packages. `mise run deps:blood` brings those back.
+- Below the limit, the store of a checkout that is gone stays. This names the checkout of each: `grep -oH '"physical_path":"[^"]*"' ~/.cache/blood/v1/ws/*/origin`.
 - If others may write to `~/.cache/blood`, Blood says so and uses `/tmp` instead, which can be in memory. Versions before 0.0.23 could create it like that. `chmod go-w ~/.cache/blood` corrects it.
 - Those versions kept their stores in `.blood/` in the checkout. Blood no longer reads them, so they can go.
 
