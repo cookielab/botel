@@ -93,13 +93,25 @@ test "appending children gives the same summaries as reading every span" {
                 let _ = ingest("z", [span_json("t", "a", "r", "z", 10, 11, "")])?
                 let _ = ingest("m", [span_json("t", "b", "a", "m", 12, 13, "")])?
                 check_summaries()?
-                let _ = ingest("z", [span_json("t", "r", "", "first", 10, 20, "")])?
-                let _ = ingest("m", [span_json("t", "s", "", "second", 10, 21, "")])?
+                let _ = ingest("z", [span_json("t", "r", "", "first", 9, 20, "")])?
+                let _ = ingest("m", [span_json("t", "s", "", "second", 9, 21, "")])?
+                let failed = ",\"status\":{\"code\":2}"
+                // Neither a grandchild nor a child with a missing parent can rename the trace.
+                let _ = ingest("a", [
+                    span_json("t", "nested", "a", "a", 9, 0, failed),
+                    span_json("t", "orphan", "missing", "b", 15, 40, ""),
+                ])?
+                check_summaries()?
+                // A root later in the same batch does change the names.
+                let _ = ingest("new", [
+                    span_json("t", "leaf", "nested", "leaf", 11, 12, ""),
+                    span_json("t", "earlier", "", "earlier", 8, 15, ""),
+                ])?
+                check_summaries()?
                 let page = own_span("t", -10, true)?
                 for span in mut page.spans { span.parent_span_id = .Some("s") }
                 assert ingest_spans([page])? == 1
                 check_summaries()?
-                let failed = ",\"status\":{\"code\":2}"
                 let running = span_json("t", "c", "r", "running", 50, 0, failed)
                 let ended = span_json("t", "c", "r", "ended", 25, 30, "")
                 let batches: Vec<Vec<str>> = [
