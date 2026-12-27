@@ -14,31 +14,21 @@ CLI and TUI ──────────────────────�
 
 ## 1. SQLite engine
 
-**The SQLite C library, linked statically, behind Blood's `sql.Db` service.** The local package `sqlite` holds the FFI binding, a small connection pool and the `sql.Db` layer. The prototype took about 310 lines.
+**[The bsqlite fork](specs/bsqlite.md), an SQLite engine in Blood, behind Blood's `sql.Db` service.** The local package `sqlite` holds a small connection pool and the `sql.Db` layer. Botel contains no SQLite in C. The file format is SQLite's, so its tools can read and write the database.
 
-The same program and schema on both engines, with 12,800 spans:
+- Botel ran on SQLite's C library until [5.12](specs/5.12-bsqlite-driver.md). The fork takes about twice the time for ingest and retention, and some reads take much longer. [The comparison](research/bsqlite-performance.md#before-and-after-the-switch) has the numbers.
+- What a query groups and sorts stays in memory, up to 128 MiB. Over that it fails with 422. SQLite used files. A group costs over 224 bytes, but a value in `count(DISTINCT ..)` only 64 and its length.
+- Connections open the file as trusted. Otherwise a writer would read the whole database when it opens it and after each commit of another server. SQLite doesn't check it either.
+- `pkg/bsqlite/oracle/sqlite3.c` is the unchanged amalgamation of SQLite 3.55.0. Only the fork's comparisons compile it.
 
-| Step | C library | `bsqlite`, trusted mode |
-|---|---|---|
-| Ingest | 1.7 s | 11.8 s |
-| Pages used | 7,384 | 13,319 |
-| Operation search, 100 rows | 1.4 ms | 6.3 ms |
-| Full-text `merge`, `incremental_vacuum` | work | unsupported |
-
-- Motel's size cap counts pages in use. `bsqlite` cannot merge its full-text index, so dead entries would push out live data. With the C library, both prototypes stayed bounded over 100 replacement rounds and passed `integrity_check`.
-- Queries, row decoding and transactions still use Blood's `sql` package. Moving to `bsqlite` later replaces one layer and the reclaim code.
-- SQLite 3.55.0. `pkg/sqlite/vendor/sqlite3.c` is the unchanged amalgamation, and Blood compiles it as one of the `c_sources` of `sqlite`.
-- Blood 0.0.23 doesn't cache the object of `sqlite3.c`, although it caches those of other C files. Its search for `__DATE__` and `__TIME__` gives up on a file that contains the words `ignored` and `diagnostic` and an `#ifdef` between the arguments of a call. So a build compiles SQLite twice and `blood test` four times. With nothing changed, a build takes 10 s instead of 1 s, and `blood test` 27 s instead of 8 s (arm64, Debian 13 in Docker).
-- Flags: `-O2 -DSQLITE_THREADSAFE=2 -DSQLITE_ENABLE_FTS5 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION`.
-
-Rejected: `bsqlite`, for the reasons above. The system library, because versions differ and every machine would need its headers. A static library that a Mise task makes from a download, because it needs a task, a cache in CI and a library made by hand for AddressSanitizer, which Blood does by itself.
+Rejected: SQLite's system library, because versions differ and every machine would need its headers.
 
 ## 2. Database access from HTTP
 
 - The reactor thread answers health, OpenAPI, docs and static files. It never touches the database.
 - `http.WorkerPool` runs every database route. `sqlite.File` is a `shareable` service that owns the connections. A `sql.Db` layer borrows one for the length of a request and rolls back anything left open, so query functions only declare `needs { sql.Db }`. A query function whose statements must agree with each other runs them in one read transaction, because telemetry arrives in between.
 - Telemetry has one worker for bodies of over 1 MB and one for the others, and queries have up to four with a reader each. So queries and telemetry never wait for each other, and a small request only for the batch that is being written. The writer is one connection.
-- A request waits up to 250 ms for a reader, then gets `503`. One with over 1 MB of OTLP waits up to 5 s for the writer. Smaller ones and envelopes wait as long as it takes. Queries have an 8 s deadline, enforced by SQLite's progress handler.
+- A request waits up to 250 ms for a reader, then gets `503`. One with over 1 MB of OTLP waits up to 5 s for the writer. Smaller ones and envelopes wait as long as it takes. Queries have an 8 s deadline, enforced by `bsqlite`.
 - Ingest decodes and validates before it takes the writer, and serialises the response after it lets go. A large one of OTLP that waited over 5 s for its worker gets `503`. The others wait, because exporters lose what is refused until they give up, and Sentry's SDKs don't send it again.
 - The socket opens before the database is ready. Requests for database routes wait in the worker queue until the schema is in place, as in Motel. If setup fails, the server exits with a clear message.
 
@@ -60,14 +50,14 @@ src/        package botel
   sentry/     envelope parsing and mapping (4.1), errors in short (4.3)
   telemetry/  self-observation (2.1)
 pkg/        helper packages
-  sqlite/     FFI, pool, sql.Db layer
-  bsqlite/    fork of Blood's bsqlite, a workspace of its own that Botel does not use yet
+  sqlite/     pool, sql.Db layer
+  bsqlite/    fork of Blood's bsqlite, the database engine. Also a workspace of its own, for its tests
 bench/      package bench: ingest and retention benchmarks
 ui/         pnpm package: API contract, app, end-to-end tests
 ```
 
 - `server`, `query` and `tui` use `store`, which uses `domain` and `sql`. `otlp` and `sentry` both produce the same ingest records. `store` never sees HTTP, and decoders never build SQL.
-- `sqlite` is its own package because the `ffi` grant covers a whole package. `ui` is its own because it uses another toolchain, and `bench` because a Blood package has one program. Nothing else earns a boundary.
+- `sqlite` is its own package because it was the only one with C, and it keeps the engine away from the store. `ui` is its own because it uses another toolchain, and `bench` because a Blood package has one program. Nothing else earns a boundary.
 - Directories appear when their first chunk needs them.
 
 Blood limits: outside `main` and tests, only a package with an `ffi` field can provide layers that reach C, so `botel` has an empty one. Layer steps must call plain functions.
@@ -157,7 +147,7 @@ Since [1.15b](specs/1.15b-memory-limits.md). In one measurement the server staye
 | Decoding and storing | One large and one small request at a time. The worst of OTLP took 0.5 GB, and the worst envelope [725 MB](specs/4.2-sentry-telemetry.md#measured) | A large one of OTLP waits 5 s, then 503. An envelope waits |
 | Spans and logs for one answer | 100 MB as JSON, which take 300 MB while the answer is made | 422 |
 | What one statement returns, such as names | 128 MB as JSON. Over 20 MB one at a time, and spans and logs over 16 MB | 422, or 503 after 2 s |
-| What SQLite sorts and groups for a reader | About 2 MB. The rest goes to files | |
+| What a query sorts and groups | 128 MiB for each | 422 |
 | Answers that clients haven't read | 128 MB together, and what the system holds for each of 200 connections from their first byte to their last answer | 503 for queries. More connections are closed |
 | Points of a metric | 20,000 or 20 MB at a time, the steps of one group, and 100,000 series | 422 |
 | Values built from stored JSON | 250,000 for each text | It stays a text |

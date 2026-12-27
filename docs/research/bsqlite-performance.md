@@ -27,6 +27,45 @@ versus 2.4 ms, and filtering by text took 45.5 ms versus 3.6 ms. These
 are medians of nine runs including preparation and fetching the result.
 All 18,276 rows matched in order, storage class and value.
 
+## Before and after the switch
+
+On 2026-12-27 Botel moved to the fork with [a driver without C](../specs/5.12-bsqlite-driver.md).
+We compared the last version on SQLite in C with the first on bsqlite. For
+ingest and search, both ran `mise run bench` in turn on one pinned core of a
+shared machine. Values are medians of three runs.
+
+| Workload | SQLite in C | bsqlite | Ratio |
+|---|---:|---:|---:|
+| 8,000 logs | 228 ms | 464 ms | 2.0× |
+| 6,400 spans | 236 ms | 491 ms | 2.1× |
+| 8,000 metric points | 39 ms | 74 ms | 1.9× |
+| Find 100 spans among 12,000 | 2.7 ms | 4.7 ms | 1.8× |
+| The whole benchmark with 100 rounds of retention, one run | 67 s | 139 s | 2.1× |
+
+For reads, both servers had copies of one database with as many spans, logs
+and metric points each. Values are medians of 15 requests for 16,000 of each
+(42 MB) and of 3 for 160,000 (425 MB). All answers were equal except for the
+current time in metric series.
+
+| Route | C, 42 MB | bsqlite, 42 MB | C, 425 MB | bsqlite, 425 MB |
+|---|---:|---:|---:|---:|
+| `/api/services` | 1.0 ms | 22 ms | 2.0 ms | 256 ms |
+| `/api/traces/search` by attribute | 1.3 ms | 31 ms | 11 ms | 288 ms |
+| `/api/traces/search` by operation | 9.1 ms | 24 ms | 104 ms | 305 ms |
+| `/api/logs` by attribute | 2.3 ms | 14 ms | 6.3 ms | 282 ms |
+| `/api/ai/calls` with a text | 4.9 ms | 51 ms | 30 ms | 366 ms |
+| `/api/ai/stats` | 10 ms | 73 ms | 107 ms | 739 ms |
+| `/api/metrics/series` | 38 ms | 88 ms | 326 ms | 581 ms |
+| `/api/facets` of attribute keys | 216 ms | 153 ms | 2,314 ms | 1,529 ms |
+| One trace, span or page of logs | 0.4–1 ms | 0.4–1.2 ms | 0.5–1.2 ms | 0.5–1.4 ms |
+| All 24 routes | 318 ms | 531 ms | 3,159 ms | 4,701 ms |
+| Private memory at its peak | 17 MiB | 77 MiB | 33 MiB | 262 MiB |
+| Start until the first answer | 10 ms | 24 ms | 30 ms | 103 ms |
+
+The first five routes and the statistics grow with the database where C uses
+an index. They are the next thing to improve. The memory goes to the list of
+attribute keys, which C sorted in files.
+
 ## Prepared statements
 
 A separate run timed each prepared statement with Botel's bound values.
@@ -152,9 +191,8 @@ without a rowid. They are a reason to merge later. Speed is not.
 The benchmark used the store at `a19bbdb` with ten retention rounds and a
 local read driver. Build the shim with `pkg/bsqlite/compat/build.sh`, compile
 `sqlite/vendor/sqlite3.c` at `115fa293` with that commit's package flags and
-link the benchmark to `libsqlite3.so.0` as
-[test-store.sh](../../pkg/bsqlite/test-store.sh) does. Switch engines with
-`LD_LIBRARY_PATH`.
+link the benchmark of `eb51f97` to `libsqlite3.so.0` as
+`pkg/bsqlite/test-store.sh` does there. Switch engines with `LD_LIBRARY_PATH`.
 
 Pin both processes to the same CPU and alternate which runs first. Report
 the median of five runs per engine. For retention, use three runs of ten

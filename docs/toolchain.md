@@ -30,20 +30,7 @@ Blood keeps what it has built in `~/.cache/blood`, or in the folder that `BLOOD_
 
 ## AddressSanitizer
 
-Run it after a change to the FFI in `pkg/sqlite/`. On Ubuntu the runtime is in `libclang-rt-21-dev`, matching the Clang version. Blood instruments SQLite too:
-
-```sh
-blood test pkg/sqlite --asan
-```
-
-For SQLite's own checks as well, add `-DSQLITE_DEBUG`, `-DSQLITE_ENABLE_API_ARMOR` and `-DSQLITE_OMIT_LOOKASIDE` to `c_flags` in a copy of the repository. The last one makes SQLite allocate every small object by itself, so that AddressSanitizer sees it.
-
-Other packages need more:
-
-- `src/server` fails until `build/web` exists. `mise run build:assets` makes it.
-- `src/store` needs SQLite without `-DSQLITE_DEBUG` on a slow machine. With it, "live rows survive when only entries of deleted rows exceed the size limit" fails on the arm64 machine with `sql.Error.Timeout`, because a statement takes longer than its deadline of 8 s. It passes on the faster amd64 one, and here with a longer `deadline` in `pkg/sqlite/pool.blood`.
-- `src/store` needs 4.2 GB of memory.
-- `src/store` always exits with 2, because two property tests run only in the VM. Nothing failed if the last line says `failed=0` and `refused=2`.
+Botel has had no C of its own since [5.12](specs/5.12-bsqlite-driver.md), so nothing needs it. Before, it checked the bindings to SQLite.
 
 ## Archive
 
@@ -101,6 +88,6 @@ The last two commands refresh the `blood` agent skill, which ships with the comp
 
 The guide for Blood apps names the version of Blood too, and its test builds the app there with the new one.
 
-For SQLite, download the amalgamation from [sqlite.org](https://sqlite.org/download.html), compare the archive's SHA3-256 with the one there, and replace `pkg/sqlite/vendor/sqlite3.c` with the file from it. Don't change it by hand. The test in `pkg/sqlite/` and [the architecture](architecture.md) name the version.
+For the SQLite that the fork is compared with, download the amalgamation from [sqlite.org](https://sqlite.org/download.html), compare the archive's SHA3-256 with the one there, and replace `pkg/bsqlite/oracle/sqlite3.c` with the file from it. Don't change it by hand.
 
 `mise lock` keeps the platforms already in the lockfile: macOS arm64, Linux x64 and Linux arm64. Don't add others. Blood has no builds for Intel Macs or musl, and for Intel Macs mise locks `api-sigs.tar.gz`, which isn't the compiler. The builds for Windows are experimental.
