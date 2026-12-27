@@ -145,6 +145,28 @@ test "searches trace summaries with operation filter" {
     }
 }
 
+test "operation prefixes on children respect word boundaries and ties, including accented hits" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = ingest("api", [
+                span_json("b", "root", "", "get", 10, 20, ""),
+                span_json("b", "child", "root", "get_CafeMenu", 11, 12, ""),
+                span_json("c", "root", "", "decafeteria", 10, 20, ""),
+                span_json("a", "root", "", "cafe", 10, 20, ""),
+            ])?
+            let filter = TraceFilter { since_ms: 0, operation: .Some("CAfe") }
+            assert [t.trace_id.clone() for t in search_traces(filter, 2, NOW)?] == ["b", "a"]
+            // The page would still fill if the newest match were missed.
+            let _ = ingest("api", [span_json("d", "root", "", "café", 10, 20, "")])?
+            assert [t.trace_id.clone() for t in search_traces(filter, 2, NOW)?] == ["d", "b"]
+        }
+    }
+}
+
 test "searches spans by traceId" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
