@@ -90,7 +90,7 @@ priv fn project_index(payload: [u8], arity: u64, slots: [u64], mut rec: Rec, mut
     for slot in slots { cells.push(owned_of(rec_val(payload, rec, slot)?, buf)) }
 }
 
-priv fn scan_covering(mut p: Pager, q: Query, plan: IndexPlan, slots: [u64], mapped: TableRef, mut acc: Acc,
+priv fn scan_covering(mut p: Pager, q: Query, plan: IndexPlan, slots: [u64], mapped: TableRef, most: u64, mut acc: Acc,
                       mut out: Output) needs { std.sys.Fs } fails { Error } {
     let c = IndexCursor.open(p, plan.root, .Some(plan))
     let projected = q.clone()
@@ -103,7 +103,8 @@ priv fn scan_covering(mut p: Pager, q: Query, plan: IndexPlan, slots: [u64], map
     }
     let table = if slots.len == 0 { mapped } else { TableRef { cols: cols.view_of(), rowid_alias: .None, root: plan.root } }
     let lits = q.lits.view_of()
-    while !acc.stopped {
+    for _ in 0..most {
+        if acc.stopped { break }
         let .Some(i) = c.next(mut p, lits)? else { break }
         let frame = c.frames[c.frames.len() - 1]
         let page = frame.bytes.view_range(0, usable(p))

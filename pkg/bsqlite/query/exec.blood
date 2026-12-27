@@ -842,13 +842,43 @@ priv enum IndexProbeResult {
     Fallback(RowRange),
 }
 
+/// LIMIT + OFFSET of a query without an order whose whole filter `ix` enforces: any that many entries are its result.
+priv fn any_entries(q: Query, ix: IndexPlan) -> Option<u64> {
+    if !ix.all_stripped || has_second_phase(ix) || q.stream || q.order.len() != 0 || q.row_order is .Some { return .None }
+    if q.has_agg || q.group_by.len() != 0 || q.distinct || q.having is .Some || has_win(q) { return .None }
+    if q.arms.len() != 0 || q.value_rows.len() != 0 || q.bad_limit is .Some || q.defer_key_err || q.defer_filter is .Some { return .None }
+    let limit = q.limit?
+    if limit == 0 || q.offset > std.u64.MAX - limit { return .None }
+    .Some(limit + q.offset)
+}
+
+/// Whether a conjunct of the filter compares with NULL.
+priv fn compares_null(q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH { return false }
+    match q.exprs[e.raw].kind {
+        .And(a, b) => compares_null(q, a, depth + 1) || compares_null(q, b, depth + 1),
+        .CmpCol(x) => x.op >= CMP_EQ && x.op <= CMP_GE && x.lit is .Null,
+        .Bin(x) => x.op >= CMP_EQ && x.op <= CMP_GE &&
+            (q.exprs[x.lhs.raw].kind is .Lit(.Null) || q.exprs[x.rhs.raw].kind is .Lit(.Null)),
+        _ => false,
+    }
+}
+
+/// Whether no row can pass the filter. A filter that can fail has to run, and a subquery that runs for each row is NULL before.
+priv fn passes_nothing(q: Query, t: TableRef, fe: ExprId) -> bool {
+    !q.has_per_row_sub && !q.has_empty_in_sub && compares_null(q, fe, 0) && !expr_may_fail_mode(q, fe, t.cols, 0, true)
+}
+
 /// Probe rowid bounds and any chosen secondary index without fetching table
 /// rows. Returns `.Fallback(range)` only when no index applies or an unforced,
 /// untrimmed probe reaches `probe_budget`. Every sorted probe rejects duplicate
 /// rowids with `Error.Corrupt` so a corrupt index cannot emit a row twice.
 priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
     let range = RowRange {}
-    if q.filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
+    if q.filter is .Some(fe) {
+        if passes_nothing(q, t, fe) { return .Empty(RowRange { lo: 1, hi: 0 }) }
+        narrow_rows(q, t, fe, mut range)
+    }
     if range.lo > range.hi { return .Empty(range) }
     let forced = q.sources[0].hint is .Force
     if !forced && range.lo == range.hi { return .Point(range.lo) }
@@ -858,13 +888,15 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
             .Some(tr) => (true, tr.1, tr.0),
             .None => (false, false, base_cap),
         }
+        let is_enough = any_entries(q, ix) is .Some(most) && most <= cap
+        if any_entries(q, ix) is .Some(most) { cap = std.num.min(cap, most) }
         let ids: Vec<i64> = []
         if rev_scan {
             index_rowids_rev(mut p, ix, q.lits.view_of(), cap, mut ids)?
         } else {
             index_rowids(mut p, ix, q.lits.view_of(), cap, mut ids)?
         }
-        if trimmed || ids.len() < cap {
+        if trimmed || is_enough || ids.len() < cap {
             // Preserve the old table walk's order once past the disk budget,
             // and honor `q.row_order` or trimmed scans. Reject duplicate rowids
             // on every sorted probe regardless of length.
@@ -893,9 +925,11 @@ priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, inde
     if index is .Some(ix) {
         let slots = covering_slots(s, t, q, ix)
         let cols = ordered_cover(s, t, q, ix)
-        if !slots.is_empty() || !cols.is_empty() {
+        // In the order of the query, no entry after the first LIMIT + OFFSET counts. The probe below reads them from the other end.
+        let (most, is_reverse) = if cols.is_empty() { (std.u64.MAX, false) } else { trim_index_order(s, q, t, ix, std.u64.MAX) ?? (std.u64.MAX, false) }
+        if !slots.is_empty() || (!cols.is_empty() && (!is_reverse || most > probe_budget(p))) {
             let mapped = TableRef { cols: cols.view_of(), rowid_alias: t.rowid_alias, root: ix.root }
-            scan_covering(mut p, q, ix, slots.view_of(), mapped, mut acc, mut out)?
+            scan_covering(mut p, q, ix, slots.view_of(), mapped, if is_reverse { std.u64.MAX } else { most }, mut acc, mut out)?
             return .Done(index_plan(ix))
         }
     }
