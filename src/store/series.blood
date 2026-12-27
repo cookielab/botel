@@ -548,11 +548,13 @@ priv fn export_times(metric: botel.Metric, window: Window, periods: Vec<i64>, ta
     // The last hour says how often they send.
     let (recent_ms, fine_ms) = (window.now_ms - 3_600_000, std.num.min(grain_ms, LEAST_PACE_MS))
     // Cumulative series are always sent.
+    // Join by metric first so the per-metric limit is checked only against that metric's series.
     let times = sql"
         WITH $table, asked AS (
             SELECT s.id, app, first_period, last_period, row_number() OVER (begun ORDER BY temporality IS NOT 'cumulative', last_period DESC, s.id) AS lasting,
                 row_number() OVER (begun ORDER BY temporality IS NOT 'cumulative', s.id) AS oldest, min(temporality IS NOT 'cumulative') OVER begun AS is_quiet
-            FROM apps CROSS JOIN metric_series s ON s.id IN (SELECT id FROM metric_series WHERE metric_id = apps.id AND last_period >= ${periods[0]} LIMIT 10000)
+            FROM apps CROSS JOIN metric_series s ON s.metric_id = apps.id
+                AND s.id IN (SELECT id FROM metric_series WHERE metric_id = apps.id AND last_period >= ${periods[0]} LIMIT 10000)
             WHERE app IN (SELECT app FROM apps WHERE ${is_metric(metric)})
             WINDOW begun AS (PARTITION BY app, max(first_period, ${periods[0]}))
         )

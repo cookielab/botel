@@ -452,6 +452,20 @@ test "a start that is not known goes on with the points before, also over ten mi
     }
 }
 
+test "a counter can use the previous export among hundreds of other metrics" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let gauges = [ gauge("other.$i", 60_000, "1", "") for i in 0..512 ]
+            let _ = store_metrics(label("service.name", "api"), "", std.text.join(gauges, ","))?
+            send_points("sum", MONOTONIC, counter(UNKNOWN, [(120, 6)]))?
+            assert totals(SeriesFilter { limit: 1, ..five_minutes() })? == ["- 1 6.0"]
+        }
+    }
+}
+
 test "a new series counts since the export before, whatever its attributes are called" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
