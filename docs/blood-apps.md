@@ -32,7 +32,7 @@ To update, install the new archive the same way and run `botel restart`. Then yo
 
 ## Send traces and logs
 
-This is a whole app. It needs Blood 0.0.23, and Clang to build it. Put these three files into an empty directory.
+This is a whole app. It needs Blood 0.0.25, and Clang to build it. Put these three files into an empty directory.
 
 For an app of your own:
 
@@ -96,20 +96,14 @@ pub fn Telemetry.close(move telemetry: Telemetry) {
 }
 
 /// Starts a span. Without a parent it starts a new trace.
-pub fn Telemetry.start(telemetry: Telemetry, name: str, kind: otel.SpanKind, parent: otel.SpanContext = otel.SpanContext.invalid()) -> otel.Span needs { std.sys.Clock } {
-    telemetry.tracer.with { mut tracer => tracer.start_now(name, kind, parent) }
+pub fn Telemetry.start(telemetry: Telemetry, name: str, kind: otel.SpanKind, parent: Option<std.log.SpanContext> = .None) -> otel.Span needs { std.sys.Clock } {
+    let context = parent.map({ move span => otel.TraceContext { span } })
+    telemetry.tracer.with { mut tracer => tracer.start_now(name, kind, context) }
 }
 
 /// Ends a span. One that never gets here is never sent.
 pub fn Telemetry.end(telemetry: Telemetry, move span: otel.Span) needs { std.sys.Clock } {
     if span.finish_now() is .Some(done) { let _ = telemetry.spans.on_end(done) }
-}
-
-/// Logs with this context belong to the span.
-pub fn log_context(span: otel.Span) -> Option<std.log.SpanContext> {
-    let .Some(trace_id) = std.log.TraceId.from_u64s(span.context.trace_id.hi, span.context.trace_id.lo) else { return .None }
-    let .Some(span_id) = std.log.SpanId.from_u64(span.context.span_id.raw) else { return .None }
-    .Some(std.log.SpanContext { trace_id, span_id, flags: span.context.trace_flags.raw })
 }
 
 /// Sends what waits once a second until `stop` is set, and then the rest. Says on stderr that something got lost the first time,
@@ -141,13 +135,13 @@ namespace shop
 @derive(Copy)
 struct CardDeclined {}
 
-fn charge_card(telemetry: Telemetry, order: otel.SpanContext, amount: i64) needs { std.sys.Clock, std.Log } fails { CardDeclined } {
-    let span = telemetry.start("charge card", .Client, order)
+fn charge_card(telemetry: Telemetry, order: std.log.SpanContext, amount: i64) needs { std.sys.Clock, std.Log } fails { CardDeclined } {
+    let span = telemetry.start("charge card", .Client, .Some(order))
     defer telemetry.end(move span)
     span.set_int("payment.amount", amount)
     if amount > 100 {
         span.set_status(.Error)
-        std.Log.log(.Error, "shop", "card declined", [.Int("payment.amount", amount)], log_context(span))
+        std.Log.log(.Error, "shop", "card declined", [.Int("payment.amount", amount)], .Some(span.context.span))
         fail CardDeclined {}
     }
 }
@@ -156,8 +150,8 @@ fn take_order(telemetry: Telemetry, id: i64, amount: i64) needs { std.sys.Clock,
     let span = telemetry.start("take order", .Server)
     defer telemetry.end(move span)
     span.set_int("order.id", id)
-    std.Log.log(.Info, "shop", "order received", [.Int("order.id", id)], log_context(span))
-    charge_card(telemetry, span.context, amount) catch { CardDeclined {} => span.set_str("order.outcome", "refused") }
+    std.Log.log(.Info, "shop", "order received", [.Int("order.id", id)], .Some(span.context.span))
+    charge_card(telemetry, span.context.span, amount) catch { CardDeclined {} => span.set_str("order.outcome", "refused") }
 }
 
 pub fn main() fails { std.os.Errno } {
@@ -202,7 +196,7 @@ Good to know:
 - **Only spans that end are sent.** With `defer`, as above, a span ends on every way out of the function.
 - **What a signal or a trap ends sends nothing more**, so the last second is lost. A server should call `std.sys.Signals.open([.Int, .Term])` before the `fork` and serve with `http.serve_on_signals`. Then Ctrl-C and SIGTERM lose nothing.
 - **The handlers of a server** get `telemetry` as a `view` parameter of their layer: `layer Shop(telemetry: view Telemetry): http.App needs { std.sys.Clock, std.Log }`. Then `provide { Shop(telemetry) } { .. }` around the call that serves replaces the orders.
-- Pass `span.context` as the parent of the spans inside it, and `log_context(span)` to logs, so that Botel shows them together. `std.Log.info("...")` works too, but such a log belongs to no trace.
+- Pass `.Some(span.context.span)` as the parent of the spans inside it and to logs, so that Botel shows them together. `std.Log.info("...")` works too, but such a log belongs to no trace.
 - Put what you want to search for into attributes, such as `order.id`, and not into names. Whole numbers are `i64`, so a length needs `.to_i64()`.
 - Botel also takes metrics at `/v1/metrics`, but Blood has no package that sends them over OTLP. `botel trace-stats operation p95_duration shop` computes durations from the traces instead.
 - Log why something failed. Botel keeps the status of a span, but not the text that `set_status` also takes.

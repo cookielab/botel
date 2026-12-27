@@ -3,26 +3,26 @@
 lockfile_version = 5
 
 [[tools.blood]]
-version = "0.0.23"
+version = "0.0.25"
 backend = "github:anomalyco/blood"
-specifiers = ["0.0.23"]
+specifiers = ["0.0.25"]
 
 [tools.blood."platforms.linux-arm64"]
-checksum = "sha256:d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e"
-url = "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-arm64.tar.gz"
-url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/939563421"
+checksum = "sha256:68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249"
+url = "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/950785635"
 provenance = "github-attestations"
 
 [tools.blood."platforms.linux-x64"]
-checksum = "sha256:22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
-url = "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz"
-url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/939563426"
+checksum = "sha256:0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+url = "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/950785636"
 provenance = "github-attestations"
 
 [tools.blood."platforms.macos-arm64"]
-checksum = "sha256:f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"
-url = "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz"
-url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/939563416"
+checksum = "sha256:d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+url = "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/blood/releases/assets/950785634"
 provenance = "github-attestations"
 
 [[tools.node]]

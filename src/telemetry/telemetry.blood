@@ -63,14 +63,15 @@ priv const SELF_HEADER: str = "x-botel-self"
 /// this server, so that span will be here. A `traceparent` says nothing about that and is ignored.
 priv const PAGE_SPAN_HEADER: str = "x-botel-page-span"
 
-priv fn page_span(req: http.Request) -> otel.SpanContext {
-    let .Some(text) = req.header(PAGE_SPAN_HEADER) else { return otel.SpanContext.invalid() }
-    otel.parse_traceparent(text) ?? otel.SpanContext.invalid()
+priv fn page_span(req: http.Request) -> Option<otel.TraceContext> {
+    let .Some(text) = req.header(PAGE_SPAN_HEADER) else { return .None }
+    std.log.SpanContext.parse_traceparent(text).map({ move span => otel.TraceContext { span } })
 }
 
-/// Starts the span of a request, which had to wait for its worker since it arrived. `http` knows that time to the millisecond.
-pub fn Outbox.start_request(outbox: Outbox, meta: http.RequestMeta, req: http.Request) -> otel.Span needs { std.sys.Clock } {
-    if !outbox.observes(req) { return otel.Span.non_recording(otel.SpanContext.invalid()) }
+/// Starts the span of a request, unless Botel doesn't observe it. It had to wait for its worker since it arrived, and `http` knows
+/// that time to the millisecond.
+pub fn Outbox.start_request(outbox: Outbox, meta: http.RequestMeta, req: http.Request) -> Option<otel.Span> needs { std.sys.Clock } {
+    if !outbox.observes(req) { return .None }
     let waited = std.sys.Clock.now().saturating_sub(meta.start_ns + 1_000_000)
     let (method, route) = (http.method_name(req.head.method), req.pattern.clone())
     let span = outbox.tracer.with { mut tracer => tracer.start_span("$method $route", .Server, page_span(req), wall_ns().saturating_sub(waited)) }
@@ -81,7 +82,7 @@ pub fn Outbox.start_request(outbox: Outbox, meta: http.RequestMeta, req: http.Re
     let query = std.text.from_utf8_slice(req.query()) ?? ""
     if !query.is_empty() { span.set_str("url.query", query) }
     if req.header("user-agent") is .Some(agent) { span.set_str("user_agent.original", agent) }
-    span
+    .Some(span)
 }
 
 /// Ends it. `problem` says why the server failed.
@@ -96,13 +97,13 @@ pub fn Outbox.end_request(outbox: Outbox, move span: otel.Span, status: u16, pro
 
 /// Records the statements of the request that a worker is at.
 pub service Trace {
-    fn begin(text: str) -> otel.Span;
-    fn end(move span: otel.Span, rows: Option<u64>, error: Option<sql.Error>);
+    fn begin(text: str) -> Option<otel.Span>;
+    fn end(move span: Option<otel.Span>, rows: Option<u64>, error: Option<sql.Error>);
 }
 
-pub layer Trace.Of(outbox: Outbox, request: otel.SpanContext): Trace needs { std.sys.Clock } {
-    fn begin(text: str) -> otel.Span { begin_statement(outbox, request, text) }
-    fn end(move span: otel.Span, rows: Option<u64>, error: Option<sql.Error>) { end_statement(outbox, move span, rows, error) }
+pub layer Trace.Of(outbox: Outbox, request: Option<std.log.SpanContext>): Trace needs { std.sys.Clock } {
+    fn begin(text: str) -> Option<otel.Span> { begin_statement(outbox, request, text) }
+    fn end(move span: Option<otel.Span>, rows: Option<u64>, error: Option<sql.Error>) { end_statement(outbox, move span, rows, error) }
 }
 
 /// What a statement reads from first, such as `SELECT spans`. Every one that a request runs is a `SELECT`, though some have a
@@ -118,18 +119,18 @@ priv fn statement_name(text: str) -> str {
     "SELECT"
 }
 
-priv fn begin_statement(outbox: Outbox, request: otel.SpanContext, text: str) -> otel.Span needs { std.sys.Clock } {
-    if !request.is_sampled() { return otel.Span.non_recording(otel.SpanContext.invalid()) }
+priv fn begin_statement(outbox: Outbox, request: Option<std.log.SpanContext>, text: str) -> Option<otel.Span> needs { std.sys.Clock } {
+    let .Some(parent) = request else { return .None }
     let now = wall_ns()
-    let span = outbox.tracer.with { mut tracer => tracer.start_span(statement_name(text), .Client, request, now) }
+    let span = outbox.tracer.with { mut tracer => tracer.start_span(statement_name(text), .Client, .Some(otel.TraceContext { span: parent }), now) }
     span.set_str("db.system.name", "sqlite")
     // The values are not in it, only their placeholders.
     span.set_str("db.query.text", text.trim())
-    span
+    .Some(span)
 }
 
-priv fn end_statement(outbox: Outbox, move span: otel.Span, rows: Option<u64>, error: Option<sql.Error>) needs { std.sys.Clock } {
-    if !span.is_recording() { return }
+priv fn end_statement(outbox: Outbox, move statement: Option<otel.Span>, rows: Option<u64>, error: Option<sql.Error>) needs { std.sys.Clock } {
+    let .Some(span) = move statement else { return }
     if rows is .Some(count) { span.set_int("db.response.returned_rows", count.to_i64()) }
     if error is .Some(reason) {
         span.set_str("error.type", "$reason")
@@ -160,13 +161,6 @@ pub layer Statements: sql.Db needs { sql.Db, Trace } {
         }
     }
     ..
-}
-
-/// `context` for `std.Log`, unless it is invalid.
-pub fn log_context(context: otel.SpanContext) -> Option<std.log.SpanContext> {
-    let .Some(trace_id) = std.log.TraceId.from_u64s(context.trace_id.hi, context.trace_id.lo) else { return .None }
-    let .Some(span_id) = std.log.SpanId.from_u64(context.span_id.raw) else { return .None }
-    .Some(std.log.SpanContext { trace_id, span_id, flags: context.trace_flags.raw })
 }
 
 /// Sends what waits to the OTLP server at `endpoint` once a second until `stop` is set, and then a last time unless that is

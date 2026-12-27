@@ -234,13 +234,14 @@ priv fn observed_answer(outbox: botel.telemetry.Outbox, meta: http.RequestMeta, 
     needs { sqlite.File, sqlite.Sys, std.sys.Clock, std.sys.Random, std.Log }
 {
     let span = outbox.start_request(meta, req)
-    let response = provide { botel.telemetry.Trace.Of(outbox, span.context) } { answer(trace_lookback_minutes, is_full, turn, mut req) }
+    let context: Option<std.log.SpanContext> = if span is .Some(started) { .Some(started.context.span) } else { .None }
+    let response = provide { botel.telemetry.Trace.Of(outbox, context) } { answer(trace_lookback_minutes, is_full, turn, mut req) }
     let failed = problem(response)
     if failed is .Some(message) {
         // The span of a refresh has no name.
-        std.Log.log(.Error, "botel", "${http.method_name(req.head.method)} ${req.pattern} answered ${response.status}: $message", [], botel.telemetry.log_context(span.context))
+        std.Log.log(.Error, "botel", "${http.method_name(req.head.method)} ${req.pattern} answered ${response.status}: $message", [], context)
     }
-    if span.is_recording() { outbox.end_request(move span, response.status, failed) }
+    if span is .Some(recorded) { outbox.end_request(move recorded, response.status, failed) }
     response
 }
 
