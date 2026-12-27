@@ -117,7 +117,8 @@ test("metrics of Effect give the numbers that were recorded, with the quantiles 
 test("large remote metric series use gzip and decode to the same data as on loopback", async () => {
 	const { url } = await startBotel(temporaryDatabase(), { BOTEL_TRUSTED_HOSTS: "botel.test" })
 	const now = Date.now() - 1000
-	const dataPoints = Array.from({ length: 900 }, (_, i) => ({ timeUnixNano: `${now - i * 1000}000000`, asInt: i }))
+	// End the gauge with NoRecordedValue so a new second between reads cannot add another point.
+	const dataPoints = Array.from({ length: 901 }, (_, i) => ({ timeUnixNano: `${now - i * 1000}000000`, asInt: i, flags: i === 0 ? 1 : 0 }))
 	const body = JSON.stringify({ resourceMetrics: [{ scopeMetrics: [{ metrics: [{ name: "load", gauge: { dataPoints } }] }] }] })
 	expect((await fetch(`${url}/v1/metrics`, { method: "POST", body })).status).toBe(200)
 
