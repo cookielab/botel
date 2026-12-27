@@ -92,6 +92,8 @@ rsync -a --delete --exclude='*.sig' "$blood/share/skill/" "$blood/LICENSE" .agen
 perl -pi -e '$_ .= "metadata:\n  source: https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md\n" if /^description:/' .agents/skills/blood/SKILL.md
 ```
 
+`blood rewrite --to <version> --from <old version> --allow-dirty` then lists what the release renamed or removed, and with `--apply` it makes the simple changes. Run it in `pkg/bsqlite` too, which has a lockfile of its own.
+
 `mise lock` pins the compiler and `blood pkg lock` the first-party packages, which must have its version. Compare the checksums in `mise.lock` with the ones in the release notes.
 
 The last two commands refresh the `blood` agent skill, which ships with the compiler, and add the two lines that name its source. Commit it with the version change and don't edit it by hand. The `.sig` files are left out because they add 2 MB and `blood map --sig` prints the same signatures.
