@@ -65,11 +65,13 @@ docker run --rm -v "$PWD":/botel:ro debian:trixie-slim bash -c '/botel/tests/arc
 
 ## Release
 
-1. Raise `VERSION` in `src/server/server.blood` and wait until CI has passed on `main`. CI skips commits that change only docs, so if the last one does, start it with `gh workflow run ci.yaml`.
+1. Wait until CI has passed on `main`. CI skips commits that change only docs, so if the last one does, start it with `gh workflow run ci.yaml`.
 2. Read what `mise run release:notes <version>` prints.
 3. Run the workflow [Release](https://github.com/cookielab/botel/actions/workflows/release.yaml) on `main`, there or with `gh workflow run release.yaml`.
 
-It builds and uses the archive and the image on both architectures, pushes the image to Docker Hub, Amazon ECR Public and GitHub, and then creates the tag and the release. If it fails, run it again. [The spec](specs/5.1-releases.md) says more. The names of the secrets are `DOCKERHUB_USERNAME`, `DOCKERHUB_PASSWORD` and `AWS_ROLE_ARN`.
+If `VERSION` in `src/server/server.blood` is released already, the workflow raises its last number and pushes that commit to `main`. For another version, such as 0.1.0, raise it by hand first.
+
+The workflow then builds and uses the archive and the image on both architectures, pushes the image to Docker Hub, Amazon ECR Public and GitHub, and then creates the tag and the release. If it fails, re-run the failed jobs, or start it again when CI has passed for the new commit. [The spec](specs/5.1-releases.md) says more. The names of the secrets are `DOCKERHUB_USERNAME`, `DOCKERHUB_PASSWORD` and `AWS_ROLE_ARN`.
 
 `tests/image.sh` uses an image that `docker build -f Containerfile -t botel .` has made from the archive in `build/`:
 

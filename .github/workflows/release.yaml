@@ -14,15 +14,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      actions: read
-      contents: read
+      actions: write
+      contents: write
     outputs:
       version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
+      # Keeps the credentials, because the next step pushes.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Check that this version can be released
+      - name: Raise the version if it is released
         id: version
         env:
           GH_REPO: ${{ github.repository }}
@@ -30,13 +30,26 @@ jobs:
         run: |
           fail() { echo "::error::$1"; exit 1; }
           [ "$GITHUB_REF" = refs/heads/main ] || fail "Releases are made from main."
-          version="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/server/server.blood)"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "'$version' isn't a version like 1.2.3."
-          [ -z "$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$version" --jq ".[] | select(.ref == \"refs/tags/v$version\") | .ref")" ] \
-            || fail "v$version is released. Raise VERSION in src/server/server.blood first."
           [ "$(gh run list --workflow ci.yaml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)" -gt 0 ] \
             || fail "CI hasn't passed for $GITHUB_SHA."
+          current="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/server/server.blood)"
+          [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "'$current' isn't a version like 1.2.3."
+          version="$current"
+          tags="$(git ls-remote --tags origin)"
+          while grep -qxF "refs/tags/v$version" <<<"$(cut -f2 <<<"$tags")"; do
+            version="${version%.*}.$((${version##*.} + 1))"
+          done
+          if [ "$version" != "$current" ]; then
+            sed -i "s/^pub const VERSION: str = .*/pub const VERSION: str = \"$version\"/" src/server/server.blood
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "chore: raise the version to $version"
+            git push origin HEAD:main
+            # A push with this token doesn't start CI, and a new run of this workflow needs it.
+            gh workflow run ci.yaml --ref main
+          fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
 
   archive:
     needs: version
@@ -52,6 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: ./.github/actions/tools
       - run: mise run release:archive
@@ -63,7 +77,7 @@ jobs:
           retention-days: 7
 
   test:
-    needs: archive
+    needs: [version, archive]
     strategy:
       matrix:
         include:
@@ -74,6 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -98,9 +113,11 @@ jobs:
       packages: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      SHA: ${{ needs.version.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.version.outputs.sha }}
           # The notes need the history and the tags.
           fetch-depth: 0
           persist-credentials: false
@@ -139,7 +156,7 @@ jobs:
           push: true
           labels: |
             org.opencontainers.image.version=${{ env.VERSION }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ env.SHA }}
           tags: |
             cookielab/botel:${{ env.VERSION }}
             public.ecr.aws/cookielab/botel:${{ env.VERSION }}
@@ -150,4 +167,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           scripts/release/notes "$VERSION" >"$RUNNER_TEMP/notes.md"
-          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" --target "$SHA" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
