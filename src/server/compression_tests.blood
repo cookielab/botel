@@ -5,10 +5,10 @@ priv fn reply(host: str, accept: str, text: str) -> http.Response {
     rx.push_str("GET /api/traces/t HTTP/1.1\r\nHost: $host\r\nAccept-Encoding: $accept\r\n\r\n")
     let scan: u64 = 0
     let .Whole { req } = http.next_request(rx.view_of(), mut scan, rx.len()) else { assert false; return http.Response.status(500) }
-    trace_response(http.Request.from_wire(req, move rx), http.Response.json(200, text))
+    negotiate_gzip(http.Request.from_wire(req, move rx), http.Response.json(200, text))
 }
 
-test "large trace replies vary by encoding and decode to the same JSON" {
+test "large replies vary by encoding and decode to the same JSON" {
     let text = "a\\b".repeat(24_000)
     let plain = reply("192.0.2.1", "identity", text)
     assert plain.headers == "Vary: Accept-Encoding\r\n"
@@ -25,7 +25,7 @@ test "large trace replies vary by encoding and decode to the same JSON" {
     assert reply("192.0.2.1", "gzip;q=0, *;q=0", text).status == 406
 }
 
-test "small and local trace replies stay uncompressed" {
+test "small and local replies stay uncompressed" {
     assert reply("192.0.2.1", "gzip", "small").headers.is_empty()
     for host in ["localhost:27686", "127.0.0.1:27686", "[::1]"] {
         let response = reply(host, "gzip, deflate, br", "x".repeat(65_536))
