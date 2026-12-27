@@ -62,6 +62,26 @@ test("tool calls are counted and shown on request, or if there is nothing else",
 	await open("/ai", fakeAi([tool]), (play) => Effect.sync(() => expect(namesOf(play, "row", /execute_tool/)).toHaveLength(1)))
 })
 
+test("start times tick across a minute and a refresh updates a call even when its age stays the same", () => {
+	const boat = summary("boat", { startedAt: new Date(-58_000).toISOString() })
+	const calls = [boat]
+	return open("/ai", fakeAi(calls), (play) =>
+		Effect.gen(function* () {
+			const row = (name: RegExp) => play.expect(HtmlLocator.role("row", text(name)))
+			yield* TestClock.adjust("1 second")
+			yield* row(/boat/).toHaveText(/59s ago/)
+			yield* TestClock.adjust("1 second")
+			yield* row(/boat/).toHaveText(/1m ago/)
+			calls[0] = { ...boat, responsePreview: "At sea." }
+			calls.unshift(summary("ship", { startedAt: new Date(5000).toISOString() }))
+			yield* TestClock.adjust("3 seconds")
+			yield* row(/boat/).toHaveText(/At sea.*1m ago/s)
+			yield* row(/ship/).toHaveText(/just now/)
+			yield* TestClock.adjust("1 second")
+			yield* row(/ship/).toHaveText(/1s ago/)
+		}))
+})
+
 test("the list and a call each say that they load or failed, and a failed refresh keeps the list", () => {
 	const gate = Deferred.makeUnsafe<Response>()
 	let answer = (): Response | Effect.Effect<Response> => Deferred.await(gate)
