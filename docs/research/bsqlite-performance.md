@@ -75,7 +75,56 @@ Most of the gain came from choosing better indexes and reading fewer rows.
   32 queued keys at a time for simple recursive joins.
 - Retention copied entire records to evaluate filters on stored values.
 
+- An index that covers the query was read to its end, although `ORDER BY …
+  LIMIT`, `min` or `max` needed only its first entries. `EXISTS` collected
+  many matching entries before it looked at the first, and a comparison with
+  NULL read the whole table.
+
+## Reads over the API
+
+On 2026-12-27 we timed Botel's read routes with Blood 0.0.25. The server ran
+on a database of 16,000 spans, 16,000 logs and 16,000 metric points, with
+each shared library in turn. Each value is the median of 15 requests. The
+answers were equal except for the current time in metric series.
+
+| Route | bsqlite before | bsqlite now | SQLite in C |
+|---|---:|---:|---:|
+| `/api/services` | 45.8 ms | 17.3 ms | 1.5 ms |
+| `/api/ai/calls` with a text | 87.6 ms | 89.2 ms | 9.2 ms |
+| `/api/ai/stats` | 78.8 ms | 79.4 ms | 12.3 ms |
+| `/api/ai/calls` | 43.4 ms | 43.8 ms | 5.1 ms |
+| `/api/metrics/series` | 25.5 ms | 25.2 ms | 9.9 ms |
+| `/api/logs` by attribute | 24.4 ms | 24.0 ms | 4.7 ms |
+| `/api/traces/search` by attribute | 24.2 ms | 24.4 ms | 2.6 ms |
+| All 23 routes | 410 ms | 384 ms | 98 ms |
+
+These routes are further from C than the workloads above.
+
+## What upstream has
+
+We merged Blood's `bsqlite` at `4fb78423`, 73 commits after our import, into
+a copy of the fork on 2026-12-27 and did not keep the result.
+
+- Botel got no faster. All read routes took 404 ms, compared with 402 ms
+  before in the same run, and ingest and retention stayed the same. The fork
+  already has its own versions of what upstream made faster for our queries.
+- 14 more of the engine's tests failed. We looked at each failed assertion but
+  not further. Some count page reads or expect a certain plan, and one expects
+  a query to be refused that the fork can run.
+- Upstream now keeps the bound query of a prepared statement. The fork's fast
+  path for `min` and `max` clears the filter of that query, so the second run
+  of `SELECT min(period) … WHERE period > ?` ignored its condition. Whoever
+  merges this has to restore the filter in `read_extreme`.
+
+The merge also brings fixes that we don't have, such as the checks of WAL
+headers, recovery of an interrupted `PERSIST` journal and `REINDEX` of tables
+without a rowid. They are a reason to merge later. Speed is not.
+
 ## What is left
+
+- **`EXISTS` for each row of a CTE** reads all matching rows of the inner
+  table once. The planner decides before the CTE has rows, so it cannot know
+  that there are only a few. This is most of what `/api/services` still takes.
 
 - **Recursive queries in a column.** The AI call lists still plan complex
   recursive queries for each outer row, including those for the tool count
