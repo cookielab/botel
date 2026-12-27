@@ -1,4 +1,7 @@
+import { get, type IncomingMessage } from "node:http"
 import { DatabaseSync } from "node:sqlite"
+import { buffer } from "node:stream/consumers"
+import { gunzipSync } from "node:zlib"
 import { context, SpanKind, trace } from "@opentelemetry/api"
 import { OTLPLogExporter as JsonLogExporter } from "@opentelemetry/exporter-logs-otlp-http"
 import { OTLPLogExporter as ProtobufLogExporter } from "@opentelemetry/exporter-logs-otlp-proto"
@@ -113,6 +116,27 @@ test("the OpenTelemetry exporters give the same answers in JSON and protobuf, an
 	expect(answers.spanLogs.data).toEqual(answers.logs.data.slice(2))
 	expect(answers.spanLogs.data[0]).toMatchObject({ serviceName: "shop", scopeName: "cart", spanId, attributes: { ...text, replicas: "3" } })
 	expect(answers.logs.meta).toEqual({ limit: 100, lookback: "1h", returned: 3, truncated: false, nextCursor: expect.any(String) })
+})
+
+test("large remote log pages use gzip and decode to the same bytes as on loopback", async () => {
+	const botel = await startBotel(temporaryDatabase(), { BOTEL_TRUSTED_HOSTS: "botel.test" })
+	const traceId = "ab".repeat(16)
+	const spanId = "cd".repeat(8)
+	const logs = logsJson({ traceId, spanId, body: { stringValue: "failure\n".repeat(10_000) } })
+	expect((await post(botel, "/v1/logs", "application/json", logs)).status).toBe(200)
+
+	const local = await fetch(`${botel.url}/api/logs`, { headers: { "accept-encoding": "gzip" } })
+	expect(local.headers.get("content-encoding")).toBeNull()
+	const plain = Buffer.from(await local.arrayBuffer())
+	for (const path of ["/api/logs", "/api/logs/search", `/api/traces/${traceId}/logs`, `/api/spans/${spanId}/logs`]) {
+		const headers = { host: "botel.test", "accept-encoding": "gzip, deflate" }
+		const remote = await new Promise<IncomingMessage>((resolve, reject) => {
+			get(botel.url + path, { headers }, resolve).on("error", reject)
+		})
+		expect(remote.headers["content-encoding"]).toBe("gzip")
+		expect(remote.headers.vary).toBe("Accept-Encoding")
+		expect(gunzipSync(await buffer(remote)).equals(plain)).toBe(true)
+	}
 })
 
 test("accepts OTLP protobuf log payloads", async () => {

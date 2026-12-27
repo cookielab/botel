@@ -221,7 +221,7 @@ priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: 
         filter.attributes = attribute_filters(req)?
         if params.after("log") is .Some((time_ms, id)) && (try std.num.parse_i64(id)).ok() is .Some(number) { filter.after = .Some((time_ms, number)) }
         let found = provide { sqlite.Connection(reader(filter.max_bytes)), botel.telemetry.Statements } { botel.store.search_logs(filter, params.limit + 1)? }
-        http.Response.json(200, log_page(found, params))
+        negotiate_gzip(req, http.Response.json(200, log_page(found, params)))
     } catch {
         BadParameter { message } => failure(400, message),
         botel.store.TooLarge { message } => failure(TOO_LARGE, message),
@@ -355,7 +355,7 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
         }
     }
     fn trace(trace_id: str, req: http.Request) -> http.Response {
-        trace_response(req, get_trace(trace_id, max_bytes))
+        negotiate_gzip(req, get_trace(trace_id, max_bytes))
     }
     fn trace_spans(trace_id: str) -> http.Response { get_trace_spans(trace_id, max_bytes) }
     fn trace_logs(trace_id: str, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
