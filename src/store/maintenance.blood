@@ -159,11 +159,18 @@ priv fn delete_traces(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool nee
         ids.push(id.clone())
     }
     if ids.is_empty() { return false }
-    let chosen = sql"trace_id IN (SELECT value FROM json_each(${std.json.encode(ids)}))"
+    let chosen = std.json.encode(ids)
     sql.tx_write { mut tx =>
-        let _ = tx.exec(sql"DELETE FROM span_attributes WHERE $chosen")?
-        let _ = tx.exec(sql"DELETE FROM spans WHERE $chosen")?
-        let _ = tx.exec(sql"DELETE FROM trace_summaries WHERE $chosen")?
+        // With `trace_id IN (SELECT ...)`, bsqlite scans even the traces that stay.
+        // Look up each chosen trace in the index and delete by rowid.
+        for table in ["span_attributes", "spans", "trace_summaries"] {
+            let rows = sql.frag(table)
+            let _ = tx.exec(sql"
+                DELETE FROM $rows WHERE rowid IN (
+                    SELECT r.rowid FROM json_each($chosen) AS chosen CROSS JOIN $rows AS r ON r.trace_id = chosen.value
+                )
+            ")?
+        }
         count_deleted(tx, bytes)?
     }?
     true
