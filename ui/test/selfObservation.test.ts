@@ -49,11 +49,17 @@ test("a request to the API becomes a trace with its statements, without their va
 			"url.path": "/api/traces/search", "url.query": "service=secret-name&attr.tenant=secret-tenant", "user_agent.original": "test",
 		},
 	})
-	// With no matches the attribute probe falls back to the full trace search.
-	expect(statements.map(({ operationName }) => operationName).sort()).toEqual(["SELECT span_attributes", "SELECT trace_summaries"])
+	// The prefix and existence checks each return one scalar. Neither trace query finds a row.
+	expect(statements).toHaveLength(4)
+	expect(statements.map(({ operationName, tags }) => [operationName, tags["db.response.returned_rows"]])).toEqual(expect.arrayContaining([
+		["SELECT", "1"],
+		["SELECT span_attributes", "0"],
+		["SELECT span_attributes", "1"],
+		["SELECT trace_summaries", "0"],
+	]))
 	for (const { kind, depth, tags } of statements) {
 		expect([kind, depth]).toEqual(["client", 1])
-		expect(tags).toMatchObject({ "db.system.name": "sqlite", "db.query.text": expect.stringContaining("?"), "db.response.returned_rows": "0" })
+		expect(tags).toMatchObject({ "db.system.name": "sqlite", "db.query.text": expect.stringContaining("?") })
 		expect(tags["db.query.text"]).not.toContain("secret")
 	}
 })
