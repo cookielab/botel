@@ -65,12 +65,23 @@ test("the catalog clock waits for a changing label, follows a refresh and catche
 			yield* age("just now")
 			yield* TestClock.adjust("1 second")
 			yield* age("1s ago")
+			const visibility = (yield* TestHost.TestHost).visibility
+			const subscribe = visibility.subscribe
+			const removed = vi.fn()
+			vi.spyOn(visibility, "subscribe").mockImplementation((listener) => {
+				const stop = subscribe(listener)
+				return () => {
+					removed()
+					stop()
+				}
+			})
 			yield* TestHost.setVisible(false)
 			const hidden = ticks()
 			yield* TestClock.adjust("58 seconds")
 			expect(ticks()).toBe(hidden)
 			yield* TestHost.setVisible(true)
 			yield* age("59s ago")
+			expect(removed).toHaveBeenCalledOnce()
 			yield* TestClock.adjust("1 second")
 			yield* age("1m ago")
 		}))
