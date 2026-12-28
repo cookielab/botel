@@ -268,11 +268,16 @@ priv struct PointBudget {
 priv fn delete_point_batch(doomed: sql.Query, batch: i64, mut budget: PointBudget) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
         // Pages can send a metric for each series, which goes with it.
-        let metric_size = sql"iif(id > 0 OR EXISTS (SELECT 1 FROM metric_series o WHERE o.metric_id = s.metric_id AND o.id != s.id), 0, (SELECT ${sql.frag(METRIC_BYTES)} FROM metrics WHERE id = s.metric_id))"
-        // In the order of the key, all that go are next to each other.
+        let metric_size = sql"iif(EXISTS (SELECT 1 FROM metric_series o WHERE o.metric_id = s.metric_id AND o.id != s.id), 0, (SELECT ${sql.frag(METRIC_BYTES)} FROM metrics WHERE id = s.metric_id))"
+        let series_size = sql.frag(SERIES_BYTES)
+        // Check the sign before looking up the series. With the page queries nested in the service
+        // lookup, its cost in bsqlite grows with the number of earlier series.
         let points = tx.query_as<ChosenPoint>(sql"
             SELECT period, series_id, time_ms, variant, ${sql.frag(POINT_BYTES)} AS bytes,
-                coalesce((SELECT iif(last_period > period, 0, ${sql.frag(SERIES_BYTES)} + $metric_size) FROM metric_series s WHERE id = series_id), 0) AS series_bytes
+                coalesce(iif(series_id > 0,
+                    (SELECT iif(last_period > period, 0, $series_size) FROM metric_series WHERE id = series_id),
+                    (SELECT iif(last_period > period, 0, $series_size + $metric_size) FROM metric_series s WHERE id = series_id)
+                ), 0) AS series_bytes
             FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT $batch
         ")?
         let count: u64 = 0
