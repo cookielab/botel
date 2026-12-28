@@ -230,6 +230,17 @@ priv fn query_traces(filter: TraceFilter, limit: u64, now_ms: i64) -> Vec<Summar
             ) WHERE possible $order LIMIT $limit
         ".query_as<SummaryRow>()?
         if rows.len() == limit && rows.all({ row => row.span_count <= max_spans }) { return rows }
+        if rare_attribute(filter.attributes)? is .Some(matches) {
+            // Recheck every attribute on the same span, including the full value of the indexed prefix.
+            let same_span = has_attributes(filter.attributes, sql"SELECT 1 FROM span_attributes a WHERE ${sql.frag(OF_SPAN)}")
+            // IN counts each trace once. Using row IDs avoids a walk through the time index.
+            let summary = sql"SELECT rowid FROM trace_summaries WHERE trace_id = spans.trace_id"
+            let ids = sql"SELECT ($summary) FROM (SELECT trace_id, span_id $matches) spans WHERE $same_span"
+            return sql"
+                SELECT ${sql.frag(SUMMARY_ROW)} FROM trace_summaries
+                WHERE rowid IN ($ids) AND ${in_trace_columns(filter, now_ms)} $order LIMIT $limit
+            ".query_as<SummaryRow>()?
+        }
     }
     sql"SELECT ${sql.frag(SUMMARY_ROW)} FROM trace_summaries ${where_traces(filter, now_ms)} $order LIMIT $limit".query_as<SummaryRow>()?
 }
@@ -438,14 +449,20 @@ priv fn operation_page(query: str, columns: sql.Query, limit: u64) -> Option<str
     ".scalar<Option<str>>()?
 }
 
-/// A JSON list of candidate row IDs if the first exact attribute has a rare prefix.
-priv fn few_span_ids(attributes: botel.AttributeFilters) -> Option<str> needs { sql.Db } fails { sql.Error } {
+/// Candidate spans when the first exact attribute has a rare prefix.
+priv fn rare_attribute(attributes: botel.AttributeFilters) -> Option<sql.Query> needs { sql.Db } fails { sql.Error } {
     let .Some(pair) = attributes.exact.get_view(0) else { return .None }
     // Binding the prefix lets the database seek by both parts of the index.
     let prefix = sql"SELECT substr(${pair.1}, 1, 64)".scalar<str>()?
     let matches = sql"FROM span_attributes a WHERE key = ${pair.0} AND substr(value, 1, 64) = $prefix"
-    // As for logs, give up at 256 matches, before looking up any spans.
+    // As for logs, give up at 256 matches, before looking up any spans or traces.
     if sql"SELECT EXISTS(SELECT 1 $matches LIMIT 1 OFFSET 255)".scalar<u64>()? != 0 { return .None }
+    .Some(matches)
+}
+
+/// A JSON list of candidate row IDs if the first exact attribute has a rare prefix.
+priv fn few_span_ids(attributes: botel.AttributeFilters) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(matches) = rare_attribute(attributes)? else { return .None }
     let span = sql"SELECT rowid FROM spans WHERE ${sql.frag(OF_SPAN)}"
     .Some(sql"SELECT json_group_array(($span)) $matches".scalar<str>()?)
 }
