@@ -81,6 +81,32 @@ priv fn check_summaries() needs { sql.Db, std.test.Asserts } fails { sql.Error }
     ".scalar<i64>()? == 0
 }
 
+test "a batch of roots can include a trace whose summary was lost" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let page = own_span("page", 0, true)?
+            page.service_name = "web\0extra"
+            page.spans[0].operation_name = "load\0extra"
+            page.spans[0].end_ms = 0
+            page.spans[0].failed = true
+            let skewed = own_span("other", 1, false)?
+            skewed.spans[0].end_ms = NOW
+            assert ingest_spans([page, skewed])? == 2
+            check_summaries()?
+
+            sql.exec_script("DELETE FROM trace_summaries WHERE trace_id = 'page'")?
+            let _ = ingest("api", [
+                span_json("fresh", "a", "", "root", 0, 7, ""),
+                span_json("page", "b", "", "another", 0, 4, ""),
+            ])?
+            check_summaries()?
+        }
+    }
+}
+
 test "appending children gives the same summaries as reading every span" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

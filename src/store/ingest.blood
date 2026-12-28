@@ -189,6 +189,27 @@ priv fn write_summary(tx: sql.Tx, trace_id: str) needs { sql.Db } fails { sql.Er
     ")?
 }
 
+/// With one span per trace in the request, first check that all landed as roots above the old
+/// maximum rowid. Then the IDs and new rows are in the same order, even across resources.
+priv fn summarize_singletons(tx: sql.Tx, ids: [str], last_span: i64) -> u64 needs { sql.Db } fails { sql.Error } {
+    if tx.scalar<u64>(sql"SELECT count(*) FROM spans WHERE rowid > $last_span AND parent_span_id IS NULL")? != ids.len() { return 0 }
+    // Stop at the first trace with older spans. Even a missing summary would not prove it new.
+    let fresh: u64 = 0
+    for id in ids {
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM spans WHERE trace_id = $id AND rowid <= $last_span LIMIT 1")?.is_some() { break }
+        fresh += 1
+    }
+    if fresh == 0 { return 0 }
+    // Like of_root, substr stops at the first NUL.
+    let _ = tx.exec(sql"
+        INSERT OR REPLACE INTO trace_summaries (${sql.frag(SUMMARY_COLUMNS)})
+        SELECT trace_id, substr(service_name, 1), substr(operation_name, 1), start_time_ms,
+            max(start_time_ms, end_time_ms), end_time_ms <= 0, duration_ms, 1, status = 'error', page_bytes
+        FROM spans WHERE rowid > $last_span ORDER BY rowid LIMIT $fresh
+    ")?
+    fresh
+}
+
 /// Any existing root fixes both names, even if several roots tie. Try the first parent, then
 /// the first span in trace time order. If neither is a root, rebuild rather than search further.
 /// COUNT skips NULL parents, so a root, a duplicate or an ignored insert forces a rebuild too.
@@ -281,10 +302,11 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
         let _ = tx.exec(sql"${sql.frag(INDEX_OPERATIONS)} $last_span")?
         let _ = tx.exec(sql"${sql.frag(INDEX_ATTRIBUTES)} $last_attribute")?
         let ids = traces.keys_view()
+        let done = if !deleted && count > 1 && ids.len() == count { summarize_singletons(tx, ids, last_span)? } else { 0 }
         let batches = traces.values_view()
         // Each attempt scans the new rows. Bound the number of scans even for many interleaved traces.
         let attempts: u64 = 0
-        for i in 0..ids.len() {
+        for i in done..ids.len() {
             if !deleted && attempts < 8 && batches[i].parent is .Some(id) {
                 attempts += 1
                 if append_summary(tx, ids[i], id, last_span, batches[i].count, count)? { continue }
