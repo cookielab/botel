@@ -1,8 +1,9 @@
 import { Clock, Effect, Layer, Option, Schema, Stream } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Command, Component, Head, Query, Router, Subscription, UiSchema } from "effect/ui"
+import { Command, Component, Head, Router, Subscription, UiSchema } from "effect/ui"
 import { Html, HtmlCommand } from "effect/ui/html"
 import { BotelClient, GetMetricSeries, isRefusal, ListMetricAttributes, ListMetrics, ListServices } from "../client.ts"
+import { visibleTime } from "../clock.ts"
 import { MetricChart } from "../components/MetricChart.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, explain, isPlain, Loaded, Notice, Refresh, TextButton } from "../components/shared.ts"
@@ -43,19 +44,7 @@ const tickAt = (at: number) => Stream.fromEffect(Effect.gen(function* () {
 		yield* Effect.sleep(at - now)
 		now = yield* Clock.currentTimeMillis
 	}
-	const visibility = yield* Query.Visibility
-	if (!visibility.get()) {
-		yield* Effect.callback<void>((resume) => {
-			const unsubscribe = visibility.subscribe((visible) => {
-				if (!visible) return
-				unsubscribe()
-				resume(Effect.void)
-			})
-			return Effect.sync(unsubscribe)
-		})
-		now = yield* Clock.currentTimeMillis
-	}
-	return MetricsPageMessage.Ticked({ now })
+	return MetricsPageMessage.Ticked({ now: yield* visibleTime })
 }))
 
 /** Where the focus goes when the link that had it goes away with its filter or chart. */

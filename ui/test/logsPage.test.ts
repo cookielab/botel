@@ -123,6 +123,9 @@ test("a hidden poll waits for visibility once and releases its listener on retur
 			yield* TestClock.adjust("5 seconds")
 			expect(waiting).toBe(1)
 			yield* follow(play, "Traces")
+			// The Traces clock now waits for its first tick. Leaving it cancels that wait too.
+			expect(waiting).toBe(1)
+			yield* follow(play, "API reference")
 			expect(waiting).toBe(0)
 			yield* TestHost.setVisible(true)
 			yield* TestHost.settle

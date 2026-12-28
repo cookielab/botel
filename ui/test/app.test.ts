@@ -2,7 +2,7 @@ import { Deferred, Effect, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { Router } from "effect/ui"
 import { HtmlLocator } from "effect/ui/html/testing"
-import { Locator } from "effect/ui/testing"
+import { Locator, TestHost } from "effect/ui/testing"
 import { expect, test } from "vitest"
 import { TraceItem, type TraceSpanItem } from "../src/domain.ts"
 import { type Answer, busy, fakeServer as emptyServer, follow, heading, list, open, text } from "./fakeServer.ts"
@@ -64,6 +64,28 @@ test("a trace ticks past a minute and shows its final duration before the next m
 			yield* TestClock.adjust("3 seconds")
 			yield* row.toHaveText(/1\.50s.*1m ago/s)
 			yield* play.expect(Locator.text("running")).toBeAbsent()
+		}))
+})
+
+test("a hidden trace keeps its age until the tab returns, even if the refresh fails", () => {
+	const item = { ...summary("t1", "shop", "GET /cart"), startedAt: new Date(-10_000).toISOString() }
+	let failed = false
+	const server = fakeServer({ "/api/traces": () => (failed ? new Response("", { status: 400 }) : Response.json(list([item]))) })
+	return open("/traces", server, (play) =>
+		Effect.gen(function* () {
+			const row = play.expect(HtmlLocator.role("row", text(/GET \/cart/)))
+			yield* TestClock.adjust("1 second")
+			yield* row.toHaveText(/11s ago/)
+			yield* TestHost.setVisible(false)
+			yield* TestClock.adjust("6 seconds")
+			yield* row.toHaveText(/11s ago/)
+
+			failed = true
+			yield* TestHost.setVisible(true)
+			yield* play.expect(Locator.text("This is the last answer")).toExist()
+			yield* row.toHaveText(/17s ago/)
+			yield* TestClock.adjust("1 second")
+			yield* row.toHaveText(/18s ago/)
 		}))
 })
 

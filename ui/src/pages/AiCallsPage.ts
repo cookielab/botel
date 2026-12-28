@@ -1,8 +1,9 @@
-import { Clock, Layer, Schema, Stream } from "effect"
+import { Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Command, Component, Head, Router, Subscription, UiSchema } from "effect/ui"
+import { Command, Component, Head, Router, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, ListAiCalls, ListAiGroups, ListServices } from "../client.ts"
+import { listClock } from "../clock.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, ErrorSign, isToolCall, Loaded, Notice, Refresh, TextButton, visible } from "../components/shared.ts"
 import type { AiCallSummary, StatsItem } from "../domain.ts"
@@ -89,9 +90,7 @@ const AiCallsPageNoDeps = Html.component({
 			Ticked: ({ now }) => ({ now }),
 		})
 	},
-	subscriptions: () => [
-		Subscription.make("clock", Stream.tick("1 second").pipe(Stream.mapEffect(() => Clock.currentTimeMillis), Stream.map((now) => AiCallsPageMessage.Ticked({ now })))),
-	],
+	subscriptions: () => [listClock(AiCallsPageMessage.Ticked)],
 	head: ({ props }) => [Head.title(props.route.search.service === undefined ? "AI calls" : `AI calls of ${clip(props.route.search.service)}`)],
 	view: (h, { now }) => {
 		const { search } = h.props.route

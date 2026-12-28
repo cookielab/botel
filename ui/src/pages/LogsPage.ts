@@ -1,8 +1,9 @@
 import { Clock, Effect, Layer, Option, Schema, Stream } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Command, Component, Head, Query, Router, Subscription, UiSchema } from "effect/ui"
+import { Command, Component, Head, Router, Subscription, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, ListLogs, ListServices } from "../client.ts"
+import { waitUntilVisible } from "../clock.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { Attributes, Chevron, clip, explain, Loaded, LongText, Notice, Refresh, RefreshLogs, Severity, TextButton } from "../components/shared.ts"
 import type { LogItem } from "../domain.ts"
@@ -21,23 +22,11 @@ const LogsPageMessage = UiSchema.TaggedEnum({
 	ClickedRefresh: {},
 })
 
-/** Until somebody sees the page. */
-const seen = Effect.flatMap(Query.Visibility, (visibility) =>
-	Effect.callback<void>((resume) => {
-		if (visibility.get()) return resume(Effect.void)
-		const unsubscribe = visibility.subscribe((isVisible) => {
-			if (!isVisible) return
-			unsubscribe()
-			resume(Effect.void)
-		})
-		return Effect.sync(unsubscribe)
-	}))
-
 /** Waits until the answer from the time `at` is `pause` old, or for a `pause` if there is none, and then as long between two rounds. */
 const rounds = ([at, pause]: readonly [at: number | null, pause: number]) =>
 	Stream.fromEffect(Effect.flatMap(Clock.currentTimeMillis, (now) => Effect.sleep(at === null ? pause : Math.max(0, at + pause - now)))).pipe(
 		Stream.concat(Stream.tick(pause).pipe(Stream.drop(1))),
-		Stream.mapEffect(() => seen),
+		Stream.mapEffect(() => waitUntilVisible),
 		Stream.map(() => LogsPageMessage.Waited()),
 	)
 
