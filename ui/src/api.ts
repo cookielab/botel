@@ -450,6 +450,14 @@ export const BotelHttpApi = HttpApi.make("BotelTelemetry")
 					.annotate(OpenApi.Summary, "List groups of errors")
 					.annotate(OpenApi.Description, "Returns the errors that Sentry SDKs have sent, grouped by the fingerprint that the application set, else by type and stack, else by message. The group with the latest error comes first, and shows what that one has. Groups belong to one service."),
 
+				HttpApiEndpoint.get("errorServices", "/api/errors/services", {
+					query: { lookback: DayLookbackParam, limit: LimitParam },
+					success: ServiceList,
+					error: [BadRequest, TooLarge],
+				})
+					.annotate(OpenApi.Summary, "List services of error groups")
+					.annotate(OpenApi.Description, "Returns distinct service names from the latest groups in /api/errors. The limit applies to groups before taking distinct names."),
+
 				HttpApiEndpoint.get("errorEvents", "/api/errors/events", {
 					query: {
 						service: ServiceParam,

@@ -29,6 +29,7 @@ const three = {
 
 test("the list shows what, where, how often and by whom, and service and time go to the address and the server", () => {
 	const server = fakeServer({
+		"/api/errors/services": () => Response.json({ data: ["shop"] }),
 		"/api/errors": () => Response.json(list([group("a", { unhandledCount: 2, pageOrigin: "http://localhost:5173" }), group("b", { type: null, value: "queue is long", culprit: null, level: "warning" }), group("c", { unhandledCount: 3 })])),
 	})
 	return open("/errors", server, (play, address) =>
@@ -44,8 +45,9 @@ test("the list shows what, where, how often and by whom, and service and time go
 			expect(play.root.head().title).toBe("Errors of shop - Botel")
 			yield* follow(play, "All")
 			const asked = server.asked.filter(({ pathname }) => pathname === "/api/errors").map(({ searchParams }) => `${searchParams.get("service")} ${searchParams.get("lookback")}`)
-			// Those of all services are for the services beside the list.
-			expect(asked).toEqual(["null 1d", "shop 1d", "shop 7d", "null 7d", "shop 36500d", "null 36500d"])
+			expect(asked).toEqual(["null 1d", "shop 1d", "shop 7d", "shop 36500d"])
+			const services = server.asked.filter(({ pathname }) => pathname === "/api/errors/services")
+			expect(services.map(({ searchParams }) => Object.fromEntries(searchParams))).toEqual([{ lookback: "7d", limit: "500" }, { lookback: "36500d", limit: "500" }])
 		}))
 })
 
@@ -216,13 +218,20 @@ test("a trace that arrives after its error is linked without a refresh", () => {
 })
 
 test("services beside the list are those of the time that is shown", () => {
-	const server = fakeServer({ "/api/errors": ({ searchParams }) => Response.json(list([group("a"), ...(searchParams.get("lookback") === "7d" ? [group("b", { serviceName: "cron" })] : [])].filter(({ serviceName }) => [null, serviceName].includes(searchParams.get("service"))))) })
+	const server = fakeServer({
+		"/api/errors/services": () => Response.json({ data: ["shop", "cron"] }),
+		"/api/errors": ({ searchParams }) => Response.json(list([group("a"), group("b", { serviceName: "cron" })].filter(({ serviceName }) => [null, serviceName].includes(searchParams.get("service"))))),
+	})
 	return open("/errors?service=shop", server, (play) =>
 		Effect.gen(function* () {
 			yield* play.expect(button("cron")).toBeAbsent()
 			yield* follow(play, "7 days")
 			yield* follow(play, "cron")
 			yield* play.expect(HtmlLocator.role("row", text(/no user in b/))).toExist()
+			yield* follow(play, "All services")
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(button("cron")).toExist()
+			expect(server.requests["/api/errors/services"]).toBe(1)
 		}))
 })
 

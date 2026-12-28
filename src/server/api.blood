@@ -85,6 +85,10 @@ pub service Api {
     @http.query_params(service, group_id: "groupId", limit, lookback)
     fn errors(service: Option<str>, group_id: Option<str>, limit: Option<str>, lookback: Option<str>) -> http.Response
 
+    @http.get(path: "/api/errors/services", body_plan: .Worker)
+    @http.query_params(limit, lookback)
+    fn error_services(limit: Option<str>, lookback: Option<str>) -> http.Response
+
     @http.get(path: "/api/errors/events", body_plan: .Worker)
     @http.query_params(service, group_id: "groupId", trace_id: "traceId", span_id: "spanId", limit, lookback, cursor)
     fn error_events(service: Option<str>, group_id: Option<str>, trace_id: Option<str>, span_id: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>) -> http.Response
@@ -468,6 +472,18 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
                 botel.store.list_error_groups(params.since(now_ms()), wanted(service), wanted(group_id), params.limit + 1)?
             }
             http.Response.json(200, page(found, params) { _ => .None })
+        } catch {
+            BadParameter { message } => failure(400, message),
+            error => database_failure(error),
+        }
+    }
+    fn error_services(limit: Option<str>, lookback: Option<str>) -> http.Response {
+        try {
+            let params = list_params(ERROR_LIST, limit, lookback, .None)?
+            let data = provide { sqlite.Connection(reader(max_bytes)), botel.telemetry.Statements } {
+                botel.store.error_services(params.since(now_ms()), params.limit)?
+            }
+            http.Response.json(200, Data { data })
         } catch {
             BadParameter { message } => failure(400, message),
             error => database_failure(error),
