@@ -399,6 +399,36 @@ test "a span that ends before it starts has ended and took no time" {
     }
 }
 
+test "each AI key alone makes its span or resource text searchable" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                for key in botel.AI_KEYS {
+                    let direct = own_span(key, 0, false)?
+                    direct.spans[0].attributes.insert(key.clone(), "direct")
+                    assert ingest_spans([direct])? == 1
+                    let shared = own_span(key, 1, false)?
+                    shared.attributes.insert(key.clone(), "shared")
+                    assert ingest_spans([own_span(key, 2, false)?, shared])? == 2
+                }
+                let plain = own_span("plain", 0, false)?
+                plain.spans[0].attributes.insert("ai.prompt\u{0}suffix", "ignored")
+                plain.attributes.insert("ai.prómpt", "ignored")
+                assert ingest_spans([plain])? == 1
+            }
+            let count = botel.AI_KEYS.len().to_i64()
+            assert found("direct")? == [0, 0, count]
+            assert found("shared")? == [0, 0, count]
+            assert found("ignored")? == [0, 0, 0]
+            check_integrity()?
+        }
+    }
+}
+
 test "a span sent again is found by its new text only" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

@@ -246,8 +246,12 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
     let count: u64 = 0
     // Of a span that comes twice, the last one counts.
     let last: std.SecureMap<str, u64> = std.SecureMap.new()?
+    // Only a batch with a possible AI text needs to scan the new attribute rows.
+    let has_ai = false
     for resource in resources {
+        if !has_ai && !resource.spans.is_empty() { has_ai = botel.is_ai_span(resource.attributes.keys_view()) }
         for span in resource.spans {
+            if !has_ai { has_ai = botel.is_ai_span(span.attributes.keys_view()) }
             let i = traces.ensure_str(span.trace_id, TraceBatch {})
             let batches = traces.values_view_mut()
             if batches[i].count == 0 || span.parent_span_id.is_none() { batches[i].parent = span.parent_span_id.clone() }
@@ -265,7 +269,9 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
             }
         }
         let last_span = tx.scalar<i64>(sql"SELECT coalesce(max(rowid), 0) FROM spans")?
-        let last_attribute = tx.scalar<i64>(sql"SELECT coalesce(max(rowid), 0) FROM span_attributes")?
+        let last_attribute: Option<i64> = if has_ai {
+            .Some(tx.scalar<i64>(sql"SELECT coalesce(max(rowid), 0) FROM span_attributes")?)
+        } else { .None }
         let position: u64 = 0
         let inserted = false
         for resource in resources {
@@ -279,7 +285,9 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
         }
         if !deleted && !inserted { return }
         let _ = tx.exec(sql"${sql.frag(INDEX_OPERATIONS)} $last_span")?
-        let _ = tx.exec(sql"${sql.frag(INDEX_ATTRIBUTES)} $last_attribute")?
+        if last_attribute is .Some(rowid) {
+            let _ = tx.exec(sql"${sql.frag(INDEX_ATTRIBUTES)} $rowid")?
+        }
         let ids = traces.keys_view()
         let batches = traces.values_view()
         // Each attempt scans the new rows. Bound the number of scans even for many interleaved traces.
