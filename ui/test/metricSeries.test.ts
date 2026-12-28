@@ -5,11 +5,11 @@ import { AggregationTemporality, MeterProvider, PeriodicExportingMetricReader } 
 import { OTLPMetricExporter as JsonMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http"
 import { OTLPMetricExporter as ProtobufMetricExporter } from "@opentelemetry/exporter-metrics-otlp-proto"
 import { resourceFromAttributes } from "@opentelemetry/resources"
-import { Effect, Layer, Metric } from "effect"
+import { Effect, Layer, Metric, Schema } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { Otlp, OtlpSerialization } from "effect/observability"
 import { expect, test } from "vitest"
-import type { MetricGroup } from "../src/domain.ts"
+import { MetricGroup } from "../src/domain.ts"
 import { runBotel, startBotel, temporaryDatabase } from "./botel.ts"
 
 const run = Effect.runPromise
@@ -19,6 +19,17 @@ const totals = (groups: ReadonlyArray<MetricGroup>) => Object.fromEntries(groups
 
 /** What the steps have together, which is the total again. */
 const summed = (group: MetricGroup, field: "increase" | "count") => group.points.reduce((sum, point) => sum + (point[field] ?? 0), 0)
+
+test("metric points distinguish missing statistics from invalid JSON numbers", () => {
+	const decode = Schema.decodeUnknownSync(Schema.toCodecJson(MetricGroup.fields.points))
+	const time = "2026-01-01T00:00:00Z"
+	expect(decode([{ time, last: 0, average: -1.5, extra: 1 }, { time, max: "Infinity" }])).toStrictEqual([
+		{ time, last: 0, average: -1.5 }, { time, max: Infinity },
+	])
+	for (const average of [null, undefined, "1", Infinity]) {
+		expect(() => decode([{ time }, { time, average }])).toThrow('[1]["average"]')
+	}
+})
 
 test.each([
 	// When it shuts down, the SDK sends the last value of a cumulative gauge again.
