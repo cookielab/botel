@@ -2068,6 +2068,27 @@ priv fn assert_fts5_ids(
     }
 }
 
+test "fts5: intersect complete prefix lists within a rowid window before slicing" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/prefix.db", "/")?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(body)")?
+        fts_t_exec(mut db, "INSERT INTO f(rowid, body) VALUES (1, 'check pay'), (2, 'checkout'), (3, 'payment'), (4, 'check pay'), (7, 'check pay'), (99, 'checkout check payment paid'), (100, 'check pay')")?
+        fts_t_exec(mut db, "DELETE FROM f WHERE rowid IN (4, 7)")?
+        fts_t_exec(mut db, "INSERT INTO f(rowid, body) VALUES (4, 'check'), (7, 'payment checkout')")?
+
+        let sql = "SELECT rowid FROM f WHERE f MATCH 'che* AND pa*' AND rowid BETWEEN 2 AND 99"
+        assert_fts5_ids(mut db, sql, [], [7, 99])?
+        assert_fts5_ids(mut db, "$sql LIMIT 1", [], [7])?
+        assert_fts5_ids(mut db, "$sql LIMIT 1 OFFSET 1", [], [99])?
+        assert_fts5_ids(mut db, "$sql ORDER BY rowid DESC LIMIT 1", [], [99])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'pa* AND che* AND pai*' AND rowid BETWEEN 99 AND 99", [], [99])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'che* AND pa*' AND rowid BETWEEN 2 AND 4", [], [])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'che* AND pa*' AND rowid NOT BETWEEN 2 AND 99", [], [1, 100])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'che* AND pa*' AND rowid BETWEEN 1 AND 9223372036854775807", [], [1, 7, 99, 100])?
+    }
+}
+
 test "fts5: bounded single-token and prefix MATCH preserves merge semantics across segments" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/lim.db", "/")?

@@ -113,11 +113,19 @@ priv fn fts_prepare_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope,
             if src.on is .Some(oe) {
                 let _ = fts_collect_rowid_preds(q, src_i, ft, oe, 0, mut key_budget, mut preds)
             }
-            plans[pi].rowid_preds = move preds
-            if has_con && all_pushed && q.sources.len() == 1 && src.on is .None && q.agg_args.len() == 0 && !has_win(q) &&
+            let simple = has_con && all_pushed && q.sources.len() == 1 && src.on is .None && q.agg_args.len() == 0 && !has_win(q) &&
                 !q.distinct && q.group_by.len() == 0 && q.group_ord.len() == 0 &&
                 q.having is .None && q.bad_limit is .None && !q.bad_limit_zero &&
-                q.skip_proj == 0 && (q.limit is .Some || q.offset > 0) {
+                q.skip_proj == 0
+            // Bound each prefix by the whole interval, never by LIMIT. The only
+            // common rowid may be last in one of the lists. Positive endpoints
+            // make the subtraction safe even at the largest rowid.
+            if simple && !has_bm25 && !plans[pi].need_cols.contains(true) && preds.len() == 1 &&
+                preds[0] is .Between(.Int(lo), .Int(hi), false) && lo > 0 && hi >= lo && hi - lo < 16_384 {
+                plans[pi].prefix_window = .Some((hi - lo + 1).to_u64())
+            }
+            plans[pi].rowid_preds = move preds
+            if simple && (q.limit is .Some || q.offset > 0) {
                 let slice_desc: Option<bool> = if q.order.len() == 0 {
                     .Some(false)
                 } else {
@@ -851,19 +859,17 @@ priv fn fts_source_relation(mut p: Pager, s: Schema, env: Scope, fi: u64, src_id
     let fp = env.fts_plans[pidx]
     // env.retained already includes env.fts_plans[0].query_retained for this query's lifetime.
     let qpool = env.fts_plans[0].queries.view_of()
-    let eval_preds: [FtsRowidPred] = []
     let asc_cap: Option<u64> = .None
     if fp.rowid_slice is .Some((skip, .Some(lim), false)) {
         // Keep external-content schema validation intact when rowid predicates
         // could turn a non-empty MATCH into an empty result, and request at
         // least one rowid for LIMIT 0 for the same reason.
         if lim <= std.u64.MAX - skip && !(any_col && (ft.content is .External) && fp.rowid_preds.len() > 0) {
-            eval_preds = fp.rowid_preds.view_of()
             asc_cap = .Some(if lim == 0 { 1u64 } else { skip + lim })
         }
     }
     let mode: FtsPhraseMode = if need_bm25 { .Positions } else { .Rowids }
-    let matched = fts_eval_constraints(mut p, s, ft, fp.constraints.view_of(), qpool, env.retained, eval_preds, asc_cap, mode)?
+    let matched = fts_eval_constraints(mut p, s, ft, fp, qpool, env.retained, asc_cap, mode)?
     let FtsMatchResult { ids, bm25, bm25_retained } = move matched
     if ids.len() == 0 { return rel }
     let attach_base = env.retained
