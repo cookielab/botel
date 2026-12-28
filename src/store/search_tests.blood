@@ -45,6 +45,7 @@ test "trace attributes pick one span and page past ties and gaps in start order"
             let both = with_attributes([("tenant", "acme"), ("region", "us-east")])
             let _ = ingest("api", [
                 span_json("a", "s", "", "op", 50, 60, both),
+                span_json("a", "child", "s", "op", 51, 52, both),
                 span_json("b", "s", "", "op", 50, 60, both),
                 span_json("split", "s", "", "op", 50, 60, with_attributes([("tenant", "acme")])),
                 span_json("split", "child", "s", "op", 51, 52, with_attributes([("region", "us-east")])),
@@ -58,6 +59,9 @@ test "trace attributes pick one span and page past ties and gaps in start order"
                 since_ms: 0, service: .Some("api"), status: .Some(.Ok),
                 attributes: having([("tenant", "acme")], [("region", "EAST")]),
             }
+            // Count a once despite two matching spans, and exclude split. The durations are 10, 10 and 1.
+            assert stats("operation", .AverageDuration, filter)? == ["op 7.0 3"]
+            assert stats("operation", .P95Duration, filter)? == ["op 10.0 3"]
             assert [t.trace_id.clone() for t in search_traces(filter, 2, NOW)?] == ["b", "a"]
             filter.after = .Some((NOW + 50, "b"))
             assert [t.trace_id.clone() for t in search_traces(filter, 1, NOW)?] == ["a"]

@@ -601,6 +601,30 @@ pub fn TraceAggregate.parse(name: str) -> Option<TraceAggregate> {
     }
 }
 
+/// Check attributes per trace when the time or service index narrows the search to a few spans.
+priv fn where_trace_stats(filter: TraceFilter, group_by: str, now_ms: i64) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    let keys = filter.attributes.exact.len() + filter.attributes.contains.len()
+    if keys == 0 || filter.operation.is_some() || filter.ai_text.is_some() || group_by.starts_with("attr.") {
+        return where_traces(filter, now_ms)
+    }
+    // A single rare key is already cheap to read from the attribute index. With several filters
+    // even one common key can make the intersection expensive.
+    if keys == 1 {
+        let key = if filter.attributes.exact.is_empty() { filter.attributes.contains[0].0.clone() } else { filter.attributes.exact[0].0.clone() }
+        if sql"SELECT EXISTS(SELECT 1 FROM span_attributes WHERE key = $key LIMIT 1 OFFSET 255)".scalar<u64>()? == 0 {
+            return where_traces(filter, now_ms)
+        }
+    }
+    // Keep status and duration out of the probe so even a miss reads at most 257 summaries.
+    let scope = in_trace_columns(TraceFilter { since_ms: filter.since_ms, service: filter.service.clone() }, now_ms)
+    let small = sql"
+        SELECT count(*) <= 256 AND coalesce(sum(span_count), 0) <= 1024
+        FROM (SELECT span_count FROM trace_summaries WHERE $scope LIMIT 257)
+    ".scalar<u64>()?
+    if small == 0 { return where_traces(filter, now_ms) }
+    sql.where_all([in_trace_columns(filter, now_ms), trace_has_attributes(filter.attributes)])
+}
+
 /// The highest values of `aggregate` over groups of traces. `group_by` is `service`, `operation`, `status` or
 /// `attr.<key>`, and anything else puts all traces into the group `unknown`.
 pub fn trace_stats(filter: TraceFilter, group_by: str, aggregate: TraceAggregate, limit: u64, now_ms: i64) -> Vec<botel.Stat> needs { sql.Db } fails { sql.Error } {
@@ -620,5 +644,5 @@ pub fn trace_stats(filter: TraceFilter, group_by: str, aggregate: TraceAggregate
         .P95Duration => (trace_duration(now_ms), .P95),
         .ErrorRate => (sql"error_count > 0", .Average),
     }
-    reduce_groups(sql"SELECT $group AS name, $amount AS amount FROM trace_summaries ${where_traces(filter, now_ms)}", reduction, limit)?
+    reduce_groups(sql"SELECT $group AS name, $amount AS amount FROM trace_summaries ${where_trace_stats(filter, group_by, now_ms)?}", reduction, limit)?
 }
