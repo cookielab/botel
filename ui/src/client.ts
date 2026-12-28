@@ -1,5 +1,5 @@
 import { Context, Effect, Exit, Fiber, Layer, Option, Schedule, Schema, Semaphore } from "effect"
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { HttpApiClient, HttpApiClientError } from "effect/http-api"
 import { AsyncResult } from "effect/reactivity"
 import { Query, UiHttpApi } from "effect/ui"
@@ -163,6 +163,9 @@ export class ListGroupErrors extends Query.InfiniteService<ListGroupErrors>()("L
 }
 
 const Logs = UiHttpApi.schemas({ api: BotelHttpApi, group: "telemetry", endpoint: "logs" })
+const decodeLogs = HttpApiClient.decodeResponse(BotelHttpApi, { group: "telemetry", endpoint: "logs" })
+const LOG_PAGE = "x-botel-log-page"
+const logRequest = { mode: "same-origin", cache: "no-store" } as const
 
 /** The newest logs that match, a hundred at a time. */
 export class ListLogs extends Query.InfiniteService<ListLogs>()("ListLogs", {
@@ -177,10 +180,31 @@ export class ListLogs extends Query.InfiniteService<ListLogs>()("ListLogs", {
 	staleTime: "Infinity",
 }) {
 	static readonly layer = this.toLayer(
-		Effect.map(BotelClient, ({ telemetry }) => (filters, cursor) =>
-			HttpApiClientError.wrap(
-				telemetry.logs({ query: { ...defined(filters), ...(Option.isSome(cursor) ? { cursor: cursor.value } : {}), limit: 100, lookback: "1d" } }),
-			)),
+		Effect.map(BotelClient, ({ telemetry }) => {
+			// A validator lives only as long as its decoded page. The query owns the logs.
+			const validators = new WeakMap<typeof Logs.success.Type, string>()
+			return (filters, cursor) => HttpApiClientError.wrap(Effect.gen(function* () {
+				const query = { ...defined(filters), limit: 100, lookback: "1d" }
+				if (Option.isSome(cursor)) return yield* telemetry.logs({ query: { ...query, cursor: cursor.value } })
+
+				const held = Option.getOrUndefined(AsyncResult.value(yield* ListLogs.peek(filters)))
+				const current = held?.length === 1 ? held[0] : undefined
+				const previous = current && validators.get(current)
+				const response = yield* telemetry.logs({ query, responseMode: "response-only" }).pipe(
+					Effect.provideService(FetchHttpClient.RequestInit, { ...logRequest, headers: { [LOG_PAGE]: previous ?? "new" } }),
+				)
+				const page = response.headers[LOG_PAGE]
+				if (response.status === 204) {
+					if (current && previous && page === previous) return current
+					// A proxy may have removed the validator. Ask once for the full page.
+					return yield* telemetry.logs({ query }).pipe(Effect.provideService(FetchHttpClient.RequestInit, logRequest))
+				}
+
+				const result = yield* decodeLogs(response)
+				if (page && /^[0-9a-f]{64}$/.test(page)) validators.set(result, page)
+				return result
+			}))
+		}),
 	)
 }
 
