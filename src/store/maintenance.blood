@@ -205,15 +205,15 @@ priv fn delete_logs(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool needs
 
 /// The same for the oldest errors.
 priv fn delete_errors(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let ids = sql"
-        SELECT json_group_array(event_id) FROM (
-            SELECT event_id, bytes, sum(bytes) OVER (ROWS UNBOUNDED PRECEDING) AS total
-            FROM (SELECT event_id, bytes FROM error_events WHERE $doomed ORDER BY timestamp_ms, event_id LIMIT $ERROR_BATCH)
-        ) WHERE total <= $max_bytes OR total = bytes
-    ".scalar<str>()?
-    if ids == "[]" { return false }
-    let _ = sql"DELETE FROM error_events WHERE event_id IN (SELECT value FROM json_each($ids))".exec()?
-    true
+    // bsqlite can seek the selected rowids directly. With event_id IN (...) it scans the events that stay.
+    sql"
+        DELETE FROM error_events WHERE rowid IN (
+            SELECT id FROM (
+                SELECT id, bytes, sum(bytes) OVER (ROWS UNBOUNDED PRECEDING) AS total
+                FROM (SELECT rowid AS id, bytes FROM error_events WHERE $doomed ORDER BY timestamp_ms, event_id LIMIT $ERROR_BATCH)
+            ) WHERE total <= $max_bytes OR total = bytes
+        )
+    ".exec()? > 0
 }
 
 /// The key of a point, its size and what goes with it if its series ends here.
