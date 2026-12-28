@@ -6,7 +6,7 @@ import { BotelClient, ListServices, ListTraces } from "../client.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, ErrorSign, Loaded, Notice, Refresh, RunningSign, TextButton } from "../components/shared.ts"
 import type { TraceSummaryItem } from "../domain.ts"
-import { formatDuration, formatRelativeTime, formatTimestamp, plural } from "../format.ts"
+import { formatCount, formatDuration, formatRelativeTime, formatTimestamp, plural } from "../format.ts"
 import { AppRoute } from "../routes.ts"
 
 const TracesPageMessage = UiSchema.TaggedEnum({ ClickedRefresh: {}, Ticked: { now: Schema.Number } })
@@ -47,8 +47,8 @@ const TraceRow = <M>(h: Html.H<M>, trace: TraceSummaryItem, ago: string, left: s
 					.style({ left }),
 			),
 		),
-		h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(trace.spanCount.toLocaleString("en-US")),
-		h.td.class(cell, "pr-4 text-right tabular-nums sm:pr-2", trace.errorCount > 0 ? "font-medium text-error" : "text-ink-3").children(trace.errorCount.toLocaleString("en-US")),
+		h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(formatCount(trace.spanCount)),
+		h.td.class(cell, "pr-4 text-right tabular-nums sm:pr-2", trace.errorCount > 0 ? "font-medium text-error" : "text-ink-3").children(formatCount(trace.errorCount)),
 		h.td.class(cell, "hidden pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:table-cell md:pr-6").children(
 			h.time.attrs({ datetime: trace.startedAt.toISOString(), title: trace.startedAt.toString() }).children(ago),
 		),

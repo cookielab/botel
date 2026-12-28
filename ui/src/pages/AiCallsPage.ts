@@ -6,7 +6,7 @@ import { BotelClient, ListAiCalls, ListAiGroups, ListServices } from "../client.
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, ErrorSign, isToolCall, Loaded, Notice, Refresh, TextButton, visible } from "../components/shared.ts"
 import type { AiCallSummary, StatsItem } from "../domain.ts"
-import { formatDuration, formatRelativeTime, formatTimestamp, plural } from "../format.ts"
+import { formatCount, formatDuration, formatRelativeTime, formatTimestamp, plural } from "../format.ts"
 import { previewOf } from "../messages.ts"
 import { AppRoute } from "../routes.ts"
 
@@ -21,7 +21,9 @@ const AiCallsPageMessage = UiSchema.TaggedEnum({
 /** h.lazy reuses the row while the call and its displayed age stay the same. */
 const CallRow = <M>(h: Html.H<M>, call: AiCallSummary, ago: string) => {
 	const cell = "border-b border-line/50 px-2 py-2 align-top"
-	const tokens = (count: number | null) => (count === null ? h.span.attr("aria-label", "unknown").class("text-ink-3").children("–") : count.toLocaleString("en-US"))
+	const input = call.usage.inputTokens === null ? null : formatCount(call.usage.inputTokens)
+	const output = call.usage.outputTokens === null ? null : formatCount(call.usage.outputTokens)
+	const unknown = () => h.span.attr("aria-label", "unknown").class("text-ink-3").children("–")
 	const name = clip(call.functionId ?? call.operation)
 	return h.tr.key(`${call.traceId} ${call.spanId}`).class("relative hover:bg-raised/50 has-focus-visible:bg-raised").children(
 		h.td.class(cell, "pl-4 md:pl-6").children(
@@ -37,9 +39,9 @@ const CallRow = <M>(h: Html.H<M>, call: AiCallSummary, ago: string) => {
 			call.responsePreview !== null && h.p.class("truncate").children(visible(call.responsePreview)),
 			h.p.class("flex gap-3 text-xs text-ink-3 lg:hidden").children(
 				call.model !== null && h.span.class("truncate").children(clip(call.model)),
-				call.usage.inputTokens !== null && h.span.class("shrink-0 sm:hidden").children(
-					`${call.usage.inputTokens.toLocaleString("en-US")} in`,
-					call.usage.outputTokens !== null && `, ${call.usage.outputTokens.toLocaleString("en-US")} out`,
+				input !== null && h.span.class("shrink-0 sm:hidden").children(
+					`${input} in`,
+					output !== null && `, ${output} out`,
 				),
 				h.span.class("shrink-0 sm:hidden").children(ago),
 			),
@@ -49,8 +51,8 @@ const CallRow = <M>(h: Html.H<M>, call: AiCallSummary, ago: string) => {
 			h.div.class("truncate text-xs text-ink-3").children(clip(call.provider ?? "")),
 		),
 		h.td.class(cell, "pr-4 text-right tabular-nums sm:pr-2").children(formatDuration(call.durationMs)),
-		h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(tokens(call.usage.inputTokens)),
-		h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(tokens(call.usage.outputTokens)),
+		h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(input ?? unknown()),
+		h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(output ?? unknown()),
 		h.td.class(cell, "hidden pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:table-cell md:pr-6").children(
 			h.time.attrs({ datetime: call.startedAt, title: new Date(call.startedAt).toString() }).children(ago),
 		),

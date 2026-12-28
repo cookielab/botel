@@ -6,7 +6,7 @@ import { BotelClient, ListErrorGroups, ListErrorServices, ListServices } from ".
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, ErrorSign, Loaded, Notice, Refresh, Severity, TextButton, Unhandled } from "../components/shared.ts"
 import type { ErrorGroupItem } from "../domain.ts"
-import { formatRelativeTime, formatTimestamp, plural } from "../format.ts"
+import { formatCount, formatRelativeTime, formatTimestamp, plural } from "../format.ts"
 import { AppRoute } from "../routes.ts"
 
 const ErrorsPageMessage = UiSchema.TaggedEnum({ ClickedRefresh: {}, Ticked: { now: Schema.Number } })
@@ -43,8 +43,8 @@ const GroupRow = <M>(h: Html.H<M>, group: ErrorGroupItem, showService: boolean, 
 		),
 		showService && h.td.key("service").class(cell, "hidden truncate text-ink-2 lg:table-cell").children(clip(group.serviceName)),
 		h.td.key("times").class(cell, "text-right tabular-nums").children(
-			count.toLocaleString("en-US"),
-			unhandledCount > 0 && unhandledCount < count && h.div.class("text-xs text-error").children(`${unhandledCount.toLocaleString("en-US")} unh.`, h.span.class("sr-only").children("andled")),
+			formatCount(count),
+			unhandledCount > 0 && unhandledCount < count && h.div.class("text-xs text-error").children(`${formatCount(unhandledCount)} unh.`, h.span.class("sr-only").children("andled")),
 		),
 		h.td.key("last").class(cell, "pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:pr-2").children(time(group.lastSeenAt, last)),
 		h.td.key("first").class(cell, "hidden pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:table-cell md:pr-6").children(time(group.firstSeenAt, first)),
