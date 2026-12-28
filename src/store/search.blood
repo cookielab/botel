@@ -625,6 +625,46 @@ priv fn where_trace_stats(filter: TraceFilter, group_by: str, now_ms: i64) -> sq
     sql.where_all([in_trace_columns(filter, now_ms), trace_has_attributes(filter.attributes)])
 }
 
+/// If the window contains every trace and each has one span, a key occurs at most once per trace.
+/// Count its values in one scan, without looking up and copying a name for every trace.
+priv fn single_span_counts(key: str, since_ms: i64, limit: u64) -> Option<Vec<botel.Stat>> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx =>
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM trace_summaries WHERE started_at_ms < $since_ms LIMIT 1")?.is_some() { return .None }
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM trace_summaries WHERE span_count != 1 LIMIT 1")?.is_some() { return .None }
+        // A missing value belongs to the same group as the text "unknown".
+        let counts = sql"SELECT name AS \"group\", CAST(n AS REAL) AS value, n AS count"
+        let order = sql"WHERE n > 0 ORDER BY n DESC, name LIMIT $limit"
+        let total = sql"(SELECT count(*) FROM trace_summaries)"
+        let groups = tx.query_as<botel.Stat>(sql"
+            WITH counted AS (
+                SELECT ${sql.frag(GROUP_NAME)} AS name, count(*) AS n FROM span_attributes
+                WHERE key = $key GROUP BY name HAVING name != 'unknown'
+            )
+            $counts FROM (
+                SELECT name, n FROM counted
+                UNION ALL
+                SELECT 'unknown', $total - coalesce(sum(n), 0) FROM counted
+            ) $order
+        ") catch {
+            // Many distinct names can exhaust the space for group samples. Group just the projected names
+            // and keep only the top groups, counting the missing ones separately.
+            sql.Error.Usage => tx.query_as<botel.Stat>(sql"
+                $counts FROM (
+                    SELECT name, n FROM (
+                        SELECT name, count(*) AS n FROM (
+                            SELECT ${sql.frag(GROUP_NAME)} AS name FROM span_attributes WHERE key = $key
+                        ) GROUP BY name HAVING name != 'unknown' ORDER BY n DESC, name LIMIT $limit
+                    )
+                    UNION ALL
+                    SELECT 'unknown', $total - count(*) FROM span_attributes WHERE key = $key AND ${sql.frag(GROUP_NAME)} != 'unknown'
+                ) $order
+            ")?,
+            error => fail error,
+        }
+        .Some(move groups)
+    }?
+}
+
 /// The highest values of `aggregate` over groups of traces. `group_by` is `service`, `operation`, `status` or
 /// `attr.<key>`, and anything else puts all traces into the group `unknown`.
 pub fn trace_stats(filter: TraceFilter, group_by: str, aggregate: TraceAggregate, limit: u64, now_ms: i64) -> Vec<botel.Stat> needs { sql.Db } fails { sql.Error } {
@@ -633,8 +673,14 @@ pub fn trace_stats(filter: TraceFilter, group_by: str, aggregate: TraceAggregate
         "operation" => sql"root_operation_name",
         "status" => sql"CASE WHEN error_count > 0 THEN 'error' ELSE 'ok' END",
         _ if group_by.starts_with("attr.") => {
+            let key = group_by["attr.".len()..]
+            if aggregate == .Count && filter.after.is_none() && filter.service.is_none() && filter.operation.is_none()
+                && filter.status.is_none() && filter.min_duration_ms.is_none() && filter.ai_text.is_none()
+                && filter.attributes.exact.is_empty() && filter.attributes.contains.is_empty() {
+                if move single_span_counts(key, filter.since_ms, limit)? is .Some(groups) { return move groups }
+            }
             // The `+` keeps SQLite from reading every span with this key for each trace.
-            sql"coalesce((SELECT ${sql.frag(GROUP_NAME)} FROM span_attributes a WHERE a.trace_id = trace_summaries.trace_id AND +a.key = ${group_by["attr.".len()..]} LIMIT 1), 'unknown')"
+            sql"coalesce((SELECT ${sql.frag(GROUP_NAME)} FROM span_attributes a WHERE a.trace_id = trace_summaries.trace_id AND +a.key = $key LIMIT 1), 'unknown')"
         },
         _ => sql"'unknown'",
     }
