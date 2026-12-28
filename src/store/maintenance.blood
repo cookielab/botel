@@ -179,26 +179,39 @@ priv fn delete_traces(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool nee
     true
 }
 
-@derive(sql.Row)
-priv struct Chosen {
-    pub ids: str,
+@derive(sql.Row, Copy)
+priv struct LogSize {
+    pub id: i64,
     pub bytes: i64,
 }
 
 /// The same for the oldest logs that match `doomed`.
 priv fn delete_logs(doomed: sql.Query, batch: u64, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let chosen = sql"
-        SELECT json_group_array(id) AS ids, coalesce(sum(bytes), 0) AS bytes FROM (
-            SELECT id, bytes, sum(bytes) OVER (ROWS UNBOUNDED PRECEDING) AS total
-            FROM (SELECT id, ${sql.frag(LOG_BYTES)} AS bytes FROM logs WHERE $doomed ORDER BY timestamp_ms, id LIMIT $batch)
-        ) WHERE total <= $max_bytes OR total = bytes
-    ".query_one<Chosen>()?
-    if chosen.bytes == 0 { return false }
-    let ids = sql"(SELECT value FROM json_each(${chosen.ids}))"
+    let ids: Vec<i64> = []
+    let bytes: i64 = 0
+    // A few large bodies can fill the budget. Read their sizes first, then at most as many
+    // more as would fit if each took only ROW_BYTES. Both reads share the step's transaction.
+    let limit = std.num.min(batch, 128)
+    while limit > 0 {
+        let start = ids.len()
+        let rows = sql"
+            SELECT id, ${sql.frag(LOG_BYTES)} AS bytes FROM logs WHERE $doomed
+            ORDER BY timestamp_ms, id LIMIT $limit OFFSET $start
+        ".query_as<LogSize>()?
+        for row in rows {
+            if !ids.is_empty() && bytes + row.bytes > max_bytes { break }
+            ids.push(row.id)
+            bytes += row.bytes
+        }
+        if ids.len() - start < limit || bytes >= max_bytes { break }
+        limit = std.num.min(batch - ids.len(), ((max_bytes - bytes) / ROW_BYTES).to_u64())
+    }
+    if ids.is_empty() { return false }
+    let chosen = std.json.encode(ids)
     sql.tx_write { mut tx =>
-        let _ = tx.exec(sql"DELETE FROM log_attributes WHERE log_id IN $ids")?
-        let _ = tx.exec(sql"DELETE FROM logs WHERE id IN $ids")?
-        count_deleted(tx, chosen.bytes)?
+        let _ = tx.exec(sql"DELETE FROM log_attributes WHERE log_id IN (SELECT value FROM json_each($chosen))")?
+        let _ = tx.exec(sql"DELETE FROM logs WHERE id IN (SELECT value FROM json_each($chosen))")?
+        count_deleted(tx, bytes)?
     }?
     true
 }

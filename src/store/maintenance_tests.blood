@@ -41,6 +41,34 @@ test "retention prunes old correlated orphan logs and preserves recent logs" {
     }
 }
 
+test "expiry takes the oldest logs up to the byte limit and an oversized first log alone" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } {
+                set_up()?
+                let _ = store_logs("api", [ log(NOW - 2 * DAY_MS, "tied", .None, .None)? for _ in 0..132 ])?
+                // The last arrival goes first. Another ordinary log would fit after 130, but not the next one.
+                sql.exec_script("
+                    UPDATE logs SET page_bytes = 16000;
+                    UPDATE logs SET timestamp_ms = 0 WHERE id = 132;
+                    UPDATE logs SET page_bytes = ${STEP_BYTES + 1} WHERE id = 130
+                ")?
+                assert run_step(.ExpireLogs, default_retention(), NOW)?
+                assert sql.column<i64>(sql"SELECT id FROM logs ORDER BY id")? == [130, 131]
+                assert deleted_bytes()? == 130 * 16_000
+                assert run_step(.ExpireLogs, default_retention(), NOW)?
+                assert sql.column<i64>(sql"SELECT id FROM logs")? == [131]
+                assert deleted_bytes()? == 130 * 16_000 + STEP_BYTES + 1
+            }
+            assert found("tied")? == [0, 1, 0]
+            assert number(sql"SELECT count(*) FROM log_attributes")? == 2
+            check_integrity()?
+        }
+    }
+}
+
 test "retention cleans orphan log indexes even when no logs are deleted" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
