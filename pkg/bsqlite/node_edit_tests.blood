@@ -84,6 +84,23 @@ priv fn ne_four() -> std.bytes.Bytes fails { Error } {
     ne_table(2, 512, 0, [(1i64, 10u64), (2, 20), (3, 30), (4, 40)])?
 }
 
+test "leaf encoding stops contiguous copies at gaps, padded cells and partition cuts" {
+    let nb = neighborhood_new()
+    nb.bytes.push_str("AAAAABBBBcccdddddeeee!ffffGGGG")
+    for (begin, end) in [(26u32, 30u32), (22, 26), (17, 21), (12, 17), (9, 12), (5, 9), (0, 5)] {
+        nb.cells.push(LocalCell { begin, end, left: .None, rowid: .None })
+    }
+    nb.cuts.push(6)
+    nb.cuts.push(7)
+    let out = encoded_new()
+    encode_node(nb, 0, .TableLeaf, 512, .Child, mut out)?
+    assert ne_ptrs_are(out.bytes, 0, [508u64, 504, 500, 495, 491, 487])?
+    assert out.bytes.view_range(487, 512) == b"BBBBccc\x00dddddeeeeffffGGGG"
+    encode_node(nb, 1, .TableLeaf, 512, .Child, mut out)?
+    assert ne_ptrs_are(out.bytes, 0, [507u64])?
+    assert out.bytes.view_range(507, 512) == b"AAAAA"
+}
+
 test "node edit removal frees a block, merges its neighbors and finally raises the content start" {
     let g = geometry(512, 0)?
     let spec = tt_table(2)
