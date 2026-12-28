@@ -198,3 +198,39 @@ test "fts5: deletes through a trigger write one segment and keep their order wit
         assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'alpha'")? == 0
     }
 }
+
+test "fts5: long documents keep position deltas through column 1023 and omit them on delete" {
+    let vals = Vec.filled<OwnedVal>(1024, .Null)
+    // NUL and malformed UTF-8 separate tokens: a, b, a.
+    vals[0] = .Text([0x61, 0, 0xff, 0, 0x62, 0x20, 0x61])
+    vals[1023] = .text("${"b ".repeat(65_536)}a")
+    for delete in [false, true] {
+        let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()), delete }
+        let lens: Vec<u64> = []
+        let bytes = fts_build_doc_terms(FtsTokenizer {}, 7, vals.view_of(), vals.len(), mut terms, mut lens)?
+        assert lens[0] == 3 && lens[1023] == 65_537
+        assert terms.posts.len() == 2 && terms.posts[0].term == 0 && terms.posts[1].term == 1
+        assert bytes == 37 + terms.positions.len()
+        if delete {
+            assert terms.posts[0].end == 0 && terms.posts[1].end == 0 && terms.positions.len() == 0
+        } else {
+            // Column marker 1, varint 1023, then the position delta + 2.
+            let pos = terms.positions.view_of()
+            assert terms.posts[0].end == 8 && terms.posts[1].end == 65_548
+            assert pos[0..8].eq([2, 4, 1, 0x87, 0x7f, 0x84, 0x80, 2])
+            assert pos[8..13].eq([3, 1, 0x87, 0x7f, 2])
+            for i in 13..pos.len { assert pos[i] == 3 }
+        }
+    }
+}
+
+test "fts5: document keys preserve all three fields or reject overflow" {
+    let last = std.u32.MAX.to_u64()
+    assert FTS_MAX_COLS - 1 <= FTS_COL_MASK && MAX_RETAINED / 40 <= FTS_POS_MASK
+    assert fts_doc_key(last, 1023, 0x3f_ffff)? == std.u64.MAX
+    assert fts_doc_key(0, 1023, 0x3f_ffff)? < fts_doc_key(1, 0, 0)?
+    assert fts_doc_key(0, 0, 0x3f_ffff)? < fts_doc_key(0, 1, 0)?
+    assert (try fts_doc_key(last + 1, 0, 0)) is .Err(.ResourceLimit)
+    assert (try fts_doc_key(0, 1024, 0)) is .Err(.ResourceLimit)
+    assert (try fts_doc_key(0, 0, 0x40_0000)) is .Err(.ResourceLimit)
+}

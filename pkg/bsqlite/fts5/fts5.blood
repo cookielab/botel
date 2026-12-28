@@ -183,13 +183,6 @@ priv struct FtsTokenHit {
     positions: Vec<u64>,
 }
 
-@derive(Copy)
-priv struct FtsDocTok {
-    term: u32,
-    col: u32,
-    pos: u32,
-}
-
 priv struct FtsLeafPage {
     bytes: Vec<u8>,
     roff: u64,

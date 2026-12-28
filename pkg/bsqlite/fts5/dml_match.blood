@@ -21,20 +21,24 @@ priv fn fts_val_text_bytes(v: OwnedVal) -> Vec<u8> {
     }
 }
 
-priv fn fts_cmp_doc_tok(a: FtsDocTok, b: FtsDocTok) -> std.Ordering {
-    match a.term.cmp(b.term) {
-        .Equal => match a.col.cmp(b.col) {
-            .Equal => a.pos.cmp(b.pos),
-            ord => ord,
-        },
-        ord => ord,
-    }
+// Unsigned order is (term ID: 32, column: 10, token position: 22).
+// FTS_MAX_COLS is 1024. The 40-byte occurrence charge alone limits a
+// document to MAX_RETAINED / 40 tokens, below 2^22 even in one column.
+// IDs span documents, so retain the full width of FtsPosting.term.
+priv const FTS_POS_BITS: u64 = 22
+priv const FTS_POS_MASK: u64 = (1u64 << FTS_POS_BITS) - 1
+priv const FTS_COL_MASK: u64 = (1u64 << (32 - FTS_POS_BITS)) - 1
+
+@inline
+priv fn fts_doc_key(term: u64, col: u64, pos: u64) -> u64 fails { Error } {
+    if term > std.u32.MAX.to_u64() || col > FTS_COL_MASK || pos > FTS_POS_MASK { fail .ResourceLimit }
+    (term << 32) | (col << FTS_POS_BITS) | pos
 }
 
-priv fn fts_index_column(cfg: FtsTokenizer, raw: [u8], col: u32, mut terms: FtsTerms, mut occs: Vec<FtsDocTok>, mut retained: u64, mut bytes: u64) fails { Error } {
+priv fn fts_index_column(cfg: FtsTokenizer, raw: [u8], col: u64, mut terms: FtsTerms, mut occs: Vec<u64>, mut retained: u64, mut bytes: u64) fails { Error } {
     let tok: Vec<u8> = []
     let at: u64 = 0
-    let pos: u32 = 0
+    let pos: u64 = 0
     while fts_next_token(cfg, raw, mut at, mut tok, mut retained)? {
         charge(mut retained, 40)?
         let id = match terms.ids.index_of_slice_opt(tok.view_of()) {
@@ -44,13 +48,13 @@ priv fn fts_index_column(cfg: FtsTokenizer, raw: [u8], col: u32, mut terms: FtsT
                 terms.ids.put(tok.clone(), 0u8)
             }
         }
-        occs.push(FtsDocTok { term: id.to_u32(), col, pos })
+        occs.push(fts_doc_key(id, col, pos)?)
         pos += 1
     }
 }
 
 priv fn fts_build_doc_terms(tok_cfg: FtsTokenizer, rowid: i64, vals: [OwnedVal], ncols: u64, mut terms: FtsTerms, mut lens: Vec<u64>) -> u64 fails { Error } {
-    let occs: Vec<FtsDocTok> = []
+    let occs: Vec<u64> = []
     let retained: u64 = 0
     // Even a tokenless document changes the averages and must be flushed.
     let bytes: u64 = 1
@@ -58,37 +62,38 @@ priv fn fts_build_doc_terms(tok_cfg: FtsTokenizer, rowid: i64, vals: [OwnedVal],
         let start = occs.len()
         if ci < vals.len {
             match vals[ci] {
-                .Text(raw) | .Blob(raw) => fts_index_column(tok_cfg, raw.view_of(), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
+                .Text(raw) | .Blob(raw) => fts_index_column(tok_cfg, raw.view_of(), ci, mut terms, mut occs, mut retained, mut bytes)?,
                 .Null => (),
-                _ => fts_index_column(tok_cfg, fts_val_text_bytes(vals[ci]), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
+                _ => fts_index_column(tok_cfg, fts_val_text_bytes(vals[ci]), ci, mut terms, mut occs, mut retained, mut bytes)?,
             }
         }
         lens.push(occs.len() - start)
     }
-    occs.sort_unstable_by(fts_cmp_doc_tok)
+    occs.sort_u64()
     let i: u64 = 0
     while i < occs.len() {
-        let term = occs[i].term
+        let term = occs[i] >> 32
         let start = terms.positions.len()
-        let col: u32 = 0
-        let pos: u32 = 0
-        while i < occs.len() && occs[i].term == term {
-            let hit = occs[i]
+        let col: u64 = 0
+        let pos: u64 = 0
+        while i < occs.len() && (occs[i] >> 32) == term {
             if !terms.delete {
-                if hit.col != col {
-                    col = hit.col
+                let hit_col = (occs[i] >> FTS_POS_BITS) & FTS_COL_MASK
+                let hit_pos = occs[i] & FTS_POS_MASK
+                if hit_col != col {
+                    col = hit_col
                     terms.positions.push_byte(1u8)
-                    put_varint(mut terms.positions, col.to_u64())
+                    put_varint(mut terms.positions, col)
                     pos = 0
                 }
-                put_varint(mut terms.positions, (hit.pos - pos).to_u64() + 2u64)
-                pos = hit.pos
+                put_varint(mut terms.positions, hit_pos - pos + 2)
+                pos = hit_pos
             }
             i += 1
         }
         let len = terms.positions.len() - start
-        charge(mut retained, 64 + terms.ids.keys_view()[term.to_u64()].len() + len)?
-        terms.posts.push(FtsPosting { term, rowid, end: terms.positions.len().to_u32() })
+        charge(mut retained, 64 + terms.ids.keys_view()[term].len() + len)?
+        terms.posts.push(FtsPosting { term: term.to_u32(), rowid, end: terms.positions.len().to_u32() })
         bytes += 4 + len
     }
     bytes
