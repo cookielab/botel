@@ -2,7 +2,7 @@ import { Deferred, Effect } from "effect"
 import { TestClock } from "effect/testing"
 import { HtmlLocator } from "effect/ui/html/testing"
 import { Locator, TestHost } from "effect/ui/testing"
-import { expect, test } from "vitest"
+import { expect, test, vi } from "vitest"
 import { fakeServer, filtersOf, follow, heading, list, open, text } from "./fakeServer.ts"
 import { namesOf } from "./play.ts"
 import { START } from "./spans.ts"
@@ -91,16 +91,42 @@ test("older logs come with the cursor and stay in place until Refresh, also afte
 		}))
 })
 
-test("nothing is asked for in a hidden tab, and at once when it is seen again", () => {
-	const server = fakeServer({ "/api/logs": () => Response.json(list([log(1)])) })
+test("a hidden poll waits for visibility once and releases its listener on return or navigation", () => {
+	let latest = 0
+	const server = fakeServer({ "/api/logs": () => Response.json(list([log(++latest)])) })
 	return open("/logs", server, (play) =>
 		Effect.gen(function* () {
+			const { visibility } = yield* TestHost.TestHost
+			const subscribe = visibility.subscribe
+			let waiting = 0
+			vi.spyOn(visibility, "subscribe").mockImplementation((listener) => {
+				const stop = subscribe(listener)
+				waiting++
+				return () => {
+					waiting--
+					stop()
+				}
+			})
+
+			for (const current of [1, 2]) {
+				yield* TestHost.setVisible(false)
+				yield* TestClock.adjust("1 minute")
+				expect(waiting).toBe(1)
+				expect(logsOnly(server)).toHaveLength(current)
+				yield* TestHost.setVisible(true)
+				yield* play.expect(row(current + 1)).toExist()
+				expect(logsOnly(server)).toHaveLength(current + 1)
+				expect(waiting).toBe(0)
+			}
+
 			yield* TestHost.setVisible(false)
-			yield* TestClock.adjust("1 minute")
-			expect(logsOnly(server)).toHaveLength(1)
+			yield* TestClock.adjust("5 seconds")
+			expect(waiting).toBe(1)
+			yield* follow(play, "Traces")
+			expect(waiting).toBe(0)
 			yield* TestHost.setVisible(true)
-			yield* play.expect(row(1)).toExist()
-			expect(logsOnly(server)).toHaveLength(2)
+			yield* TestHost.settle
+			expect(logsOnly(server)).toHaveLength(3)
 		}))
 })
 
