@@ -394,6 +394,18 @@ test "log statistics group by scope and attribute, and an own attribute wins" {
             assert log_groups("attr.env", LogFilter { since_ms: 0, trace_id: .Some("trace-1") })? == ["log 1"]
             assert log_groups("nonsense", LogFilter { since_ms: NOW + 1 })? == ["unknown 2"]
             assert log_stats(LogFilter { since_ms: 0 }, "service", 1)?.len() == 1
+            assert log_groups("attr.service.name", LogFilter { since_ms: 0 })? == ["severity-case-test 4", "test-api 2"]
+
+            let key = "a.\"b\"[0]"
+            let prefix = "ž🙂".repeat(250)
+            let entries: Vec<LogRecord> = []
+            for suffix in ["a", "b"] {
+                let entry = log(NOW, suffix, .None, .None)?
+                entry.attributes.insert(key.clone(), "$prefix$suffix")
+                entries.push(entry)
+            }
+            let _ = store_logs("unicode", entries)?
+            assert log_groups("attr.$key", LogFilter { since_ms: 0, service: .Some("unicode") })? == ["$prefix 2"]
         }
     }
 }
