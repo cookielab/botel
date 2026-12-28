@@ -46,6 +46,57 @@ test("the list has the metrics of a service, and each leads to its chart", () =>
 		}))
 })
 
+test("the catalog clock waits for a changing label, follows a refresh and catches up when visible", () => {
+	let point = -7_200_000
+	const server = fakeServer({ "/api/metrics": () => Response.json(list([item({ lastPointAt: new Date(point).toISOString() })])) })
+	return open("/metrics", server, (play) =>
+		Effect.gen(function* () {
+			const ticks = () => play.root.log().filter((entry) => entry._tag === "Update" && entry.source._tag === "Subscription" && entry.source.name === "clock").length
+			const age = (label: string) => play.expect(HtmlLocator.role("cell", text(label))).toExist()
+			const initial = ticks()
+			yield* TestClock.adjust("4 seconds")
+			yield* age("2h ago")
+			expect(ticks()).toBe(initial)
+
+			point = 5000
+			yield* play.click(HtmlLocator.role("button", text("Refresh")))
+			yield* age("just now")
+			yield* TestClock.adjust("1 second")
+			yield* age("just now")
+			yield* TestClock.adjust("1 second")
+			yield* age("1s ago")
+			yield* TestHost.setVisible(false)
+			const hidden = ticks()
+			yield* TestClock.adjust("58 seconds")
+			expect(ticks()).toBe(hidden)
+			yield* TestHost.setVisible(true)
+			yield* age("59s ago")
+			yield* TestClock.adjust("1 second")
+			yield* age("1m ago")
+		}))
+})
+
+test("staggered last points keep aging across hour and day boundaries after a failed refresh", () => {
+	const rows = [
+		item({ lastPointAt: new Date(1250 - 3_600_000).toISOString() }),
+		item({ name: "latency", lastPointAt: new Date(1500 - 86_400_000).toISOString() }),
+	]
+	let failed = false
+	const server = fakeServer({ "/api/metrics": () => (failed ? new Response("", { status: 400 }) : Response.json(list(rows))) })
+	return open("/metrics", server, (play) =>
+		Effect.gen(function* () {
+			failed = true
+			yield* play.click(HtmlLocator.role("button", text("Refresh")))
+			yield* play.expect(Locator.text("This is the last answer")).toExist()
+			yield* play.expect(HtmlLocator.role("cell", text("59m ago"))).toExist()
+			yield* play.expect(HtmlLocator.role("cell", text("23h ago"))).toExist()
+			yield* TestClock.adjust("1250 millis")
+			yield* play.expect(HtmlLocator.role("cell", text("1h ago"))).toExist()
+			yield* TestClock.adjust("1 second")
+			yield* play.expect(HtmlLocator.role("cell", text("1d ago"))).toExist()
+		}))
+})
+
 test("time, group, filters and view go into the address, and all but the view to the server", () => {
 	const server = fakeServer({ [PATH]: () => answer([series([group("/cart", [1, 2, 3, 4]), group("/pay=x", [1, 1, 1, 1])])]), "/api/metrics/attributes": attributes })
 	return open("/metrics?service=shop&name=requests", server, (play, address) =>
