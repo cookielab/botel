@@ -796,6 +796,39 @@ test "point expiry shares its budget across writes and picks up late points firs
     }
 }
 
+test "point expiry budgets each ending series and only a page metric with no other series" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // The service came first but follows both page metrics in key order.
+            let _ = ingest_metrics([
+                own_point("s", 0, false),
+                ResourceMetrics { service_name: "solo", ..own_point("a", -1, true) },
+                ResourceMetrics { service_name: "solo", ..own_point("a", 1, true) },
+                ResourceMetrics { service_name: "solo", ..own_point("a", 2, true) },
+                own_point("b", 3, true), own_point("c", 4, true),
+            ])?
+            let before = metric_bytes_now()?
+            let metric = sql"SELECT ${sql.frag(METRIC_BYTES)} FROM metrics WHERE service_name = 'solo'".scalar<i64>()?
+            let cost = 44 + sql"SELECT ${sql.frag(SERIES_BYTES)} FROM metric_series LIMIT 1".scalar<i64>()?
+            // Only the two points in the last period of "solo" count its metric. The next series shares one.
+            let budget = PointBudget { bytes: 44 + 2 * (cost + metric) + cost }
+            assert delete_point_batch(sql"1", POINT_BATCH, mut budget)? == 4
+            assert budget.bytes == 0 && budget.rows == POINT_BATCH - 4
+            assert sql.column<i64>(sql"SELECT time_ms - $NOW FROM metric_points ORDER BY period, series_id, time_ms, variant")? == [4, 0]
+            assert metric_bytes_now()?.page_bytes == before.page_bytes - 4 * 44
+
+            let rest = PointBudget { bytes: 2 * cost }
+            assert delete_point_batch(sql"1", POINT_BATCH, mut rest)? == 2
+            assert rest.bytes == 0
+            assert metric_bytes_now()?.page_bytes == before.page_bytes - 5 * 44
+            assert metric_bytes()?.0 == metric_bytes()?.1
+        }
+    }
+}
+
 test "metrics that have more than half of a database that is too large go first, however new" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
