@@ -476,9 +476,9 @@ priv fn evict_excess_errors(retention: Retention) -> bool needs { sql.Db } fails
 /// What pages have sent takes.
 priv fn page_bytes_now() -> i64 needs { sql.Db } fails { sql.Error } {
     metric_bytes_now()?.page_bytes + sql"
-        SELECT (SELECT coalesce(sum(page_bytes), 0) FROM trace_summaries WHERE page_bytes > 0)
-            + (SELECT coalesce(sum(page_bytes), 0) FROM logs WHERE page_bytes > 0)
-            + (SELECT coalesce(sum(page_bytes), 0) FROM error_events WHERE page_bytes > 0)
+        SELECT (SELECT coalesce(sum(page_bytes), 0) FROM trace_summaries INDEXED BY idx_trace_summaries_pages WHERE page_bytes > 0)
+            + (SELECT coalesce(sum(page_bytes), 0) FROM logs INDEXED BY idx_logs_pages WHERE page_bytes > 0)
+            + (SELECT coalesce(sum(page_bytes), 0) FROM error_events INDEXED BY idx_error_events_pages WHERE page_bytes > 0)
     ".scalar<i64>()?
 }
 
