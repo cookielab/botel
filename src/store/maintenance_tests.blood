@@ -1002,6 +1002,30 @@ test "a metric whose series from ahead is gone ends with its own last point, wha
 
 priv fn errors_of(group: str) -> i64 needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } { number(sql"SELECT count(*) FROM error_events WHERE fingerprint = $group")? }
 
+test "error expiry breaks ties by event ID and always makes progress past an oversized event" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Upkeep) } {
+            set_up()?
+            let cutoff = NOW - DAY_MS
+            // The last two arrivals fit together exactly. Their rowids come after the oversized event.
+            sql.exec_script("
+                INSERT INTO error_events(event_id, fingerprint, service_name, timestamp_ms, level, bytes, payload_json) VALUES
+                    ('c', 'g', 'api', $cutoff - 1, 'error', $STEP_BYTES + 1, '{}'),
+                    ('d', 'g', 'api', $cutoff, 'error', 1000, '{}'),
+                    ('b', 'g', 'api', $cutoff - 1, 'error', $STEP_BYTES - 1000, '{}'),
+                    ('a', 'g', 'api', $cutoff - 1, 'error', 1000, '{}')
+            ")?
+            assert run_step(.ExpireErrors, default_retention(), NOW)?
+            assert sql.column<str>(sql"SELECT event_id FROM error_events ORDER BY event_id")? == ["c", "d"]
+            assert run_step(.ExpireErrors, default_retention(), NOW)?
+            assert !run_step(.ExpireErrors, default_retention(), NOW)?
+            assert sql.column<str>(sql"SELECT event_id FROM error_events")? == ["d"]
+        }
+    }
+}
+
 test "errors go by their own time, and those dated ahead first if the database is too large" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
