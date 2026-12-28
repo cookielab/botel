@@ -13,21 +13,29 @@ pub fn FacetType.parse(name: str) -> Option<FacetType> {
 
 /// Attributes of `traces` whose values are at most 511 characters long. Nobody picks a prompt from a list. The bytes have
 /// a limit too, because `length` stops at a NUL. They come first, because `length` reads the whole value.
-priv fn short_attributes(traces: sql.Query) -> sql.Query needs { sql.Db } fails { sql.Error } {
+priv fn short_attributes(traces: sql.Query, key: Option<str>) -> sql.Query needs { sql.Db } fails { sql.Error } {
     // Look up the attributes by trace ID for a few spans. For many, scanning once per count is cheaper.
-    // The sample only chooses the plan. Both queries read every matching trace.
+    // The samples only choose the plan. The final query reads every match.
     let threshold: u64 = 512
     let spans = sql"
         SELECT coalesce(sum(span_count), 0) FROM (
             SELECT span_count FROM trace_summaries $traces ORDER BY started_at_ms DESC, trace_id DESC LIMIT $threshold
         )
     ".scalar<u64>()?
+    let short = sql"octet_length(value) <= 4 * 511 AND length(value) <= 511"
     let attributes = if spans < threshold {
         sql"trace_summaries CROSS JOIN span_attributes USING (trace_id) $traces"
+    } else if key is .Some(name) && sql"SELECT EXISTS(SELECT 1 FROM span_attributes WHERE key = $name LIMIT 1 OFFSET 255)".scalar<u64>()? == 0 {
+        // For fewer than 256 hits, find the attributes first and look up their traces. Without the subquery
+        // bsqlite scans the attributes even for a missing key.
+        let hits = sql"SELECT trace_id, value FROM span_attributes WHERE key = $name AND $short"
+        return sql"($hits) CROSS JOIN trace_summaries USING (trace_id) $traces"
     } else {
         sql"span_attributes WHERE trace_id IN (SELECT trace_id FROM trace_summaries $traces)"
     }
-    sql"$attributes AND octet_length(value) <= 4 * 511 AND length(value) <= 511"
+    // The `+` keeps SQLite from reading every span with this key.
+    let of_key = sql.opt(key) { name => sql"AND +key = $name" }
+    sql"$attributes AND $short $of_key"
 }
 
 /// The keys of the attributes of `traces`, each with the number of traces that have it. Those that tell traces apart
@@ -35,7 +43,7 @@ priv fn short_attributes(traces: sql.Query) -> sql.Query needs { sql.Db } fails 
 priv fn attribute_keys(traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
     // `count(DISTINCT ..)` in two queries, because the engine keeps what it groups in memory. Groups of their own for each value
     // take several times as much, and so do both counts at once.
-    let short = short_attributes(traces)?
+    let short = short_attributes(traces, .None)?
     sql"
         SELECT value, count FROM (
             SELECT key AS value, count(DISTINCT value) AS variants FROM $short GROUP BY key
@@ -46,10 +54,10 @@ priv fn attribute_keys(traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs 
 }
 
 /// The values of one attribute of `traces`, each with the number of traces that have it.
-priv fn attribute_values(key: str, traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
-    // The `+` keeps SQLite from reading every span with this key.
+priv fn attribute_values(key: Option<str>, traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
+    if key.is_none() { return [] }
     sql"
-        SELECT value, count(DISTINCT trace_id) AS count FROM ${short_attributes(traces)?} AND +key = $key
+        SELECT value, count(DISTINCT trace_id) AS count FROM ${short_attributes(traces, key)?}
         GROUP BY value ORDER BY count DESC, value LIMIT $limit
     ".query_as<botel.Facet>()?
 }
@@ -68,10 +76,7 @@ pub fn list_facets(facet_type: FacetType, field: str, key: Option<str>, service:
         (.Logs, "service" | "severity" | "scope") => log_stats(LogFilter { since_ms, service: wanted }, field, limit)?,
         (.Traces, "service" | "operation" | "status") => trace_stats(TraceFilter { since_ms, service: wanted }, field, .Count, limit, now_ms)?,
         (.Traces, "attribute_keys") => return attribute_keys(traces, limit)?,
-        (.Traces, "attribute_values") => {
-            let .Some(name) = key else { return [] }
-            return attribute_values(name, traces, limit)?
-        },
+        (.Traces, "attribute_values") => return attribute_values(key, traces, limit)?,
         _ => return [],
     }
     [botel.Facet { value: stat.group.clone(), count: stat.count } for stat in stats]

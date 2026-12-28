@@ -58,6 +58,14 @@ test "every attribute key of a service has values, also if another service sent 
             assert facets(.Traces, "attribute_values", .Some("sql.db"), .Some("db"))?.is_empty()
             // Traces go by their start, not by that of each span.
             assert list_facets(.Traces, "attribute_values", .Some("sql.db"), .None, NOW + 1, 20, NOW)?.is_empty()
+            // With many traces, the same database on two children still counts once for the root service.
+            let _ = ingest("api", [span_json("new-$i", "s", "", "GET", 1, 2, "") for i in 0..512])?
+            let _ = ingest("db", [
+                span_json("t", "second", "root", "SELECT", 2, 3, with_attributes([("sql.db", "orders")])),
+                span_json("elsewhere", "root", "", "SELECT", 2, 3, with_attributes([("sql.db", "users")])),
+            ])?
+            assert facets(.Traces, "attribute_values", .Some("sql.db"), .Some("api"))? == ["orders 1"]
+            assert list_facets(.Traces, "attribute_values", .Some("sql.db"), .Some("api"), NOW + 1, 20, NOW)?.is_empty()
         }
     }
 }
