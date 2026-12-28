@@ -44,9 +44,9 @@ priv fn short_attributes(traces: sql.Query, key: Option<str>) -> sql.Query needs
 priv fn attribute_keys(traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
     let short = short_attributes(traces, .None)?
     let order = sql"ORDER BY variants = 1, variants DESC, count DESC, value LIMIT $limit"
-    // At 200k traces seven common keys can fill the engine's 128 MiB with trace IDs alone.
+    // Leave room for distinct values as well as IDs. At 190k traces with long URLs the combined sets exceeded 128 MiB.
     // Count both sets in one scan for smaller windows, unless they too run out of space.
-    if sql"SELECT EXISTS(SELECT 1 FROM trace_summaries $traces LIMIT 1 OFFSET 200000)".scalar<u64>()? == 0 {
+    if sql"SELECT EXISTS(SELECT 1 FROM trace_summaries $traces LIMIT 1 OFFSET 160000)".scalar<u64>()? == 0 {
         let together = sql"
             SELECT value, count FROM (
                 SELECT key AS value, count(DISTINCT value) AS variants, count(DISTINCT trace_id) AS count
