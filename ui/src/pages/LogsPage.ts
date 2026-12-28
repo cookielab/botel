@@ -25,7 +25,12 @@ const LogsPageMessage = UiSchema.TaggedEnum({
 const seen = Effect.flatMap(Query.Visibility, (visibility) =>
 	Effect.callback<void>((resume) => {
 		if (visibility.get()) return resume(Effect.void)
-		return Effect.sync(visibility.subscribe((isVisible) => isVisible && resume(Effect.void)))
+		const unsubscribe = visibility.subscribe((isVisible) => {
+			if (!isVisible) return
+			unsubscribe()
+			resume(Effect.void)
+		})
+		return Effect.sync(unsubscribe)
 	}))
 
 /** Waits until the answer from the time `at` is `pause` old, or for a `pause` if there is none, and then as long between two rounds. */
