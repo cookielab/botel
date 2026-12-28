@@ -1,13 +1,13 @@
-import { Clock, Layer, Option, Schema, Stream } from "effect"
+import { Clock, Effect, Layer, Option, Schema, Stream } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Command, Component, Head, Router, Subscription, UiSchema } from "effect/ui"
+import { Command, Component, Head, Query, Router, Subscription, UiSchema } from "effect/ui"
 import { Html, HtmlCommand } from "effect/ui/html"
 import { BotelClient, GetMetricSeries, isRefusal, ListMetricAttributes, ListMetrics, ListServices } from "../client.ts"
 import { MetricChart } from "../components/MetricChart.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, explain, isPlain, Loaded, Notice, Refresh, TextButton } from "../components/shared.ts"
 import type { MetricAttributeItem, MetricItem, MetricSeriesItem } from "../domain.ts"
-import { formatRelativeTime, formatTimestamp, plural } from "../format.ts"
+import { formatRelativeTime, plural } from "../format.ts"
 import { DEFAULT_RANGE, filterText, identityOf, parseFilters, RANGE_NAMES, RANGES, typeOf, viewOf, viewsOf } from "../metrics.ts"
 import { AppRoute } from "../routes.ts"
 
@@ -25,6 +25,32 @@ const MetricsPageMessage = UiSchema.TaggedEnum({
 	Ticked: { now: Schema.Number },
 })
 
+/** A failed refresh still shows the last successful answer. */
+const lastSuccess = <A, E>(result: AsyncResult.AsyncResult<A, E>) =>
+	AsyncResult.isFailure(result) ? Option.getOrUndefined(result.previousSuccess) : AsyncResult.isSuccess(result) ? result : undefined
+
+/** The next boundary in formatRelativeTime. Future points stay "just now" through their first second. */
+const nextChange = (point: number, now: number) => {
+	const age = now - point
+	if (age < 1000) return point + 1000
+	const unit = age < 60_000 ? 1000 : age < 3_600_000 ? 60_000 : age < 86_400_000 ? 3_600_000 : 86_400_000
+	return now + unit - (age % unit)
+}
+
+const tickAt = (at: number) => Stream.fromEffect(Effect.gen(function* () {
+	let now = yield* Clock.currentTimeMillis
+	while (now < at) {
+		yield* Effect.sleep(at - now)
+		now = yield* Clock.currentTimeMillis
+	}
+	const visibility = yield* Query.Visibility
+	if (!visibility.get()) {
+		yield* Effect.callback<void>((resume) => Effect.sync(visibility.subscribe((visible) => visible && resume(Effect.void))))
+		now = yield* Clock.currentTimeMillis
+	}
+	return MetricsPageMessage.Ticked({ now })
+}))
+
 /** Where the focus goes when the link that had it goes away with its filter or chart. */
 const FilterSelect = Html.ref("MetricsPage.filter", "select")
 
@@ -32,7 +58,7 @@ const MetricsPageNoDeps = Html.component({
 	name: "MetricsPage",
 	props: Schema.Struct({ route: AppRoute.subset(["Metrics"]) }),
 	model: Schema.Struct({
-		/** The time, for how long ago the last points came. 0 until the first tick. */
+		/** The last clock tick. A newer answer brings its own time. */
 		now: Schema.Number,
 		key: Schema.String,
 	}),
@@ -81,14 +107,22 @@ const MetricsPageNoDeps = Html.component({
 			Ticked: ({ now }) => $.evolve({ now }),
 		})
 	},
-	subscriptions: ({ props }) => [
-		props.route.search.name === undefined &&
-			Subscription.make("clock", Stream.tick("1 second").pipe(Stream.mapEffect(() => Clock.currentTimeMillis), Stream.map((now) => MetricsPageMessage.Ticked({ now })))),
-	],
+	subscriptions: ({ props, model, queries }) => {
+		const answer = lastSuccess(queries.metrics)
+		if (props.route.search.name !== undefined || !answer) return []
+		const now = Math.max(model.now, answer.timestamp)
+		let next = Infinity
+		for (const metric of answer.value.data) {
+			const at = nextChange(Date.parse(metric.lastPointAt), now)
+			if (at < next) next = at
+		}
+		// Staggered points can cross hundreds of boundaries a second. Keep the one-second cadence.
+		return [next < Infinity && Subscription.make("clock", Math.max(now + 1000, next), tickAt)]
+	},
 	head: ({ props: { route: { search: { name, service } } } }) => [
 		Head.title(`${name === undefined ? "Metrics" : clip(name)}${service === undefined ? "" : ` of ${clip(service)}`}`),
 	],
-	view: (h, { now, key }) => {
+	view: (h, { now: tick, key }) => {
 		const { search } = h.props.route
 		const { service, name, by, attr = [], range = DEFAULT_RANGE } = search
 		const link = (label: string, href: string) => h.a.attr("href", href).class("text-teal underline").children(label)
@@ -97,6 +131,7 @@ const MetricsPageNoDeps = Html.component({
 		// --- All metrics
 
 		const table = (metrics: ReadonlyArray<MetricItem>) => {
+			const now = Math.max(tick, lastSuccess(h.queries.metrics)?.timestamp ?? 0)
 			const head = "sticky top-0 z-10 h-9 border-b border-line bg-page px-2 text-left font-normal text-ink-3"
 			const cell = "border-b border-line/50 px-2 py-2 align-top"
 			return h.table.class("w-full table-fixed border-separate border-spacing-0").children(
@@ -127,7 +162,7 @@ const MetricsPageNoDeps = Html.component({
 						h.td.class(cell, "hidden truncate text-ink-2 sm:table-cell").children(clip(metric.unit ?? "")),
 						h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(metric.seriesCount.toLocaleString("en-US")),
 						h.td.class(cell, "pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums md:pr-6").children(
-							h.time.attrs({ datetime: metric.lastPointAt, title: lastPointAt.toString() }).children(now === 0 ? formatTimestamp(lastPointAt).slice(0, 8) : formatRelativeTime(lastPointAt, now)),
+							h.time.attrs({ datetime: metric.lastPointAt, title: lastPointAt.toString() }).children(formatRelativeTime(lastPointAt, now)),
 						),
 					)
 				})),
