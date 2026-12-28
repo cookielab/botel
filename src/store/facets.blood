@@ -15,11 +15,12 @@ pub fn FacetType.parse(name: str) -> Option<FacetType> {
 /// a limit too, because `length` stops at a NUL. They come first, because `length` reads the whole value.
 priv fn short_attributes(traces: sql.Query, key: Option<str>) -> sql.Query needs { sql.Db } fails { sql.Error } {
     // Look up the attributes by trace ID for a few spans. For many, scanning is cheaper.
+    // Any 512 nonempty traces reach the cutoff. With fewer traces the sum covers them all.
     // The samples only choose the plan. The final query reads every match.
     let threshold: u64 = 512
     let spans = sql"
         SELECT coalesce(sum(span_count), 0) FROM (
-            SELECT span_count FROM trace_summaries $traces ORDER BY started_at_ms DESC, trace_id DESC LIMIT $threshold
+            SELECT span_count FROM trace_summaries $traces LIMIT $threshold
         )
     ".scalar<u64>()?
     // A value of at most 511 bytes always fits, even without counting characters.
