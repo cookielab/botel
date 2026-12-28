@@ -1,4 +1,5 @@
-import { Schema } from "effect"
+import { Effect, Schema, SchemaParser } from "effect"
+import { SchemaCompiler } from "effect/schema"
 
 const StringRecord = Schema.Record(Schema.String, Schema.String)
 
@@ -123,7 +124,21 @@ export const MetricAttributeItem = Schema.Struct({
 
 export type MetricAttributeItem = typeof MetricAttributeItem.Type
 
-const known = (description: string) => Schema.optionalKey(Schema.Number).pipe(Schema.annotateKey({ description }))
+// Every point has ten optional numbers. Most are absent, and the rest normally
+// need no conversion. Leave special strings and diagnostics to the JSON codec.
+const decodeNumber = SchemaParser.decodeUnknownEffect(Schema.toCodecJson(Schema.Number))
+const missing = Effect.succeed(SchemaCompiler.missing)
+const known = (description: string) => {
+	const field = Schema.optionalKey(Schema.Number).pipe(Schema.annotateKey({ description }))
+	SchemaCompiler.set(Schema.toCodecJson(field).ast, {
+		decodeEffect(input, options) {
+			if (input === SchemaCompiler.missing) return missing
+			return Number.isFinite(input) ? Effect.succeed(input) : decodeNumber(input, options)
+		},
+	})
+	return field
+}
+
 const metricStats = {
 	increase: known("Sums: how much was counted. It can have a fraction, because what was counted between two points is spread evenly over the steps between them"),
 	rate: known("Sums: the increase per second"),
