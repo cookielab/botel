@@ -45,7 +45,14 @@ const tickAt = (at: number) => Stream.fromEffect(Effect.gen(function* () {
 	}
 	const visibility = yield* Query.Visibility
 	if (!visibility.get()) {
-		yield* Effect.callback<void>((resume) => Effect.sync(visibility.subscribe((visible) => visible && resume(Effect.void))))
+		yield* Effect.callback<void>((resume) => {
+			const unsubscribe = visibility.subscribe((visible) => {
+				if (!visible) return
+				unsubscribe()
+				resume(Effect.void)
+			})
+			return Effect.sync(unsubscribe)
+		})
 		now = yield* Clock.currentTimeMillis
 	}
 	return MetricsPageMessage.Ticked({ now })
