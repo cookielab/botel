@@ -726,6 +726,27 @@ test "expired points go with their series and metrics, and series that go on sta
     }
 }
 
+test "point expiry shares its budget across writes and picks up late points first" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // The series continues, so each expired gauge costs just 44 bytes.
+            let old = -2 * DAY_MS
+            let _ = store_metrics("", "", "${gauge("m", old, "1", "")},${gauge("m", old, "2", "")},${gauge("m", 0, "3", "")}")?
+            let expired = sql"period < ${period_of(NOW - DAY_MS)}"
+            let budget = PointBudget { bytes: 88 }
+            assert delete_point_batch(expired, 1, mut budget)? == 1
+            let _ = store_metrics("", "", gauge("m", old - DAY_MS, "4", ""))?
+            assert delete_point_batch(expired, 1, mut budget)? == 1
+            assert delete_point_batch(expired, 1, mut budget)? == 0
+            assert sql.column<i64>(sql"SELECT CAST(value AS INTEGER) FROM metric_points ORDER BY time_ms")? == [2, 3]
+            assert metric_bytes()?.0 == metric_bytes()?.1
+        }
+    }
+}
+
 test "metrics that have more than half of a database that is too large go first, however new" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
@@ -816,7 +837,13 @@ layer OtherServer(waits: std.sync.Mutex<bool>, path: str, script: str): sql.Db n
 }
 
 priv fn run_beside(step: Step, waits: std.sync.Mutex<bool>, path: str, script: str) needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    provide { sqlite.Connection(.Upkeep) } { provide { OtherServer(waits, path, script) } { let _ = run_step(step, default_retention(), NOW)? } }
+    provide { sqlite.Connection(.Upkeep), OtherServer(waits, path, script) } {
+        if step is .ExpireSeries {
+            let budget = PointBudget {}
+            if delete_point_batch(sql"period < ${period_of(NOW - DAY_MS)}", POINTS_PER_TX, mut budget)? > 0 { return }
+        }
+        let _ = run_step(step, default_retention(), NOW)?
+    }
 }
 
 test "what another server stores or deletes right before a step counts" {
@@ -833,12 +860,12 @@ test "what another server stores or deletes right before a step counts" {
             ),
             // The other server deleted the same.
             ("logs", .ExpireLogs, "DELETE FROM logs; DELETE FROM log_attributes; INSERT INTO maintenance VALUES ('uncompacted_bytes', 7)", "SELECT value = 7 FROM maintenance WHERE key = 'uncompacted_bytes'"),
-            ("points", .ExpirePoints, "DELETE FROM metric_points; DELETE FROM metric_series; DELETE FROM metrics; UPDATE maintenance SET value = 0", "SELECT value = 0 FROM maintenance WHERE key = 'metric_bytes'"),
+            ("points", .ExpireSeries, "DELETE FROM metric_points; DELETE FROM metric_series; DELETE FROM metrics; UPDATE maintenance SET value = 0", "SELECT value = 0 FROM maintenance WHERE key = 'metric_bytes'"),
             ("errors", .ExpireErrors, "UPDATE error_events SET timestamp_ms = $NOW", "SELECT count(*) = 1 FROM error_events"),
             // A series without points gets one.
-            ("series", .ExpirePoints, "INSERT INTO metric_points (period, series_id, time_ms, variant, value) SELECT ${period_of(NOW)}, id, $NOW, 0, 7 FROM metric_series", "SELECT count(*) = 1 FROM metric_series"),
+            ("series", .ExpireSeries, "INSERT INTO metric_points (period, series_id, time_ms, variant, value) SELECT ${period_of(NOW)}, id, $NOW, 0, 7 FROM metric_series", "SELECT count(*) = 1 FROM metric_series"),
             // So does one whose points were dated ahead.
-            ("ahead", .ExpirePoints, "INSERT INTO metric_points (period, series_id, time_ms, variant, value) SELECT $late, id, $late * $PERIOD_MS, 0, 7 FROM metric_series WHERE last_period = $late", "SELECT count(*) = 2 FROM metric_series"),
+            ("ahead", .ExpireSeries, "INSERT INTO metric_points (period, series_id, time_ms, variant, value) SELECT $late, id, $late * $PERIOD_MS, 0, 7 FROM metric_series WHERE last_period = $late", "SELECT count(*) = 2 FROM metric_series"),
         ]
         let wrong: Vec<str> = []
         for (name, step, script, expected) in cases {
@@ -877,7 +904,7 @@ test "deleting points reads no others, however many are left" {
         defer std.test.TempDir.close_quiet(move dir)
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
             set_up()?
-            let (first, last) = (ChosenPoint { period: 1, series_id: 1, time_ms: 1, variant: 0, bytes: 0, page_bytes: 0 }, ChosenPoint { period: 2, series_id: 1, time_ms: 1, variant: 0, bytes: 0, page_bytes: 0 })
+            let (first, last) = (ChosenPoint { period: 1, series_id: 1, time_ms: 1, variant: 0, bytes: 0, series_bytes: 0 }, ChosenPoint { period: 2, series_id: 1, time_ms: 1, variant: 0, bytes: 0, series_bytes: 0 })
             let plan = sql"EXPLAIN QUERY PLAN DELETE FROM metric_points WHERE ${points_between(first, last)}".query_as<PlanStep>()?
             assert plan[0].detail == "SEARCH metric_points USING PRIMARY KEY ((period,series_id,time_ms,variant)>(?,?,?,?) AND (period,series_id,time_ms,variant)<(?,?,?,?))"
         }
