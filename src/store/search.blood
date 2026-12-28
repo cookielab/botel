@@ -631,10 +631,12 @@ priv fn single_span_counts(key: str, since_ms: i64, limit: u64) -> Option<Vec<bo
     sql.tx { mut tx =>
         if tx.scalar_opt<i64>(sql"SELECT 1 FROM trace_summaries WHERE started_at_ms < $since_ms LIMIT 1")?.is_some() { return .None }
         if tx.scalar_opt<i64>(sql"SELECT 1 FROM trace_summaries WHERE span_count != 1 LIMIT 1")?.is_some() { return .None }
+        // A missing or stale summary can hide extra spans until maintenance repairs it.
+        let total = tx.scalar<i64>(sql"SELECT count(*) FROM trace_summaries")?
+        if tx.scalar<i64>(sql"SELECT count(*) FROM spans")? != total { return .None }
         // A missing value belongs to the same group as the text "unknown".
         let counts = sql"SELECT name AS \"group\", CAST(n AS REAL) AS value, n AS count"
         let order = sql"WHERE n > 0 ORDER BY n DESC, name LIMIT $limit"
-        let total = sql"(SELECT count(*) FROM trace_summaries)"
         let groups = tx.query_as<botel.Stat>(sql"
             WITH counted AS (
                 SELECT ${sql.frag(GROUP_NAME)} AS name, count(*) AS n FROM span_attributes
