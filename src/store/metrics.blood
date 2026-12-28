@@ -262,6 +262,27 @@ priv fn write_point(tx: sql.Tx, series_id: i64, point: PointRecord) -> bool need
     insert_point(tx, series_id, point, variant_of(point))?
 }
 
+/// A metric can have many points of the same series. Keep a point index and series ID per slot, so we need no copies of
+/// the attributes. A different period still goes through write_series to extend the range in either direction.
+priv fn write_points(tx: sql.Tx, metric_id: i64, points: [PointRecord], mut bytes: i64) needs { sql.Db } fails { sql.Error } {
+    let slots = if points.len() > 1 { std.num.min(points.len(), 512) } else { 0 }
+    let series = Vec.filled<(u64, i64)>(slots, (0, 0))
+    for i in 0..points.len() {
+        let point = points[i]
+        let period = period_of(point.time_ms)
+        let slot = if slots == 0 { 0 } else { std.hash.xxh64(point.attributes, 0) % slots }
+        let (at, id) = series.get_cloned(slot) ?? (0, 0)
+        let series_id = if id != 0 && period_of(points[at].time_ms) == period && points[at].attributes == point.attributes {
+            id
+        } else {
+            let found = write_series(tx, metric_id, point.attributes, period, mut bytes)?
+            if slots > 0 { series[slot] = (i, found) }
+            found
+        }
+        if write_point(tx, series_id, point)? { bytes += point_bytes(point) }
+    }
+}
+
 /// Stores the metrics, all or nothing. Returns how many points they have. One that is stored already counts too.
 pub fn ingest_metrics(resources: [ResourceMetrics]) -> u64 needs { sql.Db } fails { sql.Error } {
     let count: u64 = 0
@@ -274,10 +295,7 @@ pub fn ingest_metrics(resources: [ResourceMetrics]) -> u64 needs { sql.Db } fail
                     let last_ms = std.i64.MIN
                     for point in metric.points { last_ms = std.num.max(last_ms, point.time_ms) }
                     let metric_id = write_metric(tx, metric, scope, resource, last_ms, mut bytes)?
-                    for point in metric.points {
-                        let series_id = write_series(tx, metric_id, point.attributes, period_of(point.time_ms), mut bytes)?
-                        if write_point(tx, series_id, point)? { bytes += point_bytes(point) }
-                    }
+                    write_points(tx, metric_id, metric.points, mut bytes)?
                 }
             }
             change.bytes += bytes

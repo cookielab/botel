@@ -86,6 +86,36 @@ test "a point that is sent again is stored once, and another of the same millise
     }
 }
 
+test "interleaved series keep their own points and extend to earlier and later periods" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // Both sets of attributes land in the same slot. The first three points include a variant and a repeat.
+            let sent: Vec<(str, i64, i64)> = [
+                ("18", 0, 1), ("18", 0, 2), ("18", 0, 1), ("18", -2, 4),
+                ("18", 1, 5), ("56", 0, 3), ("18", 0, 7), ("56", 0, 6),
+            ]
+            let points: Vec<str> = []
+            for (id, offset, value) in sent {
+                let time = (NOW + offset * PERIOD_MS) * 1_000_000
+                points.push("{\"timeUnixNano\":\"$time\",\"asInt\":$value,\"attributes\":[${label("id", id)}]}")
+            }
+            let metric = "{\"name\":\"m\",\"gauge\":{\"dataPoints\":[${std.text.join(points, ",")}]}}"
+            for _ in 0..2 { assert store_metrics("", "", metric)? == sent.len() }
+            let period = period_of(NOW)
+            let rows = sql.column<str>(sql"
+                SELECT concat_ws(' ', attributes_json, first_period - $period, last_period - $period, count(*), sum(value))
+                FROM metric_series JOIN metric_points ON series_id = id GROUP BY id ORDER BY attributes_json
+            ")?
+            assert rows == ["{\"id\":\"18\"} -2 1 5 19", "{\"id\":\"56\"} 0 0 2 9"]
+            let (counted, there) = metric_bytes()?
+            assert counted == there
+        }
+    }
+}
+
 test "series are the same if everything but the description and the order of attributes is" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
