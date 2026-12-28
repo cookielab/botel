@@ -49,6 +49,25 @@ test("the list shows what, where, how often and by whom, and service and time go
 		}))
 })
 
+test("first and last ages tick independently and a refresh can change the count and link without changing either age", () => {
+	let current = group("g", { firstSeenAt: new Date(-3_597_000).toISOString(), lastSeenAt: new Date(-58_000).toISOString() })
+	const server = fakeServer({ "/api/errors": () => Response.json(list([current])) })
+	return open("/errors", server, (play) =>
+		Effect.gen(function* () {
+			const row = HtmlLocator.role("row", text(/no user in g/))
+			yield* TestClock.adjust("1 second")
+			yield* play.expect(row).toHaveText(/59s ago59m ago/)
+			yield* TestClock.adjust("1 second")
+			yield* play.expect(row).toHaveText(/1m ago59m ago/)
+			yield* TestClock.adjust("1 second")
+			yield* play.expect(row).toHaveText(/1m ago1h ago/)
+			current = { ...current, count: 4, lastEventId: "g4" }
+			yield* TestClock.adjust("2 seconds")
+			yield* play.expect(HtmlLocator.role("cell", text("4"))).toExist()
+			yield* play.expect(button("TypeError")).toHaveAttribute("href", "/errors/g?event=g4")
+		}))
+})
+
 test("a list that is cut says what it ranks by, and an empty one what to do", () => {
 	let groups = list([group("a"), group("b")], "")
 	const server = fakeServer({ "/api/errors": () => Response.json({ ...groups, meta: { ...groups.meta, truncated: groups.data.length > 0, nextCursor: null } }) })
