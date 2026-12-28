@@ -157,6 +157,27 @@ test "does not rewrite legacy auto_vacuum databases on startup" {
     }
 }
 
+test "a maintenance scan restores the reader mapping even on failure" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+            provide { sqlite.Connection(.Writer) } { set_up()? }
+            provide { sqlite.Connection(.Reader) } {
+                sql.exec_script("PRAGMA mmap_size = 1048576")?
+                let mapped = sql"PRAGMA mmap_size".scalar<i64>()?
+                assert mapped > 0
+                let during = scan_unmapped() { try sql"PRAGMA mmap_size".scalar<i64>() }?
+                assert during == 0
+                assert sql"PRAGMA mmap_size".scalar<i64>()? == mapped
+                let failed = try scan_unmapped() { try sql"SELECT 1 WHERE 0".scalar<i64>() }
+                assert failed is .Err(sql.Error.NotFound)
+                assert sql"PRAGMA mmap_size".scalar<i64>()? == mapped
+            }
+        }
+    }
+}
+
 test "checking a large trace leaves the writer free and repairs the whole trace" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

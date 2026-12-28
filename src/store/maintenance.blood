@@ -108,13 +108,21 @@ priv fn wrong_summaries(after: str) -> (str, Vec<str>) needs { sql.Db } fails { 
     (move last, move wrong)
 }
 
-/// Keep the scan in SQLite's page cache. Otherwise each reader in turn maps the whole trace into memory.
-priv fn scan_summaries(after: str) -> (str, Vec<str>) needs { sql.Db } fails { sql.Error } {
+/// Use the page cache for maintenance scans. A single pass can fault in the entire
+/// database on a pooled reader. Restore its mapping even if the scan failed.
+@inline
+priv fn scan_unmapped<T>(body: || -> Result<T, sql.Error> from { body }) -> T needs { sql.Db } fails { sql.Error } {
     let mapped = sql"PRAGMA mmap_size".scalar_opt<i64>()? ?? 0
     sql.exec_script("PRAGMA mmap_size = 0")?
-    let result = try sql.tx { mut tx => provide { sql.InTx(tx.id()) } { wrong_summaries(after)? } }
+    let result = body()
     sql.exec_script("PRAGMA mmap_size = $mapped")?
     result?
+}
+
+priv fn scan_summaries(after: str) -> (str, Vec<str>) needs { sql.Db } fails { sql.Error } {
+    scan_unmapped() {
+        try sql.tx { mut tx => provide { sql.InTx(tx.id()) } { wrong_summaries(after)? } }
+    }?
 }
 
 /// Spans may have arrived or gone since the check. Read them again under the write lock.
@@ -790,7 +798,9 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
     reconcile_summaries(mut progress, stop)?
     if stop.wait_timeout(0) { return }
     if !progress.has_recounted {
-        let .Some(error) = provide { sqlite.Connection(.Reader) } { metrics_error(stop)? } else { return }
+        let .Some(error) = provide { sqlite.Connection(.Reader) } {
+            scan_unmapped() { try metrics_error(stop) }?
+        } else { return }
         provide { sqlite.Connection(.Upkeep) } { correct_metrics(error)? }
         progress.has_recounted = true
     }
