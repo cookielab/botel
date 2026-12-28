@@ -747,17 +747,19 @@ priv fn Group.take(mut group: Group, window: Window, reading: Reading, series: S
 
 /// The value of the attribute `key` of the series `s`, or else of its resource, which `m` has in the column `of_resource`.
 priv fn attribute_of(key: str, of_resource: str) -> sql.Query {
-    sql"coalesce((SELECT value FROM json_each(s.attributes_json) WHERE key = $key), m.${sql.frag(of_resource)})"
+    // Quote the whole key as one JSON path component, even when it contains dots or quotes.
+    let path = "$$.${std.json.encode(key)}"
+    sql"coalesce(json_extract(s.attributes_json, $path), m.${sql.frag(of_resource)})"
 }
 
-/// Conditions on the series `s` for `attributes`. Adds their keys to `keys`, which are those of `metrics_table`.
-priv fn match_attributes(attributes: [(str, str)], mut keys: Vec<str>) -> Vec<sql.Query> {
-    let conditions: Vec<sql.Query> = []
+/// Conditions on the series `s` for the period and attributes. Adds the attribute keys to `keys` for `metrics_table`.
+priv fn match_series(first_period: i64, attributes: [(str, str)], mut keys: Vec<str>) -> sql.Query {
+    let conditions: Vec<sql.Query> = [sql"s.last_period >= $first_period"]
     for (key, value) in attributes {
         conditions.push(sql"${attribute_of(key, "r${keys.len()}")} = $value")
         keys.push(key.clone())
     }
-    conditions
+    sql.and_all(conditions)
 }
 
 /// A table `m` with the metrics that match. `keys` are attributes to look up in the resource, for the columns `r0`, `r1` and so
@@ -780,13 +782,12 @@ priv fn is_metric(metric: botel.Metric) -> sql.Query {
 /// The series of `metric` that match, by group.
 priv fn list_series(metric: botel.Metric, filter: SeriesFilter, first_period: i64) -> Vec<SeriesRow> needs { sql.Db } fails { sql.Error, TooLarge } {
     let keys: Vec<str> = [filter.group_by.clone() ?? ""]
-    let conditions = match_attributes(filter.attributes, mut keys)
-    conditions.push(sql"s.last_period >= $first_period")
+    let matches = match_series(first_period, filter.attributes, mut keys)
     let group = if filter.group_by is .Some(key) { sql"substr(${attribute_of(key, "r0")}, 1, 500)" } else { sql"NULL" }
     let series = sql"
         WITH ${metrics_table(sql"service_name = ${metric.service_name} AND ${is_metric(metric)}", keys)}
         SELECT s.id, s.metric_id, s.first_period, $group AS group_name FROM m CROSS JOIN metric_series s ON s.metric_id = m.id
-        ${sql.where_all(conditions)} ORDER BY group_name, s.id LIMIT ${MAX_SERIES + 1}
+        WHERE $matches ORDER BY group_name, s.id LIMIT ${MAX_SERIES + 1}
     ".query_as<SeriesRow>()?
     if series.len() > MAX_SERIES { fail TooLarge { message: "The metric has over $MAX_SERIES series in this time. Ask for fewer with a filter." } }
     series
@@ -908,14 +909,7 @@ priv struct ValueRow {
 pub fn metric_attributes(name: str, service: Option<str>, key: Option<str>, attributes: [(str, str)], since_ms: i64, limit: u64) -> Vec<botel.MetricAttribute> needs { sql.Db } fails { sql.Error } {
     let is_metric = sql.and_all([sql"name = ${cut(name)}", sql"last_time_ms >= $since_ms", sql.opt(service) { text => sql"service_name = ${cut(text)}" }])
     let keys: Vec<str> = []
-    let conditions: Vec<sql.Query> = [sql"s.last_period >= ${period_of(since_ms)}"]
-    for (attr, value) in attributes {
-        // Quote the whole key as one JSON path component, even when it contains dots or quotes.
-        let path = "$$.${std.json.encode(attr)}"
-        conditions.push(sql"coalesce(json_extract(s.attributes_json, $path), m.${sql.frag("r${keys.len()}")}) = $value")
-        keys.push(attr.clone())
-    }
-    let matches = sql.and_all(conditions)
+    let matches = match_series(period_of(since_ms), attributes, mut keys)
     let of_key = sql.opt(key) { text => sql"AND a.key = $text" }
     let rows = sql"
         WITH ${metrics_table(is_metric, keys)}, sizes AS MATERIALIZED (

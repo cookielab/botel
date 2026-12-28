@@ -727,7 +727,7 @@ test "attributes make groups and filters, and those of the resource count unless
         provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
             set_up()?
             // A key as it is in JSON, and as it is.
-            let (escaped, odd) = ("a \\\"b\\\" $$.c%", "a \"b\" $$.c%")
+            let (escaped, odd) = ("a \\\"b\\\" $$.c%[0]\\n", "a \"b\" $$.c%[0]\n")
             let hosts_sent: Vec<(str, i64)> = [("one", 1), ("two", 10)]
             for (host, factor) in hosts_sent {
                 let points: Vec<str> = [
@@ -744,6 +744,7 @@ test "attributes make groups and filters, and those of the resource count unless
             assert totals(SeriesFilter { group_by: .Some("host"), ..all.clone() })? == ["three 2 1100.0", "two 3 70.0", "one 3 7.0"]
             assert totals(SeriesFilter { group_by: .Some(odd.clone()), ..all.clone() })? == ["- 4 1144.0", "x 4 33.0"]
             assert totals(SeriesFilter { attributes: [(odd.clone(), "x"), ("host", "two")], group_by: .Some("route"), ..all.clone() })? == ["/b 1 20.0", "/a 1 10.0"]
+            assert totals(SeriesFilter { attributes: [("host", "two")], group_by: .Some("host"), ..all.clone() })? == ["two 3 70.0"]
             let missing = metric_series(SeriesFilter { attributes: [("route", "/A")], ..all.clone() })?
             assert missing.len() == 1 && missing[0].metric.name == "m" && missing[0].metric.series_count == 8
             assert missing[0].groups.is_empty() && missing[0].left_out == 0 && missing[0].skipped_points == 0
