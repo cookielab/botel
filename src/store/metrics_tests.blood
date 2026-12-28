@@ -132,7 +132,12 @@ test "the list has the metrics of a time and a service, with the latest descript
             let api = label("service.name", "api")
             let _ = store_metrics(api, "", "${gauge("b", -5000, "1", label("user", "1"))},${gauge("b", -9000, "1", label("user", "2"))},${gauge("a", -60_000, "1", "")}")?
             // The same application after a restart, with a new text.
-            let _ = store_metrics("$api,${label("process.pid", "2")}", "", gauge("b", -1000, "1", "").replace("\"name\"", "\"description\":\"text\",\"name\""))?
+            let restarted = "$api,${label("process.pid", "2")}"
+            let _ = store_metrics(restarted, "", gauge("b", -2000, "1", "").replace("\"name\"", "\"description\":\"text\",\"name\""))?
+            // With no new description, only a later point advances the time.
+            for time in [-1000i64, -3000] {
+                let _ = store_metrics(restarted, "", gauge("b", time, "1", ""))?
+            }
             let _ = store_metrics(label("service.name", "web"), "", gauge("b", 0, "1", ""))?
             assert [ "${m.service_name} ${m.name} ${m.series_count}" for m in list_metrics(NOW - 100_000, .None, .None, 100)? ] == ["api a 1", "api b 3", "web b 1"]
             assert [ m.name.clone() for m in list_metrics(NOW - 100_000, .None, .None, 1)? ] == ["a"]
@@ -140,6 +145,8 @@ test "the list has the metrics of a time and a service, with the latest descript
             assert recent.len() == 1 && recent[0].description == .Some("text") && recent[0].last_point_at == botel.iso_timestamp(NOW - 1000)
             assert list_services(NOW - 100_000, true)? == ["api", "web"] && list_services(NOW, true)? == ["web"]
             assert list_services(NOW - 100_000, false)?.is_empty()
+            let (counted, there) = metric_bytes()?
+            assert counted == there
         }
     }
 }

@@ -168,6 +168,12 @@ priv struct SizedRow {
     pub bytes: i64,
 }
 
+@derive(sql.Row, Copy)
+priv struct MetricTime {
+    pub id: i64,
+    pub last_time_ms: i64,
+}
+
 /// The ID of the metric, which is stored if it is new. Adds what it takes to `bytes`.
 priv fn write_metric(tx: sql.Tx, metric: MetricRecord, scope: ScopeMetrics, resource: ResourceMetrics, last_ms: i64, mut bytes: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let type = metric.type.text()
@@ -184,7 +190,15 @@ priv fn write_metric(tx: sql.Tx, metric: MetricRecord, scope: ScopeMetrics, reso
     add_text(mut hash, metric.temporality ?? "")
     add_text(mut hash, "$type $is_monotonic")
     let key = identity_of(hash)
-    if tx.query_opt<SizedRow>(sql"SELECT id, ${sql.frag(METRIC_BYTES)} AS bytes FROM metrics WHERE identity = $key")? is .Some(old) {
+    if description.is_none() {
+        // Only the timestamp can change, which does not affect the byte count.
+        if tx.query_opt<MetricTime>(sql"SELECT id, last_time_ms FROM metrics WHERE identity = $key")? is .Some(old) {
+            if last_ms > old.last_time_ms {
+                let _ = tx.exec(sql"UPDATE metrics SET last_time_ms = $last_ms WHERE id = ${old.id}")?
+            }
+            return old.id
+        }
+    } else if tx.query_opt<SizedRow>(sql"SELECT id, ${sql.frag(METRIC_BYTES)} AS bytes FROM metrics WHERE identity = $key")? is .Some(old) {
         // Another description can have another length.
         let changed = tx.returning_one<Size>(sql"
             UPDATE metrics SET last_time_ms = max(last_time_ms, $last_ms), description = coalesce($description, description) WHERE id = ${old.id}
