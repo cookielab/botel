@@ -97,7 +97,7 @@ priv fn open_reader(path: str, options: Options) -> Conn needs { std.sys.Fs, std
     let conn = open_conn(path, true, options.writer_wait)?
     errdefer close_conn(move conn)
     // Only a writer can undo what a killed program left. SQLite says it like this, and Botel never takes over such a file.
-    if conn.db.has_leftover_journal() { fail OpenFailed { message: "attempt to write a readonly database" } }
+    if conn.db[0].has_leftover_journal() { fail OpenFailed { message: "attempt to write a readonly database" } }
     // A read-only file still allows temporary tables.
     // Searches read many pages. Mapping up to 2 GiB of the file takes no memory of its own.
     run_script(mut conn, "PRAGMA query_only = ON; PRAGMA mmap_size = 2147418112")?
@@ -141,7 +141,7 @@ priv fn close_pool(move pool: Pool) needs { std.sys.Fs } {
 priv fn take_from(pool: Pool, access: Access) -> Conn needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     // Whoever has the writer gives it back in any case.
     let conn = if access is .PatientWriter { pool.writer.recv() catch { std.sync.ChannelClosed { .. } => fail .Usage } } else { take_in_time(pool, access)? }
-    if conn.db.is_poisoned() { conn = replace(pool, access, move conn)? }
+    if conn.db[0].is_poisoned() { conn = replace(pool, access, move conn)? }
     conn.deadline = if access is .Upkeep || access is .UpkeepReader { NO_DEADLINE } else { pool.options.deadline }
     conn.max_result = if access is .SmallReader { pool.options.small_result } else { pool.options.max_result }
     move conn
@@ -206,7 +206,7 @@ priv fn end_borrow(access: Access, move state: std.sync.Mutex<Session>) needs { 
 }
 
 /// Whether a transaction is open. On a connection that the engine gave up there is nothing left to end.
-priv fn in_transaction(conn: Conn) -> bool { conn.db.is_in_transaction() && !conn.db.is_poisoned() }
+priv fn in_transaction(conn: Conn) -> bool { conn.db[0].is_in_transaction() && !conn.db[0].is_poisoned() }
 
 /// Rolls back a transaction left open, and says whether there was one.
 priv fn roll_back_open(mut conn: Conn) -> bool needs { std.sys.Fs, std.sys.Clock } {

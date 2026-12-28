@@ -10,7 +10,9 @@ pub struct OpenFailed {
 
 /// An open connection. It serves one caller at a time.
 priv linear struct Conn {
-    db: bsqlite.Database,
+    /// Exactly one database. The pool and Mutex.with move the vector instead of copying the whole database.
+    /// Box requires Discard, but a database must be closed.
+    db: Vec<bsqlite.Database>,
     is_reader: bool,
     deadline: std.time.Duration,
     max_result: u64,
@@ -36,13 +38,15 @@ priv fn open_conn(path: str, is_reader: bool, lock_wait: std.time.Duration) -> C
         e => fail open_failure(e),
     }
     db.set_busy_timeout(lock_wait)
-    Conn { db: move db, is_reader, deadline: NO_DEADLINE, max_result: std.u64.MAX, kept: Vec.new_linear() }
+    let slot = Vec.with_capacity<bsqlite.Database>(1)
+    slot.push_linear(move db)
+    Conn { db: move slot, is_reader, deadline: NO_DEADLINE, max_result: std.u64.MAX, kept: Vec.new_linear() }
 }
 
 priv fn close_conn(move conn: Conn) needs { std.sys.Fs } {
     let Conn { db, kept, .. } = move conn
-    std.Vec.drain_with(move kept) { move old => drop_kept(mut db, move old) }
-    bsqlite.Database.close(move db)
+    std.Vec.drain_with(move kept) { move old => drop_kept(mut db[0], move old) }
+    std.Vec.drain_with(move db) { move database => bsqlite.Database.close(move database) }
 }
 
 priv fn open_failure(e: bsqlite.Error) -> OpenFailed {
@@ -58,8 +62,8 @@ priv fn open_failure(e: bsqlite.Error) -> OpenFailed {
 
 /// Gives the next calls on `conn` a fresh deadline, and SQL the current time.
 priv fn start(mut conn: Conn) needs { std.sys.Clock } {
-    conn.db.set_deadline(conn.deadline)
-    conn.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    conn.db[0].set_deadline(conn.deadline)
+    conn.db[0].set_clock_wall_ns(std.sys.Clock.wall().ns)
 }
 
 /// `e` as `sql.Error`. Call it before anything else uses the connection.
@@ -67,7 +71,7 @@ priv fn error_of(conn: Conn, e: bsqlite.Error) -> sql.Error {
     match e {
         .Busy => .Busy,
         .Interrupted => .Timeout,
-        .Constraint => match conn.db.last_constraint_kind() {
+        .Constraint => match conn.db[0].last_constraint_kind() {
             .Some(.Unique) | .Some(.PrimaryKey) | .Some(.RowId) => .UniqueViolation,
             .Some(.ForeignKey) => .ForeignKeyViolation,
             _ => .Constraint,
@@ -104,7 +108,7 @@ priv fn drop_kept(mut db: bsqlite.Database, move kept: Kept) needs { std.sys.Fs 
 /// Compiles `text`, which must hold exactly one statement.
 priv fn prepare(mut conn: Conn, text: str) -> bsqlite.Statement needs { std.sys.Fs } fails { sql.Error } {
     check_text(text)?
-    conn.db.prepare(text) catch { e => fail error_of(conn, e) }
+    conn.db[0].prepare(text) catch { e => fail error_of(conn, e) }
 }
 
 /// SQLite's texts end at a NUL byte. Without this check the rest would be ignored.
@@ -126,13 +130,13 @@ priv fn statement(mut conn: Conn, id: u64, text: str) -> bsqlite.Statement needs
 /// Keeps a statement that has finished, for the next `statement` with the same text.
 priv fn keep(mut conn: Conn, id: u64, text: str, move stmt: bsqlite.Statement) needs { std.sys.Fs } {
     // Clearing frees the copies of the bound values.
-    let is_ready = (try stmt.reset(mut conn.db)).is_ok() && (try stmt.clear_bindings()).is_ok()
+    let is_ready = (try stmt.reset(mut conn.db[0])).is_ok() && (try stmt.clear_bindings()).is_ok()
     if id == 0 || !is_ready {
-        drop_stmt(mut conn.db, move stmt)
+        drop_stmt(mut conn.db[0], move stmt)
         return
     }
     if conn.kept.len() == MAX_KEPT {
-        if move conn.kept.try_remove(0) is .Some(oldest) { drop_kept(mut conn.db, move oldest) }
+        if move conn.kept.try_remove(0) is .Some(oldest) { drop_kept(mut conn.db[0], move oldest) }
     }
     conn.kept.push_linear(Kept { text: text.clone(), stmt: move stmt })
 }
@@ -192,11 +196,11 @@ pub fn json_bytes(text: str) -> u64 {
 /// Binds `params` and runs `stmt` to its end.
 priv fn execute(mut conn: Conn, mut stmt: bsqlite.Statement, kind: sql.BatchKind, params: [sql.Val]) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
     bind(conn, mut stmt, params)?
-    let changes_before = conn.db.total_changes()
+    let changes_before = conn.db[0].total_changes()
     let items: Vec<sql.Record> = []
     let bytes: u64 = 0
     loop {
-        let step = stmt.step(mut conn.db) catch { e => fail error_of(conn, e) }
+        let step = stmt.step(mut conn.db[0]) catch { e => fail error_of(conn, e) }
         if step is .Done { break }
         if kind is .Exec { continue }
         items.push(read_row(conn, stmt)?)
@@ -211,8 +215,8 @@ priv fn execute(mut conn: Conn, mut stmt: bsqlite.Statement, kind: sql.BatchKind
     }
     if kind is .Exec {
         // `changes` keeps the count of an earlier statement when this one is not a write.
-        let wrote = conn.db.total_changes() != changes_before
-        return .Exec { changes: if wrote { conn.db.changes() } else { 0 } }
+        let wrote = conn.db[0].total_changes() != changes_before
+        return .Exec { changes: if wrote { conn.db[0].changes() } else { 0 } }
     }
     // Read last, because the first step recompiles the statement if the schema has changed.
     .Rows { rows: sql.Rows { columns: read_columns(conn, stmt)?, items } }
@@ -224,7 +228,7 @@ priv fn run(mut conn: Conn, kind: sql.BatchKind, text: str, params: [sql.Val], i
     let stmt = statement(mut conn, id, text)?
     let out = try execute(mut conn, mut stmt, kind, params)
     if out is .Err(e) {
-        drop_stmt(mut conn.db, move stmt)
+        drop_stmt(mut conn.db[0], move stmt)
         end_after_timeout(mut conn, e)
         fail e
     }
@@ -236,7 +240,7 @@ priv fn run(mut conn: Conn, kind: sql.BatchKind, text: str, params: [sql.Val], i
 priv fn run_script(mut conn: Conn, text: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     check_text(text)?
     start(mut conn)
-    let _ = conn.db.exec(text) catch {
+    let _ = conn.db[0].exec(text) catch {
         e => {
             let error = error_of(conn, e)
             end_after_timeout(mut conn, error)
