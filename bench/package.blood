@@ -4,8 +4,5 @@ Package {
     deps: [
         Dep { name: "botel", caps: [.Env, .Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
-    // No C of our own. Functions other than `main` need this to provide the layers of `sqlite`.
-    ffi: Ffi {}
 }
