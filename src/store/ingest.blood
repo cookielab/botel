@@ -226,6 +226,16 @@ priv const INDEX_BODIES: str = "INSERT INTO log_body_fts(rowid, body) SELECT id,
 /// A span's IDs as one text. The length keeps two spans from having the same.
 priv fn span_key(trace_id: str, span_id: str) -> str { "${trace_id.len()} $trace_id$span_id" }
 
+/// Check the spans themselves in the write transaction. A trace can be missing its summary.
+priv fn can_skip_deletes(tx: sql.Tx, trace_ids: [str], count: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    // At most one extra lookup per eight spans if only the last trace is already stored.
+    if trace_ids.len() > count / 8 { return false }
+    for id in trace_ids {
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM spans WHERE trace_id = $id LIMIT 1")?.is_some() { return false }
+    }
+    true
+}
+
 /// Removes the span if it is stored already, for a newer version. One without an end is older than one that has ended, also if
 /// it arrives later.
 priv fn delete_span(tx: sql.Tx, span: SpanRecord) -> bool needs { sql.Db } fails { sql.Error } {
@@ -259,9 +269,11 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
     sql.tx_write { mut tx =>
         // All before the first insert, so that every new row gets a higher `rowid` than the old ones.
         let deleted = false
-        for resource in resources {
-            for span in resource.spans {
-                if delete_span(tx, span)? { deleted = true }
+        if !can_skip_deletes(tx, traces.keys_view(), count)? {
+            for resource in resources {
+                for span in resource.spans {
+                    if delete_span(tx, span)? { deleted = true }
+                }
             }
         }
         let last_span = tx.scalar<i64>(sql"SELECT coalesce(max(rowid), 0) FROM spans")?
