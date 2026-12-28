@@ -50,6 +50,23 @@ test("the address alone brings back the service", () =>
 			expect(namesOf(play, "link", /cart|send/)).toEqual(["send"])
 		})))
 
+test("a trace ticks past a minute and shows its final duration before the next minute", () => {
+	const running = { ...summary("t1", "shop", "GET /cart"), startedAt: new Date(-58_000).toISOString(), isRunning: true }
+	let item = running
+	return open("/traces", fakeServer({ "/api/traces": () => Response.json(list([item])) }), (play) =>
+		Effect.gen(function* () {
+			const row = play.expect(HtmlLocator.role("row", text(/GET \/cart/)))
+			yield* TestClock.adjust("1 second")
+			yield* row.toHaveText(/running.*59s ago/s)
+			yield* TestClock.adjust("1 second")
+			yield* row.toHaveText(/running.*1m ago/s)
+			item = { ...running, isRunning: false, durationMs: 1500 }
+			yield* TestClock.adjust("3 seconds")
+			yield* row.toHaveText(/1\.50s.*1m ago/s)
+			yield* play.expect(Locator.text("running")).toBeAbsent()
+		}))
+})
+
 const errorOf = (eventId: string, spanId: string | null) => ({ eventId, groupId: "g", serviceName: "shop", type: "TypeError", value: `failed in ${eventId}`, culprit: null, level: "error", timestamp: new Date(START).toISOString(), handled: false, environment: null, release: null, traceId: "t1", spanId, pageOrigin: null })
 
 test("a trace and its spans lead to their errors, also to one whose span nobody sent", () => {
