@@ -76,3 +76,24 @@ test "small FTS5 indexes consolidate repeated overflow terms" {
         let _ = db.exec("INSERT INTO f(f) VALUES('integrity-check')")?
     }
 }
+
+test "FTS5 posting runs stop at interleaved rows, deletes and replacements" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE VIRTUAL TABLE f USING fts5(b);
+            INSERT INTO f(rowid,b) VALUES
+                (-1,'red fox'),(0,'red red fox'),(1,'red'),(3,'red fox'),
+                (4,'red fox'),(5,'red fox'),(6,'red'),(9223372036854775807,'red fox');
+            INSERT INTO f(rowid,b) VALUES(2,'red fox');
+            DELETE FROM f WHERE rowid=3;
+            UPDATE f SET b='fox red' WHERE rowid=5;
+            INSERT INTO f(f) VALUES('optimize');
+            INSERT INTO f(f) VALUES('integrity-check');
+            """)?
+        let ids = fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH '\"red fox\"' ORDER BY rowid", [])?
+        assert fts_t_rows_eq(ids.view_of(), [-1, 0, 2, 4, std.i64.MAX])
+        assert b10e_read_i64(mut db, "SELECT rowid FROM f WHERE f MATCH '\"fox red\"'")? == 5
+    }
+}

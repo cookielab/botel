@@ -886,6 +886,37 @@ priv fn fts_sc_better(a: FtsSegCursor, b: FtsSegCursor) -> bool {
     }
 }
 
+// The term header (start page and slot) stays fixed across continuation
+// pages. Stop before ties or deletes so the normal merge resolves them.
+priv fn fts_merge_run(
+    mut p: Pager,
+    sh: FtsShadows,
+    mut sc: FtsSegCursor,
+    stop: i64,
+    other: u64,
+    mut tomb_ret: u64,
+    mut pb: FtsPageBuilder,
+    mut prev: i64,
+    mut tmp: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    let start_pg = sc.start_pg
+    let ti = sc.ti
+    loop {
+        let rowid = sc.rowid
+        let pos = std.mem.replace(mut sc.poslist, [])
+        // Only sibling bytes are constant. Advance and check the new cursor
+        // with this posting still held, just as in the general merge.
+        let (base, budget) = cursor_step_budget(other, sc.cur_term.len() + pos.len(), tomb_ret)?
+        fts_sc_next(mut p, sh, mut sc, .All, .Keep, mut budget, mut tmp.decode)?
+        tomb_ret = budget - base
+        charge(mut budget, fts_sc_bytes(sc))?
+        if rowid <= prev { fail Error.Corrupt }
+        fts_pb_push_posting(mut p, sh, mut pb, false, rowid, prev, false, pos.view_of(), mut tmp)?
+        prev = rowid
+        if sc.done || sc.start_pg != start_pg || sc.ti != ti || sc.rowid >= stop || sc.delete { break }
+    }
+}
+
 priv fn fts_stream_merge(
     mut p: Pager,
     sh: FtsShadows,
@@ -930,8 +961,8 @@ priv fn fts_stream_merge(
             ci += 1
         }
         let .Some(bi) = best else { break }
-        if pb.pgno - progress.first >= progress.budget &&
-            !(std.slice.cmp<u8>(cursors[bi].cur_term.view_of(), out_term.view_of()) is .Equal) {
+        let order = std.bytes.cmp(cursors[bi].cur_term.view_of(), out_term.view_of())
+        if pb.pgno - progress.first >= progress.budget && !(order is .Equal) {
             progress.remaining = Vec.filled(segs.len, 0u64)
             for sc in cursors {
                 if sc.done { continue }
@@ -939,6 +970,22 @@ priv fn fts_stream_merge(
                 progress.remaining[segs.len - 1 - sc.rank.to_u64()] = sc.start_pg
             }
             break
+        }
+        // A merge can pause only between terms. For this term the winner
+        // stays ahead until the lowest competing rowid.
+        if has_out_term && (order is .Equal) && !cursors[bi].delete {
+            let stop = std.i64.MAX
+            for i in 0..cursors.len() {
+                if i == bi || cursors[i].done { continue }
+                if std.bytes.cmp(cursors[i].cur_term.view_of(), out_term.view_of()) is .Equal {
+                    stop = std.num.min(stop, cursors[i].rowid)
+                }
+            }
+            if cursors[bi].rowid < stop {
+                let other = fts_cursors_bytes(cursors.view_of(), bi)?
+                fts_merge_run(mut p, sh, mut cursors[bi], stop, other, mut tomb_ret, mut pb, mut out_prev_rowid, mut tmp)?
+                continue
+            }
         }
         let win_term = cursors[bi].cur_term.clone()
         let win_rowid = cursors[bi].rowid
@@ -978,7 +1025,7 @@ priv fn fts_stream_merge(
         let new_term = if !has_out_term {
             true
         } else {
-            match std.slice.cmp<u8>(win_term.view_of(), out_term.view_of()) {
+            match order {
                 .Equal => {
                     if win_rowid <= out_prev_rowid { fail Error.Corrupt }
                     false
