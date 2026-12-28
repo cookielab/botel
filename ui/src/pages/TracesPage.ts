@@ -1,8 +1,9 @@
-import { Clock, Layer, Schema, Stream } from "effect"
+import { Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Component, Head, Subscription, UiSchema } from "effect/ui"
+import { Component, Head, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, ListServices, ListTraces } from "../client.ts"
+import { listClock } from "../clock.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, ErrorSign, Loaded, Notice, Refresh, RunningSign, TextButton } from "../components/shared.ts"
 import type { TraceSummaryItem } from "../domain.ts"
@@ -76,9 +77,7 @@ const TracesPageNoDeps = Html.component({
 		ClickedRefresh: ($) => $.run(Refresh.make()),
 		Ticked: (_, { now }) => ({ now }),
 	},
-	subscriptions: () => [
-		Subscription.make("clock", Stream.tick("1 second").pipe(Stream.mapEffect(() => Clock.currentTimeMillis), Stream.map((now) => TracesPageMessage.Ticked({ now })))),
-	],
+	subscriptions: () => [listClock(TracesPageMessage.Ticked)],
 	head: ({ props }) => [Head.title(props.route.search.service === undefined ? "Traces" : `Traces of ${clip(props.route.search.service)}`)],
 	view: (h, { now }) => {
 		const { service } = h.props.route.search

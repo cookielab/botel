@@ -1,8 +1,9 @@
-import { Clock, Layer, Schema, Stream } from "effect"
+import { Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Component, Head, Subscription, UiSchema } from "effect/ui"
+import { Component, Head, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, ListErrorGroups, ListErrorServices, ListServices } from "../client.ts"
+import { listClock } from "../clock.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, ErrorSign, Loaded, Notice, Refresh, Severity, TextButton, Unhandled } from "../components/shared.ts"
 import type { ErrorGroupItem } from "../domain.ts"
@@ -78,9 +79,7 @@ const ErrorsPageNoDeps = Html.component({
 		ClickedRefresh: ($) => $.run(Refresh.make()),
 		Ticked: (_, { now }) => ({ now }),
 	},
-	subscriptions: () => [
-		Subscription.make("clock", Stream.tick("1 second").pipe(Stream.mapEffect(() => Clock.currentTimeMillis), Stream.map((now) => ErrorsPageMessage.Ticked({ now })))),
-	],
+	subscriptions: () => [listClock(ErrorsPageMessage.Ticked)],
 	head: ({ props }) => [Head.title(props.route.search.service === undefined ? "Errors" : `Errors of ${clip(props.route.search.service)}`)],
 	view: (h, { now }) => {
 		const { search } = h.props.route
