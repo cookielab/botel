@@ -20,6 +20,37 @@ const RANGES = [
 /** What the SDKs call an error. Anything else is a message that somebody sent on purpose. */
 export const isError = (level: string) => level === "error" || level === "fatal"
 
+/** h.lazy reuses the row while the group, service column and both displayed ages stay the same. */
+const GroupRow = <M>(h: Html.H<M>, group: ErrorGroupItem, showService: boolean, last: string, first: string) => {
+	const cell = "border-b border-line/50 px-2 py-2 align-top"
+	const time = (date: Date, ago: string) => h.time.attrs({ datetime: date.toISOString(), title: date.toString() }).children(ago)
+	const { groupId, type, value, culprit, level, count, unhandledCount, pageOrigin } = group
+	const title = clip(type ?? value ?? "An error without a message")
+	return h.tr.key(groupId).class("relative hover:bg-raised/50 has-focus-visible:bg-raised").children(
+		h.td.class(cell, "pl-4 md:pl-6").children(
+			h.div.class("flex items-center gap-2").children(
+				isError(level) ? ErrorSign(h) : h.span.class("max-w-20 shrink-0 truncate").children(Severity(h, clip(level))),
+				// The link covers the whole row.
+				h.a.attrs({ href: AppRoute.ErrorGroup.href({ params: { groupId }, search: { event: group.lastEventId } }), title }).class("truncate font-medium after:absolute after:inset-0").children(title),
+				unhandledCount > 0 && Unhandled(h),
+			),
+			type !== null && value !== null && h.p.class("line-clamp-2 wrap-anywhere").children(clip(value)),
+			culprit !== null && h.p.class("truncate font-mono text-xs/5 text-ink-2").children(clip(culprit)),
+			h.p.class("flex flex-wrap gap-x-3 text-xs text-ink-3", pageOrigin === null && "lg:hidden").children(
+				showService && h.span.key("service").class("max-w-full truncate lg:hidden").children(clip(group.serviceName)),
+				pageOrigin !== null && h.span.key("page").class("max-w-full truncate").children(`From a page of ${clip(pageOrigin)}`),
+			),
+		),
+		showService && h.td.key("service").class(cell, "hidden truncate text-ink-2 lg:table-cell").children(clip(group.serviceName)),
+		h.td.key("times").class(cell, "text-right tabular-nums").children(
+			count.toLocaleString("en-US"),
+			unhandledCount > 0 && unhandledCount < count && h.div.class("text-xs text-error").children(`${unhandledCount.toLocaleString("en-US")} unh.`, h.span.class("sr-only").children("andled")),
+		),
+		h.td.key("last").class(cell, "pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:pr-2").children(time(group.lastSeenAt, last)),
+		h.td.key("first").class(cell, "hidden pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:table-cell md:pr-6").children(time(group.firstSeenAt, first)),
+	)
+}
+
 const ErrorsPageNoDeps = Html.component({
 	name: "ErrorsPage",
 	props: Schema.Struct({ route: AppRoute.subset(["Errors"]) }),
@@ -57,8 +88,7 @@ const ErrorsPageNoDeps = Html.component({
 
 		const table = (groups: ReadonlyArray<ErrorGroupItem>) => {
 			const head = "sticky top-0 z-10 h-9 border-b border-line bg-page px-2 text-left font-normal text-ink-3"
-			const cell = "border-b border-line/50 px-2 py-2 align-top"
-			const ago = (time: Date) => h.time.attrs({ datetime: time.toISOString(), title: time.toString() }).children(now === 0 ? formatTimestamp(time).slice(0, 8) : formatRelativeTime(time, now))
+			const ago = (time: Date) => (now === 0 ? formatTimestamp(time).slice(0, 8) : formatRelativeTime(time, now))
 			return h.table.class("w-full table-fixed border-separate border-spacing-0").children(
 				h.caption.class("sr-only").children("Groups of errors, the one with the latest error first. Each row links to its latest error"),
 				h.thead(h.tr(
@@ -68,33 +98,7 @@ const ErrorsPageNoDeps = Html.component({
 					h.th.key("last").attr("scope", "col").class(head, "w-20 pr-4 text-right sm:w-24 sm:pr-2").children("Last"),
 					h.th.key("first").attr("scope", "col").class(head, "hidden w-24 pr-4 text-right sm:table-cell md:pr-6").children("First"),
 				)),
-				h.tbody(groups.map((group) => {
-					const { groupId, type, value, culprit, level, count, unhandledCount, pageOrigin } = group
-					const title = clip(type ?? value ?? "An error without a message")
-					return h.tr.key(groupId).class("relative hover:bg-raised/50 has-focus-visible:bg-raised").children(
-						h.td.class(cell, "pl-4 md:pl-6").children(
-							h.div.class("flex items-center gap-2").children(
-								isError(level) ? ErrorSign(h) : h.span.class("max-w-20 shrink-0 truncate").children(Severity(h, clip(level))),
-								// The link covers the whole row.
-								h.a.attrs({ href: AppRoute.ErrorGroup.href({ params: { groupId }, search: { event: group.lastEventId } }), title }).class("truncate font-medium after:absolute after:inset-0").children(title),
-								unhandledCount > 0 && Unhandled(h),
-							),
-							type !== null && value !== null && h.p.class("line-clamp-2 wrap-anywhere").children(clip(value)),
-							culprit !== null && h.p.class("truncate font-mono text-xs/5 text-ink-2").children(clip(culprit)),
-							h.p.class("flex flex-wrap gap-x-3 text-xs text-ink-3", pageOrigin === null && "lg:hidden").children(
-								service === undefined && h.span.key("service").class("max-w-full truncate lg:hidden").children(clip(group.serviceName)),
-								pageOrigin !== null && h.span.key("page").class("max-w-full truncate").children(`From a page of ${clip(pageOrigin)}`),
-							),
-						),
-						service === undefined && h.td.key("service").class(cell, "hidden truncate text-ink-2 lg:table-cell").children(clip(group.serviceName)),
-						h.td.key("times").class(cell, "text-right tabular-nums").children(
-							count.toLocaleString("en-US"),
-							unhandledCount > 0 && unhandledCount < count && h.div.class("text-xs text-error").children(`${unhandledCount.toLocaleString("en-US")} unh.`, h.span.class("sr-only").children("andled")),
-						),
-						h.td.key("last").class(cell, "pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:pr-2").children(ago(group.lastSeenAt)),
-						h.td.key("first").class(cell, "hidden pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:table-cell md:pr-6").children(ago(group.firstSeenAt)),
-					)
-				})),
+				h.tbody(groups.map((group) => h.lazy(GroupRow, group, service === undefined, ago(group.lastSeenAt), ago(group.firstSeenAt)))),
 			)
 		}
 
