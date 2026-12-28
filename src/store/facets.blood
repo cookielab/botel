@@ -14,7 +14,7 @@ pub fn FacetType.parse(name: str) -> Option<FacetType> {
 /// Attributes of `traces` whose values are at most 511 characters long. Nobody picks a prompt from a list. The bytes have
 /// a limit too, because `length` stops at a NUL. They come first, because `length` reads the whole value.
 priv fn short_attributes(traces: sql.Query, key: Option<str>) -> sql.Query needs { sql.Db } fails { sql.Error } {
-    // Look up the attributes by trace ID for a few spans. For many, scanning once per count is cheaper.
+    // Look up the attributes by trace ID for a few spans. For many, scanning is cheaper.
     // The samples only choose the plan. The final query reads every match.
     let threshold: u64 = 512
     let spans = sql"
@@ -22,7 +22,8 @@ priv fn short_attributes(traces: sql.Query, key: Option<str>) -> sql.Query needs
             SELECT span_count FROM trace_summaries $traces ORDER BY started_at_ms DESC, trace_id DESC LIMIT $threshold
         )
     ".scalar<u64>()?
-    let short = sql"octet_length(value) <= 4 * 511 AND length(value) <= 511"
+    // A value of at most 511 bytes always fits, even without counting characters.
+    let short = sql"(octet_length(value) <= 511 OR (octet_length(value) <= 4 * 511 AND length(value) <= 511))"
     let attributes = if spans < threshold {
         sql"trace_summaries CROSS JOIN span_attributes USING (trace_id) $traces"
     } else if key is .Some(name) && sql"SELECT EXISTS(SELECT 1 FROM span_attributes WHERE key = $name LIMIT 1 OFFSET 255)".scalar<u64>()? == 0 {
@@ -41,15 +42,26 @@ priv fn short_attributes(traces: sql.Query, key: Option<str>) -> sql.Query needs
 /// The keys of the attributes of `traces`, each with the number of traces that have it. Those that tell traces apart
 /// come first.
 priv fn attribute_keys(traces: sql.Query, limit: u64) -> Vec<botel.Facet> needs { sql.Db } fails { sql.Error } {
-    // `count(DISTINCT ..)` in two queries, because the engine keeps what it groups in memory. Groups of their own for each value
-    // take several times as much, and so do both counts at once.
     let short = short_attributes(traces, .None)?
+    let order = sql"ORDER BY variants = 1, variants DESC, count DESC, value LIMIT $limit"
+    // At 200k traces seven common keys can fill the engine's 128 MiB with trace IDs alone.
+    // Count both sets in one scan for smaller windows, unless they too run out of space.
+    if sql"SELECT EXISTS(SELECT 1 FROM trace_summaries $traces LIMIT 1 OFFSET 200000)".scalar<u64>()? == 0 {
+        let together = sql"
+            SELECT value, count FROM (
+                SELECT key AS value, count(DISTINCT value) AS variants, count(DISTINCT trace_id) AS count
+                FROM $short GROUP BY key
+            ) $order
+        "
+        let result = try together.query_as<botel.Facet>()
+        if !(result is .Err(.Usage)) { return result? }
+    }
     sql"
         SELECT value, count FROM (
             SELECT key AS value, count(DISTINCT value) AS variants FROM $short GROUP BY key
         ) JOIN (
             SELECT key, count(DISTINCT trace_id) AS count FROM $short GROUP BY key
-        ) ON key = value ORDER BY variants = 1, variants DESC, count DESC, value LIMIT $limit
+        ) ON key = value $order
     ".query_as<botel.Facet>()?
 }
 

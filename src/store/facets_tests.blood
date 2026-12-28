@@ -66,6 +66,12 @@ test "every attribute key of a service has values, also if another service sent 
             ])?
             assert facets(.Traces, "attribute_values", .Some("sql.db"), .Some("api"))? == ["orders 1"]
             assert list_facets(.Traces, "attribute_values", .Some("sql.db"), .Some("api"), NOW + 1, 20, NOW)?.is_empty()
+            // Two different databases on one trace put sql.db ahead of env, but still count as one trace.
+            let _ = ingest("db", [span_json("t", "third", "root", "SELECT", 3, 4, with_attributes([("sql.db", "users")]))])?
+            let keys = list_facets(.Traces, "attribute_keys", .None, .Some("api"), NOW, 2, NOW)?
+            assert ["${key.value} ${key.count}" for key in keys] == ["service.name 513", "sql.db 1"]
+            sql.exec_script("DELETE FROM trace_summaries WHERE trace_id = 't'")?
+            assert facets(.Traces, "attribute_keys", .None, .Some("api"))? == ["env 512", "service.name 512"]
         }
     }
 }
