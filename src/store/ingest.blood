@@ -295,11 +295,12 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
     count
 }
 
-priv fn write_log_attributes(tx: sql.Tx, log_id: i64, attributes: std.SecureMap<str, str>) needs { sql.Db } fails { sql.Error } {
+priv fn write_log_attributes(tx: sql.Tx, log_id: i64, attributes: std.SecureMap<str, str>, written: Option<view std.SecureMap<str, str>> = .None) needs { sql.Db } fails { sql.Error } {
     let keys = attributes.keys_view()
     let values = attributes.values_view()
     for i in 0..keys.len() {
-        // The log's own attributes are written first, so they win.
+        // Skip resource keys already written for this log.
+        if written is .Some(own) && own.contains(keys[i]) { continue }
         let _ = tx.exec(sql"INSERT OR IGNORE INTO log_attributes (log_id, key, value) VALUES ($log_id, ${keys[i]}, ${values[i]})")?
     }
 }
@@ -324,7 +325,7 @@ pub fn ingest_logs(resources: [ResourceLogs]) -> u64 needs { sql.Db } fails { sq
                 // Faster than `RETURNING id`. Read before the attributes, whose inserts change it.
                 let log_id = tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
                 write_log_attributes(tx, log_id, log.attributes)?
-                write_log_attributes(tx, log_id, resource.attributes)?
+                write_log_attributes(tx, log_id, resource.attributes, .Some(log.attributes))?
             }
         }
         let _ = tx.exec(sql"${sql.frag(INDEX_BODIES)} $last_log")?
