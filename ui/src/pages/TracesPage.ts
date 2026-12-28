@@ -1,6 +1,6 @@
-import { Clock, Effect, Layer, Schema, Stream } from "effect"
+import { Clock, Layer, Schema, Stream } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Command, Component, Head, Subscription, UiSchema } from "effect/ui"
+import { Component, Head, Subscription, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
 import { BotelClient, ListServices, ListTraces } from "../client.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
@@ -21,6 +21,39 @@ const scaleOf = (traces: ReadonlyArray<TraceSummaryItem>) => {
 	return { low, high: Math.max(low + 1, Math.ceil(Math.max(...powers))) }
 }
 const SCALE_LABELS = ["1ms", "10ms", "0.1s", "1s", "10s", "100s"]
+
+const TraceRow = <M>(h: Html.H<M>, trace: TraceSummaryItem, ago: string, left: string) => {
+	const cell = "h-9 border-b border-line/50 px-2"
+	return h.tr.key(trace.traceId).class("relative hover:bg-raised/50 has-focus-visible:bg-raised").children(
+		h.td.class(cell, "py-1 pl-4 md:pl-6").children(
+			h.div.class("flex items-center gap-2").children(
+				trace.errorCount > 0 && ErrorSign(h),
+				// The link covers the whole row.
+				h.a.attr("href", AppRoute.Trace.href({ params: { traceId: trace.traceId } }))
+					.attr("title", clip(trace.rootOperationName))
+					.class("truncate after:absolute after:inset-0").children(clip(trace.rootOperationName)),
+				trace.isRunning && RunningSign(h),
+			),
+			h.div.class("flex gap-3 text-xs text-ink-3 md:hidden").children(
+				h.span.class("truncate").children(clip(trace.serviceName)),
+				h.span.class("shrink-0 sm:hidden").children(ago),
+			),
+		),
+		h.td.class(cell, "hidden truncate text-ink-2 md:table-cell").children(clip(trace.serviceName)),
+		h.td.class(cell, "text-right tabular-nums").children(formatDuration(trace.durationMs)),
+		h.td.class(cell, "hidden lg:table-cell").attr("aria-hidden", "true").children(
+			h.span.class("relative mx-3 block h-9").children(
+				h.span.class("absolute inset-y-2.5 w-[3px] -translate-x-1/2", trace.errorCount > 0 ? "bg-error" : "bg-teal")
+					.style({ left }),
+			),
+		),
+		h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(trace.spanCount.toLocaleString("en-US")),
+		h.td.class(cell, "pr-4 text-right tabular-nums sm:pr-2", trace.errorCount > 0 ? "font-medium text-error" : "text-ink-3").children(trace.errorCount.toLocaleString("en-US")),
+		h.td.class(cell, "hidden pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:table-cell md:pr-6").children(
+			h.time.attrs({ datetime: trace.startedAt.toISOString(), title: trace.startedAt.toString() }).children(ago),
+		),
+	)
+}
 
 const TracesPageNoDeps = Html.component({
 	name: "TracesPage",
@@ -73,37 +106,8 @@ const TracesPageNoDeps = Html.component({
 					h.th.attr("scope", "col").class(head, "hidden w-24 pr-4 text-right sm:table-cell md:pr-6").children("Started"),
 				)),
 				h.tbody(traces.map((trace) => {
-					const cell = "h-9 border-b border-line/50 px-2"
 					const ago = now === 0 ? formatTimestamp(trace.startedAt) : formatRelativeTime(trace.startedAt, now)
-					return h.tr.key(trace.traceId).class("relative hover:bg-raised/50 has-focus-visible:bg-raised").children(
-						h.td.class(cell, "py-1 pl-4 md:pl-6").children(
-							h.div.class("flex items-center gap-2").children(
-								trace.errorCount > 0 && ErrorSign(h),
-								// The link covers the whole row.
-								h.a.attr("href", AppRoute.Trace.href({ params: { traceId: trace.traceId } }))
-									.attr("title", clip(trace.rootOperationName))
-									.class("truncate after:absolute after:inset-0").children(clip(trace.rootOperationName)),
-								trace.isRunning && RunningSign(h),
-							),
-							h.div.class("flex gap-3 text-xs text-ink-3 md:hidden").children(
-								h.span.class("truncate").children(clip(trace.serviceName)),
-								h.span.class("shrink-0 sm:hidden").children(ago),
-							),
-						),
-						h.td.class(cell, "hidden truncate text-ink-2 md:table-cell").children(clip(trace.serviceName)),
-						h.td.class(cell, "text-right tabular-nums").children(formatDuration(trace.durationMs)),
-						h.td.class(cell, "hidden lg:table-cell").attr("aria-hidden", "true").children(
-							h.span.class("relative mx-3 block h-9").children(
-								h.span.class("absolute inset-y-2.5 w-[3px] -translate-x-1/2", trace.errorCount > 0 ? "bg-error" : "bg-teal")
-									.style({ left: place(powerOf(trace.durationMs)) }),
-							),
-						),
-						h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(trace.spanCount.toLocaleString("en-US")),
-						h.td.class(cell, "pr-4 text-right tabular-nums sm:pr-2", trace.errorCount > 0 ? "font-medium text-error" : "text-ink-3").children(trace.errorCount.toLocaleString("en-US")),
-						h.td.class(cell, "hidden pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums sm:table-cell md:pr-6").children(
-							h.time.attrs({ datetime: trace.startedAt.toISOString(), title: trace.startedAt.toString() }).children(ago),
-						),
-					)
+					return h.lazy(TraceRow, trace, ago, place(powerOf(trace.durationMs)))
 				})),
 			)
 		}
