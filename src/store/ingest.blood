@@ -131,11 +131,12 @@ priv fn log_space(log: LogRecord, resource: ResourceLogs, texts: u64) -> i64 {
     (row_space(row) + in_indexes + attributes_space(log.attributes, 8) + attributes_space(resource.attributes, 8)).to_i64()
 }
 
-priv fn write_attributes(tx: sql.Tx, span: SpanRecord, attributes: std.SecureMap<str, str>) needs { sql.Db } fails { sql.Error } {
+priv fn write_attributes(tx: sql.Tx, span: SpanRecord, attributes: std.SecureMap<str, str>, from_resource: bool = false) needs { sql.Db } fails { sql.Error } {
     let keys = attributes.keys_view()
     let values = attributes.values_view()
     for i in 0..keys.len() {
-        // The span's own attributes are written first, so they win.
+        // Skip resource keys already written for this span.
+        if from_resource && span.attributes.contains(keys[i]) { continue }
         let _ = tx.exec(sql"INSERT OR IGNORE INTO span_attributes (trace_id, span_id, key, value) VALUES (${span.trace_id}, ${span.span_id}, ${keys[i]}, ${values[i]})")?
     }
 }
@@ -157,7 +158,7 @@ priv fn write_span(tx: sql.Tx, span: SpanRecord, resource: ResourceSpans, resour
     ")?
     if count == 0 { return false }
     write_attributes(tx, span, span.attributes)?
-    write_attributes(tx, span, resource.attributes)?
+    write_attributes(tx, span, resource.attributes, true)?
     true
 }
 
