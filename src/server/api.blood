@@ -214,6 +214,30 @@ priv fn trace_filter(since_ms: i64, service: Option<str>, operation: Option<str>
     }
 }
 
+/// The Logs tab can keep its current page if the complete answer still matches. Hash the negotiated
+/// bytes so that even a change to the cursor alone counts, and large remote pages cost less to hash.
+priv fn validate_log_page(req: http.Request, move response: http.Response) -> http.Response {
+    let .Some(previous) = req.header("X-Botel-Log-Page") else { return response }
+    if response.status != 200 || req.method() != .Get { return response }
+    if req.header("Authorization").is_some() || req.header("Cookie").is_some() || response.body.as_bytes().len > SMALL_READ {
+        return response.with_header("Cache-Control", "private, no-store")
+    }
+
+    let hash = std.hash.Blake3.new()
+    hash.update(req.header("Host") ?? "")
+    hash.update("\0")
+    hash.update(req.query())
+    hash.update("\0")
+    hash.update(response.body.as_bytes())
+    let page = std.enc.hex_32(hash.finish())
+    if previous == page {
+        response = http.Response.empty(204).with_header("Vary", "Accept-Encoding")
+    }
+    response.with_header("Cache-Control", "private, no-store")
+        .with_added_header("Vary", "X-Botel-Log-Page")
+        .with_header("X-Botel-Log-Page", page)
+}
+
 /// A page of the logs that match `filter`, from the time and the attributes in the request.
 priv fn get_logs(move filter: botel.store.LogFilter, bounds: ListBounds, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response
     needs { sqlite.File, std.sys.Fs, std.sys.Clock, std.sys.Random, botel.telemetry.Trace }
@@ -370,7 +394,8 @@ pub layer Api.Live(trace_lookback_minutes: u64, max_bytes: u64): Api needs { sql
         get_logs(botel.store.LogFilter { since_ms: 0, max_bytes, span_id: .Some(span_id.clone()) }, OWN_LOGS, limit, lookback, cursor, req)
     }
     fn logs(service: Option<str>, severity: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
-        get_logs(botel.store.LogFilter { since_ms: 0, max_bytes, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, LOG_LIST, limit, lookback, cursor, req)
+        let response = get_logs(botel.store.LogFilter { since_ms: 0, max_bytes, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, LOG_LIST, limit, lookback, cursor, req)
+        if cursor.is_some() { response } else { validate_log_page(req, move response) }
     }
     fn search_logs(service: Option<str>, severity: Option<str>, trace_id: Option<str>, span_id: Option<str>, body: Option<str>, limit: Option<str>, lookback: Option<str>, cursor: Option<str>, req: http.Request) -> http.Response {
         get_logs(botel.store.LogFilter { since_ms: 0, max_bytes, service: wanted(service), severity: wanted(severity), trace_id: wanted(trace_id), span_id: wanted(span_id), body: body.clone() }, LOG_LIST, limit, lookback, cursor, req)

@@ -160,6 +160,28 @@ test("a failed read says so, keeps the logs and does not end refreshing", () => 
 		}))
 })
 
+test("validation clears stale logs, and a missing validator makes the page ask for a full answer", () => {
+	const headers = { "x-botel-log-page": "a".repeat(64) }
+	const answers = [
+		Response.json(list([log(1)]), { headers }),
+		new Response("", { status: 400 }),
+		new Response(null, { status: 204, headers }),
+		new Response(null, { status: 204 }),
+		Response.json(list([log(2)])),
+	]
+	const server = fakeServer({ "/api/logs": () => answers.shift()! })
+	return open("/logs", server, (play) =>
+		Effect.gen(function* () {
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(lastAnswer).toExist()
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(lastAnswer).toBeAbsent()
+			yield* play.expect(row(1)).toExist()
+			yield* TestClock.adjust("5 seconds")
+			yield* play.expect(row(2)).toExist()
+		}))
+})
+
 test("choosing one slow filter after the other starts at most two searches, and never one that nobody waits for", () => {
 	const gate = Deferred.makeUnsafe<void>()
 	const server = fakeServer({ "/api/logs": ({ searchParams }) => Effect.as(Deferred.await(gate), Response.json(list([log(1, { body: `log 1 ${searchParams.get("severity")}` })]))) })

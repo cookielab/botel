@@ -139,6 +139,34 @@ test("large remote log pages use gzip and decode to the same bytes as on loopbac
 	}
 })
 
+test("only the same complete log page can be acknowledged without its body", async () => {
+	const botel = await startBotel(temporaryDatabase())
+	const path = `${botel.url}/api/logs?limit=1`
+	const read = (page: string, extra: Record<string, string> = {}) => fetch(path, { headers: { "x-botel-log-page": page, ...extra } })
+	await post(botel, "/v1/logs", "application/json", logsJson({ body: { stringValue: "newest" } }))
+	const first = await read("new")
+	const page = first.headers.get("x-botel-log-page")!
+	expect(page).toMatch(/^[a-f0-9]{64}$/)
+	expect(first.headers.get("cache-control")).toContain("no-store")
+	const unchanged = await read(page)
+	expect(unchanged.status).toBe(204)
+	expect(unchanged.headers.get("x-botel-log-page")).toBe(page)
+	expect(unchanged.headers.get("cache-control")).toContain("no-store")
+	expect(await unchanged.text()).toBe("")
+	expect((await read(page, { "sec-fetch-site": "cross-site" })).status).toBe(403)
+	expect((await read(page, { cookie: "session=other" })).status).toBe(200)
+	expect((await fetch(path + "&service=raw", { headers: { "x-botel-log-page": page } })).status).toBe(200)
+
+	// A late arrival changes only the answer to whether there are older logs.
+	await post(botel, "/v1/logs", "application/json", logsJson({ timeUnixNano: `${Date.now() - 1000}000000`, body: { stringValue: "older" } }))
+	const changed = await read(page)
+	expect(changed.status).toBe(200)
+	expect(changed.headers.get("x-botel-log-page")).not.toBe(page)
+	const original = await first.json()
+	expect(original.meta.truncated).toBe(false)
+	expect(await changed.json()).toMatchObject({ data: original.data, meta: { truncated: true } })
+})
+
 test("accepts OTLP protobuf log payloads", async () => {
 	const database = temporaryDatabase()
 	const botel = await startBotel(database)
