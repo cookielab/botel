@@ -226,20 +226,44 @@ priv struct Series {
     pub last_period: i64,
 }
 
+/// After two consecutive cache misses create series, try inserting first. Stop at the first conflict so even short
+/// bursts of new series alternating with old ones cost at most one extra insert per metric.
+@derive(Copy)
+priv enum SeriesRun { Empty, One, Many(i64), Disabled }
+
 /// The ID of the series with `attributes`, which is stored if it is new.
-priv fn write_series(tx: sql.Tx, metric_id: i64, attributes: str, period: i64, mut bytes: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+priv fn write_series(tx: sql.Tx, metric_id: i64, attributes: str, period: i64, mut bytes: i64, mut run: SeriesRun) -> i64 needs { sql.Db } fails { sql.Error } {
     let hash = std.hash.Blake3.new()
     add_text(mut hash, attributes)
     let key = identity_of(hash)
+    // A positive ID just inserted is the maximum. Only this writer can change it in this transaction,
+    // and between series we only insert points. So this is the same ID as new_id would give.
+    if run is .Many(previous) && previous < std.i64.MAX {
+        let id = previous + 1
+        if tx.exec(sql"
+            INSERT OR IGNORE INTO metric_series (id, metric_id, identity, attributes_json, first_period, last_period)
+            VALUES ($id, $metric_id, $key, $attributes, $period, $period)
+        ")? > 0 {
+            run = .Many(id)
+            bytes += series_bytes(attributes)
+            return id
+        }
+        run = .Disabled
+    }
     if tx.query_opt<Series>(sql"SELECT id, first_period, last_period FROM metric_series WHERE metric_id = $metric_id AND identity = $key")? is .Some(series) {
         if period < series.first_period || period > series.last_period {
             let _ = tx.exec(sql"UPDATE metric_series SET first_period = min(first_period, $period), last_period = max(last_period, $period) WHERE id = ${series.id}")?
         }
+        if run is .One { run = .Empty }
         return series.id
     }
     let _ = tx.exec(sql"INSERT INTO metric_series (id, metric_id, identity, attributes_json, first_period, last_period) VALUES (${new_id("metric_series", metric_id < 0)}, $metric_id, $key, $attributes, $period, $period)")?
     bytes += series_bytes(attributes)
-    tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
+    let id = tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
+    if id > 0 {
+        if run is .Empty { run = .One } else if run is .One { run = .Many(id) }
+    }
+    id
 }
 
 /// Returns false if there is such a point already.
@@ -281,6 +305,7 @@ priv fn write_point(tx: sql.Tx, series_id: i64, point: PointRecord) -> bool need
 priv fn write_points(tx: sql.Tx, metric_id: i64, points: [PointRecord], mut bytes: i64) needs { sql.Db } fails { sql.Error } {
     let slots = if points.len() > 1 { std.num.min(points.len(), 512) } else { 0 }
     let series = Vec.filled<(u64, i64)>(slots, (0, 0))
+    let run: SeriesRun = .Empty
     for i in 0..points.len() {
         let point = points[i]
         let period = period_of(point.time_ms)
@@ -289,7 +314,7 @@ priv fn write_points(tx: sql.Tx, metric_id: i64, points: [PointRecord], mut byte
         let series_id = if id != 0 && period_of(points[at].time_ms) == period && points[at].attributes == point.attributes {
             id
         } else {
-            let found = write_series(tx, metric_id, point.attributes, period, mut bytes)?
+            let found = write_series(tx, metric_id, point.attributes, period, mut bytes, mut run)?
             if slots > 0 { series[slot] = (i, found) }
             found
         }
