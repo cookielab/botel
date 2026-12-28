@@ -198,6 +198,21 @@ priv fn encode_node(group: Neighborhood, part: u32, kind: NodeKind, usable: u32,
         let cb = c.begin.to_u64()
         let ce = c.end.to_u64()
         if cb > ce || ce > slen { fail Error.Corrupt }
+        // A packed leaf stores consecutive bodies back to front. Emit each
+        // directory entry, then copy the contiguous bytes in one operation.
+        // Branch links and the padding on short cells must be written separately.
+        if !branch && ce - cb >= 4 {
+            while i + 1 < end {
+                let next = cells[i + 1]
+                let begin = next.begin.to_u64()
+                if next.end.to_u64() != cb || begin + 4 > cb { break }
+                let len = ce - cb
+                if len > top - low { fail Error.Corrupt }
+                std.bytes.store_u16_be_slice(mut dst, head + ((i - start) << 1u64), (top - len).to_u16())
+                cb = begin
+                i += 1
+            }
+        }
         let blen = ce - cb
         let raw_sz = blen + if branch { 4u64 } else { 0u64 }
         let size = if raw_sz < 4u64 { 4u64 } else { raw_sz }
