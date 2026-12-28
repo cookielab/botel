@@ -805,10 +805,17 @@ priv fn list_periods(first: i64, last: i64) -> Vec<i64> needs { sql.Db } fails {
     ")?
 }
 
+/// A gauge ranks by the last known step. Keep its cells until we know which groups need charts.
+priv struct GaugeGroup {
+    size: f64,
+    name: Option<str>,
+    group: Group,
+}
+
 /// Puts `group` into its place in `groups`, which holds the `limit` largest ones.
-priv fn keep_largest(mut groups: Vec<botel.MetricGroup>, move group: botel.MetricGroup, limit: u64) {
-    let size = group.size()
-    let at = groups.find_index({ other => other.size() < size }) ?? groups.len()
+priv fn keep_largest<T>(mut groups: Vec<T>, move group: T, limit: u64, size_of: |T| -> f64) {
+    let size = size_of(group)
+    let at = groups.find_index({ other => size_of(other) < size }) ?? groups.len()
     if at < limit { groups.insert(at, group) ?? () }
     groups.truncate(limit)
 }
@@ -833,6 +840,7 @@ priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, window: Win
         batch: std.num.clamp(CHUNK_LOOKUPS / std.num.max(periods.len(), 1), 1, 5000),
     }
     let limit = std.num.max(std.num.min(filter.limit, MAX_ANSWER_POINTS / window.steps.to_u64()), 1)
+    let gauges: Vec<GaugeGroup> = []
     let (groups, found, skipped): (Vec<botel.MetricGroup>, u64, u64) = ([], 0, 0)
     let (group, streams): (Group, Vec<Stream>) = (Group.new(window), [])
     let apps = list_apps(metric, window, periods)?
@@ -843,7 +851,7 @@ priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, window: Win
         let is_end = points.is_empty()
         for point in move points {
             while place < point.at {
-                next_series(mut group, mut streams, reader.series, apps, mut place, window, reading, limit, mut groups, mut found)
+                next_series(mut group, mut streams, reader.series, apps, mut place, window, reading, limit, mut groups, mut gauges, mut found)
             }
             match point.value {
                 .Absent => for stream in mut streams { stream.is_cut = true },
@@ -853,17 +861,31 @@ priv fn read_metric(move metric: botel.Metric, filter: SeriesFilter, window: Win
         }
         if is_end { break }
     }
-    while place < reader.series.len() { next_series(mut group, mut streams, reader.series, apps, mut place, window, reading, limit, mut groups, mut found) }
+    while place < reader.series.len() { next_series(mut group, mut streams, reader.series, apps, mut place, window, reading, limit, mut groups, mut gauges, mut found) }
+    for gauge in move gauges {
+        if gauge.group.finish(gauge.name, window, reading) is .Some(finished) { groups.push(finished) }
+    }
     botel.MetricSeries { metric, left_out: found - groups.len(), skipped_points: skipped, groups }
 }
 
 /// Goes from the series at `place` to the one after it, which can belong to another group.
-priv fn next_series(mut group: Group, mut streams: Vec<Stream>, series: [SeriesRow], apps: Apps, mut place: u64, window: Window, reading: Reading, limit: u64, mut groups: Vec<botel.MetricGroup>, mut found: u64) {
+priv fn next_series(mut group: Group, mut streams: Vec<Stream>, series: [SeriesRow], apps: Apps, mut place: u64, window: Window, reading: Reading, limit: u64, mut groups: Vec<botel.MetricGroup>, mut gauges: Vec<GaugeGroup>, mut found: u64) {
     group.end_series(window, mut streams, reading, apps.of(series[place].metric_id))
     let name = series[place].group_name.clone()
     place += 1
     if place < series.len && series[place].group_name == name { return }
     let done = std.mem.replace(mut group, Group.new(window))
+    if reading.type is .Gauge {
+        let end = done.cells.len()
+        while end > 0 && !done.cells[end - 1].is_known { end -= 1 }
+        if end == 0 { return }
+        found += 1
+        let size = done.cells[end - 1].stats(reading, []).last ?? 0.0
+        // Only the cells (at most MAX_ANSWER_POINTS across the winners) and totals are needed to finish.
+        done.apps = Set.new()
+        keep_largest(mut gauges, GaugeGroup { size, name, group: done }, limit) { gauge => gauge.size }
+        return
+    }
     // A histogram ranks by its rounded count. Ties keep the earlier group, so these steps need no percentiles.
     if reading.type is .Histogram && groups.len() == limit && (shown(done.whole.amount) ?? 0.0) <= groups[limit - 1].size() {
         if done.cells.any({ cell => cell.is_known }) { found += 1 }
@@ -871,7 +893,7 @@ priv fn next_series(mut group: Group, mut streams: Vec<Stream>, series: [SeriesR
     }
     if done.finish(name, window, reading) is .Some(finished) {
         found += 1
-        keep_largest(mut groups, finished, limit)
+        keep_largest(mut groups, finished, limit) { other => other.size() }
     }
 }
 

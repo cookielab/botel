@@ -510,6 +510,30 @@ test "a process that started right before the window counts in full" {
     }
 }
 
+test "gauges rank by the rounded last of the latest known step, keeping earlier ties" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            // The last values of b average to -2. Its earlier step and c's extra digits don't decide the tie.
+            let points: Vec<str> = [
+                counter(UNKNOWN, [(290, -5)], label("host", "a")),
+                counter(UNKNOWN, [(10, -100), (70, -3)], "${label("host", "b")},${label("id", "1")}"),
+                counter(UNKNOWN, [(100, -1)], "${label("host", "b")},${label("id", "2")}"),
+                point(UNKNOWN, 290, "\"asDouble\":-1.999999999999", label("host", "c")),
+                point(UNKNOWN, 290, "\"asDouble\":\"NaN\"", label("host", "d")),
+            ]
+            send_points("gauge", "\"x\":0", std.text.join(points, ","))?
+            let found = metric_series(SeriesFilter { group_by: .Some("host"), limit: 1, ..five_minutes() })?
+            assert found[0].left_out == 2 && found[0].skipped_points == 1
+            let best = found[0].groups[0]
+            assert best.group == .Some("b") && best.total.last == .Some(-2.0)
+            assert best.points.len() == 2 && best.points[0].stats.last == .Some(-100.0)
+        }
+    }
+}
+
 test "a gauge keeps its average if the sum of its values is too large for a number" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
