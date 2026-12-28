@@ -162,9 +162,12 @@ pub layer Routes(health: Health, assets: Assets, held: std.sync.Mutex<Held>, out
         }
     }
 
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        // The body of a request that needs no worker.
-        held.with { mut held => held.set_body(meta.conn_id.raw(), 0, false) }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        held.with { mut held =>
+            // The body of a request that needs no worker.
+            held.set_body(meta.conn_id.raw(), 0, false)
+            if reason is .PeerClosed | .IoError { held.abandon(meta.request_id) }
+        }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -276,7 +279,7 @@ pub layer Worker(trace_lookback_minutes: u64, retention: botel.store.Retention, 
         let is_full = held.with({ mut held => held.unread() }) > MAX_UNREAD
         let conn = meta.conn_id.raw()
         let started_ns = std.sys.Clock.now()
-        let waited_ns = held.with { mut held => held.waited(conn, started_ns) }
+        let (waited_ns, is_abandoned) = held.with { held => held.waited(meta.request_id, started_ns) }
         let is_late = is_large(req) && waited_ns > MAX_WAIT_NS
         defer held.with { mut held => held.finish(conn) }
         let is_observed = outbox.observes(req)
@@ -288,6 +291,8 @@ pub layer Worker(trace_lookback_minutes: u64, retention: botel.store.Retention, 
             LOGS_ROUTE => receive_otlp(.Logs, req, conn, held, mut items),
             METRICS_ROUTE => receive_otlp(.Metrics, req, conn, held, mut items),
             ENVELOPE_ROUTE => receive_envelope(req, conn, held, retention, mut counts),
+            // The reactor already discarded this exchange. Only our own telemetry sees the status.
+            _ if is_abandoned && req.head.method is .Get => http.Response.status(499),
             _ => observed_answer(outbox, meta, trace_lookback_minutes, is_full, turn, mut req),
         }
         if is_observed {
