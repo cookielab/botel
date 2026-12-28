@@ -33,6 +33,9 @@ priv const MAX_UNCOMPACTED: i64 = 128 * 1024 * 1024
 priv const UNCOMPACTED_PART: i64 = 20
 /// The most points or series that one step deletes, with less than 3 MB together.
 priv const POINT_BATCH: i64 = 20_000
+/// Release the writer between parts of an expiry step. Eviction still compares whole batches across signals.
+priv const POINTS_PER_TX: i64 = 1_600
+priv const POINT_PAUSE_NS: u64 = 1_000_000
 /// While the database is too large, metrics may keep one part in this many of the size limit. An application that sends a
 /// thousand series would push out all traces and logs of the last days otherwise.
 priv const METRICS_PART: i64 = 2
@@ -206,7 +209,7 @@ priv fn delete_errors(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db 
     true
 }
 
-/// The key of a point, and what all points up to it take, with the part of those of pages.
+/// The key of a point, its size and what goes with it if its series ends here.
 @derive(sql.Row, Copy)
 priv struct ChosenPoint {
     pub period: i64,
@@ -214,7 +217,7 @@ priv struct ChosenPoint {
     pub time_ms: i64,
     pub variant: i64,
     pub bytes: i64,
-    pub page_bytes: i64,
+    pub series_bytes: i64,
 }
 
 /// The points from `first` to `last`. With both ends of the key SQLite reads no others, however many there are.
@@ -225,30 +228,47 @@ priv fn points_between(first: ChosenPoint, last: ChosenPoint) -> sql.Query {
     "
 }
 
-/// The same for the first points of the periods that match `doomed`. A series goes with its last point and can take far more
+/// How much one step can still delete, across all its transactions.
+@derive(Copy)
+priv struct PointBudget {
+    rows: i64 = POINT_BATCH,
+    bytes: i64 = STEP_BYTES,
+}
+
+/// Delete the first points that match. A series goes with its last point and can take far more
 /// than the point, so it counts for each point of its last period.
-priv fn delete_points(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let first = sql"
-        SELECT period, series_id, time_ms, variant, 0 AS bytes, 0 AS page_bytes FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT 1
-    ".query_opt<ChosenPoint>()?
-    let .Some(first) = first else { return false }
-    // Pages can send a metric for each series, which goes with it.
-    let metric_size = sql"iif(id > 0 OR EXISTS (SELECT 1 FROM metric_series o WHERE o.metric_id = s.metric_id AND o.id != s.id), 0, (SELECT ${sql.frag(METRIC_BYTES)} FROM metrics WHERE id = s.metric_id))"
-    // In the order of the key, all that go are next to each other.
-    let last = sql"
-        SELECT period, series_id, time_ms, variant, bytes, page_bytes FROM (
-            SELECT *, sum(size) OVER (ROWS UNBOUNDED PRECEDING) AS bytes, sum(iif(series_id < 0, size, 0)) OVER (ROWS UNBOUNDED PRECEDING) AS page_bytes, sum(size + coalesce(series_size, 0)) OVER (ROWS UNBOUNDED PRECEDING) AS total FROM (
-                SELECT period, series_id, time_ms, variant, ${sql.frag(POINT_BYTES)} AS size,
-                    (SELECT iif(last_period > period, 0, ${sql.frag(SERIES_BYTES)} + $metric_size) FROM metric_series s WHERE id = series_id) AS series_size
-                FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT $POINT_BATCH
-            )
-        ) WHERE total <= $max_bytes OR bytes = size ORDER BY bytes DESC LIMIT 1
-    ".query_one<ChosenPoint>()?
+priv fn delete_point_batch(doomed: sql.Query, batch: i64, mut budget: PointBudget) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
-        let _ = tx.exec(sql"DELETE FROM metric_points WHERE ${points_between(first, last)}")?
-        count_metrics(tx, MetricBytes { bytes: -last.bytes, page_bytes: -last.page_bytes })?
+        // Pages can send a metric for each series, which goes with it.
+        let metric_size = sql"iif(id > 0 OR EXISTS (SELECT 1 FROM metric_series o WHERE o.metric_id = s.metric_id AND o.id != s.id), 0, (SELECT ${sql.frag(METRIC_BYTES)} FROM metrics WHERE id = s.metric_id))"
+        // In the order of the key, all that go are next to each other.
+        let points = tx.query_as<ChosenPoint>(sql"
+            SELECT period, series_id, time_ms, variant, ${sql.frag(POINT_BYTES)} AS bytes,
+                coalesce((SELECT iif(last_period > period, 0, ${sql.frag(SERIES_BYTES)} + $metric_size) FROM metric_series s WHERE id = series_id), 0) AS series_bytes
+            FROM metric_points WHERE $doomed ORDER BY period, series_id, time_ms, variant LIMIT $batch
+        ")?
+        let count: u64 = 0
+        let change = MetricBytes {}
+        for point in points {
+            let size = point.bytes + point.series_bytes
+            // The first point of the step always goes, even if it alone exceeds the budget.
+            if size > budget.bytes && budget.rows < POINT_BATCH { break }
+            budget.rows -= 1
+            budget.bytes -= size
+            count += 1
+            change.bytes -= point.bytes
+            if point.series_id < 0 { change.page_bytes -= point.bytes }
+        }
+        if count == 0 { return 0 }
+        let _ = tx.exec(sql"DELETE FROM metric_points WHERE ${points_between(points[0], points[count - 1])}")?
+        count_metrics(tx, change)?
+        count.to_i64()
     }?
-    true
+}
+
+priv fn delete_points(doomed: sql.Query, max_bytes: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let budget = PointBudget { bytes: max_bytes }
+    delete_point_batch(doomed, POINT_BATCH, mut budget)? > 0
 }
 
 /// What the rows of `metrics` or `metric_series` that match take. Those of pages have negative IDs.
@@ -325,8 +345,19 @@ priv fn expire_logs(retention: Retention, cutoff_ms: i64) -> bool needs { sql.Db
     delete_logs(sql"timestamp_ms < $cutoff_ms", retention.log_batch, STEP_BYTES)?
 }
 
-/// Points go by whole periods, once all of one is too old.
-priv fn expire_points(cutoff_ms: i64) -> bool needs { sql.Db } fails { sql.Error } { delete_points(sql"period < ${period_of(cutoff_ms)}", STEP_BYTES)? }
+/// Expire whole periods, up to one batch, in short transactions so incoming writes can get through.
+/// Each transaction finds its own first and last point, since another server may write in between.
+priv fn expire_points(cutoff_ms: i64, stop: std.sync.WaitFlag) -> bool needs { sqlite.File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let expired = sql"period < ${period_of(cutoff_ms)}"
+    let budget = PointBudget {}
+    while budget.rows > 0 && budget.bytes > 0 {
+        if budget.rows < POINT_BATCH && stop.wait_timeout(POINT_PAUSE_NS) { break }
+        let batch = std.num.min(budget.rows, POINTS_PER_TX)
+        let count = provide { sqlite.Connection(.Upkeep) } { delete_point_batch(expired, batch, mut budget)? }
+        if count < batch { break }
+    }
+    budget.rows < POINT_BATCH
+}
 
 priv fn expire_errors(cutoff_ms: i64) -> bool needs { sql.Db } fails { sql.Error } { delete_errors(sql"timestamp_ms < $cutoff_ms", STEP_BYTES)? }
 
@@ -523,7 +554,7 @@ priv fn evict_errors(retention: Retention) -> bool needs { sql.Db } fails { sql.
 
 /// What a pass of maintenance deletes, one kind at a time.
 @derive(Copy)
-priv enum Step { ExpireTraces, ExpireLogs, ExpirePoints, ExpireErrors, EvictPages, EvictExcess, EvictTraces, EvictLogs, EvictPoints, EvictErrors }
+priv enum Step { ExpireTraces, ExpireLogs, ExpireSeries, ExpireErrors, EvictPages, EvictExcess, EvictTraces, EvictLogs, EvictPoints, EvictErrors }
 
 /// Runs `step` once. Returns whether it deleted anything, or the full-text indexes have to be compacted before it can. All that it
 /// reads and deletes is one transaction, because another server on the same file could store or delete the same rows in between. The
@@ -535,7 +566,7 @@ priv fn run_step(step: Step, retention: Retention, now_ms: i64) -> bool needs { 
             match step {
                 .ExpireTraces => expire_traces(retention, cutoff_ms)?,
                 .ExpireLogs => expire_logs(retention, cutoff_ms)?,
-                .ExpirePoints => expire_points(cutoff_ms)? || delete_ended_series(std.i64.MIN)? || delete_ahead_series(period_of(now_ms + MAX_AHEAD_MS))? || end_future_series()?,
+                .ExpireSeries => delete_ended_series(std.i64.MIN)? || delete_ahead_series(period_of(now_ms + MAX_AHEAD_MS))? || end_future_series()?,
                 .ExpireErrors => expire_errors(cutoff_ms)?,
                 .EvictPages => evict_pages(retention, now_ms)?,
                 .EvictExcess => pages_go_first(retention, now_ms)? || evict_future(retention, now_ms)? || evict_excess_points(retention)? || evict_excess_errors(retention)?,
@@ -765,7 +796,8 @@ pub fn maintain(retention: Retention, mut progress: Progress, stop: std.sync.Wai
         let logs = provide { sqlite.Connection(.Upkeep) } { run_step(.ExpireLogs, retention, now_ms)? }
         if provide { sqlite.Connection(.Upkeep) } { needs_compacting(retention)? } && !compact(mut progress, stop)? { return }
         if stop.wait_timeout(PAUSE_NS) { return }
-        let points = provide { sqlite.Connection(.Upkeep) } { run_step(.ExpirePoints, retention, now_ms)? }
+        let cutoff_ms = now_ms - retention.max_age_hours.to_i64() * 3_600_000
+        let points = expire_points(cutoff_ms, stop)? || provide { sqlite.Connection(.Upkeep) } { run_step(.ExpireSeries, retention, now_ms)? }
         if stop.wait_timeout(PAUSE_NS) { return }
         let errors = provide { sqlite.Connection(.Upkeep) } { run_step(.ExpireErrors, retention, now_ms)? }
         // Live data goes only once nothing old is left, neither rows nor many of their entries in the indexes.
