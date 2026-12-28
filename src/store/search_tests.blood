@@ -338,6 +338,10 @@ test "attribute values match as a whole and wildcards match themselves" {
                 span_json("t", "a", "", "op", 3, 4, with_attributes([("v", "${long}a"), ("rate", "50%"), ("id", "a\0x")])),
                 span_json("t", "b", "", "op", 2, 4, with_attributes([("v", "${long}b"), ("rate", "505"), ("id", "a\0y"), ("path", "a\\\\b_c")])),
             ])?
+            // Neither a shared prefix nor attributes on different spans suffice for a trace.
+            assert trace_ids(TraceFilter { since_ms: 0, attributes: having([("v", "${long}c")], []) })?.is_empty()
+            assert trace_ids(TraceFilter { since_ms: 0, attributes: having([("id", "a\0x"), ("rate", "505")], []) })?.is_empty()
+            assert trace_ids(TraceFilter { since_ms: 0, attributes: having([("id", "a\0x"), ("rate", "50%")], []) })? == ["t"]
             // The first 64 characters are the same.
             assert span_ids(SpanFilter { since_ms: 0, attributes: having([("v", "${long}b")], []) })? == ["b"]
             assert span_ids(SpanFilter { since_ms: 0, attributes: having([("v", "ž".repeat(64))], []) })?.is_empty()
