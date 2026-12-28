@@ -78,9 +78,9 @@ description = "Check, lint and test the Blood code"
 depends = ["deps:blood", "build:assets"]
 run = [
   "blood check",
-  "blood lint src pkg/sqlite bench",
+  "blood lint src bench",
   # The database engine is too slow for its deadlines without optimization. Property tests only run without it.
-  "blood test src pkg/sqlite bench --release --skip-tag vm",
+  "blood test src bench --release --skip-tag vm",
   "blood test src --tag vm",
 ]
 

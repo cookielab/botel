@@ -14,7 +14,7 @@ CLI and TUI ──────────────────────�
 
 ## 1. SQLite engine
 
-**[The bsqlite fork](specs/bsqlite.md), an SQLite engine in Blood, behind Blood's `sql.Db` service.** The local package `sqlite` holds a small connection pool and the `sql.Db` layer. Botel contains no SQLite in C. The file format is SQLite's, so its tools can read and write the database.
+**[The bsqlite fork](specs/bsqlite.md), an SQLite engine in Blood, behind Blood's `sql.Db` service.** Botel owns the connection pool and the `sql.Db` layer in [`src/sqlite`](../src/sqlite). Botel contains no SQLite in C. The file format is SQLite's, so its tools can read and write the database.
 
 - Botel ran on SQLite's C library until [5.12](specs/5.12-bsqlite-driver.md). The fork takes about twice the time for ingest and retention, and some reads take much longer. [The comparison](research/bsqlite-performance.md#before-and-after-the-switch) has the numbers.
 - What a query groups and sorts stays in memory, up to 128 MiB. Over that it fails with 422. SQLite used files. A group costs over 224 bytes, but a value in `count(DISTINCT ..)` only 64 and its length.
@@ -44,23 +44,24 @@ src/        package botel
   main  config  domain  filters  series (parameters of a metric over time)
   query (the query commands)  client (HTTP of the commands and MCP)  instructions
   otlp/       JSON and protobuf decoding, ID normalisation
+  sqlite/     pool, sql.Db layer
   store/      schema, ingest, maintenance, queries
   server/     routes, reactor routes, worker
   daemon/  mcp/  tui/
   sentry/     envelope parsing and mapping (4.1), errors in short (4.3)
   telemetry/  self-observation (2.1)
 pkg/        helper packages
-  sqlite/     pool, sql.Db layer
   bsqlite/    fork of Blood's bsqlite, the database engine. Also a workspace of its own, for its tests
 bench/      package bench: ingest and retention benchmarks
 ui/         pnpm package: API contract, app, end-to-end tests
 ```
 
 - `server`, `query` and `tui` use `store`, which uses `domain` and `sql`. `otlp` and `sentry` both produce the same ingest records. `store` never sees HTTP, and decoders never build SQL.
-- `sqlite` is its own package because it was the only one with C, and it keeps the engine away from the store. `ui` is its own because it uses another toolchain, and `bench` because a Blood package has one program. Nothing else earns a boundary.
+- Only `src/sqlite` calls the engine. It keeps the `sqlite` namespace [after the move into Botel](specs/5.13-sqlite-package.md).
+- `ui` uses another toolchain and `bench` builds a separate program.
 - Directories appear when their first chunk needs them.
 
-Blood limits: outside `main` and tests, only a package with an `ffi` field can provide layers that reach C, so `botel` has an empty one. Layer steps must call plain functions.
+Botel needs `ffi` for the process and terminal services in `main` and `tui`. Layer steps must call plain functions.
 
 ## 4. Data model
 

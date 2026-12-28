@@ -4,17 +4,17 @@ Package {
     entry: "botel.main"
     deps: [
         Dep { name: "brotli", source: .Blood, caps: [] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood, caps: [] }
         Dep { name: "log.otlp", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "proto", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
     ]
-    // No C of our own. Functions other than `main` need this to provide the layers of `sqlite`.
+    // The process and terminal services in main and tui need FFI.
     ffi: Ffi {}
 }
