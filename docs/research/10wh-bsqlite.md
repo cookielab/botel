@@ -1,12 +1,12 @@
 # 10WH (10x Win Hunt) · Botel on bsqlite
 
-Of the first 50 merged runtime improvements, 36 reduced the measured cost of one operation by at least 10×. In 35 cases the measure was elapsed time, renderer task duration or CPU time. In #154, the number of visibility callbacks on the Logs page fell from 400 to 20 over 20 hide-and-return cycles. That 20× ratio measures callback count alone.
+Of 71 merged runtime improvements, 39 reduced the measured cost of one operation by at least 10×. In 38 cases the measure was elapsed time, renderer task duration or CPU time. In #154, the number of visibility callbacks on the Logs page fell from 400 to 20 over 20 hide-and-return cycles. That 20× ratio measures callback count alone.
 
 Searching 160k spans for an absent tenant saw the largest gain, from 284.89 to 0.51 ms. The same search for a common tenant took slightly longer.
 
 ## Ranked results
 
-The hunt started at `480bbe9`. This snapshot covers the runtime improvements merged through `924cd80` (PRs #101–#154, excluding #121, #131, #142 and #146). Each row compares the same workload before and after one change using the builds cited in that PR. The ratios apply to individual workloads and cannot be combined into an overall speedup.
+The hunt started at `480bbe9`. This snapshot covers the runtime improvements merged through `08ae79c`. The [sustained OTLP measurements](10wh-writes.md) show how the write changes performed together. Each row compares the same workload before and after one change using the builds cited in that PR. The ratios apply to individual workloads and cannot be combined into an overall speedup.
 
 | Rank | PR | Workload | Before | After | Win | Risk |
 | ---: | --- | --- | ---: | ---: | ---: | --- |
@@ -21,49 +21,70 @@ The hunt started at `480bbe9`. This snapshot covers the runtime improvements mer
 | 9 | [#111](https://github.com/cookielab/botel/pull/111) | List eight services after restarting with 300k logs | 189.6 ms | 2.02 ms | High · 93.9× | Medium |
 | 10 | [#151](https://github.com/cookielab/botel/pull/151) | Idle between polls with 500 unchanged Metrics rows | 27.7 ms CPU/s | 0.3 ms CPU/s | High · 92.3× | Medium |
 | 11 | [#109](https://github.com/cookielab/botel/pull/109) | Read 100 logs before a discarded 10 MB record | 81 ms | 0.95 ms | High · 85.3× | Medium |
-| 12 | [#132](https://github.com/cookielab/botel/pull/132) | Count traces by operation with `env=prod` for a service matching 160 of 160k traces | 527.83 ms | 7.01 ms | High · 75.3× | Medium |
-| 13 | [#103](https://github.com/cookielab/botel/pull/103) | List 100 Sentry groups after 1,024 envelope POSTs | 309.911 ms | 4.126 ms | High · 75.1× | Low |
-| 14 | [#102](https://github.com/cookielab/botel/pull/102) | Append one nested child to a 32,768-span trace | 51.596 ms | 0.884 ms | High · 58.4× | Medium |
-| 15 | [#128](https://github.com/cookielab/botel/pull/128) | Find traces with a rare tenant across 40k traces and 160k spans | 195.03 ms | 3.61 ms | High · 54.0× | Medium |
-| 16 | [#127](https://github.com/cookielab/botel/pull/127) | Append one child to a 32,768-span trace and a root to a second trace | 55.98 ms | 1.103 ms | High · 50.8× | Medium |
-| 17 | [#116](https://github.com/cookielab/botel/pull/116) | Load one counter chart alongside 448 other metric names | 439.77 ms | 11.01 ms | High · 39.9× | Low |
-| 18 | [#137](https://github.com/cookielab/botel/pull/137) | Count logs by severity for a service matching 320 of 320k logs | 163.92 ms | 4.26 ms | High · 38.5× | Medium |
-| 19 | [#108](https://github.com/cookielab/botel/pull/108) | List 500 AI calls in one trace | 4975 ms | 165 ms | High · 30.2× | Low |
-| 20 | [#119](https://github.com/cookielab/botel/pull/119) | Filter the metric attribute picker to one worker among 10k series | 702.42 ms | 25.87 ms | High · 27.2× | Low |
-| 21 | [#124](https://github.com/cookielab/botel/pull/124) | Open a terminal span with 32 attributes of 128 KiB each | 32.818 ms | 1.445 ms | High · 22.7× | Medium |
-| 22 | [#115](https://github.com/cookielab/botel/pull/115) | Open the latest Sentry event in a 20k-event group | 10.71 ms | 0.496 ms | High · 21.6× | Low |
-| 23 | [#143](https://github.com/cookielab/botel/pull/143) | Group 160k single-span traces by an attribute present on 160 traces across the full window | 1343.78 ms | 62.78 ms | High · 21.4× | Medium |
-| 24 | [#141](https://github.com/cookielab/botel/pull/141) | First write after a cold restart with 1M series, half a CPU and 128 MiB | 3239 ms | 161 ms | High · 20.1× | Medium |
-| 25 | [#154](https://github.com/cookielab/botel/pull/154) | Deliver visibility callbacks over 20 hide-and-return cycles in Logs | 400 callbacks | 20 callbacks | High · 20.0× | Low |
-| 26 | [#129](https://github.com/cookielab/botel/pull/129) | HTTP p99 for gauge POSTs while default retention removes 1,000 stale traces alongside 102k live spans | 247 ms | 13.7 ms | High · 18.0× | Medium |
-| 27 | [#139](https://github.com/cookielab/botel/pull/139) | Fetch service links on the filtered seven-day Errors page at 64 KiB/s and 150 ms latency | 3088 ms | 180 ms | High · 17.2× | Medium |
-| 28 | [#153](https://github.com/cookielab/botel/pull/153) | Drain the server queue after 63 of 64 pending reads disconnect on 80k traces | 66.761 s CPU | 4.142 s CPU | High · 16.1× | Medium |
-| 29 | [#107](https://github.com/cookielab/botel/pull/107) | Render 500 older AI calls for 3 s at 4× slowdown (mocked API) | 233 ms task time | 16 ms task time | High · 14.6× | Medium |
-| 30 | [#101](https://github.com/cookielab/botel/pull/101) | Download 100 error logs at 4 Mbit/s | 219.4 ms | 15.2 ms | High · 14.4× | Medium |
-| 31 | [#122](https://github.com/cookielab/botel/pull/122) | Read 50 events deep in a 20k-event Sentry group | 14.6 ms | 1.04 ms | High · 14.0× | Medium |
-| 32 | [#105](https://github.com/cookielab/botel/pull/105) | Type with 1,000 loaded logs at 4× CPU slowdown | 197.35 ms task time/key | 16.09 ms task time/key | High · 12.3× | Low |
-| 33 | [#120](https://github.com/cookielab/botel/pull/120) | Refresh a terminal trace with 1,000 unchanged 8 KiB logs | 71.98 ms CPU/tick | 5.99 ms CPU/tick | High · 12.0× | Medium |
-| 34 | [#135](https://github.com/cookielab/botel/pull/135) | HTTP p99 for gauge POSTs while 307,200 points expire with one-hour retention | 261.1 ms | 24.8 ms | High · 10.5× | Medium |
-| 35 | [#112](https://github.com/cookielab/botel/pull/112) | Fetch a 100-pool metric chart at 4 Mbit/s | 1049 ms | 100 ms | High · 10.5× | Medium |
-| 36 | [#134](https://github.com/cookielab/botel/pull/134) | Render 500 older Errors rows for 2.95 s between polls at 4× slowdown | 358 ms task time | 35 ms task time | High · 10.2× | Medium |
-| 37 | [#106](https://github.com/cookielab/botel/pull/106) | Check log attributes during maintenance at 100k logs | 47.7 ms CPU/pass | 7 ms CPU/pass | Medium · 6.8× | Medium |
-| 38 | [#130](https://github.com/cookielab/botel/pull/130) | Return the largest of 5,000 gauge groups over 15 minutes at one-second intervals | 1247 ms | 189 ms | Medium · 6.6× | Medium |
-| 39 | [#104](https://github.com/cookielab/botel/pull/104) | Return the largest of 500 histogram groups | 1640 ms | 263 ms | Medium · 6.2× | Low |
-| 40 | [#147](https://github.com/cookielab/botel/pull/147) | Refresh 100 unchanged logs over 1.5 Mbit/s with a 200 ms round trip | 1366 ms | 224 ms | Medium · 6.1× | Medium |
-| 41 | [#125](https://github.com/cookielab/botel/pull/125) | Find 20 checkout spans by service across 160k spans | 94.02 ms | 16.01 ms | Medium · 5.9× | Medium |
-| 42 | [#117](https://github.com/cookielab/botel/pull/117) | Read a 2 MiB MCP ping through a 4 KiB pipe | 28.37 ms CPU | 5.28 ms CPU | Medium · 5.4× | Medium |
-| 43 | [#138](https://github.com/cookielab/botel/pull/138) | Render 100 older traces across three polls at 4× CPU slowdown | 1047 ms task time | 322 ms task time | Medium · 3.3× | Low |
-| 44 | [#126](https://github.com/cookielab/botel/pull/126) | Chart one worker among 20k older gauge series | 490.3 ms | 158.92 ms | Medium · 3.1× | Low |
-| 45 | [#140](https://github.com/cookielab/botel/pull/140) | Scheduled p99 for gauge POSTs while 4,000 of 80,000 Sentry events expire on one CPU | 142.68 ms | 47.64 ms | Medium · 3.0× | Medium |
-| 46 | [#145](https://github.com/cookielab/botel/pull/145) | HTTP p99 for gauge POSTs while 8,000 logs with 16 KiB bodies expire on one CPU | 86.07 ms | 30.66 ms | Medium · 2.8× | Medium |
-| 47 | [#149](https://github.com/cookielab/botel/pull/149) | List trace attribute keys across 40k traces with eight spans each | 2695.52 ms | 1336.74 ms | Medium · 2.0× | Medium |
-| 48 | [#114](https://github.com/cookielab/botel/pull/114) | Open the UI over 2 Mbit/s with 100 ms latency and 4× CPU slowdown | 3959 ms | 2171 ms | Low · 1.8× | Medium |
-| 49 | [#150](https://github.com/cookielab/botel/pull/150) | Manually refresh a one-day metric chart with 100 groups and 20 visible lines | 113 ms task time | 66 ms task time | Low · 1.7× | Low |
-| 50 | [#152](https://github.com/cookielab/botel/pull/152) | Restore the cached 500-row Metrics catalog in Chromium | 211 ms | 181 ms | Low · 1.2× | Low |
+| 12 | [#158](https://github.com/cookielab/botel/pull/158) | Keep 500 fresh AI calls hidden in a Chromium tab for 6.3 seconds after #157 | 9.668 ms CPU/s | 0.128 ms CPU/s | High · 75.5× | Medium |
+| 13 | [#132](https://github.com/cookielab/botel/pull/132) | Count traces by operation with `env=prod` for a service matching 160 of 160k traces | 527.83 ms | 7.01 ms | High · 75.3× | Medium |
+| 14 | [#103](https://github.com/cookielab/botel/pull/103) | List 100 Sentry groups after 1,024 envelope POSTs | 309.911 ms | 4.126 ms | High · 75.1× | Low |
+| 15 | [#102](https://github.com/cookielab/botel/pull/102) | Append one nested child to a 32,768-span trace | 51.596 ms | 0.884 ms | High · 58.4× | Medium |
+| 16 | [#169](https://github.com/cookielab/botel/pull/169) | OTLP write p99 while 12,000 service metric series expire | 23366.85 ms | 428.62 ms | High · 54.5× | High |
+| 17 | [#128](https://github.com/cookielab/botel/pull/128) | Find traces with a rare tenant across 40k traces and 160k spans | 195.03 ms | 3.61 ms | High · 54.0× | Medium |
+| 18 | [#127](https://github.com/cookielab/botel/pull/127) | Append one child to a 32,768-span trace and a root to a second trace | 55.98 ms | 1.103 ms | High · 50.8× | Medium |
+| 19 | [#116](https://github.com/cookielab/botel/pull/116) | Load one counter chart alongside 448 other metric names | 439.77 ms | 11.01 ms | High · 39.9× | Low |
+| 20 | [#137](https://github.com/cookielab/botel/pull/137) | Count logs by severity for a service matching 320 of 320k logs | 163.92 ms | 4.26 ms | High · 38.5× | Medium |
+| 21 | [#108](https://github.com/cookielab/botel/pull/108) | List 500 AI calls in one trace | 4975 ms | 165 ms | High · 30.2× | Low |
+| 22 | [#119](https://github.com/cookielab/botel/pull/119) | Filter the metric attribute picker to one worker among 10k series | 702.42 ms | 25.87 ms | High · 27.2× | Low |
+| 23 | [#124](https://github.com/cookielab/botel/pull/124) | Open a terminal span with 32 attributes of 128 KiB each | 32.818 ms | 1.445 ms | High · 22.7× | Medium |
+| 24 | [#115](https://github.com/cookielab/botel/pull/115) | Open the latest Sentry event in a 20k-event group | 10.71 ms | 0.496 ms | High · 21.6× | Low |
+| 25 | [#143](https://github.com/cookielab/botel/pull/143) | Group 160k single-span traces by an attribute present on 160 traces across the full window | 1343.78 ms | 62.78 ms | High · 21.4× | Medium |
+| 26 | [#160](https://github.com/cookielab/botel/pull/160) | Check out a SQLite reader, read its dialect and return it to the pool | 2861 ns | 138 ns | High · 20.7× | Medium |
+| 27 | [#141](https://github.com/cookielab/botel/pull/141) | First write after a cold restart with 1M series, half a CPU and 128 MiB | 3239 ms | 161 ms | High · 20.1× | Medium |
+| 28 | [#154](https://github.com/cookielab/botel/pull/154) | Deliver visibility callbacks over 20 hide-and-return cycles in Logs | 400 callbacks | 20 callbacks | High · 20.0× | Low |
+| 29 | [#129](https://github.com/cookielab/botel/pull/129) | HTTP p99 for gauge POSTs while default retention removes 1,000 stale traces alongside 102k live spans | 247 ms | 13.7 ms | High · 18.0× | Medium |
+| 30 | [#139](https://github.com/cookielab/botel/pull/139) | Fetch service links on the filtered seven-day Errors page at 64 KiB/s and 150 ms latency | 3088 ms | 180 ms | High · 17.2× | Medium |
+| 31 | [#153](https://github.com/cookielab/botel/pull/153) | Drain the server queue after 63 of 64 pending reads disconnect on 80k traces | 66.761 s CPU | 4.142 s CPU | High · 16.1× | Medium |
+| 32 | [#107](https://github.com/cookielab/botel/pull/107) | Render 500 older AI calls for 3 s at 4× slowdown (mocked API) | 233 ms task time | 16 ms task time | High · 14.6× | Medium |
+| 33 | [#101](https://github.com/cookielab/botel/pull/101) | Download 100 error logs at 4 Mbit/s | 219.4 ms | 15.2 ms | High · 14.4× | Medium |
+| 34 | [#122](https://github.com/cookielab/botel/pull/122) | Read 50 events deep in a 20k-event Sentry group | 14.6 ms | 1.04 ms | High · 14.0× | Medium |
+| 35 | [#105](https://github.com/cookielab/botel/pull/105) | Type with 1,000 loaded logs at 4× CPU slowdown | 197.35 ms task time/key | 16.09 ms task time/key | High · 12.3× | Low |
+| 36 | [#120](https://github.com/cookielab/botel/pull/120) | Refresh a terminal trace with 1,000 unchanged 8 KiB logs | 71.98 ms CPU/tick | 5.99 ms CPU/tick | High · 12.0× | Medium |
+| 37 | [#135](https://github.com/cookielab/botel/pull/135) | HTTP p99 for gauge POSTs while 307,200 points expire with one-hour retention | 261.1 ms | 24.8 ms | High · 10.5× | Medium |
+| 38 | [#112](https://github.com/cookielab/botel/pull/112) | Fetch a 100-pool metric chart at 4 Mbit/s | 1049 ms | 100 ms | High · 10.5× | Medium |
+| 39 | [#134](https://github.com/cookielab/botel/pull/134) | Render 500 older Errors rows for 2.95 s between polls at 4× slowdown | 358 ms task time | 35 ms task time | High · 10.2× | Medium |
+| 40 | [#170](https://github.com/cookielab/botel/pull/170) | Find the metric eviction cutoff among 292,000 points | 133.2 ms CPU | 13.9 ms CPU | Medium · 9.6× | Medium |
+| 41 | [#106](https://github.com/cookielab/botel/pull/106) | Check log attributes during maintenance at 100k logs | 47.7 ms CPU/pass | 7 ms CPU/pass | Medium · 6.8× | Medium |
+| 42 | [#130](https://github.com/cookielab/botel/pull/130) | Return the largest of 5,000 gauge groups over 15 minutes at one-second intervals | 1247 ms | 189 ms | Medium · 6.6× | Medium |
+| 43 | [#104](https://github.com/cookielab/botel/pull/104) | Return the largest of 500 histogram groups | 1640 ms | 263 ms | Medium · 6.2× | Low |
+| 44 | [#147](https://github.com/cookielab/botel/pull/147) | Refresh 100 unchanged logs over 1.5 Mbit/s with a 200 ms round trip | 1366 ms | 224 ms | Medium · 6.1× | Medium |
+| 45 | [#125](https://github.com/cookielab/botel/pull/125) | Find 20 checkout spans by service across 160k spans | 94.02 ms | 16.01 ms | Medium · 5.9× | Medium |
+| 46 | [#117](https://github.com/cookielab/botel/pull/117) | Read a 2 MiB MCP ping through a 4 KiB pipe | 28.37 ms CPU | 5.28 ms CPU | Medium · 5.4× | Medium |
+| 47 | [#177](https://github.com/cookielab/botel/pull/177) | Mixed writes near the default 1 GiB cap, service-only database | 17.99 s POST p99 | 4.04 s POST p99 | Medium · 4.5× | Medium |
+| 48 | [#138](https://github.com/cookielab/botel/pull/138) | Render 100 older traces across three polls at 4× CPU slowdown | 1047 ms task time | 322 ms task time | Medium · 3.3× | Low |
+| 49 | [#171](https://github.com/cookielab/botel/pull/171) | Check 144,000 logs for eviction when older points block deletion | 200.22 ms | 62.28 ms | Medium · 3.2× | Medium |
+| 50 | [#126](https://github.com/cookielab/botel/pull/126) | Chart one worker among 20k older gauge series | 490.3 ms | 158.92 ms | Medium · 3.1× | Low |
+| 51 | [#140](https://github.com/cookielab/botel/pull/140) | Scheduled p99 for gauge POSTs while 4,000 of 80,000 Sentry events expire on one CPU | 142.68 ms | 47.64 ms | Medium · 3.0× | Medium |
+| 52 | [#145](https://github.com/cookielab/botel/pull/145) | HTTP p99 for gauge POSTs while 8,000 logs with 16 KiB bodies expire on one CPU | 86.07 ms | 30.66 ms | Medium · 2.8× | Medium |
+| 53 | [#149](https://github.com/cookielab/botel/pull/149) | List trace attribute keys across 40k traces with eight spans each | 2695.52 ms | 1336.74 ms | Medium · 2.0× | Medium |
+| 54 | [#157](https://github.com/cookielab/botel/pull/157) | Render 500 fresh AI Calls with token counts in a visible offline tab | 113.4 ms CPU/s | 59.7 ms CPU/s | Low · 1.90× | Low |
+| 55 | [#164](https://github.com/cookielab/botel/pull/164) | Merge common full-text terms at level 3 during repeated 512-log batches | 126.11 ms | 67.46 ms | Low · 1.87× | Medium |
+| 56 | [#114](https://github.com/cookielab/botel/pull/114) | Open the UI over 2 Mbit/s with 100 ms latency and 4× CPU slowdown | 3959 ms | 2171 ms | Low · 1.8× | Medium |
+| 57 | [#150](https://github.com/cookielab/botel/pull/150) | Manually refresh a one-day metric chart with 100 groups and 20 visible lines | 113 ms task time | 66 ms task time | Low · 1.7× | Low |
+| 58 | [#175](https://github.com/cookielab/botel/pull/175) | Broad two-prefix log search during ingestion, first 17 reads | 463.18 ms p99 | 279.39 ms p99 | Low · 1.66× | Medium |
+| 59 | [#168](https://github.com/cookielab/botel/pull/168) | Write 500 repeating metric names per POST without descriptions | 60.89 µs CPU/point | 36.87 µs CPU/point | Low · 1.65× | Medium |
+| 60 | [#155](https://github.com/cookielab/botel/pull/155) | Decode and refresh a 100-group day chart after #150 | 67.5 ms renderer tasks | 45.4 ms renderer tasks | Low · 1.49× | Medium |
+| 61 | [#163](https://github.com/cookielab/botel/pull/163) | Write 500-log batches with four resource keys overridden per log | 113.87 µs CPU/log | 77.54 µs CPU/log | Low · 1.47× | Medium |
+| 62 | [#159](https://github.com/cookielab/botel/pull/159) | Probe a missing trace attribute key over 80k traces, warm | 0.961 ms CPU | 0.708 ms CPU | Low · 1.36× | Low |
+| 63 | [#173](https://github.com/cookielab/botel/pull/173) | Write 500 spans per POST with four overridden resource keys | 158.9 µs CPU/span | 120.1 µs CPU/span | Low · 1.32× | Medium |
+| 64 | [#165](https://github.com/cookielab/botel/pull/165) | Write 500 independent root spans per POST under sustained overload | 154.6 µs CPU/span | 121.3 µs CPU/span | Low · 1.27× | Medium |
+| 65 | [#174](https://github.com/cookielab/botel/pull/174) | Create 400k distinct metric series | 36.7 µs CPU/pt | 29.17 µs CPU/pt | Low · 1.26× | Medium |
+| 66 | [#172](https://github.com/cookielab/botel/pull/172) | Write 500 gauge points across 50 repeating series per POST | 16.92 µs CPU/pt | 13.83 µs CPU/pt | Low · 1.22× | Medium |
+| 67 | [#166](https://github.com/cookielab/botel/pull/166) | Write 500 spans per POST in new ten-span traces under sustained overload | 105.55 µs CPU/span | 87.79 µs CPU/span | Low · 1.20× | Medium |
+| 68 | [#176](https://github.com/cookielab/botel/pull/176) | Index repeated 4 KiB log bodies | 177.34 µs CPU/log | 149.08 µs CPU/log | Low · 1.19× | Medium |
+| 69 | [#152](https://github.com/cookielab/botel/pull/152) | Restore the cached 500-row Metrics catalog in Chromium | 211 ms | 181 ms | Low · 1.2× | Low |
+| 70 | [#167](https://github.com/cookielab/botel/pull/167) | Write 500 spans per POST without searchable AI keys | 100.68 µs CPU/span | 97.71 µs CPU/span | Low · 1.03× | Medium |
+| 71 | [#178](https://github.com/cookielab/botel/pull/178) | Encode B-tree leaves during 100k mixed protobuf writes | 71.981 µs CPU/row | 70.646 µs CPU/row | Low · 1.02× | Medium |
 
 Ranks use the unrounded ratios. Both #135 and #112 round to 10.5×, with #135 just ahead (10.53× versus 10.49×).
 
-As in the [earlier hunt](10wh.md), a **high** win is at least 10×, **medium** is 2× to under 10× and **low** is under 2×. **Low** risk covers narrow changes with output comparisons. **Medium** covers writes, concurrency or a measured cost elsewhere. **High** would indicate unresolved behavior or deployment concerns.
+As in the [earlier hunt](10wh.md), a **high** win is at least 10×, **medium** is 2× to under 10× and **low** is under 2×. **Low** risk covers narrow changes with output comparisons. **Medium** covers writes, concurrency or a measured cost elsewhere. **High** indicates unresolved behavior or deployment concerns. In #169, write latency fell during metric expiry while concurrent chart reads slowed down.
 
 ## What the measurements cover
 
@@ -73,6 +94,32 @@ As in the [earlier hunt](10wh.md), a **high** win is at least 10×, **medium** i
 - **Counts and bytes.** #154 counts callbacks across 20 cycles. Transfer sizes in the notes cover the stated requests and are separate from the elapsed times in the ranking.
 
 The browser tests emulated network limits and added latency where indicated. Other tests used CPU and memory limits or paced transfers.
+
+### Rendering and connection costs
+
+- **Metric chart decoding (#155).** Median of 12 manual refreshes per build and speed. At 4× slowdown large refreshes took 273 → 185 ms, small ones 62 → 67 ms. Initial loading barely changed. The decoder uses Effect’s unstable SchemaCompiler registry for optional numbers and adds 571 gzip bytes. All 2,280 decoder comparisons matched.
+- **Visible row updates (#157).** Three native Chromium runs per build over eight seconds. At 4× slowdown renderer task time fell from 416.2 to 232.7 ms/s. Native CPU fell from 85.2 to 66.5 ms/s on 500 Errors and 21.4 to 15.6 on 100 Traces. AI Calls without tokens took 60.0 → 59.4 ms/s. All 12 screenshot pairs and 12 accessibility and text comparisons matched.
+- **Hidden tabs (#158).** Median of three trials per build with #157 on both sides. The ranking counts only time in the hidden tab. Including the first 1.6 seconds after returning, AI Calls CPU fell from 234 to 153 ms, Errors from 342 to 159 and Traces from 52 to 33. All nine updated runs had zero hidden mutations. Earlier 4× slowdown tests showed higher Errors return cost alone (821 to 899 ms) while combined task time fell from 1,347 to 902 ms.
+- **Trace attribute sampling (#159).** The probe no longer sorts a sample to choose the plan. Rare-key CPU fell from 1.380 to 1.232 ms. Common-key and all-key scans ran 1–3% slower in this sample. Results varied across runs. All 169 response comparisons passed.
+- **SQLite connections (#160).** Median of 27 randomized pairs, 20,000 operations per phase. Keeping each database in one reserved slot avoids two 7,608-byte copies per statement. Fresh point reads took 5,929 → 2,550 ns, held reads 2,615 → 2,309 ns. Interleaved store ingestion improved 1.6–7.2%. HTTP times were mixed. Half-core slow-client p95 rose from 123 to 131 ms, then from 119 to 122 ms after reopening. Memory use showed no consistent improvement.
+### Ingestion and maintenance
+
+- **Overridden log attributes (#163).** Six interleaved pairs saved 32.5% median CPU/log with four overrides. Four overload trials per build persisted 3,327 → 4,550 logs/s including drain. One override saved 17.7% CPU in ten pairs with mixed p99 results. Disjoint controls changed by at most 1% in interleaved runs. Verified identical stored rows, IDs, 14 query responses, retention, disconnects and restart.
+- **Full-text index merges (#164).** Instrumented median of three large merges. Varied text took 123.79 → 85.03 ms at level 2, unique text 66.76 → 68.00 ms. Six concurrent 12-second pairs gave 6,222 → 6,339 logs/s including drain. Earlier sequential trials were slower. Both builds received SIGKILL during a broad post-run search in one 60-second pair. Both verified all 1.2 million rows after restart in the repeat with selective search.
+- **Single-span traces (#165).** One 60-second JSON pair at 20,000 offered/s. Verified throughput including drain rose from 3,197 to 4,034 spans/s. Full-run POST p99 fell from 3.34 to 2.49 s. Grouped protobuf throughput fell 2–3% in shorter trials. Replacements, late children, stale summaries, retention and crash recovery matched. Both builds miss operation index entries if SQLite allocates below the maximum signed rowid.
+- **New grouped traces (#166).** Two 60-second JSON pairs at 20,000 offered/s. Verified throughput including drain rose from 4,649 to 5,518 spans/s. Full-run POST p99 fell from 2.39 to 1.93 s. For groups of 25, only the deletion phase ran 12.3× faster (7.28 → 0.59 µs/span). Singleton protobuf throughput declined about 3%. Tail latency varied with high cardinality and concurrent reads. Ordered digests, replacements, rollback, disconnect and restart checks passed.
+- **Span search attributes (#167).** Four 600k-span pairs with CPU pins swapped, 20,000 offered/s. Median paired throughput rose 2.4% and CPU fell 2.2%. With AI keys on every span, throughput fell 0.7% and CPU rose 1.2% in four 240k pairs. Tail latency varied. Index hashes, match IDs, replacements, retention, disconnects and orderly restart matched across builds.
+- **Repeated metric names (#168).** Four 300k-point pairs. Including drain, persisted throughput rose from 8,229 to 13,569 points/s. POST p99 fell from 628 to 401 ms. With 50 changing descriptions, p99 rose from 35 to 49 ms. No consistent benefit for new names. Verified byte accounting, browser expiry, out-of-order time, omitted and empty descriptions, and restart.
+- **Metric expiry (#169).** Three paired 240k-point trials at 20,000 offered/s. Backlog fell from 220,500 to zero. All 228,000 live points survived restart. In the 40k-series run, 72 timeouts became zero. Concurrent read p99 rose from 114 to 2,480 ms as more writes completed. A fixed chart also slowed during ingestion but matched after drain. Browser-only CPU rose 1–2%.
+- **Metric eviction cutoff (#170).** Median of 40 warm calls. Elapsed time fell from 263.6 to 24.1 ms. Fixed eviction took 7.66–7.83 s before and 4.21–4.81 s after. Both builds fell behind at 7,000 offered/s. All 12 boundary cases passed and every fixed replay evicted the same rows.
+- **Log and trace eviction (#171).** Includes cutoff calculation. Short release trials at 7,000 offered/s confirmed 2.9% more mixed records and 4.1% more log-heavy records. Both builds finished over the size cap. Checking an empty trace target took 42.24 → 48.46 ms. Eight fixed fixtures matched after restart, including 692 tied trace end times.
+- **Series reuse (#172).** Two 180-second pairs at 20,000 points/s. Both runs with reuse finished with zero backlog. When all 500 series in each request differed, CPU rose 2.2–5.9%. Collision, out-of-order time, retransmission, variants, page expiry and restart checks passed.
+- **Overridden span attributes (#173).** Four pairs on d58d831. Identical payloads with four overrides reached 3,151 → 4,151 spans/s. Twelve overrides saved 44.4% paired CPU. The largest disjoint follow-up cost 0.15% more CPU. All 4,092,000 spans passed storage and restart checks.
+- **New series (#174).** Four 20 s runs per build on e60132b and the original patch. Drained rate rose from 13,512 to 16,178 points/s. Short alternating and many-name controls varied, and 60 s recurring p99 ranged from 42 to 122 ms.
+- **Broad searches during ingestion (#175).** Both baseline collectors died under memory pressure. Five patched runs completed 4.34M logs and 178 searches without failures. The optimization requires a positive row ID range spanning at most 16,384 IDs. Repeated reads reached 104.69 MB RSS.
+- **Long indexed text (#176).** CPU fell in all 24 long-text pairs. The digests matched. No consistent short-text benefit. Short spans cost 1.5% more CPU in paired measurements, and varied long-span POST p99 rose from 653 to 714 ms.
+- **Browser byte totals (#177).** One 60 s pair at 7k/s on 3eb7a7a. Acknowledgements rose from 109k to 256k. With 75% browser traffic, the sums slowed from 24.57 to 38.23 ms. Whole-pass times varied. Both builds kept the same rows and counters on fixed inputs.
+- **B-tree leaf encoding (#178).** Independent medians for four pairs on 7f5762c. Median paired CPU fell 2.47%. Fully fragmented synthetic pages took 22.6% longer. Throughput barely changed across ten pairs with deliberately fragmented databases. All 112 paired database images matched.
 
 ### Searches and listings
 
