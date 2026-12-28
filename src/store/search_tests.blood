@@ -456,6 +456,29 @@ test "statistics match values computed by hand" {
     }
 }
 
+test "attribute counts combine missing and literal unknown, and use one 500-character name per trace" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let prefix = "ž".repeat(500)
+            let _ = ingest("api", [
+                span_json("missing", "a", "", "op", -1, 1, ""),
+                span_json("literal", "a", "", "op", 0, 1, with_attributes([("url", "unknown")])),
+                span_json("first", "a", "", "op", 0, 1, with_attributes([("url", "${prefix}1")])),
+                span_json("second", "a", "", "op", 0, 1, with_attributes([("url", "${prefix}2")])),
+            ])?
+            let all = TraceFilter { since_ms: NOW - 1 }
+            assert stats("attr.url", .Count, all)? == ["unknown 2.0 2", "$prefix 2.0 2"]
+            assert stats("attr.url", .Count, TraceFilter { since_ms: NOW })? == ["$prefix 2.0 2", "unknown 1.0 1"]
+            let _ = ingest("api", [span_json("literal", "b", "a", "child", 0, 1, with_attributes([("url", "other")]))])?
+            assert stats("attr.url", .Count, all)? == ["unknown 2.0 2", "$prefix 2.0 2"]
+        }
+    }
+}
+
 test "a running trace counts with its time so far" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
