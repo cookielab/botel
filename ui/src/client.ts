@@ -1,4 +1,4 @@
-import { Context, Effect, Exit, Fiber, Layer, Option, Schedule, Schema, Semaphore } from "effect"
+import { Context, Effect, Equal, Exit, Fiber, Layer, Option, Schedule, Schema, Semaphore } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { HttpApiClient, HttpApiClientError } from "effect/http-api"
 import { AsyncResult } from "effect/reactivity"
@@ -340,7 +340,10 @@ export class GetMetricSeries extends Query.Service<GetMetricSeries>()("GetMetric
 			return ({ by, ...series }) => {
 				// More groups than a chart shows, because the server sorts them by their count, and the slowest one can be rare.
 				const query = { ...seriesQuery(series), ...(by === undefined ? {} : { groupBy: `attr.${by}` }), step: RANGES[series.range ?? DEFAULT_RANGE].step, limit: 100 }
-				return unlessRefused(query, HttpApiClientError.wrap(telemetry.metricSeries({ query })))
+				return unlessRefused(query, HttpApiClientError.wrap(telemetry.metricSeries({ query }))).pipe(
+					// The time window moves with each answer. Hashing and comparing thousands of points costs more than redrawing the chart.
+					Effect.map((answer) => ({ ...answer, data: answer.data.map(Equal.byReference) })),
+				)
 			}
 		}),
 	)
