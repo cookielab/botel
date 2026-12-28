@@ -907,6 +907,41 @@ priv fn lookup_token_bounded(
     best
 }
 
+/// Each lookup returns every distinct matching rowid in the window. Keep
+/// the previous intersection charged while opening and merging the next.
+priv fn lookup_prefix_window(
+    mut p: Pager,
+    sh: FtsShadows,
+    segs: [FtsSeg],
+    phrases: [FtsPhrase],
+    preds: [FtsRowidPred],
+    width: u64,
+    retained: u64,
+    mut d: Decode,
+) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = []
+    for phrase in phrases {
+        let live = retained
+        charge(mut live, checked_mul_retained(ids.cap(), 8)?)?
+        let next = lookup_token_bounded(
+            mut p, sh, segs, .Prefix(phrase.tokens[0].view_of()), .None, preds, width, live, mut d,
+        )?
+        if next.is_empty() { return [] }
+        if ids.is_empty() {
+            ids = move next
+            continue
+        }
+        charge(mut live, checked_mul_retained(next.cap(), 8)?)?
+        let .Some(grow) = vec_grow_delta_bytes(0, 0, std.num.min(ids.len(), next.len()), 8) else {
+            fail .ResourceLimit
+        }
+        charge(mut live, grow)?
+        ids = fts_intersect_ids(ids.view_of(), next.view_of())
+        if ids.is_empty() { return [] }
+    }
+    ids
+}
+
 priv fn fts_empty_match() -> FtsMatchResult {
     FtsMatchResult { ids: [], bm25: .None, bm25_retained: 0 }
 }
@@ -918,16 +953,17 @@ priv fn fts_eval_constraints(
     mut p: Pager,
     s: Schema,
     ft: FtsTable,
-    constraints: [FtsConstraint],
+    plan: FtsSourcePlan,
     queries: [Vec<u8>],
     base_retained: u64,
-    preds: [FtsRowidPred],
     asc_cap: Option<u64>,
     mode: FtsPhraseMode,
 ) -> FtsMatchResult needs { std.sys.Fs } fails { Error } {
     let sh = fts_open_shadows_read(p, s, ft)?
     let d = decode_new()
     let _ = fts_read_config(mut p, sh, mut d)?
+    let constraints = plan.constraints.view_of()
+    let preds = plan.rowid_preds.view_of()
     // Parse every distinct query once under one shared retention budget so syntax/unsupported
     // errors still surface on empty indexes without multiplying memory across repeated MATCH terms.
     let retained: u64 = base_retained
@@ -953,11 +989,12 @@ priv fn fts_eval_constraints(
     if (ft.content is .ContentlessDelete) && !st.is_v2 { fail .Corrupt }
     let segs = fts_newest_first(st)
     if segs.len() == 0 { return fts_empty_match() }
-    if mode is .Rowids && asc_cap is .Some(cap) && constraints.len() == 1 {
+    if mode is .Rowids && constraints.len() == 1 {
         let con = constraints[0]
         let .Some(slot) = parsed_map[con.query_idx] else { fail .Corrupt }
-        if parsed_pool[slot].0.len() == 1 && parsed_pool[slot].0[0].tokens.len() == 1 {
-            let phrase = parsed_pool[slot].0[0]
+        let phrases = parsed_pool[slot].0.view_of()
+        if asc_cap is .Some(cap) && phrases.len == 1 && phrases[0].tokens.len() == 1 {
+            let phrase = phrases[0]
             let key = phrase.tokens[0].view_of()
             let bound = if phrase.prefix { TermBound.Prefix(key) } else { TermBound.Exact(key) }
             let ids = lookup_token_bounded(
@@ -965,6 +1002,15 @@ priv fn fts_eval_constraints(
                 con.col_filter, preds, cap, retained, mut d,
             )?
             return FtsMatchResult { ids: move ids, bm25: .None, bm25_retained: 0 }
+        }
+        if plan.prefix_window is .Some(width) && con.col_filter is .None && con.repeats == 1 {
+            let prefixes = for phrase in phrases {
+                if !phrase.prefix || phrase.tokens.len() != 1 { break false }
+            } else { true }
+            if prefixes {
+                let ids = lookup_prefix_window(mut p, sh, segs.view_of(), phrases, preds, width, retained, mut d)?
+                return FtsMatchResult { ids: move ids, bm25: .None, bm25_retained: 0 }
+            }
         }
     }
     let ncols = ft.cols.len()

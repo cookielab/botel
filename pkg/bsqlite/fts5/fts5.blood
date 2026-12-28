@@ -85,6 +85,8 @@ priv struct FtsSourcePlan {
     query_retained: u64 = 0,
     need_cols: Vec<bool>,
     rowid_preds: Vec<FtsRowidPred> = [],
+    /// Maximum distinct rowids per prefix in a small, inclusive BETWEEN range.
+    prefix_window: Option<u64> = .None,
     /// Pushed single-source `(offset, limit, desc)` slice in `rowid` order;
     /// when set, `q.offset` is cleared to `0` so skipped rows are not projected.
     rowid_slice: Option<(u64, Option<u64>, bool)> = .None,
