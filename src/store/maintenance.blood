@@ -557,14 +557,15 @@ priv fn errors_end() -> sql.Query { batch_end("error_events", "timestamp_ms", "t
 priv fn evict_traces(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    let oldest = sql"ended_at_ms <= min(${logs_end(retention)}, ${points_end()}, ${errors_end()}) ORDER BY ended_at_ms"
-    delete_traces(oldest, retention.trace_batch, std.num.min(excess, STEP_BYTES))?
+    let end_ms = sql"SELECT min(${logs_end(retention)}, ${points_end()}, ${errors_end()})".scalar<i64>()?
+    delete_traces(sql"ended_at_ms <= $end_ms ORDER BY ended_at_ms", retention.trace_batch, std.num.min(excess, STEP_BYTES))?
 }
 
 priv fn evict_logs(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
     let excess = excess(retention)?
     if excess == 0 { return false }
-    delete_logs(sql"timestamp_ms <= min(${traces_end(retention)}, ${points_end()}, ${errors_end()})", retention.log_batch, std.num.min(excess, STEP_BYTES))?
+    let end_ms = sql"SELECT min(${traces_end(retention)}, ${points_end()}, ${errors_end()})".scalar<i64>()?
+    delete_logs(sql"timestamp_ms <= $end_ms", retention.log_batch, std.num.min(excess, STEP_BYTES))?
 }
 
 priv fn evict_points(retention: Retention) -> bool needs { sql.Db } fails { sql.Error } {
