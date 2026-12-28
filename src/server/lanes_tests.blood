@@ -49,7 +49,7 @@ test "the room of a body is given back whatever becomes of its request" {
     // A worker answers it, or the queue is full. The client may have left, and another one may have its descriptor.
     for leaves in [false, true] {
         assert held.expect(1, .Some(LARGE))
-        held.submit(1, LARGE, 0)
+        held.submit(1, 1, LARGE, 0)
         if leaves {
             held.close(0)
             held.open(0, 2)
@@ -63,8 +63,8 @@ test "the room of a body is given back whatever becomes of its request" {
 test "a compressed body counts what it is unpacked to until its worker is done" {
     let held = connected(5)
     for i in 0..3 { assert held.expect(i, .Some(LARGE)) }
-    held.submit(3, 1000, 0)
-    held.submit(4, 1000, 0)
+    held.submit(3, 3, 1000, 0)
+    held.submit(4, 4, 1000, 0)
     assert !held.unpack(3, LARGE)
     held.finish(3)
     // A small one has room of its own.
@@ -73,10 +73,19 @@ test "a compressed body counts what it is unpacked to until its worker is done" 
     assert held.expect(4, .Some(LARGE))
 }
 
-test "a request waits for its worker since it was complete" {
+test "a queued request remembers when it arrived and whether its client left" {
     let held = connected(1)
-    held.submit(0, LARGE, 1000)
-    assert held.waited(0, 1000 + MAX_WAIT_NS) == MAX_WAIT_NS && held.waited(1, 5000) == 0
+    held.submit(0, 7, LARGE, 1000)
+    held.abandon(7)
+    assert held.waited(7, 1000 + MAX_WAIT_NS) == (MAX_WAIT_NS, true)
+    assert !is_free(held)
+    held.finish(0)
+    assert held.waited(7, 3000) == (0, false)
+    assert is_free(held)
+    // A late close must not affect a later request on the same connection.
+    held.submit(0, 8, 0, 2000)
+    held.abandon(7)
+    assert held.waited(8, 2500) == (500, false)
 }
 
 test "an answer counts until its client has read it or has left" {

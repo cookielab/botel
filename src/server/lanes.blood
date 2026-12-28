@@ -58,6 +58,8 @@ priv struct Client {
 @derive(Copy)
 priv struct Job {
     conn: u64,
+    request: u64,
+    is_abandoned: bool = false,
     body: u64,
     since_ns: u64,
 }
@@ -128,9 +130,9 @@ pub fn Held.receive(mut held: Held, fd: i32, count: u64) -> bool {
 }
 
 /// The request of `conn` is complete, and its worker gets a buffer of `bytes`. It counts as a job from now on, until `finish`.
-pub fn Held.submit(mut held: Held, conn: u64, bytes: u64, now_ns: u64) {
+pub fn Held.submit(mut held: Held, conn: u64, request: u64, bytes: u64, now_ns: u64) {
     held.set_body(conn, 0, false)
-    held.jobs.push(Job { conn, body: bytes, since_ns: now_ns })
+    held.jobs.push(Job { conn, request, body: bytes, since_ns: now_ns })
 }
 
 /// The worker unpacks the body of `conn`, to at most `bytes`. Says whether there is room for that too.
@@ -142,10 +144,15 @@ pub fn Held.unpack(mut held: Held, conn: u64, bytes: u64) -> bool {
 /// Nobody holds the body any more.
 pub fn Held.finish(mut held: Held, conn: u64) { held.jobs.retain { job => job.conn != conn } }
 
-/// How long the request has waited for its worker.
-pub fn Held.waited(held: Held, conn: u64, now_ns: u64) -> u64 {
-    for job in held.jobs { if job.conn == conn { return now_ns.saturating_sub(job.since_ns) } }
-    0
+/// A connection may serve several requests. Only the one whose exchange ended has lost its client.
+pub fn Held.abandon(mut held: Held, request: u64) {
+    for job in mut held.jobs { if job.request == request { job.is_abandoned = true } }
+}
+
+/// How long the request has waited for its worker, and whether the client left in the meantime.
+pub fn Held.waited(held: Held, request: u64, now_ns: u64) -> (u64, bool) {
+    for job in held.jobs { if job.request == request { return (now_ns.saturating_sub(job.since_ns), job.is_abandoned) } }
+    (0, false)
 }
 
 /// The reactor still has `bytes` of answers for the connection. What was sent of them stays in memory until all is.
@@ -278,7 +285,7 @@ pub layer Lanes(pools: Pools, held: std.sync.Mutex<Held>, outbox: botel.telemetr
         // The buffer also has the head and what marks the chunks, which can be longer than the body.
         let (now_ns, bytes) = (std.sys.Clock.now(), req.rx.len())
         // Before a worker can finish it.
-        held.with { mut held => held.submit(conn.raw(), bytes, now_ns) }
+        held.with { mut held => held.submit(conn.raw(), meta.request_id, bytes, now_ns) }
         let result = if is_telemetry(meta) && is_large(req) {
             provide { http.WorkerLane.FromPool(pools.batches) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
         } else if is_telemetry(meta) {
