@@ -115,6 +115,18 @@ pub fn list_error_groups(since_ms: i64, service: Option<str>, group_id: Option<s
     } for row in rows]
 }
 
+/// The services of the same first page as list_error_groups, before filtering by service.
+pub fn error_services(since_ms: i64, limit: u64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    // The fingerprint includes the service. Limit the groups before taking distinct names.
+    sql.column<str>(sql"
+        SELECT DISTINCT service_name FROM (
+            SELECT service_name FROM error_events INDEXED BY idx_error_events_fingerprint_time
+            WHERE timestamp_ms >= $since_ms
+            GROUP BY fingerprint ORDER BY max(timestamp_ms) DESC, fingerprint LIMIT $limit
+        )
+    ")?
+}
+
 @derive(sql.Row)
 priv struct ErrorRow {
     pub event_id: str,

@@ -102,11 +102,22 @@ export class ListTraceLogs extends UiHttpApi.QueryService<ListTraceLogs>()("List
 
 const forErrors = { ...telemetry, endpoint: "errors", refetchInterval: "5 seconds" } as const
 
+const ErrorRange = Schema.Literals(["7d", "all"])
+const errorPage = (range?: typeof ErrorRange.Type) => ({ limit: 500, lookback: range === "all" ? EVER : range ?? "1d" })
+
 /** The groups with an error in the last day, in a longer time, or of any age. */
 export class ListErrorGroups extends UiHttpApi.QueryService<ListErrorGroups>()("ListErrorGroups", {
 	...forErrors,
-	args: { service: Schema.optional(Schema.String), range: Schema.optional(Schema.Literals(["7d", "all"])) },
-	request: ({ service, range = "1d" }) => ({ query: { ...defined({ service }), limit: 500, lookback: range === "all" ? EVER : range } }),
+	args: { service: Schema.optional(Schema.String), range: Schema.optional(ErrorRange) },
+	request: ({ service, range }) => ({ query: { ...defined({ service }), ...errorPage(range) } }),
+}) {}
+
+/** The services beside a filtered list, from the same page without the filter. */
+export class ListErrorServices extends UiHttpApi.QueryService<ListErrorServices>()("ListErrorServices", {
+	...forErrors,
+	endpoint: "errorServices",
+	args: { range: ErrorRange },
+	request: ({ range }) => ({ query: errorPage(range) }),
 }) {}
 
 /** One group with all of its errors, as a list of one or none. */

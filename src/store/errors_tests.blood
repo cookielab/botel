@@ -38,6 +38,22 @@ test "groups count what is in the time asked for and show the latest error" {
     }
 }
 
+test "services are distinct after limiting the groups by latest error and fingerprint" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            store_errors([error(1, "a", -10), error(2, "a", -1), error(3, "other", -5), error(4, "b", -5)])?
+            assert error_services(0, 2)? == ["shop"]
+            assert error_services(NOW - 4, 3)? == ["shop"]
+            let names = error_services(NOW - 5, 3)?
+            names.sort()
+            assert names == ["shop", "worker"]
+        }
+    }
+}
+
 test "an error that is sent again is stored once, and paging returns each once" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?

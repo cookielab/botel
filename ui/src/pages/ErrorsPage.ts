@@ -2,7 +2,7 @@ import { Clock, Layer, Schema, Stream } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Component, Head, Subscription, UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
-import { BotelClient, ListErrorGroups, ListServices } from "../client.ts"
+import { BotelClient, ListErrorGroups, ListErrorServices, ListServices } from "../client.ts"
 import { ServiceNav } from "../components/ServiceNav.ts"
 import { clip, ErrorSign, Loaded, Notice, Refresh, Severity, TextButton, Unhandled } from "../components/shared.ts"
 import type { ErrorGroupItem } from "../domain.ts"
@@ -66,8 +66,11 @@ const ErrorsPageNoDeps = Html.component({
 			dropPrevious: true,
 		},
 		services: { query: ListServices, args: () => ({}) },
-		/** For the services with errors in a longer time than that list goes back. */
-		all: { query: ListErrorGroups, args: ({ props: { route: { search: { range } } } }) => (range === undefined ? undefined : { range }) },
+		/** Without a filter the groups themselves already name the services. */
+		older: {
+			query: ListErrorServices,
+			args: ({ props: { route: { search: { service, range } } } }) => service === undefined || range === undefined ? undefined : { range },
+		},
 	},
 }).make({
 	init: () => ({ now: 0 }),
@@ -83,7 +86,9 @@ const ErrorsPageNoDeps = Html.component({
 		const { search } = h.props.route
 		const { service, range } = search
 		const { during } = RANGES.find((one) => one.range === range)!
-		const older = range === undefined ? [] : AsyncResult.getOrElse(h.queries.all, () => ({ data: [] as ReadonlyArray<ErrorGroupItem> })).data.map(({ serviceName }) => serviceName)
+		const older = range === undefined ? [] : service === undefined
+			? AsyncResult.getOrElse(h.queries.groups, () => ({ data: [] })).data.map(({ serviceName }) => serviceName)
+			: AsyncResult.getOrElse(h.queries.older, () => ({ data: [] })).data
 		const link = (label: string, href: string) => h.a.attr("href", href).class("text-teal underline").children(label)
 
 		const table = (groups: ReadonlyArray<ErrorGroupItem>) => {
@@ -153,5 +158,5 @@ const ErrorsPageNoDeps = Html.component({
 })
 
 export const ErrorsPage = ErrorsPageNoDeps.pipe(
-	Component.provide(Layer.mergeAll(ListServices.layer, ListErrorGroups.layer).pipe(Layer.provide(BotelClient.layer), Layer.merge(Refresh.layer))),
+	Component.provide(Layer.mergeAll(ListServices.layer, ListErrorGroups.layer, ListErrorServices.layer).pipe(Layer.provide(BotelClient.layer), Layer.merge(Refresh.layer))),
 )
