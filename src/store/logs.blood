@@ -33,9 +33,8 @@ pub struct LogFilter {
 }
 
 /// Conditions on the columns of `logs`. Only one of them may choose the index, or SQLite would have to guess: a span
-/// has fewer logs than a trace, and so on. The index on severities has the service too, so it also serves counts by
-/// severity.
-priv fn in_log_columns(filter: LogFilter, by_severity: bool) -> sql.Query {
+/// has fewer logs than a trace, and so on. The service index breaks timestamp ties in the opposite order to the time index.
+priv fn in_log_columns(filter: LogFilter, skip_service_index: bool) -> sql.Query {
     let since_ms = filter.since_ms
     let parts: Vec<sql.Query> = [
         sql"timestamp_ms >= $since_ms",
@@ -51,7 +50,7 @@ priv fn in_log_columns(filter: LogFilter, by_severity: bool) -> sql.Query {
     for (column, wanted) in columns {
         let .Some(value) = wanted else { continue }
         // The `+` keeps SQLite from the index.
-        let plus = if chosen || by_severity && column == "service_name" { "+" } else { "" }
+        let plus = if chosen || skip_service_index && column == "service_name" { "+" } else { "" }
         parts.push(sql"${sql.frag("$plus$column")} = $value")
         chosen = true
     }
@@ -237,8 +236,19 @@ priv fn read_logs(filter: LogFilter, ids: Vec<i64>) -> Vec<botel.Log> needs { sq
 /// The largest groups of logs. `group_by` is `service`, `severity`, `scope` or `attr.<key>`, and anything else puts all
 /// logs into the group `unknown`.
 pub fn log_stats(filter: LogFilter, group_by: str, limit: u64) -> Vec<botel.Stat> needs { sql.Db } fails { sql.Error } {
-    let by_severity = group_by == "severity"
-    let columns = in_log_columns(filter, by_severity)
+    let stats = log_stats_query(filter, group_by, limit, false)?.query_as<botel.Stat>()?
+    if group_by == "severity" && filter.service.is_some() {
+        // NOCASE ignores bytes after a NUL in equal-length names. When they differ, keep the same
+        // representative as the original time scan, even for logs with the same timestamp.
+        for stat in stats {
+            if stat.group.contains("\0") { return log_stats_query(filter, group_by, limit, true)?.query_as<botel.Stat>()? }
+        }
+    }
+    stats
+}
+
+priv fn log_stats_query(filter: LogFilter, group_by: str, limit: u64, skip_service_index: bool) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    let columns = in_log_columns(filter, skip_service_index)
     let group = match group_by {
         "service" => sql"service_name",
         "severity" => sql"upper(severity_text)",
@@ -256,11 +266,10 @@ pub fn log_stats(filter: LogFilter, group_by: str, limit: u64) -> Vec<botel.Stat
         },
         _ => sql"'unknown'",
     }
-    // In the order of the index, which saves sorting all logs.
-    let order = if by_severity { sql"severity_text COLLATE NOCASE" } else { sql"1" }
+    let order = if group_by == "severity" { sql"severity_text COLLATE NOCASE" } else { sql"1" }
     sql"
         SELECT $group AS \"group\", CAST(count(*) AS REAL) AS value, count(*) AS count
         FROM logs ${sql.where_all([columns, in_log_text(filter)])}
         GROUP BY $order ORDER BY count DESC, 1 LIMIT $limit
-    ".query_as<botel.Stat>()?
+    "
 }
