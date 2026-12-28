@@ -555,7 +555,10 @@ priv fn traces_end(retention: Retention) -> sql.Query { batch_end("trace_summari
 
 priv fn logs_end(retention: Retention) -> sql.Query { batch_end("logs", "timestamp_ms", "timestamp_ms, id", retention.log_batch.to_i64()) }
 
-priv fn points_end() -> sql.Query { batch_end("metric_points", "period * $PERIOD_MS", "period, series_id, time_ms, variant", POINT_BATCH) }
+priv fn points_end() -> sql.Query {
+    let first = sql"SELECT period FROM metric_points ORDER BY period LIMIT 1"
+    sql"coalesce(($first OFFSET $POINT_BATCH) * $PERIOD_MS, ($first) * $PERIOD_MS, ${std.i64.MAX})"
+}
 
 priv fn errors_end() -> sql.Query { batch_end("error_events", "timestamp_ms", "timestamp_ms, event_id", ERROR_BATCH) }
 
