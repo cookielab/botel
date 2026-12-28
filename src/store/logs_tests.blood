@@ -174,7 +174,10 @@ test "groups severity variants in SQL stats" {
             let last = log(NOW, "last", .None, .None)?
             last.severity = "A\0c"
             let _ = store_logs("nul", [first, last])?
-            assert log_groups("severity", LogFilter { since_ms: 0, service: .Some("nul") })? == ["A\0C 2"]
+            let filter = LogFilter { since_ms: 0, service: .Some("nul") }
+            assert log_groups("severity", filter)? == ["A\0C 2"]
+            filter.attributes = having([("service.name", "nul")], [("env", "OG")])
+            assert log_groups("severity", filter)? == ["A\0C 2"]
         }
     }
 }

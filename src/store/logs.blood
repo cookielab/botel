@@ -57,12 +57,21 @@ priv fn in_log_columns(filter: LogFilter, skip_service_index: bool) -> sql.Query
     sql.and_all(parts)
 }
 
-/// Conditions on the text and the attributes of `logs`, which collect all matches first. Then SQLite goes through the
-/// logs by time, which the `+` is for. Going through many matches and sorting them takes longer.
-priv fn in_log_text(filter: LogFilter) -> sql.Query {
-    let attributes = ids_with(filter.attributes, "log_id", "log_attributes")
+/// Look up each key by (log_id, key).
+priv fn log_has_attributes(filters: botel.AttributeFilters) -> sql.Query {
+    has_attributes(filters, sql"SELECT 1 FROM log_attributes a WHERE a.log_id = logs.id")
+}
+
+/// The `+` keeps SQLite going through the logs by time. Sorting many matches takes longer.
+priv fn in_log_text(filter: LogFilter, per_log: bool) -> sql.Query {
+    let attributes = if per_log {
+        log_has_attributes(filter.attributes)
+    } else {
+        let ids = ids_with(filter.attributes, "log_id", "log_attributes")
+        if ids.is_empty() { ids } else { sql"+id IN ($ids)" }
+    }
     sql.and_all([
-        if attributes.is_empty() { attributes } else { sql"+id IN ($attributes)" },
+        attributes,
         sql.opt(filter.body) { text => in_body(text, sql"") },
     ])
 }
@@ -126,11 +135,11 @@ priv fn query_log_ids(wanted: [sql.Query], limit: u64) -> Vec<i64> needs { sql.D
 
 priv fn matching_log_ids(filter: LogFilter, limit: u64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let in_columns = in_log_columns(filter, false)
-    let in_text = in_log_text(filter)
+    let in_text = in_log_text(filter, false)
     // A filter that many logs match fills the page from the newest ones, as in `search_spans`.
     if !in_text.is_empty() {
         let most = limit * NEWEST_PER_ROW
-        let attributes = has_attributes(filter.attributes, sql"SELECT 1 FROM log_attributes a WHERE a.log_id = logs.id")
+        let attributes = log_has_attributes(filter.attributes)
         let where = sql.where_all([in_columns.clone(), by_log_attribute(filter)?])
         let newest = sql"SELECT id FROM logs $where ORDER BY timestamp_ms DESC, id DESC LIMIT $most"
         let found = sql"SELECT count(*) AS count, min(id) AS first_id, max(id) AS last_id FROM ($newest)".query_one<Newest>()?
@@ -247,8 +256,21 @@ pub fn log_stats(filter: LogFilter, group_by: str, limit: u64) -> Vec<botel.Stat
     stats
 }
 
+/// A single rare key is cheap to read from the attribute index. With several filters even
+/// one common key can make the intersection expensive.
+priv fn many_log_attributes(filters: botel.AttributeFilters) -> bool needs { sql.Db } fails { sql.Error } {
+    let keys = filters.exact.len() + filters.contains.len()
+    if keys != 1 { return keys > 1 }
+    let key = if filters.exact.is_empty() { filters.contains[0].0.clone() } else { filters.exact[0].0.clone() }
+    sql"SELECT EXISTS(SELECT 1 FROM log_attributes WHERE key = $key LIMIT 1 OFFSET 1023)".scalar<u64>()? != 0
+}
+
 priv fn log_stats_query(filter: LogFilter, group_by: str, limit: u64, skip_service_index: bool) -> sql.Query needs { sql.Db } fails { sql.Error } {
     let columns = in_log_columns(filter, skip_service_index)
+    // Share the probe with attribute grouping. Keep body and attribute searches out of it.
+    let many_attributes = many_log_attributes(filter.attributes)?
+    let few_logs = (many_attributes || group_by.starts_with("attr.")) &&
+        sql"SELECT EXISTS(SELECT 1 FROM logs WHERE $columns LIMIT 1 OFFSET 1023)".scalar<u64>()? == 0
     let group = match group_by {
         "service" => sql"service_name",
         "severity" => sql"upper(severity_text)",
@@ -256,8 +278,7 @@ priv fn log_stats_query(filter: LogFilter, group_by: str, limit: u64, skip_servi
         _ if group_by.starts_with("attr.") => {
             let key = group_by["attr.".len()..]
             // The subquery reads every attribute with this key. For fewer than 1024 logs, read the matching logs' JSON.
-            // Probe only the columns so we don't run body and attribute searches twice.
-            if sql"SELECT EXISTS(SELECT 1 FROM logs WHERE $columns LIMIT 1 OFFSET 1023)".scalar<u64>()? == 0 {
+            if few_logs {
                 let path = "$$.${std.json.encode(key)}"
                 sql"substr(coalesce(json_extract(attributes_json, $path), json_extract(resource_json, $path), 'unknown'), 1, 500)"
             } else {
@@ -269,7 +290,7 @@ priv fn log_stats_query(filter: LogFilter, group_by: str, limit: u64, skip_servi
     let order = if group_by == "severity" { sql"severity_text COLLATE NOCASE" } else { sql"1" }
     sql"
         SELECT $group AS \"group\", CAST(count(*) AS REAL) AS value, count(*) AS count
-        FROM logs ${sql.where_all([columns, in_log_text(filter)])}
+        FROM logs ${sql.where_all([columns, in_log_text(filter, many_attributes && few_logs)])}
         GROUP BY $order ORDER BY count DESC, 1 LIMIT $limit
     "
 }
