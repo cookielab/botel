@@ -287,6 +287,24 @@ test "returns trace details through the query worker when spans share empty even
     }
 }
 
+test "each span inherits only the resource keys it does not set" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            let _ = ingest("api", [
+                span_json("t", "a", "", "root", 0, 2, with_attributes([("env", "")])),
+                span_json("t", "b", "a", "child", 0, 1, with_attributes([("Env", "other")])),
+            ])?
+            assert sql.column<str>(sql"SELECT span_id || '.' || key || '=' || value FROM span_attributes ORDER BY rowid")? == [
+                "a.env=", "a.service.name=api", "b.Env=other", "b.service.name=api", "b.env=local",
+            ]
+        }
+    }
+}
+
 test "looks up a span directly by spanId" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
