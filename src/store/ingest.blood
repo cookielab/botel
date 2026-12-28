@@ -192,8 +192,12 @@ priv fn write_summary(tx: sql.Tx, trace_id: str) needs { sql.Db } fails { sql.Er
 /// Any existing root fixes both names, even if several roots tie. Try the first parent, then
 /// the first span in trace time order. If neither is a root, rebuild rather than search further.
 /// COUNT skips NULL parents, so a root, a duplicate or an ignored insert forces a rebuild too.
-/// As for full-text search, the rows after `last_span` are exactly those just inserted.
-priv fn append_summary(tx: sql.Tx, trace_id: str, parent: str, last_span: i64, count: u64) -> bool needs { sql.Db } fails { sql.Error } {
+/// NOT INDEXED keeps the scan on the new rowids even when filtering by trace.
+priv fn append_summary(tx: sql.Tx, trace_id: str, parent: str, last_span: i64, count: u64, total: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    // In a mixed batch the join reads every new span. Only try it if the trace has more rows than that.
+    if count < total && tx.scalar_opt<i64>(sql"SELECT 1 FROM trace_summaries WHERE trace_id = $trace_id AND span_count > $total")?.is_none() {
+        return false
+    }
     tx.exec(sql"
         INSERT OR REPLACE INTO trace_summaries (
             trace_id, service_name, root_operation_name, started_at_ms, ended_at_ms,
@@ -204,8 +208,8 @@ priv fn append_summary(tx: sql.Tx, trace_id: str, parent: str, last_span: i64, c
             t.active_span_count + sum(s.end_time_ms <= 0),
             max(t.ended_at_ms, max(max(s.start_time_ms, s.end_time_ms))) - min(t.started_at_ms, min(s.start_time_ms)),
             t.span_count + count(*), t.error_count + sum(s.status = 'error'), t.page_bytes + sum(s.page_bytes)
-        FROM trace_summaries t CROSS JOIN spans s
-        WHERE t.trace_id = $trace_id AND s.rowid > $last_span AND (
+        FROM trace_summaries t CROSS JOIN spans s NOT INDEXED
+        WHERE t.trace_id = $trace_id AND s.rowid > $last_span AND s.trace_id = $trace_id AND (
             EXISTS (SELECT 1 FROM spans WHERE trace_id = $trace_id AND span_id = $parent AND parent_span_id IS NULL)
             OR (SELECT parent_span_id IS NULL FROM spans WHERE trace_id = $trace_id ORDER BY start_time_ms LIMIT 1)
         )
@@ -230,21 +234,28 @@ priv fn delete_span(tx: sql.Tx, span: SpanRecord) -> bool needs { sql.Db } fails
     true
 }
 
+priv struct TraceBatch {
+    /// The first parent, unless any span in this trace is a root.
+    parent: Option<str> = .None,
+    count: u64 = 0,
+}
+
 /// Stores the spans and brings the summaries of their traces up to date, all or nothing. Returns how many it stored.
 pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.Random } fails { sql.Error, std.sys.IoError } {
-    let trace_ids: Vec<str> = []
-    let parent: Option<str> = .None
+    let traces: std.SecureMap<str, TraceBatch> = std.SecureMap.new()?
+    let count: u64 = 0
     // Of a span that comes twice, the last one counts.
     let last: std.SecureMap<str, u64> = std.SecureMap.new()?
     for resource in resources {
         for span in resource.spans {
-            if trace_ids.is_empty() { parent = span.parent_span_id.clone() }
-            last.insert(span_key(span.trace_id, span.span_id), trace_ids.len())
-            trace_ids.push(span.trace_id.clone())
+            let i = traces.ensure_str(span.trace_id, TraceBatch {})
+            let batches = traces.values_view_mut()
+            if batches[i].count == 0 || span.parent_span_id.is_none() { batches[i].parent = span.parent_span_id.clone() }
+            batches[i].count += 1
+            last.insert(span_key(span.trace_id, span.span_id), count)
+            count += 1
         }
     }
-    let count = trace_ids.len()
-    trace_ids.sort_unstable()
     sql.tx_write { mut tx =>
         // All before the first insert, so that every new row gets a higher `rowid` than the old ones.
         let deleted = false
@@ -269,11 +280,16 @@ pub fn ingest_spans(resources: [ResourceSpans]) -> u64 needs { sql.Db, std.sys.R
         if !deleted && !inserted { return }
         let _ = tx.exec(sql"${sql.frag(INDEX_OPERATIONS)} $last_span")?
         let _ = tx.exec(sql"${sql.frag(INDEX_ATTRIBUTES)} $last_attribute")?
-        if parent is .Some(id) && !deleted && trace_ids[0] == trace_ids[count - 1] {
-            if append_summary(tx, trace_ids[0], id, last_span, count)? { return }
-        }
-        for i in 0..trace_ids.len() {
-            if i == 0 || trace_ids[i] != trace_ids[i - 1] { write_summary(tx, trace_ids[i])? }
+        let ids = traces.keys_view()
+        let batches = traces.values_view()
+        // Each attempt scans the new rows. Bound the number of scans even for many interleaved traces.
+        let attempts: u64 = 0
+        for i in 0..ids.len() {
+            if !deleted && attempts < 8 && batches[i].parent is .Some(id) {
+                attempts += 1
+                if append_summary(tx, ids[i], id, last_span, batches[i].count, count)? { continue }
+            }
+            write_summary(tx, ids[i])?
         }
     }?
     count

@@ -140,6 +140,38 @@ test "appending children gives the same summaries as reading every span" {
     }
 }
 
+test "interleaved appends count only the new children of each trace and roll back together" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("botel-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("t.sqlite")?
+        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+            set_up()?
+            for trace in ["a", "b"] {
+                let spans: Vec<str> = [span_json(trace, "r", "", trace, 0, 10, "")]
+                for i in 1..8 { spans.push(span_json(trace, "$i", "r", "child", 1, 2, "")) }
+                let _ = ingest("api", spans)?
+            }
+            // Three inserts in all, but only two of the three spans for a. The last duplicate wins.
+            let _ = ingest("worker", [
+                span_json("a", "x", "r", "first", 1, 50, ""),
+                span_json("b", "x", "1", "nested", 2, 40, ""),
+                span_json("a", "y", "r", "early", -10, 5, ""),
+                span_json("a", "x", "missing", "last", 3, 0, ",\"status\":{\"code\":2}"),
+            ])?
+            check_summaries()?
+            sql.exec_script("CREATE TRIGGER refuse BEFORE INSERT ON trace_summaries WHEN new.trace_id = 'b' BEGIN SELECT RAISE(ABORT, 'no'); END")?
+            let stored: Option<u64> = try ingest("worker", [
+                span_json("a", "z", "r", "child", 5, 6, ""),
+                span_json("b", "z", "r", "child", 5, 6, ""),
+            ])
+            assert stored is .None
+            assert sql"SELECT count(*) FROM spans WHERE span_id = 'z'".scalar<i64>()? == 0
+            check_summaries()?
+        }
+    }
+}
+
 test "lists trace summaries filtered by service" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("botel-store")?
