@@ -99,6 +99,8 @@ const MetricsPageNoDeps = Html.component({
 		const table = (metrics: ReadonlyArray<MetricItem>) => {
 			const head = "sticky top-0 z-10 h-9 border-b border-line bg-page px-2 text-left font-normal text-ink-3"
 			const cell = "border-b border-line/50 px-2 py-2 align-top"
+			// Clip the text without making thousands of scroll containers in a full catalog.
+			const ellipsis = "overflow-clip text-ellipsis whitespace-nowrap"
 			return h.table.class("w-full table-fixed border-separate border-spacing-0").children(
 				h.caption.class("sr-only").children("The metrics. Each row links to its chart"),
 				h.thead(h.tr(
@@ -114,17 +116,17 @@ const MetricsPageNoDeps = Html.component({
 					return h.tr.key(identityOf(metric)).class("relative hover:bg-raised/50 has-focus-visible:bg-raised").children(
 						h.td.class(cell, "pl-4 md:pl-6").children(
 							// The link covers the whole row.
-							h.a.attrs({ href: AppRoute.Metrics.href({ search: { service: metric.serviceName, name: metric.name } }), title: clip(metric.name) }).class("block font-medium wrap-anywhere after:absolute after:inset-0 sm:truncate").children(clip(metric.name)),
-							metric.description !== null && h.p.class("truncate text-ink-2").children(clip(metric.description)),
+							h.a.attrs({ href: AppRoute.Metrics.href({ search: { service: metric.serviceName, name: metric.name } }), title: clip(metric.name) }).class("block font-medium wrap-anywhere after:absolute after:inset-0 sm:overflow-clip sm:text-ellipsis sm:whitespace-nowrap").children(clip(metric.name)),
+							metric.description !== null && h.p.class(ellipsis, "text-ink-2").children(clip(metric.description)),
 							h.p.class("flex flex-wrap gap-x-3 text-xs text-ink-3 md:hidden").children(
 								service === undefined && h.span.class("truncate").children(clip(metric.serviceName)),
 								h.span.class("shrink-0 sm:hidden").children(typeOf(metric)),
 								metric.unit !== null && h.span.class("max-w-1/3 shrink-0 truncate sm:hidden").children(clip(metric.unit)),
 							),
 						),
-						service === undefined && h.td.class(cell, "hidden truncate text-ink-2 md:table-cell").children(clip(metric.serviceName)),
+						service === undefined && h.td.class(cell, ellipsis, "hidden text-ink-2 md:table-cell").children(clip(metric.serviceName)),
 						h.td.class(cell, "hidden text-ink-2 sm:table-cell").children(typeOf(metric)),
-						h.td.class(cell, "hidden truncate text-ink-2 sm:table-cell").children(clip(metric.unit ?? "")),
+						h.td.class(cell, ellipsis, "hidden text-ink-2 sm:table-cell").children(clip(metric.unit ?? "")),
 						h.td.class(cell, "hidden text-right text-ink-2 tabular-nums sm:table-cell").children(metric.seriesCount.toLocaleString("en-US")),
 						h.td.class(cell, "pr-4 text-right whitespace-nowrap text-ink-2 tabular-nums md:pr-6").children(
 							h.time.attrs({ datetime: metric.lastPointAt, title: lastPointAt.toString() }).children(now === 0 ? formatTimestamp(lastPointAt).slice(0, 8) : formatRelativeTime(lastPointAt, now)),
