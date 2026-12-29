@@ -84,7 +84,7 @@ priv fn export_endpoint() -> Option<str> needs { std.sys.Env } fails { InvalidCo
     let local = "http://localhost"
     let is_local = std.text.ascii_lower_str(host) == "localhost" && std.text.ascii_lower_str(value).starts_with(local)
     let endpoint = if is_local { "http://127.0.0.1${value[local.len()..]}" } else { value }
-    let is_valid = (try (log.otlp.Config { endpoint: endpoint.clone() }).validate()).is_ok()
+    let is_valid = (try (otel.http.Config { endpoint: .Base(endpoint.clone()) }).validate()).is_ok()
         && std.text.ascii_lower_str(endpoint).starts_with("http://")
         && (is_local || (try std.sys.Ipv4Addr.parse(host)).is_ok())
     // The message doesn't repeat the address, which may hold a password.

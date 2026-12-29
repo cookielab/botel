@@ -19,7 +19,7 @@ priv fn draw_span(app: App, pane: Pane, theme: Theme, zone: i64, mut v: tui.View
         if pane.head() > 1 {
             draw_ends(if is_open { "SPAN CONTENT" } else { "SPAN" }, theme.accent, status, color, true, mut v)
             draw_ends(span.operation_name, theme.text, "", theme.muted, false, mut v)
-            let parts: Vec<(str, tui.Color)> = [
+            let parts: Vec<(str, ui.tokens.PackedColor)> = [
                 (span.service_name.clone(), theme.service),
                 ((span.scope_name ?? "no scope").clone(), theme.muted),
                 (if span.is_running { "open" } else { "closed" }, if span.is_running { theme.warning } else { theme.muted }),
@@ -61,14 +61,14 @@ priv fn draw_content(content: SpanContent, page: u64, theme: Theme, mut v: tui.V
     }
 }
 
-priv fn severity_color(severity: str, theme: Theme) -> tui.Color {
+priv fn severity_color(severity: str, theme: Theme) -> ui.tokens.PackedColor {
     let name = std.text.lower(severity)
     if name.starts_with("error") || name.starts_with("fatal") { theme.error } else if name.starts_with("warn") { theme.warning } else { theme.count }
 }
 
 /// A line of texts with their colors.
 priv struct Inked {
-    parts: Vec<(str, tui.Color)>,
+    parts: Vec<(str, ui.tokens.PackedColor)>,
 }
 
 /// The longest key that has its value on the same line.

@@ -498,6 +498,7 @@ pub fn serve(move config: botel.Config)
     let turn = std.sync.Semaphore.new(1)
     let outbox = botel.telemetry.Outbox.new(config.observes_itself, VERSION) catch {
         std.os.Errno { code } => fail ServerFailed { message: (std.os.Errno { code }).message() },
+        error => fail ServerFailed { message: "$error" },
     }
     defer outbox.close()
     let limits = http.Config { max_body: MAX_BODY_BYTES, idle_ms: BODY_MS, read_progress_ms: BODY_PAUSE_MS }
@@ -567,7 +568,7 @@ pub fn serve(move config: botel.Config)
             }
         }
         let served = try {
-            provide { log.otlp.Exporter(outbox.logs, .Info) } {
+            provide { otel.http.LogSink(outbox.logs, .Info) } {
                 run_server(move server, signals, config, workers, pools, held, turn, outbox, handle, health, assets)?
             }
         }
