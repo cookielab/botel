@@ -3,10 +3,10 @@ namespace botel.tui
 priv const NAME: str = "BOTEL"
 priv const DOT: str = " · "
 /// Whether the terminal has too few colors for a theme. `tui` then inverts what is selected.
-priv fn is_low_color(depth: terminal.ColorDepth) -> bool { depth == .Mono || depth == .C16 }
+priv fn is_low_color(depth: std.sys.ColorDepth) -> bool { depth == .Mono || depth == .C16 }
 
 /// One line in one color.
-priv fn line(mut v: tui.View<Msg>, text: str, color: tui.Color) { v.text(one_line(text), width: .Fill, height: .fixed(1), foreground: color) }
+priv fn line(mut v: tui.View<Msg>, text: str, color: ui.tokens.PackedColor) { v.text(one_line(text), width: .Fill, height: .fixed(1), foreground: color) }
 
 priv fn divider(mut v: tui.View<Msg>, theme: Theme) { v.divider(foreground: theme.separator) }
 
@@ -30,7 +30,7 @@ pub fn draw(mut app: App, now_ms: i64, zone: i64, mut v: tui.View<Msg>) {
 }
 
 /// The title of the screens before the list: the name and what it is about.
-priv fn draw_title(text: str, color: tui.Color, theme: Theme, mut v: tui.View<Msg>) {
+priv fn draw_title(text: str, color: ui.tokens.PackedColor, theme: Theme, mut v: tui.View<Msg>) {
     v.rich(width: .Fill, height: .fixed(1)) { v =>
         v.span(NAME, foreground: theme.accent, bold: true)
         v.span(DOT, foreground: theme.separator)
@@ -169,7 +169,7 @@ priv fn draw_split(pane: Pane, joint: str, theme: Theme, mut v: tui.View<Msg>) {
 }
 
 /// A line with a text at each end. The left one is cut first.
-priv fn draw_ends(left: str, color: tui.Color, right: str, right_color: tui.Color, is_title: bool, mut v: tui.View<Msg>) {
+priv fn draw_ends(left: str, color: ui.tokens.PackedColor, right: str, right_color: ui.tokens.PackedColor, is_title: bool, mut v: tui.View<Msg>) {
     v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
         v.text(one_line(left), width: .Fill, height: .fixed(1), foreground: color, bold: is_title)
         v.text("  ${one_line(right)}", foreground: right_color)
@@ -177,7 +177,7 @@ priv fn draw_ends(left: str, color: tui.Color, right: str, right_color: tui.Colo
 }
 
 /// A line of texts with dots between them.
-priv fn draw_parts(parts: [(str, tui.Color)], theme: Theme, mut v: tui.View<Msg>) {
+priv fn draw_parts(parts: [(str, ui.tokens.PackedColor)], theme: Theme, mut v: tui.View<Msg>) {
     v.rich(width: .Fill, height: .fixed(1)) { v =>
         for i in 0..parts.len() {
             if i > 0 { v.span(DOT, foreground: theme.separator) }

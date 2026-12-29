@@ -4,7 +4,7 @@ Lock {
       name: "ansi"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:6288eb46ff4aa7d3f93197f80cbd12d68df81f75f21918159efac4388dd7db5c"
       path: "pkg/ansi"
     }
@@ -12,34 +12,42 @@ Lock {
       name: "brotli"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:34e30df77accd39de278609f30181eeae12ff323e1950d86f8089570b24ef1a6"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:c9bfaf604970bd77943cb8ca4060b33ce94ffdf8f4a462d05bc73d8329276c07"
       path: "pkg/brotli"
+    }
+    LockedDep {
+      name: "decimal"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:992744add7e6f3988f56de7721a2575f4702796a19ef3696916824eddeaa8969"
+      path: "pkg/decimal"
     }
     LockedDep {
       name: "fuzzy"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:5f602ff9debc358569a8d9d26fd765a47674c4b64efd12f00ae1642404b715f0"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:4f04dc54936f5cfa4cd8318efa6575c253a55073b35cd846c8ceb3b8e7cbd1d2"
       path: "pkg/fuzzy"
     }
     LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:164602169fc9b3b85f1164b3439c19ad9514f593584e7ec2a5356a5707702b20"
       path: "pkg/html"
     }
     LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:3b9ff866b1360c009a7e267d965ff1ec76434ab76fa3a07d026cbb3b4ef9ee95"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:4132cdf34e913d486bf2e4bfb5faafd99ff349479eca3b72b574b56288dc4b4b"
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -48,8 +56,8 @@ Lock {
       name: "jsonrpc"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:8a1f379c2dc5c104a848d3054e63718cef44a8c8c8ce68e5d31af107378d34e9"
       path: "pkg/jsonrpc"
     }
@@ -57,48 +65,48 @@ Lock {
       name: "log"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:ae4b7eb66c333cbab41afb6a0328b5768b1fd22eb0fc6182343ce7347b1da100"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:1c0b98a9c6a78c442d0e8a153a84176d2f0174716b1ffa7a802e1f687e7e05f6"
       path: "pkg/log"
       caps: [.Clock, .Env, .Fs, .Stdio]
-    }
-    LockedDep {
-      name: "log.otlp"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:b9db243e14875820d796600e023223fcf32270b3590b6cd3ee168aab126c5c52"
-      path: "pkg/log/otlp"
-      deps: ["http", "log", "proto", "schedule"]
-      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
     LockedDep {
       name: "otel"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:6641e01eb3c553e3861c11900113f60763f1ea2ba76e9e41ba62fcc409ed545c"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:e472529b64183cba6850f7a532bc7c56dd0c153b11212003adc6605287dff95c"
       path: "pkg/otel"
-      deps: ["http", "proto"]
-      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+      deps: ["decimal", "proto"]
+      caps: [.Clock, .Env, .Random]
+    }
+    LockedDep {
+      name: "otel.http"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:e66b6dcaf3fdf166cc5a0addfd3a25e28979d013694dc4202d5ada2904d6e37f"
+      path: "pkg/otel/http"
+      deps: ["http", "log", "otel", "schedule"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
     LockedDep {
       name: "proto"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:ec061b2fa95699e662451259f0102f0d1554c05b6800c08de4d7a5ea1469e0d4"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:d904cfe0f67f9bc1a8f015bffc73a55d5bb83372b8da340bfc333f1ffafdbf80"
       path: "pkg/proto"
     }
     LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:71475867d16c16313a0f1c44bb218c9dc122c06cdbe75127ba80346b8b6c7c6b"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:6c4a18901093f6877cc41058199ca413ae592f0f141721b7e60f6efac0acd288"
       path: "pkg/schedule"
       caps: [.Clock]
     }
@@ -106,9 +114,9 @@ Lock {
       name: "sql"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:66e201234911c1ae2f3455c628c02e4b4d70c86ef8803deec1b83829155a67a0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:5074926454aa0900626932471f7507b23b9199cf91fd931eaf8a64c43e6b935e"
       path: "pkg/sql"
       caps: [.Clock]
     }
@@ -116,9 +124,9 @@ Lock {
       name: "terminal"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:dd2b2259033d3be02881e6b98314ee5ef26c6b374cbe502bf49e236100c10628"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:d959362455142324c9a6667481a05cdb3588cc1576ddc04952ad7448356059a6"
       path: "pkg/terminal"
       deps: ["ansi", "ui.tokens"]
       caps: [.Env]
@@ -128,8 +136,8 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:d93e44a6d2fa149207fed7d2b40b3f12e86bec681b75b3934ff607aa8d1a4136"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:51a776daeb370556ffca449b970638b07023084b3a419c43ab3a1abe1dbda80f"
       path: "pkg/tls"
       caps: [.Fs]
     }
@@ -137,8 +145,8 @@ Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:3fcfe5968dffca7ee721e4322cd84e04cbe50f74a805190272bb7936d453d69c"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:0c1048d39067478bd68c443b072b155c0ec3a120415415a8251bda7cf7b6f929"
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
@@ -147,9 +155,9 @@ Lock {
       name: "tui"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:2b9a96f6f99c71db88abdb5be056ddd2975a1f3951d214d05a2886ff81d19d55"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:b727c1de7b928e8eb087d335f98d391e5b504247732ba92b9e78fa839674b976"
       path: "pkg/tui"
       deps: ["fuzzy", "terminal", "ui.doc", "ui.tokens"]
       caps: [.Env]
@@ -159,26 +167,26 @@ Lock {
       name: "ui.doc"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:5a256273de621ef107e04fe75eec9117c6cfd1810fd47785e746a64a4e2b39cc"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:f2bbd5fbc98d3a7af4d0d83351490d4330fd3bc95f47197f77f8c871819c850d"
       path: "pkg/ui/doc"
     }
     LockedDep {
       name: "ui.tokens"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:11e3b5231103b3a22b7a79e06893b488c899e4028f193fd193d4a3942bc6c4a6"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:639667957deda428cb8f0944907858b626546482ad79fdde497d5796e2c96299"
       path: "pkg/ui/tokens"
     }
     LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:d25cf4bb535f147a3b9029e4cf117ea87a2aa94edfaf9d0b1d82c877823243f1"
       path: "pkg/verify"
       test_only: true
     }

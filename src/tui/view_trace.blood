@@ -22,7 +22,7 @@ priv fn draw_trace(app: App, pane: Pane, theme: Theme, zone: i64, mut v: tui.Vie
 }
 
 /// A text in place of what isn't there.
-priv fn draw_note(text: str, color: tui.Color, mut v: tui.View<Msg>) {
+priv fn draw_note(text: str, color: ui.tokens.PackedColor, mut v: tui.View<Msg>) {
     v.box(width: .Fill, padding: .x(1)) { v => v.text_untrusted(text, width: .Fill, foreground: color, wrap: true) }
 }
 
@@ -32,7 +32,7 @@ priv fn draw_trace_head(open: OpenTrace, row: Row, is_full: bool, theme: Theme, 
         .Some(loaded) => (loaded.trace.is_running, loaded.trace.error_count, loaded.trace.duration_ms),
         .None => (row.is_running, row.error_count.to_u64(), row.duration_ms),
     }
-    let (state, color): (str, tui.Color) = if open.is_gone { ("no longer stored", theme.error) }
+    let (state, color): (str, ui.tokens.PackedColor) = if open.is_gone { ("no longer stored", theme.error) }
         else if errors > 0 { ("$errors error${if errors == 1 { "" } else { "s" }}", theme.error) }
         else if is_running { ("running", theme.warning) }
         else if open.loaded is .None { ("loading", theme.count) }
@@ -46,7 +46,7 @@ priv fn draw_trace_head(open: OpenTrace, row: Row, is_full: bool, theme: Theme, 
     }
     draw_ends("TRACE DETAILS", theme.accent, status, color, true, mut v)
     draw_ends(row.name, theme.text, format_date(row.started_ms, zone), theme.muted, false, mut v)
-    let parts: Vec<(str, tui.Color)> = [("${row.span_count} span${if row.span_count == 1 { "" } else { "s" }}", theme.count)]
+    let parts: Vec<(str, ui.tokens.PackedColor)> = [("${row.span_count} span${if row.span_count == 1 { "" } else { "s" }}", theme.count)]
     if open.loaded is .Some(loaded) && !loaded.trace.warnings.is_empty() {
         let warnings = loaded.trace.warnings.len()
         parts.push(("$warnings warning${if warnings == 1 { "" } else { "s" }}", theme.error))
@@ -83,12 +83,12 @@ priv fn draw_waterfall(open: OpenTrace, loaded: LoadedTrace, page: u64, width: u
 }
 
 /// The color of a text in a row of the waterfall. A selected row keeps its own under a filter, so that it can be found.
-priv fn ink(color: tui.Color, is_selected: bool, is_dim: bool, theme: Theme) -> tui.Color {
+priv fn ink(color: ui.tokens.PackedColor, is_selected: bool, is_dim: bool, theme: Theme) -> ui.tokens.PackedColor {
     if is_selected { theme.selected_text } else if is_dim { theme.separator } else { color }
 }
 
 /// Slow spans stand out.
-priv fn duration_color(ms: i64, theme: Theme) -> tui.Color {
+priv fn duration_color(ms: i64, theme: Theme) -> ui.tokens.PackedColor {
     if ms >= 10_000 { theme.warning } else if ms >= 1000 { theme.accent } else if ms >= 100 { theme.count } else { theme.muted }
 }
 
@@ -100,7 +100,7 @@ priv fn draw_span_row(open: OpenTrace, loaded: LoadedTrace, at: u64, columns: Co
     let is_error = span.status == "error"
     let is_ai = loaded.is_ai[at]
     let has_children = first_child(loaded.nodes, at) is .Some(_)
-    let (mark, mark_color): (str, tui.Color) = if is_error { ("!", theme.error) }
+    let (mark, mark_color): (str, ui.tokens.PackedColor) = if is_error { ("!", theme.error) }
         else if has_children { (if open.collapsed.contains(span.span_id) { "▸" } else { "▾" }, if is_ai { theme.accent } else { theme.muted }) }
         else if is_ai { ("✦", theme.accent) }
         else { ("·", theme.passing) }
@@ -124,7 +124,7 @@ priv fn draw_span_row(open: OpenTrace, loaded: LoadedTrace, at: u64, columns: Co
     }
 }
 
-priv fn draw_bar(bar: Bar, width: u64, is_selected: bool, is_error: bool, background: tui.Color, theme: Theme, mut v: tui.View<Msg>) {
+priv fn draw_bar(bar: Bar, width: u64, is_selected: bool, is_error: bool, background: ui.tokens.PackedColor, theme: Theme, mut v: tui.View<Msg>) {
     let color = if is_selected { if is_error { theme.bar_selected_error } else { theme.bar_selected } } else if is_error { theme.bar_error } else { theme.bar }
     let lane = if is_selected { theme.lane_selected } else { theme.lane }
     v.rich(width: .fixed(width.to_u16()), height: .fixed(1)) { v =>

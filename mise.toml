@@ -1,5 +1,5 @@
 [tools]
-blood = "0.0.25"
+blood = "0.0.26"
 node = "26.15.1" # LTS
 pnpm = "12.26.0"
 

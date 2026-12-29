@@ -12,7 +12,7 @@ priv fn chunk_mark(kind: ChunkKind) -> str {
     }
 }
 
-priv fn role_color(role: str, theme: Theme) -> tui.Color {
+priv fn role_color(role: str, theme: Theme) -> ui.tokens.PackedColor {
     match role {
         "user" | "response" => theme.accent,
         "assistant" => theme.text,
@@ -30,7 +30,7 @@ priv fn draw_chat(content: SpanContent, pane: Pane, page: u64, theme: Theme, mut
         let color = if call.is_error { theme.error } else { theme.count }
         if pane.head() > 1 {
             draw_ends("AI CHAT", theme.accent, if call.operation.is_empty() { position } else { "${call.operation}$DOT$position" }, color, true, mut v)
-            let facts: Vec<(str, tui.Color)> = [("✦ ${fact.clone()}", theme.text) for fact in call.facts]
+            let facts: Vec<(str, ui.tokens.PackedColor)> = [("✦ ${fact.clone()}", theme.text) for fact in call.facts]
             for i in 1..facts.len() { facts[i] = (call.facts[i].clone(), theme.muted) }
             v.box(width: .Fill, height: .fixed(1), padding: .x(1)) { v => draw_parts(facts, theme, mut v) }
             draw_ends(call.tokens, theme.muted, "", theme.muted, false, mut v)

@@ -32,7 +32,7 @@ To update, install the new archive the same way and run `botel restart`. Then yo
 
 ## Send traces and logs
 
-This is a whole app. It needs Blood 0.0.25, and Clang to build it. Put these three files into an empty directory.
+This is a whole app. It needs Blood 0.0.26, and Clang to build it. Put these three files into an empty directory.
 
 For an app of your own:
 
@@ -40,7 +40,7 @@ For an app of your own:
 2. Copy `telemetry.blood`, and change `shop` in its `namespace` to that of your app.
 3. Copy the body of `main`, and put your code in place of the two calls of `take_order`.
 
-`package.blood` allows the packages `otel` for traces and `log.otlp` for logs to use the network:
+`package.blood` allows `otel.http` to send traces and logs over the network.
 
 ```blood
 Package {
@@ -48,11 +48,11 @@ Package {
     entry: "shop.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "log.otlp", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "otel.http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
     grants: [
-        Grant { via: ["log.otlp", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
+        Grant { via: ["otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
@@ -68,22 +68,29 @@ namespace shop
 
 /// The spans and logs that wait to be sent. What finds a queue full is dropped.
 pub struct Telemetry {
-    pub config: log.otlp.Config,
-    pub logs: log.otlp.Queue,
+    pub config: otel.http.LogSink.Config,
+    pub logs: otel.http.Queue,
     priv tracer: std.sync.Mutex<otel.Tracer>,
     priv spans: otel.SharedBatchProcessor,
 }
 
-pub fn Telemetry.new(service: str) -> Telemetry needs { std.sys.Env, std.sys.Random } fails { std.os.Errno } {
-    let config = log.otlp.Config.from_env(service)
+pub fn Telemetry.new(service: str) -> Telemetry needs { std.sys.Env, std.sys.Random } fails { std.os.Errno, otel.Error, otel.http.Error } {
+    let config = otel.http.LogSink.Config.from_env(service)?
+    if std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") is .None {
+        if config.logs.endpoint is .Base { config.logs.endpoint = .Base("http://127.0.0.1:27686") }
+        if config.traces.endpoint is .Base { config.traces.endpoint = .Base("http://127.0.0.1:27686") }
+    }
     // Another try could store the same logs twice.
-    config.max_retries = 0
-    if std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") is .None { config.endpoint = "http://127.0.0.1:27686" }
+    config.logs.max_retries = 0
+    config.traces.max_retries = 0
+    config.logs.timeout = std.time.millis(2000)
+    config.traces.timeout = std.time.millis(5000)
     let resource = otel.Resource.with_service_name(config.service_name)
+    let tracer = otel.Tracer.new(otel.TracerConfig { scope: otel.Scope.new(service) })?
     Telemetry {
         config,
-        logs: log.otlp.Queue.new(),
-        tracer: std.sync.Mutex.new(otel.Tracer.new(otel.TracerConfig { scope: otel.Scope.new(service) })?),
+        logs: otel.http.Queue.new()?,
+        tracer: std.sync.Mutex.new(tracer),
         spans: otel.SharedBatchProcessor.new(resource),
     }
 }
@@ -109,17 +116,22 @@ pub fn Telemetry.end(telemetry: Telemetry, move span: otel.Span) needs { std.sys
 /// Sends what waits once a second until `stop` is set, and then the rest. Says on stderr that something got lost the first time,
 /// and at the end how much.
 pub fn Telemetry.send(telemetry: Telemetry, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
-    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint: log.otlp.traces_url(telemetry.config.endpoint), max_retries: 0, timeout_ms: 5000 })
+    let exporter = otel.http.Exporter.new(telemetry.config.traces.clone())
     let (is_reported, problem) = (false, "a queue was full, or the server refused them")
     loop {
         let is_last = stop.wait_timeout(1_000_000_000)
-        while telemetry.logs.len() > 0 { let _ = log.otlp.drain_once(telemetry.logs, telemetry.config) }
+        while telemetry.logs.len() > 0 {
+            if (try otel.http.drain_once(telemetry.logs, telemetry.config)) is .Err(error) {
+                std.sys.Stdio.eprintln("telemetry: $error")
+                return
+            }
+        }
         if telemetry.logs.last_error() is .Some(error) { problem = error }
-        if (try exporter.flush_shared_all(telemetry.spans)) is .Err(error) { problem = "$error" }
+        try { let _ = exporter.flush_shared_all(telemetry.spans)? } catch { error => problem = "could not encode or send spans" }
         let spans = telemetry.spans.stats()
         let lost = telemetry.logs.dropped() + telemetry.logs.failed() + spans.dropped + spans.rejected + if is_last { telemetry.spans.len() } else { 0 }
         if lost > 0 && (is_last || !is_reported) {
-            std.sys.Stdio.eprintln("telemetry: lost $lost spans and logs so far, sending to ${telemetry.config.endpoint}: $problem")
+            std.sys.Stdio.eprintln("telemetry: lost $lost spans and logs so far, sending to the collector: $problem")
             is_reported = true
         }
         if is_last { return }
@@ -140,7 +152,7 @@ fn charge_card(telemetry: Telemetry, order: std.log.SpanContext, amount: i64) ne
     defer telemetry.end(move span)
     span.set_int("payment.amount", amount)
     if amount > 100 {
-        span.set_status(.Error)
+        span.set_status(.Error("card declined"))
         std.Log.log(.Error, "shop", "card declined", [.Int("payment.amount", amount)], .Some(span.context.span))
         fail CardDeclined {}
     }
@@ -154,8 +166,8 @@ fn take_order(telemetry: Telemetry, id: i64, amount: i64) needs { std.sys.Clock,
     charge_card(telemetry, span.context.span, amount) catch { CardDeclined {} => span.set_str("order.outcome", "refused") }
 }
 
-pub fn main() fails { std.os.Errno } {
-    // The packages that send must not log through themselves, so they get `Null` and only the app gets `Exporter`.
+pub fn main() fails { std.os.Errno, otel.Error, otel.http.Error } {
+    // The packages that send must not log through themselves, so they get `Null` and only the app gets `LogSink`.
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
         let telemetry = Telemetry.new("shop")?
         defer telemetry.close()
@@ -164,14 +176,14 @@ pub fn main() fails { std.os.Errno } {
         scope {
             let sender = fork {
                 // Only for sending, because it allows HTTP without TLS.
-                provide { http.DnsLookup, http.ClientFetch(log.otlp.client_fetch_config(telemetry.config.endpoint)) } { telemetry.send(stop) }
+                provide { http.DnsLookup, http.ClientFetch(telemetry.config.client_fetch_config()) } { telemetry.send(stop) }
             }
             defer {
                 telemetry.logs.shutdown()
                 stop.notify_all()
                 let _ = std.tasks.Task.join(move sender)
             }
-            provide { log.otlp.Exporter(telemetry.logs, telemetry.config.min_level) } {
+            provide { otel.http.LogSink(telemetry.logs, telemetry.config.min_level) } {
                 // Your app runs here.
                 take_order(telemetry, 1, 20)
                 take_order(telemetry, 2, 500)
@@ -198,9 +210,9 @@ Good to know:
 - **The handlers of a server** get `telemetry` as a `view` parameter of their layer: `layer Shop(telemetry: view Telemetry): http.App needs { std.sys.Clock, std.Log }`. Then `provide { Shop(telemetry) } { .. }` around the call that serves replaces the orders.
 - Pass `.Some(span.context.span)` as the parent of the spans inside it and to logs, so that Botel shows them together. `std.Log.info("...")` works too, but such a log belongs to no trace.
 - Put what you want to search for into attributes, such as `order.id`, and not into names. Whole numbers are `i64`, so a length needs `.to_i64()`.
-- Botel also takes metrics at `/v1/metrics`, but Blood has no package that sends them over OTLP. `botel trace-stats operation p95_duration shop` computes durations from the traces instead.
+- Use `otel.http.Exporter.export_metrics` to send metrics to `/v1/metrics`. `botel trace-stats operation p95_duration shop` computes durations from the traces instead.
 - Log why something failed. Botel keeps the status of a span, but not the text that `set_status` also takes.
-- `OTEL_EXPORTER_OTLP_ENDPOINT` changes the address and `OTEL_SERVICE_NAME` the name of the service. Write `127.0.0.1` and not `localhost`: `log.otlp` allows HTTP without TLS only for that address.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` changes the address and `OTEL_SERVICE_NAME` the name of the service. Write `127.0.0.1` and not `localhost`: `otel.http` allows HTTP without TLS only for that address.
 - **Without Botel the app works as before.** It says on stderr how much got lost. If Botel runs but doesn't answer, the app can end up to 17 s later.
 
 ## Look at them

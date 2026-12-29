@@ -40,7 +40,7 @@ priv fn draw_logs(app: App, pane: Pane, theme: Theme, zone: i64, mut v: tui.View
 }
 
 /// A time, a severity, the end of a trace ID and a text.
-priv fn draw_log_row(texts: [str; 4], colors: [tui.Color; 4], mut v: tui.View<Msg>) {
+priv fn draw_log_row(texts: [str; 4], colors: [ui.tokens.PackedColor; 4], mut v: tui.View<Msg>) {
     let widths: [tui.Sizing; 4] = [.fixed(8), .fixed(5), .fixed(8), .Fill]
     v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
         for i in 0..4 { v.text(one_line(texts[i]), width: widths[i], height: .fixed(1), foreground: colors[i]) }
@@ -49,7 +49,7 @@ priv fn draw_log_row(texts: [str; 4], colors: [tui.Color; 4], mut v: tui.View<Ms
 
 /// The selected log in `lines` lines: when and from where, its text, and up to three attributes if there is room.
 priv fn draw_log(log: botel.Log, width: u64, lines: u64, theme: Theme, zone: i64, mut v: tui.View<Msg>) {
-    let parts: Vec<(str, tui.Color)> = [
+    let parts: Vec<(str, ui.tokens.PackedColor)> = [
         (std.text.lower(log.severity_text), severity_color(log.severity_text, theme)),
         (format_date(parse_ms(log.timestamp), zone), theme.muted),
         ((log.scope_name ?? log.service_name).clone(), theme.service),
