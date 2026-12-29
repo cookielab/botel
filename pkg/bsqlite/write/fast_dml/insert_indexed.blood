@@ -1,6 +1,8 @@
 /// `bsqlite` fast single-row INSERT into rowid tables with secondary indexes.
 namespace bsqlite
 
+priv const FD_MAX_COLS: u64 = 32
+
 priv const FD_MAX_INDEXES: u64 = 16
 
 /// Prepared single-row INSERT that appends to a rowid table with secondary

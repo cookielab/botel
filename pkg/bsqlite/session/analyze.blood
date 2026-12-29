@@ -49,10 +49,10 @@ priv fn stat_row(mut p: Pager, tree: TreeSpec, width: u64, table: str, index: Ow
 priv fn analyze_tables(mut p: Pager, cat: Catalog, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     let .Some(si) = cat.schema.table_index("sqlite_stat1") else { fail .Corrupt }
     let dest = cat.trees[cat.tables[si].primary.raw]
-    ss_clear_tree(mut p, dest, mut tmp)?
+    let _ = clear_tree_cells(mut p, dest)?
     // No histogram sampler yet. Do not retain obsolete samples on ANALYZE.
     if cat.schema.table_index("sqlite_stat4") is .Some(si4) {
-        ss_clear_tree(mut p, cat.trees[cat.tables[si4].primary.raw], mut tmp)?
+        let _ = clear_tree_cells(mut p, cat.trees[cat.tables[si4].primary.raw])?
     }
     let id = 0i64
     for i in 0..cat.tables.len() {

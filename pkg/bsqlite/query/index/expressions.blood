@@ -18,7 +18,7 @@ priv fn indexed_expression(layout: IndexLayout, t: TableRef, q: Query, id: ExprI
 priv fn narrow_layout(q: Query, t: TableRef, layout: IndexLayout, fe: ExprId, params: bool,
                       mut strip: ExprStripSet) -> Option<IndexAccess> {
     if layout.expressions.is_empty() {
-        return narrow_keys(q, t, layout.keys.view_of(), fe, params, mut strip)
+        return .Some(pack_access(narrow_keys(q, t, layout.keys.view_of(), fe, params, .None, mut strip)?.spec))
     }
     let bound = q.clone()
     for i in 0..q.exprs.len() {
@@ -26,7 +26,7 @@ priv fn narrow_layout(q: Query, t: TableRef, layout: IndexLayout, fe: ExprId, pa
             bound.exprs[i].kind = .Col(col)
         }
     }
-    narrow_keys(bound, t, layout.keys.view_of(), fe, params, mut strip)
+    .Some(pack_access(narrow_keys(bound, t, layout.keys.view_of(), fe, params, .None, mut strip)?.spec))
 }
 
 /// A scalar MIN over the leading ascending key needs just the first

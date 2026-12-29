@@ -1,7 +1,12 @@
 # Botel's bsqlite fork
 
 Imported from [Blood at 4f1f5c7](https://github.com/anomalyco/blood/tree/4f1f5c7422eca9eb875983041877acf238437243)
-under the [MIT license](LICENSE). The [engine](README.md), [command-line
+under the [MIT license](LICENSE). Synced through
+[Blood v0.0.26](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/bsqlite),
+including the CLI and C shim. The fork keeps Botel's expression indexes,
+incremental vacuum, FTS5 maintenance, statement deadlines and query plans.
+
+The [engine](README.md), [command-line
 client](cli/) and [C shim](compat/) share a separate
 workspace, so that Botel's checks don't run their tests. Botel's own workspace
 has only the engine, as a member.

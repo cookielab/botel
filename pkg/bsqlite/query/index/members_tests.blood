@@ -36,6 +36,12 @@ test "IN over a set visits the same rows as a scan" {
             }
         }
 
+        // A correlated projection must see descending rowids before LIMIT is applied.
+        for key in ["id", "n"] {
+            let sql = "SELECT id, (SELECT m FROM j WHERE k = t.id) FROM t WHERE $key IN (SELECT value FROM json_each('[3,6,9,999999]')) ORDER BY id DESC LIMIT 2"
+            assert tp_rows(mut db, sql) == if key == "id" { "9,3;6,2" } else { "10827,NULL;10818,NULL" }
+        }
+
         // DELETE and UPDATE freeze the same rows. A deleted row leaves its rowid in the set.
         let _ = db.exec("DELETE FROM t WHERE id IN (SELECT value FROM json_each('[3, 6, 7, 99999999]'))")?
         assert db.changes() == 2
