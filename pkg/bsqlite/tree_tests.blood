@@ -149,7 +149,8 @@ priv fn tt_seek(mut p: Pager, spec: TreeSpec, dir: Direction, key: i64, bound: B
 priv fn tt_walk(mut p: Pager, spec: TreeSpec, id: PageId, depth: u64, mut leaf_depth: u64, mut seen: Vec<u32>, mut check: LayoutScratch) -> Option<(i64, i64)> needs { std.sys.Fs } fails { Error } {
     if depth > MAX_BTREE_DEPTH { fail Error.Corrupt }
     seen.push(id.raw)
-    let n = tr_checked(mut p, spec, id, mut check)?
+    let t = fetch(mut p, id, .Current, .Seek)?
+    let n = check_node(page_view(p, t)?, id, p.pool.geometry, spec, mut check)?
     let g = p.pool.geometry
     let lo: Option<i64> = .None
     let hi: Option<i64> = .None
@@ -275,7 +276,8 @@ priv fn tt_scramble(i: u64, n: u64) -> u64 { (i * 7919 + 13) % n }
 
 priv fn tt_node(mut p: Pager, spec: TreeSpec, id: u32) -> Node needs { std.sys.Fs } fails { Error } {
     let check = layout_new()
-    tr_checked(mut p, spec, pg(id), mut check)?
+    let t = fetch(mut p, pg(id), .Current, .Seek)?
+    check_node(page_view(p, t)?, pg(id), p.pool.geometry, spec, mut check)?
 }
 
 test "tree table rows split the fixed root, scan both ways and seek both bounds at 512 bytes with four frames" {
@@ -684,8 +686,8 @@ test "space overflow chains take ceil(len/(U-4)) pages, end in a zero link and f
         begin(mut p, .Explicit)?
         let data = tt_text(5, 1000)
         let chain = write_chain(mut p, spec, data.view_of())?
-        let bytes = chain_bytes(chain)
-        let first_page = chain_first(chain)
+        let bytes = chain.bytes
+        let first_page = chain.first
         let got = std.bytes.Bytes.new()
         let pulled = try tt_pull(mut p, first_page, 1000, mut got)
         free_chain(mut p, move chain)?
@@ -868,25 +870,24 @@ test "tree codec varints round-trip every width, including negative rowids" {
                           562_949_953_421_311, 72_057_594_037_927_935,
                           18_014_398_509_481_983, std.u64.MAX]
     for v in vals {
-        let out: Vec<u8> = []
-        push_varint(mut out, v)
+        let out = std.bytes.Bytes.new()
+        put_varint(mut out, v)
+        let (enc, enc_n) = encode_varint(v)
         assert out.len() == varint_len(v)
+        assert std.slice.eq(enc[0..enc_n], out.view_of())
         let (got, next) = varint(out.view_of(), 0)?
         assert got == v
         assert next == out.len()
     }
-    let n1: i64 = -1
-    let out: Vec<u8> = []
-    push_varint(mut out, n1.to_u64())
-    assert out.len() == 9
-    let (got, _) = varint(out.view_of(), 0)?
-    assert got.to_i64() == n1
-    let n2: i64 = std.i64.MIN
-    let out2: Vec<u8> = []
-    push_varint(mut out2, n2.to_u64())
-    assert out2.len() == 9
-    let (got2, _) = varint(out2.view_of(), 0)?
-    assert got2.to_i64() == n2
+    for neg in [-1i64, std.i64.MIN] {
+        let out = std.bytes.Bytes.new()
+        put_varint(mut out, neg.to_u64())
+        let (enc, enc_n) = encode_varint(neg.to_u64())
+        assert out.len() == 9
+        assert std.slice.eq(enc[0..enc_n], out.view_of())
+        let (got, _) = varint(out.view_of(), 0)?
+        assert got.to_i64() == neg
+    }
 }
 
 test "tree codec a record uses the smallest serial type and SQLite constant encodings" {
@@ -906,6 +907,7 @@ test "tree codec slots encode NULL and the rowid in the caller's field order" {
     let got: Vec<u8> = tt_record(vals, -5, [-2, -1, 0])?
     let want: Vec<u8> = b"\x04\x01\x00\x01\xfb\x0a"
     assert bk_same(got, want)
+    assert (try tt_record([], 1, [3])) is .Err(.Usage)
 }
 
 
@@ -1022,13 +1024,13 @@ test "tree a failed cell operation is close-only once editing started and recove
         // page moves: the transaction stays live.
         let row = tt_row(1, 10)?
         assert try { change_cell(mut p, spec, .Replace(.Rowid(1), row.view_of()), mut w)?; false } catch { e => e is .Corrupt }
-        assert phase_name(p) == "Editing" && header(p).freelist_pages == free
+        assert p.phase is .Editing && header(p).freelist_pages == free
         // So does a missing key.
         assert try { change_cell(mut p, tt_table(2), .Remove(.Rowid(77)), mut w)?; false } catch { e => e is .Corrupt }
-        assert phase_name(p) == "Editing"
+        assert p.phase is .Editing
         // An abort after an edit started pins the pager even with nothing staged.
         tr_abort(mut p, .None)
-        assert phase_name(p) == "Poisoned"
+        assert p.phase is .Poisoned
     }
 }
 
@@ -1080,7 +1082,7 @@ test "pull_payload rejects oversized overflow claims and overflow cycles includi
         begin(mut p, .Explicit)?
         let data = tt_text(5, 1000)
         let chain = write_chain(mut p, spec, data.view_of())?
-        let first_page = chain_first(chain)
+        let first_page = chain.first
         let ok1 = try { assert page_count(p) == 5; tt_check_ovf_bounds(mut p, first_page, data.view_of())? }
         let pad = tt_text(9, 4000)
         let extra = match (try write_chain(mut p, spec, pad.view_of())) {
@@ -1097,27 +1099,15 @@ test "pull_payload rejects oversized overflow claims and overflow cycles includi
     }
 }
 
-priv fn tt_be16_set(mut img: Vec<u8>, off: u64, v: u64) {
-    img[off] = ((v >> 8) & 0xff).to_u8()
-    img[off + 1] = (v & 0xff).to_u8()
-}
-
-priv fn tt_be32_set(mut img: Vec<u8>, off: u64, v: u64) {
-    img[off] = ((v >> 24) & 0xff).to_u8()
-    img[off + 1] = ((v >> 16) & 0xff).to_u8()
-    img[off + 2] = ((v >> 8) & 0xff).to_u8()
-    img[off + 3] = (v & 0xff).to_u8()
-}
-
 priv fn tt_corrupt_gap_image() -> Vec<u8> fails { Error } {
     let img = tt_image(512, 0, [PAGE_INTERIOR_TABLE, PAGE_LEAF_TABLE, PAGE_LEAF_TABLE], 0)?
     // Page 2: interior root with left child 3 (key 2) and right child 4.
     let p2 = 512u64
-    tt_be16_set(mut img, p2 + 3, 1)
-    tt_be16_set(mut img, p2 + 5, 507)
-    tt_be32_set(mut img, p2 + 8, 4)
-    tt_be16_set(mut img, p2 + 12, 507)
-    tt_be32_set(mut img, p2 + 507, 3)
+    img.put_u16_be(p2 + 3, 1)
+    img.put_u16_be(p2 + 5, 507)
+    img.put_u32_be(p2 + 8, 4)
+    img.put_u16_be(p2 + 12, 507)
+    img.put_u32_be(p2 + 507, 3)
     img[p2 + 511] = 2u8
     // Page 4: non-empty right sibling leaf holding rowid 100.
     let r4 = tt_row(100, 12)?
@@ -1125,9 +1115,9 @@ priv fn tt_corrupt_gap_image() -> Vec<u8> fails { Error } {
     cell_body(.TableLeaf, .Some(100), r4.view_of(), .None, 512, mut c4)?
     let p4 = 3u64 * 512u64
     let o4 = 512u64 - c4.len()
-    tt_be16_set(mut img, p4 + 3, 1)
-    tt_be16_set(mut img, p4 + 5, o4)
-    tt_be16_set(mut img, p4 + 8, o4)
+    img.put_u16_be(p4 + 3, 1)
+    img.put_u16_be(p4 + 5, o4.to_u16())
+    img.put_u16_be(p4 + 8, o4.to_u16())
     for k in 0..c4.len() { img[p4 + o4 + k] = c4.view_of()[k] }
     // Page 3: non-root leaf with two cells separated by a 1-byte unaccounted gap
     // plus a 4-byte freeblock and frag = 0; deleting rowid 1 is quiet and must
@@ -1142,15 +1132,15 @@ priv fn tt_corrupt_gap_image() -> Vec<u8> fails { Error } {
     let fb = o1 - 4u64
     let o0 = fb - 1u64 - c0.len()
     let p3 = 2u64 * 512u64
-    tt_be16_set(mut img, p3 + 1, fb)
-    tt_be16_set(mut img, p3 + 3, 2)
-    tt_be16_set(mut img, p3 + 5, o0)
+    img.put_u16_be(p3 + 1, fb.to_u16())
+    img.put_u16_be(p3 + 3, 2)
+    img.put_u16_be(p3 + 5, o0.to_u16())
     img[p3 + 7] = 0u8
-    tt_be16_set(mut img, p3 + 8, o0)
-    tt_be16_set(mut img, p3 + 10, o1)
+    img.put_u16_be(p3 + 8, o0.to_u16())
+    img.put_u16_be(p3 + 10, o1.to_u16())
     for k in 0..c0.len() { img[p3 + o0 + k] = c0.view_of()[k] }
-    tt_be16_set(mut img, p3 + fb, 0)
-    tt_be16_set(mut img, p3 + fb + 2, 4)
+    img.put_u16_be(p3 + fb, 0)
+    img.put_u16_be(p3 + fb + 2, 4)
     for k in 0..c1.len() { img[p3 + o1 + k] = c1.view_of()[k] }
     img
 }
@@ -1188,11 +1178,11 @@ test "tr_remove_hit matches fast_paths 1/0 error and poison phase on corrupt fre
         let oa = ob - ca.len()
         assert 512u64 - oa < 60u64
         let base = 512u64
-        tt_be16_set(mut frag_img, base + 3, 2)
-        tt_be16_set(mut frag_img, base + 5, oa)
+        frag_img.put_u16_be(base + 3, 2)
+        frag_img.put_u16_be(base + 5, oa.to_u16())
         frag_img[base + 7] = 60u8
-        tt_be16_set(mut frag_img, base + 8, oa)
-        tt_be16_set(mut frag_img, base + 10, ob)
+        frag_img.put_u16_be(base + 8, oa.to_u16())
+        frag_img.put_u16_be(base + 10, ob.to_u16())
         for k in 0..ca.len() { frag_img[base + oa + k] = ca.view_of()[k] }
         for k in 0..cb.len() { frag_img[base + ob + k] = cb.view_of()[k] }
         for run in 0..2 {

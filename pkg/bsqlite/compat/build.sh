@@ -183,7 +183,8 @@ else
 
     IR="$TMP/ir"
     USE_DB=${DB:-"$TMP/db"}
-    mkdir -p "$IR" "$USE_DB"
+    mkdir -p "$IR"
+    mkdir -p -m 700 "$USE_DB"
     USER_HEADER="$BLOOD_HEADER"
     if [ -z "$BLOOD_HEADER" ]; then
         BLOOD_HEADER="$INC/blood_sqlite.h"
@@ -196,7 +197,7 @@ else
     (
         cd "$ROOT"
         "$BLOOD" --db "$USE_DB" build bsqlite.cabi --cdylib --release --emit-ir \
-            -o "$IR" --emit-header "$BLOOD_HEADER"
+            -o "$IR"
     ) >"$TMP/ir.log" 2>&1 || {
         cat "$TMP/ir.log" >&2
         exit 1
@@ -405,15 +406,15 @@ if [ "$INSTALL" = "1" ]; then
         exit 1
     fi
     VERSION=$(awk '
-        /^#define[[:space:]]+BS_SQLITE_VERSION[[:space:]]+"/ {
+        /^#define[[:space:]]+SQLITE_VERSION[[:space:]]+"/ {
             sub(/^[^"]*"/, "")
             sub(/".*$/, "")
             print
             exit
         }
-    ' "$SCRIPT_DIR/sqlite3_shim.c")
+    ' "$SCRIPT_DIR/sqlite3.h")
     if [ -z "$VERSION" ]; then
-        echo "build.sh: failed to read BS_SQLITE_VERSION from sqlite3_shim.c" >&2
+        echo "build.sh: failed to read SQLITE_VERSION from sqlite3.h" >&2
         exit 1
     fi
 

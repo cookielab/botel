@@ -48,9 +48,9 @@ priv fn fts_maintain(mut p: Pager, s: Schema, fi: u64, sh: FtsShadows, cfg: FtsC
     let content = fts_source_relation(mut p, s, env, fi, 0)?
     retained = content.retained
     if rebuild {
-        ss_clear_tree(mut p, sh.idx, mut tmp)?
-        ss_clear_tree(mut p, sh.data, mut tmp)?
-        ss_clear_tree(mut p, sh.docsize, mut tmp)?
+        let _ = clear_tree_cells(mut p, sh.idx)?
+        let _ = clear_tree_cells(mut p, sh.data)?
+        let _ = clear_tree_cells(mut p, sh.docsize)?
         fts_write_struct(mut p, sh, FtsStruct { cookie: st.cookie, n_write: 0, levels: [] }, mut tmp)?
     }
     let avg = FtsAvg { n_row: content.rows.len(), sums: Vec.filled(ncols, 0u64) }

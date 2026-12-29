@@ -862,15 +862,6 @@ test "drain_range_batch & drain_index_batch: WAL mode with uncheckpointed commit
     }
 }
 
-priv fn dbt_read_u16_be(img: [u8], off: u64) -> u64 {
-    (img[off].to_u64() << 8) | img[off + 1].to_u64()
-}
-
-priv fn dbt_read_u32_be(img: [u8], off: u64) -> u32 {
-    (img[off].to_u32() << 24) | (img[off + 1].to_u32() << 16) |
-        (img[off + 2].to_u32() << 8) | img[off + 3].to_u32()
-}
-
 priv fn dbt_build_two_leaf_img(nrows: i64) -> (Vec<u8>, u32, u32, u32, u64, u64) needs { std.sys.Fs } fails { Error } {
     let db = api_open()?
     assert api_exec(db, b"PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT); BEGIN;") == ABI_OK
@@ -901,17 +892,17 @@ priv fn dbt_build_two_leaf_img(nrows: i64) -> (Vec<u8>, u32, u32, u32, u64, u64)
     }
     assert root_pg >= 2
     let roff = (root_pg - 1).to_u64() * 4096
-    let rcnt = dbt_read_u16_be(img.view_of(), roff + 3)
+    let rcnt = std.bytes.load_u16_be(img.view_of(), roff + 3).to_u64()
     assert rcnt == 1
-    let cptr = dbt_read_u16_be(img.view_of(), roff + 12)
-    let l0_pg = dbt_read_u32_be(img.view_of(), roff + cptr)
-    let l1_pg = dbt_read_u32_be(img.view_of(), roff + 8)
+    let cptr = std.bytes.load_u16_be(img.view_of(), roff + 12).to_u64()
+    let l0_pg = std.bytes.load_u32_be(img.view_of(), roff + cptr)
+    let l1_pg = std.bytes.load_u32_be(img.view_of(), roff + 8)
     assert l0_pg >= 2 && l1_pg >= 2 && l0_pg != l1_pg
     let l0_off = (l0_pg - 1).to_u64() * 4096
     let l1_off = (l1_pg - 1).to_u64() * 4096
     assert img[l0_off] == PAGE_LEAF_TABLE && img[l1_off] == PAGE_LEAF_TABLE
-    let n0 = dbt_read_u16_be(img.view_of(), l0_off + 3)
-    let n1 = dbt_read_u16_be(img.view_of(), l1_off + 3)
+    let n0 = std.bytes.load_u16_be(img.view_of(), l0_off + 3).to_u64()
+    let n1 = std.bytes.load_u16_be(img.view_of(), l1_off + 3).to_u64()
     assert n0 >= 10 && n0 <= 125 && n1 >= 10 && n0 + n1 == nrows.to_u64()
     (move img, root_pg, l0_pg, l1_pg, n0, n1)
 }
@@ -944,7 +935,7 @@ test "drain_range_batch: bounded pooled leaf without cached SeekLayout falls bac
     provide { std.sys.MemFs } {
         let (img, _, l0_pg, l1_pg, n0, n1) = dbt_build_two_leaf_img(80)?
         // Swap the last two cell pointers on leaf 2 so page_layout and leading cells are valid
-        // while verify_seek_page / seek_layout rejects the out-of-order tail with Corrupt.
+        // while verify_seek_page_local / seek_layout rejects the out-of-order tail with Corrupt.
         let l1_off = (l1_pg - 1).to_u64() * 4096
         let p_a = l1_off + 8 + (n1 - 2) * 2
         let p_b = l1_off + 8 + (n1 - 1) * 2
@@ -1036,11 +1027,11 @@ test "drain_range_batch: partial rewind preserves traversal on unchanged snapsho
         // Case A: adjacent leaves [1..n0] and [n0..80] with malformed divider (n0 - 1).
         let (img, root_pg, l0_pg, l1_pg, n0, _) = dbt_build_two_leaf_img(80)?
         let roff = (root_pg - 1).to_u64() * 4096
-        let cptr = dbt_read_u16_be(img.view_of(), roff + 12)
+        let cptr = std.bytes.load_u16_be(img.view_of(), roff + 12).to_u64()
         assert img[roff + cptr + 4] == n0.to_u8()
         img[roff + cptr + 4] = (n0 - 1).to_u8()
         let l1_off = (l1_pg - 1).to_u64() * 4096
-        let l1_c0 = dbt_read_u16_be(img.view_of(), l1_off + 8)
+        let l1_c0 = std.bytes.load_u16_be(img.view_of(), l1_off + 8).to_u64()
         assert img[l1_off + l1_c0] < 0x80 && img[l1_off + l1_c0 + 1] == (n0 + 1).to_u8()
         img[l1_off + l1_c0 + 1] = n0.to_u8()
         let path = "/dbt_r3_b2_dup_boundary.db"
@@ -1375,7 +1366,7 @@ test "drain_index_batch: rejected phase B lookup rolls back speculative request 
             // Page 2 is table k's single leaf; corrupt cell 4 (rowid 5) column c serial type to 10.
             let p2 = 4096u64
             assert cimg[p2] == PAGE_LEAF_TABLE
-            let off = p2 + dbt_read_u16_be(cimg.view_of(), p2 + 8 + 4 * 2)
+            let off = p2 + std.bytes.load_u16_be(cimg.view_of(), p2 + 8 + 4 * 2).to_u64()
             // [total<128][rowid=5][hdr_len=5][0][8 (a=0)][1 (b=5)][serial_c]
             assert cimg[off + 1] == 5u8 && cimg[off + 2] == 5u8
             cimg[off + 6] = 10u8
@@ -1476,16 +1467,16 @@ priv fn dbt_build_three_leaf_img() -> (Vec<u8>, u32, u32, u32, u32, u64, u64, u6
         }
         if root_pg >= 2 {
             let roff = (root_pg - 1).to_u64() * 4096
-            let rcnt = dbt_read_u16_be(img.view_of(), roff + 3)
+            let rcnt = std.bytes.load_u16_be(img.view_of(), roff + 3).to_u64()
             if rcnt == 2 {
-                let p0 = dbt_read_u16_be(img.view_of(), roff + 12)
-                let p1 = dbt_read_u16_be(img.view_of(), roff + 14)
-                l0_pg = dbt_read_u32_be(img.view_of(), roff + p0)
-                l1_pg = dbt_read_u32_be(img.view_of(), roff + p1)
-                l2_pg = dbt_read_u32_be(img.view_of(), roff + 8)
-                n0 = dbt_read_u16_be(img.view_of(), (l0_pg - 1).to_u64() * 4096 + 3)
-                n1 = dbt_read_u16_be(img.view_of(), (l1_pg - 1).to_u64() * 4096 + 3)
-                n2 = dbt_read_u16_be(img.view_of(), (l2_pg - 1).to_u64() * 4096 + 3)
+                let p0 = std.bytes.load_u16_be(img.view_of(), roff + 12).to_u64()
+                let p1 = std.bytes.load_u16_be(img.view_of(), roff + 14).to_u64()
+                l0_pg = std.bytes.load_u32_be(img.view_of(), roff + p0)
+                l1_pg = std.bytes.load_u32_be(img.view_of(), roff + p1)
+                l2_pg = std.bytes.load_u32_be(img.view_of(), roff + 8)
+                n0 = std.bytes.load_u16_be(img.view_of(), (l0_pg - 1).to_u64() * 4096 + 3).to_u64()
+                n1 = std.bytes.load_u16_be(img.view_of(), (l1_pg - 1).to_u64() * 4096 + 3).to_u64()
+                n2 = std.bytes.load_u16_be(img.view_of(), (l2_pg - 1).to_u64() * 4096 + 3).to_u64()
                 if n2 >= 10 { break }
             }
         }
@@ -1762,11 +1753,11 @@ test "drain_range_batch: 3-leaf partial rewind LIFO, leaf-boundary refund, and m
         let boundary = n0 + n1
         let bad = img.clone()
         let roff = (root_pg - 1).to_u64() * 4096
-        let p1 = dbt_read_u16_be(bad.view_of(), roff + 14)
+        let p1 = std.bytes.load_u16_be(bad.view_of(), roff + 14).to_u64()
         assert bad[roff + p1 + 4] == boundary.to_u8()
         bad[roff + p1 + 4] = (boundary - 1).to_u8()
         let l2_off = (l2_pg - 1).to_u64() * 4096
-        let l2_c0 = dbt_read_u16_be(bad.view_of(), l2_off + 8)
+        let l2_c0 = std.bytes.load_u16_be(bad.view_of(), l2_off + 8).to_u64()
         assert bad[l2_off + l2_c0] < 0x80 && bad[l2_off + l2_c0 + 1] == (boundary + 1).to_u8()
         bad[l2_off + l2_c0 + 1] = boundary.to_u8()
         let bpath = "/dbt_r4_3leaf_bad_div.db"

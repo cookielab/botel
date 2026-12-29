@@ -82,7 +82,7 @@ priv fn explain_forced_join(s: Schema, q: Query, t: TableRef, src: u64, hint: st
         }
         let strip = ExprStripSet {}
         if !(source.join is .Left) && q.filter is .Some(fe) &&
-            narrow_keys(q, t, keys.view_of(), fe, true, mut strip) is .Some(access) { plan.access = access }
+            narrow_keys(q, t, keys.view_of(), fe, true, .None, mut strip) is .Some(nk) { plan.access = pack_access(nk.spec) }
         return .Some(plan)
     }
     .None

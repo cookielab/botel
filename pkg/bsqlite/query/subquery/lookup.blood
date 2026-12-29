@@ -23,7 +23,7 @@ priv struct RowLookup {
 /// Compiling costs about as much as running the subquery twice.
 priv const LOOKUP_MIN_ROWS: u64 = 4
 
-/// The planner finds no index for a row with a NULL key, so a later row may still compile.
+/// A NULL key can truncate the index prefix. Retry compilation on a later row.
 priv const LOOKUP_TRIES: u8 = 4
 
 /// The ordinary way runs first, because it reports what is wrong with a query.
@@ -128,8 +128,12 @@ priv fn compile_lookup(s: Schema, parent: Query, t: TableRef, sub: Subquery, aff
         chosen
     }
     let count: u64 = match plan.access {
-        .Bounded(_, _, b) if b.equal => 1,
-        .Composite(spec) if !spec.has_range && spec.like_byte == 0 => spec.eq_count.to_u64(),
+        .Bounded(_, _, b) if b.equal && b.lo is .Some(edge) && !(edge.value is .Null) => 1,
+        .Composite(spec) if !spec.has_range && spec.like_byte == 0 => {
+            let n = spec.eq_count.to_u64()
+            if n > 0 && spec.eq_vals[n - 1] is .Lit(.Null) { return .None }
+            n
+        }
         _ => 0,
     }
     if count == 0 || !(plan.tail is .Rowid) { return .None }
@@ -303,5 +307,5 @@ priv fn seeks_beat_scan(mut p: Pager, s: Schema, q: Query, child: Query, env: Sc
     }
     if q.filter is .None && !q.distinct && q.agg_args.is_empty() && q.group_by.is_empty() && !has_win_syntax(q) && q.limit is .Some(n) { rows = std.num.min(rows, n.saturating_add(q.offset)) }
     let cost: u64 = if compiled { 12 } else { 64 }
-    rows.saturating_mul(cost) < sampled_rows(mut p, inner.root)?
+    std.num.max(rows, 1).saturating_mul(cost) < sampled_rows(mut p, inner.root)?
 }

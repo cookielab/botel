@@ -101,6 +101,7 @@ priv fn member_path(s: Schema, q: Query, t: TableRef, name: str, index: Option<I
     let conjuncts: Vec<ExprId> = []
     flatten_and(q, filter, mut conjuncts)
     for e in conjuncts {
+        if q.exprs[e.raw].kind is .InList { continue }
         let named = named_rowids(q, e) { x => is_rowid_expr(q, t, x) }
         if named is .Some { return .Some(.Rowids(e)) }
     }

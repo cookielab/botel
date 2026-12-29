@@ -50,6 +50,8 @@ priv fn read_extreme(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env
         // Only this column is read: a sampled bare column has been ruled out.
         let vals = Vec.filled(t.cols.len, Val.Null)
         if q.exprs[e.raw].kind is .Col(ci) && ci.to_u64() < t.cols.len { vals[ci] = value }
+        let filter = q.filter
+        defer { q.filter = filter }
         q.filter = .None
         let row = RowView { table: t, payload: bytes.view_of(), types: [], offsets: [], values: vals.view_of(), aggs: [], rowid, sql: live_sql(p) }
         emit(mut p, q, row, no_tail(), mut acc, mut out)?
