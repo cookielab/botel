@@ -1,9 +1,8 @@
 Workspace {
     members: [".", "bench", "pkg/bsqlite"]
     grants: [
-        Grant { via: ["otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

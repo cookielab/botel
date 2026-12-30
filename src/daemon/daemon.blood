@@ -96,7 +96,7 @@ priv fn request(method: http.Method, url: str, timeout: http.ClientTimeout) -> h
 {
     let request = http.ClientRequest.new(method, url).with_timeout(timeout).with_max_response_bytes(65_536)
     if method is .Post { request = (move request).with_json_body("{}") }
-    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { tls.Disabled, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         http.Client.execute(request)?
     }
 }

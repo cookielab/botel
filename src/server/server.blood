@@ -421,11 +421,13 @@ priv fn run_database(config: botel.Config, readers: u64, pools: Pools, held: std
                 let maintenance = fork { run_maintenance(config.retention, config.retention_interval_seconds, stop) }
                 let size = fork { watch_size(outbox, stop) }
                 provide { Worker(config.trace_lookback_minutes, config.retention, held, turn, outbox), http.SseHub.None } {
-                    let batches = fork { pools.batches.run() }
-                    let telemetry = fork { pools.telemetry.run() }
-                    pools.queries.run()
-                    batches.join_ok()
-                    telemetry.join_ok()
+                    scope {
+                        let batches = fork { pools.batches.run() }
+                        let telemetry = fork { pools.telemetry.run() }
+                        pools.queries.run()
+                        batches.join_ok()
+                        telemetry.join_ok()
+                    }
                 }
                 stop.notify_all()
                 maintenance.join_ok()
@@ -563,7 +565,7 @@ pub fn serve(move config: botel.Config)
     scope {
         let sender = fork {
             defer sent.notify_all()
-            provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { tls.Disabled, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                 outbox.send(target, handle, is_own, stop)
             }
         }

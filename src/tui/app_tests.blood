@@ -143,6 +143,15 @@ test "a click selects a row, the wheel moves only the rows, and a click closes t
     }
 }
 
+test "a line feed acts as Enter" {
+    let screen = open_screen(80, 9)
+    answer(mut screen, query("shop"), list_of([row("a", "GET /users")]))
+    send(mut screen, "/users\n")
+    assert !screen.app.is_filter_open && screen.app.filter_text == "users"
+    send(mut screen, "?\n")
+    assert !screen.app.is_help_open
+}
+
 test "the last trace is selected at once, also if the filter hides the selected one" {
     for keys in ["G", "\x1b[F"] {
         let screen = open_screen(80, 12)

@@ -32,7 +32,7 @@ To update, install the new archive the same way and run `botel restart`. Then yo
 
 ## Send traces and logs
 
-This is a whole app. It needs Blood 0.0.26, and Clang to build it. Put these three files into an empty directory.
+This is a whole app. It needs Blood 0.0.28, and Clang to build it. Put these three files into an empty directory.
 
 For an app of your own:
 
@@ -50,12 +50,12 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "otel.http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["otel.http", "log"], caps: [.Clock, .Env, .Fs, .Stdio] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -176,7 +176,7 @@ pub fn main() fails { std.os.Errno, otel.Error, otel.http.Error } {
         scope {
             let sender = fork {
                 // Only for sending, because it allows HTTP without TLS.
-                provide { http.DnsLookup, http.ClientFetch(telemetry.config.client_fetch_config()) } { telemetry.send(stop) }
+                provide { tls.Disabled, http.DnsLookup, http.ClientFetch(telemetry.config.client_fetch_config()) } { telemetry.send(stop) }
             }
             defer {
                 telemetry.logs.shutdown()
@@ -212,7 +212,7 @@ Good to know:
 - Put what you want to search for into attributes, such as `order.id`, and not into names. Whole numbers are `i64`, so a length needs `.to_i64()`.
 - Use `otel.http.Exporter.export_metrics` to send metrics to `/v1/metrics`. `botel trace-stats operation p95_duration shop` computes durations from the traces instead.
 - Log why something failed. Botel keeps the status of a span, but not the text that `set_status` also takes.
-- `OTEL_EXPORTER_OTLP_ENDPOINT` changes the address and `OTEL_SERVICE_NAME` the name of the service. Write `127.0.0.1` and not `localhost`: `otel.http` allows HTTP without TLS only for that address.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` changes the address and `OTEL_SERVICE_NAME` the name of the service. Write `127.0.0.1` and not `localhost`: `otel.http` allows HTTP without TLS only for that address. For an `https://` address, put `tls.Unaudited` in place of `tls.Disabled`. It is the TLS of Blood, which nobody has audited.
 - **Without Botel the app works as before.** It says on stderr how much got lost. If Botel runs but doesn't answer, the app can end up to 17 s later.
 
 ## Look at them

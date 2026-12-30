@@ -758,7 +758,9 @@ priv fn App.scroll_at(mut app: App, x: u64, y: u64, by: i64) {
     }
 }
 
-priv fn App.on_key(mut app: App, code: u32, mods: u8, now: u64) {
+priv fn App.on_key(mut app: App, pressed: u32, held: u8, now: u64) {
+    // Some programs send a line feed for Enter, which the terminal reads as Ctrl-J.
+    let (code, mods): (u32, u8) = if is_ctrl(pressed, held, 'j') { (terminal.KEY_ENTER, 0) } else { (pressed, held) }
     if is_ctrl(code, mods, 'z') {
         app.effects.push(.Suspend)
         return
