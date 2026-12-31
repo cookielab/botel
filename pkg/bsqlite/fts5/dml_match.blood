@@ -603,7 +603,7 @@ priv fn fts_lookup_token(
         // is live whenever its position list is non-empty (e.g. merged UPDATEs).
         if merge.cursors[bi].has_pos {
             // Each position takes at least a byte, so this rarely grows. Growing left holes in memory.
-            let room = if want_pos { std.num.min(merge.cursors[bi].poslist.len(), 4_096) } else { 0 }
+            let room = if want_pos && col_filter is .None { std.num.min(merge.cursors[bi].poslist.len(), 4_096) } else { 0 }
             let positions: Vec<u64> = Vec.with_capacity(room)
             if !keep_pos || fts_decode_poslist(merge.cursors[bi].poslist.view_of(), col_filter, want_pos, mut retained, mut positions)? {
                 charge(mut retained, 48)?

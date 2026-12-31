@@ -2322,6 +2322,14 @@ test "fts5: token lookup merges many segments, newest first" {
         assert ph[1].rowid == 3
         assert ph[2].rowid == 4
 
+        // The budget counts the capacity of a posting's buffer, so a long posting must not double it.
+        let _ = db.exec_params("INSERT INTO f(rowid, title, body) VALUES (5, 'dense', ?)", [.Text(own_bytes("needle ".repeat(100_000)))])?
+        let dense = fts_newest_first(fts_read_struct(mut db.session.pager, sh, mut dec)?)
+        let needle_k: [u8; 7] = [FTS_TERM_PREFIX, 'n', 'e', 'e', 'd', 'l', 'e']
+        let merge = open_token_cursors(mut db.session.pager, sh, dense.view_of(), .Exact(needle_k[..]), .Keep, 0, mut dec)?
+        assert merge.cursors[0].poslist.len() > 100_000
+        assert merge.cursors[0].poslist.cap() < 101_000
+
         // Min-heap merge across 66 uncompacted segments (64 disjoint + delete + update override)
         // and prefix SkipTerm across many live cursors.
         bm25_exec_all(mut db, [

@@ -336,7 +336,7 @@ priv fn fts_dr_varint(mut p: Pager, sh: FtsShadows, mut dr: FtsDocReader, mut d:
 
 priv fn fts_dr_bytes(mut p: Pager, sh: FtsShadows, mut dr: FtsDocReader, n: u64, keep: bool, mut out: Vec<u8>, mut d: Decode) needs { std.sys.Fs } fails { Error } {
     let rem = n
-    if keep && rem > 0 { out.reserve(if rem < 65_536 { rem } else { 65_536 }) }
+    if keep && rem > 0 { out.reserve(rem) }
     while rem > 0 {
         if !fts_dr_ensure(mut p, sh, mut dr, mut d)? { fail Error.Corrupt }
         let avail = dr.end - dr.pos
