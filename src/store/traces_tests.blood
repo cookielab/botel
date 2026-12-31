@@ -52,10 +52,7 @@ priv fn summary_of(id: str) -> botel.TraceSummary needs { sql.Db } fails { sql.E
 
 test "lists trace summaries without loading spans" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             seed()?
             let summaries = search_traces(TraceFilter { since_ms: NOW - 60_000 }, 100, NOW)?
             assert [s.trace_id.clone() for s in summaries] == ["trace-ai", "trace-2", "trace-1"]
@@ -83,9 +80,7 @@ priv fn check_summaries() needs { sql.Db, std.test.Asserts } fails { sql.Error }
 
 test "a batch of roots can include a trace whose summary was lost" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let page = own_span("page", 0, true)?
             page.service_name = "web\0extra"
@@ -109,10 +104,7 @@ test "a batch of roots can include a trace whose summary was lost" {
 
 test "appending children gives the same summaries as reading every span" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 // Without a root even a child can change both names. Tied roots then supply one name each.
@@ -168,10 +160,7 @@ test "appending children gives the same summaries as reading every span" {
 
 test "interleaved appends count only the new children of each trace and roll back together" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             for trace in ["a", "b"] {
                 let spans: Vec<str> = [span_json(trace, "r", "", trace, 0, 10, "")]
@@ -200,10 +189,7 @@ test "interleaved appends count only the new children of each trace and roll bac
 
 test "lists trace summaries filtered by service" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             seed()?
             let _ = ingest("other", [span_json("trace-other", "o", "", "op", 0, 1, "")])?
             assert search_traces(TraceFilter { since_ms: 0, service: .Some("test-api") }, 100, NOW)?.len() == 3
@@ -214,10 +200,7 @@ test "lists trace summaries filtered by service" {
 
 test "lists services with recent child-span activity even when the root started earlier" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let two_days: i64 = 2 * 24 * 3_600_000
             let _ = ingest("active-child-only", [
@@ -232,10 +215,7 @@ test "lists services with recent child-span activity even when the root started 
 
 test "lists services in order across the index seek limit and counts each name once" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let expected: Vec<str> = [""]
             for i in 100..500 { expected.push("app-$i") }
@@ -269,10 +249,7 @@ test "lists services in order across the index seek limit and counts each name o
 
 test "returns trace details through the query worker when spans share empty event arrays" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } { seed()? }
             provide { sqlite.Connection(.Reader) } {
                 let trace = trace_of("trace-1")?
@@ -289,10 +266,7 @@ test "returns trace details through the query worker when spans share empty even
 
 test "each span inherits only the resource keys it does not set" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let _ = ingest("api", [
                 span_json("t", "a", "", "root", 0, 2, with_attributes([("env", "")])),
@@ -307,10 +281,7 @@ test "each span inherits only the resource keys it does not set" {
 
 test "looks up a span directly by spanId" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             seed()?
             let .Some(item) = find_span("child-1", NOW, MAX_READ)? else { fail sql.Error.NotFound }
             assert item.trace_id == "trace-1"
@@ -324,10 +295,7 @@ test "looks up a span directly by spanId" {
 
 test "uses the canonical earliest root when directly looking up a later root span" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             seed()?
             let .Some(item) = find_span("ai-stream-2", NOW, MAX_READ)? else { fail sql.Error.NotFound }
             assert item.trace_id == "trace-ai"
@@ -340,10 +308,7 @@ test "uses the canonical earliest root when directly looking up a later root spa
 
 test "lists spans for a trace" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             seed()?
             let items = list_trace_spans("trace-1", NOW, MAX_READ)?
             assert items.len() == 2
@@ -356,10 +321,7 @@ test "lists spans for a trace" {
 
 test "children whose parent is missing hang below a stand-in" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let _ = ingest("api", [
                 span_json("t", "b", "0123456789abcdef", "second", 20, 50, ""),
@@ -394,10 +356,7 @@ priv fn found_operations(word: str) -> i64 needs { sql.Db } fails { sql.Error } 
 
 test "a running span grows until its end arrives" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let _ = ingest("api", [span_json("t", "a", "", "draft", -500, 0, ",\"attributes\":[{\"key\":\"old\",\"value\":{\"intValue\":1}}]")])?
             assert summary_of("t")?.is_running && summary_of("t")?.duration_ms == 500
@@ -424,10 +383,7 @@ test "a running span grows until its end arrives" {
 
 test "a span that ends before it starts has ended and took no time" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let _ = ingest("api", [span_json("t", "a", "", "op", -500, -502, "")])?
             let summary = summary_of("t")?
@@ -445,10 +401,7 @@ test "a span that ends before it starts has ended and took no time" {
 
 test "each AI key alone makes its span or resource text searchable" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 for key in botel.AI_KEYS {
@@ -475,10 +428,7 @@ test "each AI key alone makes its span or resource text searchable" {
 
 test "a span sent again is found by its new text only" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 assert ingest("api", [ai_span("t", "first", 0)])? == 1
@@ -495,10 +445,7 @@ test "a span sent again is found by its new text only" {
 
 test "spans whose parents form a circle are all shown once" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let _ = ingest("api", [
                 span_json("t", "a", "b", "a", 0, 1, ""),
@@ -513,10 +460,7 @@ test "spans whose parents form a circle are all shown once" {
 
 test "a batch that fails changes nothing" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             seed()?
             sql.exec_script("CREATE TRIGGER refuse BEFORE INSERT ON spans WHEN new.span_id = 'bad' BEGIN SELECT RAISE(ABORT, 'no'); END")?
             let stored: Option<u64> = try ingest("api", [

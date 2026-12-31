@@ -2,6 +2,26 @@ namespace sqlite
 
 // Opening files, borrowing connections and transactions.
 
+/// For `File.Temp`, which cannot make the directory itself: a layer of a shareable service cannot need `Env`.
+pub fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.test.TempDir.keep(std.test.TempDir.with_prefix("botel-sqlite")?)
+}
+
+// A step of a layer can only be a direct call with plain values, so these two are functions.
+priv fn remove_dir(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+priv fn open_in(dir: str) -> Pool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { OpenFailed } { open_pool("$dir/t.sqlite", .{})? }
+
+/// For tests: a new database in `dir`, which goes with it.
+pub layer File.Temp(dir: str): File needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { OpenFailed } {
+    defer remove_dir(dir)
+    let pool: Pool = open_in(dir)?
+    defer close_pool(move pool)
+
+    fn take(access: Access) -> Conn fails { sql.Error } { take_from(pool, access)? }
+    fn give_back(access: Access, move conn: Conn) { put_back(pool, access, move conn) }
+}
+
 priv fn count() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM t".scalar<i64>()? }
 
 priv fn insert(x: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO t VALUES($x)".exec()? }
@@ -16,10 +36,7 @@ priv fn insert_as_writer(x: i64) needs { File, std.sys.Fs, std.sys.Clock } fails
 
 test "a new database gets its settings before the first table" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}) } {
+        provide { File.Temp(temp_dir()?) } {
             provide { Connection(.Writer) } {
                 sql.exec_script("CREATE TABLE t(x)")?
                 assert sql"PRAGMA auto_vacuum".scalar<i64>()? == 2
@@ -35,10 +52,8 @@ test "a new database gets its settings before the first table" {
 }
 
 test "a read-only open neither creates a file nor changes one" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         let missing = try { provide { File.Open(path, read_only: true) } { "opened" } } catch { OpenFailed { message } => message }
         assert missing == "unable to open database file"
         assert !std.sys.Fs.exists(path)?
@@ -55,14 +70,12 @@ test "a read-only open neither creates a file nor changes one" {
             }
         }
         assert std.sys.Fs.read(path)? == before
-    }
+    }? }
 }
 
 test "a file that cannot be used fails with SQLite's message" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("notes.txt")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/notes.txt"
         std.sys.write_text(path, "these are notes, not a database. ".repeat(40))?
         for read_only in [false, true] {
             let message = try { provide { File.Open(path, read_only: read_only) } { "opened" } } catch { OpenFailed { message } => message }
@@ -70,14 +83,12 @@ test "a file that cannot be used fails with SQLite's message" {
         }
         let message = try { provide { File.Open(":memory:", .{}) } { "opened" } } catch { OpenFailed { message } => message }
         assert message == "the database cannot use write-ahead logging"
-    }
+    }? }
 }
 
 test "a file is not read through the journal of a killed program" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         provide { File.Open(path, .{}), Connection(.Writer) } { sql.exec_script("CREATE TABLE t(x)")? }
         // It says that the file was empty before.
         let journal = std.bytes.Bytes.new()
@@ -87,15 +98,12 @@ test "a file is not read through the journal of a killed program" {
         std.sys.Fs.write("$path-journal", std.bytes.Bytes.into_vec(move journal))?
         let message = try { provide { File.Open(path, read_only: true) } { "opened" } } catch { OpenFailed { message } => message }
         assert message == "attempt to write a readonly database"
-    }
+    }? }
 }
 
 test "a transaction left open is rolled back when the scope ends" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}) } {
+        provide { File.Temp(temp_dir()?) } {
             provide { Connection(.Writer) } {
                 sql.exec_script("CREATE TABLE t(x)")?
                 let tx = sql.Db.begin(.Immediate)?
@@ -130,10 +138,7 @@ priv fn nested() -> i64 needs { sql.Db } fails { sql.Error } {
 
 test "transactions commit, roll back and nest" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             sql.exec_script("CREATE TABLE t(x)")?
             assert nested()? == 1
             assert count()? == 1
@@ -145,10 +150,7 @@ test "transactions commit, roll back and nest" {
 
 test "a transaction ID works only while its transaction is open" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             sql.exec_script("CREATE TABLE t(x UNIQUE); INSERT INTO t VALUES(1)")?
             assert (try sql.Db.commit(0)) is .Err(sql.Error.Transaction)
 
@@ -176,10 +178,7 @@ test "a transaction ID works only while its transaction is open" {
 
 test "a commit that fails can still be rolled back" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             sql.exec_script("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(x REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)")?
             let orphan = try sql.tx_write { mut tx => let _ = tx.exec(sql"INSERT INTO t VALUES(9)")? }
             assert orphan is .Err(sql.Error.ForeignKeyViolation)
@@ -189,10 +188,8 @@ test "a commit that fails can still be rolled back" {
 }
 
 test "borrowing waits its time and then fails with Busy" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         provide { File.Open(path, readers: 1, writer_wait: std.time.millis(50), reader_wait: std.time.millis(50)) } {
             provide { Connection(.Writer) } {
                 sql.exec_script("CREATE TABLE t(x)")?
@@ -206,7 +203,7 @@ test "borrowing waits its time and then fails with Busy" {
             }
             assert count_as_reader()? == 1
         }
-    }
+    }? }
 }
 
 priv fn hold_writer(taken: std.sync.WaitFlag) needs { File, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
@@ -217,10 +214,8 @@ priv fn hold_writer(taken: std.sync.WaitFlag) needs { File, std.sys.Fs, std.sys.
 }
 
 test "a patient writer waits as long as somebody else has the connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host, std.tasks.PoolTasks } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         provide { File.Open(path, writer_wait: std.time.millis(50)) } {
             provide { Connection(.Writer) } { sql.exec_script("CREATE TABLE t(x)")? }
             let taken = std.sync.WaitFlag.new()
@@ -235,20 +230,18 @@ test "a patient writer waits as long as somebody else has the connection" {
             }
             assert count_as_reader()? == 1
         }
-    }
+    }? }
 }
 
 test "a statement that fails gives its connection back" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         provide { File.Open(path, writer_wait: std.time.millis(50)) } {
             provide { Connection(.Writer) } { sql.exec_script("CREATE TABLE t(x UNIQUE); INSERT INTO t VALUES(1)")? }
             for _ in 0..2 { assert (try insert_as_writer(1)) is .Err(sql.Error.UniqueViolation) }
             insert_as_writer(2)?
         }
-    }
+    }? }
 }
 
 /// The disk, whose next sync fails if `fails` is set.
@@ -284,10 +277,8 @@ test "a writer that the engine gave up is replaced" {
 }
 
 test "parallel tasks share the pool" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host, std.tasks.PoolTasks } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         // With 8 tasks on 2 readers, a reader is worth a longer wait.
         provide { File.Open(path, readers: 2, reader_wait: std.time.seconds(5)) } {
             provide { Connection(.Writer) } { sql.exec_script("CREATE TABLE t(x)")? }
@@ -301,16 +292,14 @@ test "parallel tasks share the pool" {
             assert failures.load(.Relaxed) == 0
             assert count_as_reader()? == 200
         }
-    }
+    }? }
 }
 
 // The pool's half of Motel's "health responds while ingest readiness waits for a write lock". A second pool stands
 // in for the other process, because SQLite locks connections against each other the same way.
 test "a reader answers while another process holds the write lock, and the writer waits for it" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host, std.tasks.PoolTasks } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         provide { File.Open(path, .{}), Connection(.Writer) } {
             sql.exec_script("CREATE TABLE t(x)")?
             let lock = sql.Db.begin(.Immediate)?
@@ -332,5 +321,5 @@ test "a reader answers while another process holds the write lock, and the write
                 assert count_as_reader()? == 1
             }
         }
-    }
+    }? }
 }

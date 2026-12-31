@@ -16,10 +16,7 @@ priv struct Everything {
 
 test "every kind of value comes back as it was bound" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             sql.exec_script("CREATE TABLE t(flag, low, high, small, large, label, data, missing)")?
             let label = "café 日本語 🌍, longer than an inline string"
             let data: [u8; 4] = [0, 1, 0x80, 0xff]
@@ -38,10 +35,7 @@ test "every kind of value comes back as it was bound" {
 
 test "lengths are explicit, so NUL bytes stay and empty is not NULL" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             let text = "a\0b"
             let rows = sql.Db.run(.Auto, .Query, "SELECT ?1, length(CAST(?1 AS BLOB)), typeof(?2), ?2, typeof(?3), ?3, typeof(?4)", [
                 sql.text(text), sql.text(""), sql.bytes([]), sql.null(),
@@ -56,10 +50,7 @@ test "lengths are explicit, so NUL bytes stay and empty is not NULL" {
 
 test "text that is not UTF-8 fails to decode, and its bytes stay readable as a blob" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             assert (try sql"SELECT CAST(x'61fffe' AS TEXT)".scalar<str>()) is .Err(sql.Error.Decode)
             assert sql"SELECT x'61fffe'".scalar<Vec<u8>>()? == [0x61, 0xff, 0xfe]
         }
@@ -68,10 +59,7 @@ test "text that is not UTF-8 fails to decode, and its bytes stay readable as a b
 
 test "infinity survives and NaN becomes NULL" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             let zero: f64 = 0.0
             let (infinity, nan) = (1.0 / zero, zero / zero)
             assert sql"SELECT $infinity".scalar<f64>()? == infinity
@@ -82,10 +70,7 @@ test "infinity survives and NaN becomes NULL" {
 
 test "errors keep their kind and leave the connection usable" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             sql.exec_script("""
                 CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
                 CREATE TABLE c(pid INTEGER REFERENCES p(id));
@@ -118,10 +103,7 @@ test "errors keep their kind and leave the connection usable" {
 
 test "exec counts the rows it changed, and nothing else" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             sql.exec_script("CREATE TABLE t(x)")?
             assert sql.exec("INSERT INTO t VALUES(1), (2), (3)", [])? == 3
             assert sql.exec("CREATE INDEX i ON t(x)", [])? == 0
@@ -132,10 +114,7 @@ test "exec counts the rows it changed, and nothing else" {
 
 test "a row that fails to decode undoes a RETURNING write outside a transaction" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             sql.exec_script("CREATE TABLE t(x)")?
             let bad = "INSERT INTO t VALUES(1), (2) RETURNING CAST(x'ff' AS TEXT) AS x"
             assert (try sql.Db.run(.Auto, .Returning, bad, [], 0)) is .Err(sql.Error.Decode)
@@ -153,10 +132,8 @@ test "a row that fails to decode undoes a RETURNING write outside a transaction"
 priv const ENDLESS: str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n"
 
 test "a statement that passes its deadline fails with Timeout" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         provide { File.Open(path, deadline: std.time.millis(50)), Connection(.Writer) } {
             sql.exec_script("CREATE TABLE t(x)")?
             let started = std.sys.Clock.now()
@@ -174,15 +151,12 @@ test "a statement that passes its deadline fails with Timeout" {
             assert (try sql.Db.commit(tx)) is .Err(sql.Error.Transaction)
             assert sql"SELECT count(*) FROM t".scalar<i64>()? == 0
         }
-    }
+    }? }
 }
 
 test "kept statements bind anew, survive schema changes and are bounded" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { File.Open(path, .{}), Connection(.Writer) } {
+        provide { File.Temp(temp_dir()?), Connection(.Writer) } {
             sql.exec_script("CREATE TABLE t(x UNIQUE)")?
             let insert = "INSERT INTO t VALUES(?)"
             for x in 0i64..3 { let _ = sql.Db.run(.Auto, .Exec, insert, [sql.int(x)], 1)? }
@@ -211,10 +185,8 @@ test "kept statements bind anew, survive schema changes and are bounded" {
 }
 
 test "upkeep has no deadline, and the next borrower has one again" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         let slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000) SELECT count(*) FROM n"
         provide { File.Open(path, readers: 1, deadline: std.time.millis(1)) } {
             provide { Connection(.UpkeepReader) } { assert sql.scalar<i64>(slow, [])? == 300_000 }
@@ -222,16 +194,13 @@ test "upkeep has no deadline, and the next borrower has one again" {
             provide { Connection(.Upkeep) } { assert sql.scalar<i64>(slow, [])? == 300_000 }
             provide { Connection(.Writer) } { assert (try sql.scalar<i64>(slow, [])) is .Err(sql.Error.Timeout) }
         }
-    }
+    }? }
 }
 
 test "a deadline does not depend on the caller's clock" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
         provide { std.sys.Clock.Fixed } {
-            provide { File.Open(path, .{}), Connection(.Writer) } {
+            provide { File.Temp(temp_dir()?), Connection(.Writer) } {
                 // Long enough for the engine to look at the clock.
                 let count = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 10000) SELECT count(*) FROM n"
                 assert sql.scalar<i64>(count, [])? == 10000
@@ -241,10 +210,8 @@ test "a deadline does not depend on the caller's clock" {
 }
 
 test "a statement that returns too much fails, and the next one works" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-sqlite")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-sqlite") { dir =>
+        let path = "$dir/t.sqlite"
         provide { File.Open(path, max_result: 1000), Connection(.Writer) } {
             let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) SELECT zeroblob(50), printf('%050d', i) FROM n"
             assert (try sql.Db.run(.Auto, .Query, rows, [sql.int(10)], 1)).is_ok()
@@ -259,5 +226,5 @@ test "a statement that returns too much fails, and the next one works" {
                 provide { Connection(access) } { assert (try sql.scalar<str>("SELECT printf('%050d', 1)", [])).is_ok() == is_enough }
             }
         }
-    }
+    }? }
 }

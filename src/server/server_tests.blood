@@ -58,14 +58,12 @@ test "openapi.json has the server's routes and their parameters" {
 }
 
 test "the database directory is created, and a bare file name needs none" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-server")?
-        defer std.test.TempDir.close_quiet(move dir)
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-server") { dir =>
         make_parent("rel.sqlite")?
-        let parent = dir.join("a/b")?
+        let parent = "$dir/a/b"
         make_parent(std.path.join(parent, "t.sqlite"))?
         assert std.sys.Fs.exists(parent)?
-    }
+    }? }
 }
 
 test "80,000 plain logs, as many as a body holds, stay below the bound of one request" {

@@ -242,9 +242,7 @@ priv fn run_rounds(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.T
 priv fn bench_retention() needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, sqlite.OpenFailed, sql.Error, botel.store.WrongDatabase, Broken }
 {
-    let dir = std.test.TempDir.with_prefix("botel-bench")?
-    defer std.test.TempDir.close_quiet(move dir)
-    run_rounds(dir.join("t.sqlite")?)?
+    std.test.with_temp_dir("botel-bench") { dir => run_rounds("$dir/t.sqlite")? }?
 }
 
 pub fn main() -> u8 {

@@ -21,10 +21,7 @@ priv fn maintain_at(now_ms: i64, retention: Retention) needs { sqlite.File, std.
 
 test "retention prunes old correlated orphan logs and preserves recent logs" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let _ = store_logs("retention-test", [
@@ -43,9 +40,7 @@ test "retention prunes old correlated orphan logs and preserves recent logs" {
 
 test "expiry takes the oldest logs up to the byte limit and an oversized first log alone" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let _ = store_logs("api", [ log(NOW - 2 * DAY_MS, "tied", .None, .None)? for _ in 0..132 ])?
@@ -71,10 +66,7 @@ test "expiry takes the oldest logs up to the byte limit and an oversized first l
 
 test "retention cleans orphan log indexes even when no logs are deleted" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let _ = store_logs("api", [log(NOW, "kept", .None, .None)?])?
@@ -88,12 +80,10 @@ test "retention cleans orphan log indexes even when no logs are deleted" {
 }
 
 test "checking log attributes leaves the writer free and revisits gaps after wrapping" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-store") { dir =>
         let progress = Progress {}
         let last = std.i64.MAX
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, readers: 1, writer_wait: std.time.millis(50)) } {
+        provide { sqlite.File.Open("$dir/t.sqlite", readers: 1, writer_wait: std.time.millis(50)) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 sql.exec_script("
@@ -118,15 +108,13 @@ test "checking log attributes leaves the writer free and revisits gaps after wra
                 assert sql.column<i64>(sql"SELECT log_id FROM log_attributes ORDER BY log_id")? == [last - 2, last]
             }
         }
-    }
+    }? }
 }
 
 test "orphan cleanup finishes the last log in a batch and leaves the next for later" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         let progress = Progress {}
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 sql.exec_script("
@@ -146,10 +134,8 @@ test "orphan cleanup finishes the last log in a batch and leaves the next for la
 }
 
 test "incremental_vacuum reclaims pages back to the OS after deletes" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-store") { dir =>
+        let path = "$dir/t.sqlite"
         provide { sqlite.File.Open(path, .{}) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
@@ -160,14 +146,12 @@ test "incremental_vacuum reclaims pages back to the OS after deletes" {
             maintain_now(default_retention())?
             assert std.sys.Fs.read(path)?.len() * 2 < before
         }
-    }
+    }? }
 }
 
 test "does not rewrite legacy auto_vacuum databases on startup" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-store") { dir =>
+        let path = "$dir/t.sqlite"
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             set_up()?
             let _ = store_logs("api", [ log(if i == 0 { NOW } else { NOW - 2 * DAY_MS }, "filler ".repeat(100), .None, .None)? for i in 0..1000 ])?
@@ -182,14 +166,12 @@ test "does not rewrite legacy auto_vacuum databases on startup" {
             // Its free pages stay, for new data.
             assert number(sql"PRAGMA freelist_count")? > 100
         }
-    }
+    }? }
 }
 
 test "a maintenance scan restores the reader mapping even on failure" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } { set_up()? }
             provide { sqlite.Connection(.Reader) } {
                 sql.exec_script("PRAGMA mmap_size = 1048576")?
@@ -207,13 +189,11 @@ test "a maintenance scan restores the reader mapping even on failure" {
 }
 
 test "checking a large trace leaves the writer free and repairs the whole trace" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-store") { dir =>
         let stop = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move stop)
         let progress = Progress {}
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, readers: 1, writer_wait: std.time.millis(50), deadline: std.time.millis(1)) } {
+        provide { sqlite.File.Open("$dir/t.sqlite", readers: 1, writer_wait: std.time.millis(50), deadline: std.time.millis(1)) } {
             provide { sqlite.Connection(.Upkeep) } {
                 set_up()?
                 let _ = ingest("api", [ span_json("large", "$i", "", "op", 0, 1, "") for i in 0..=CHECK_ROWS ])?
@@ -232,14 +212,12 @@ test "checking a large trace leaves the writer free and repairs the whole trace"
             reconcile_summaries(mut progress, stop)?
             assert number(sql"SELECT span_count FROM trace_summaries")? == CHECK_ROWS + 1
         }
-    }
+    }? }
 }
 
 test "summary repairs include later spans and leave deleted traces gone" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let _ = ingest("api", [span_json("kept", "s", "", "op", 0, 1, ""), span_json("gone", "s", "", "op", 0, 1, "")])?
@@ -259,10 +237,7 @@ test "summary repairs include later spans and leave deleted traces gone" {
 
 test "expired traces go as a whole, also those that never finished, and running ones stay" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let old = -3 * DAY_MS
@@ -306,10 +281,7 @@ test "expired traces go as a whole, also those that never finished, and running 
 
 test "a database that is too large loses traces that never finished before newer data, and running ones last" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let filler = with_attributes([("a", "x".repeat(250_000))])
@@ -336,10 +308,7 @@ test "a database that is too large loses traces that never finished before newer
 
 test "a trace that goes for the size limit leaves its newer logs" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 // The first step of a job whose root is still running, and has not been sent.
@@ -359,12 +328,9 @@ test "a trace that goes for the size limit leaves its newer logs" {
 
 test "data that is dated ahead goes first if the database is too large, and by its age otherwise" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         let filler = "x".repeat(250_000)
         for kind in ["end", "start", "log"] {
-            let path = dir.join("$kind.sqlite")?
-            provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     if kind == "log" {
@@ -395,12 +361,9 @@ test "data that is dated ahead goes first if the database is too large, and by i
 
 test "data from a clock that is off by its time zone stays like any other new data" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         for hours in [2i64, 14] {
-            let path = dir.join("$hours.sqlite")?
             let ahead: i64 = hours * 3_600_000
-            provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     let _ = ingest("old", [ span_json("old$i", "s", "", "op", -3_600_000, -3_500_000, with_attributes([("a", "x".repeat(250_000))])) for i in 0..12 ])?
@@ -420,10 +383,7 @@ test "data from a clock that is off by its time zone stays like any other new da
 
 test "replaced data leaves nothing behind, and live rows survive the size limit" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } { set_up()? }
             for round in 0..12 {
                 // Everything from the round before has expired. `mise run bench` does this a hundred times.
@@ -444,10 +404,7 @@ test "replaced data leaves nothing behind, and live rows survive the size limit"
 
 test "a database that is too large loses its oldest rows, whether logs or traces" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let _ = ingest("api", [ai_span("oldest", "oldest", -5000), ai_span("newest", "newest", 0)])?
@@ -468,10 +425,7 @@ priv fn prose(seed: u64, count: u64) -> str {
 
 test "live rows survive when only entries of deleted rows exceed the size limit" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let _ = store_logs("api", [ log(NOW, "live ${prose(i, 20)}", .None, .None)? for i in 0..500 ])?
@@ -489,11 +443,8 @@ test "live rows survive when only entries of deleted rows exceed the size limit"
 
 test "live traces that fit survive beside expired logs, whose entries take more than was counted" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
         let used = sql"SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size"
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 // Not an AI attribute, so no index entries of live rows hide the effect.
@@ -513,10 +464,7 @@ test "live traces that fit survive beside expired logs, whose entries take more 
 
 test "a database with a few very large traces loses only as many as needed" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 for i in 0..8 { let _ = ingest("api", [ai_span("t$i", prose(i * 60, 50_000), i.to_i64())])? }
@@ -531,10 +479,7 @@ test "a database with a few very large traces loses only as many as needed" {
 
 test "a step stops before a trace that would be too much, unless it is the first" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let _ = ingest("api", [ai_span("small", "a", 0), ai_span("large", "x".repeat(500_000), 1), ai_span("last", "b", 2)])?
             for left in ["large last", "last", ""] {
@@ -547,12 +492,9 @@ test "a step stops before a trace that would be too much, unless it is the first
 
 test "older logs go before newer traces, and older traces before newer logs" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         for logs_first in [true, false] {
-            let path = dir.join("$logs_first.sqlite")?
             let (logs_at, traces_at): (i64, i64) = if logs_first { (-1000, 0) } else { (0, -1000) }
-            provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     let _ = store_logs("api", [ log(NOW + logs_at + i.to_i64(), "x".repeat(50_000), .None, .None)? for i in 0..40 ])?
@@ -574,10 +516,8 @@ test "older logs go before newer traces, and older traces before newer logs" {
 }
 
 test "a checkpoint that a reader stops is tried again by an idle pass" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-store") { dir =>
+        let path = "$dir/t.sqlite"
         let stop = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move stop)
         let progress = Progress {}
@@ -597,18 +537,15 @@ test "a checkpoint that a reader stops is tried again by an idle pass" {
             maintain(default_retention(), mut progress, stop)?
             assert std.sys.Fs.read(path)?.len() * 2 < before
         }
-    }
+    }? }
 }
 
 test "the write-ahead log starts over although SQLite never found a moment without readers" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
         let stop = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move stop)
         let progress = Progress { long_log: 100 }
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 sql.exec_script("PRAGMA wal_checkpoint(TRUNCATE)")?
@@ -632,13 +569,10 @@ test "the write-ahead log starts over although SQLite never found a moment witho
 
 test "the write-ahead log starts over between two passes" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
         let stop = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move stop)
         let progress = Progress { long_log: 100 }
-        provide { sqlite.File.Open(path, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let _ = store_logs("api", [ log(NOW, "filler ".repeat(100), .None, .None)? for _ in 0..1000 ])?
@@ -662,10 +596,8 @@ priv fn hold_writer(taken: std.sync.WaitFlag) needs { sqlite.File, std.sys.Fs, s
 }
 
 test "a look at the log that doesn't get the writer is skipped, and any other failure is not" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host, std.tasks.PoolTasks } { std.test.with_temp_dir("botel-store") { dir =>
+        let path = "$dir/t.sqlite"
         let stop = std.sync.WaitFlag.new()
         defer std.sync.WaitFlag.close(move stop)
         let taken = std.sync.WaitFlag.new()
@@ -690,15 +622,12 @@ test "a look at the log that doesn't get the writer is skipped, and any other fa
         }
         // This one has no writer.
         provide { sqlite.File.Open(path, read_only: true) } { assert (try rest(1, mut progress, stop)) == .Err(sql.Error.Usage) }
-    }
+    }? }
 }
 
 test "compacting ends while requests add as much as three clients do" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             for batch in 0..5 { let _ = store_logs("api", [ log(NOW, prose(batch * 1000 + i, 300), .None, .None)? for i in 0..1000 ])? }
             sql.exec_script("DELETE FROM logs WHERE id <= 2000")?
@@ -716,10 +645,7 @@ test "compacting ends while requests add as much as three clients do" {
 
 test "compacting ends, and gets to the end, while requests write" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             for batch in 0..3 {
                 let _ = store_logs("api", [ log(NOW, prose(batch * 5000 + i, 20), .None, .None)? for i in 0..5000 ])?
@@ -757,9 +683,7 @@ priv fn points_of(service: str) -> i64 needs { sqlite.File, std.sys.Fs, std.sys.
 
 test "expired points go with their series and metrics, and series that go on stay" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 store_points("gone", -2 * DAY_MS, 50)?
@@ -777,9 +701,7 @@ test "expired points go with their series and metrics, and series that go on sta
 
 test "point expiry shares its budget across writes and picks up late points first" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             // The series continues, so each expired gauge costs just 44 bytes.
             let old = -2 * DAY_MS
@@ -798,9 +720,7 @@ test "point expiry shares its budget across writes and picks up late points firs
 
 test "point expiry budgets each ending series and only a page metric with no other series" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             // The service came first but follows both page metrics in key order.
             let _ = ingest_metrics([
@@ -831,9 +751,7 @@ test "point expiry budgets each ending series and only a page metric with no oth
 
 test "metrics that have more than half of a database that is too large go first, however new" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let _ = ingest("api", [ span_json("t$i", "s", "", "op", -9_000_000, -8_999_000, with_attributes([("a", "x".repeat(20_000))])) for i in 0..20 ])?
@@ -851,11 +769,9 @@ test "metrics that have more than half of a database that is too large go first,
 
 test "metrics that have less than half go by their age, like traces and logs" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         for points_first in [true, false] {
             let (points_at, logs_at): (i64, i64) = if points_first { (-9_000_000, -1000) } else { (-1_800_000, -9_000_000) }
-            provide { sqlite.File.Open(dir.join("$points_first.sqlite")?, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     store_points("api", points_at, 3000)?
@@ -873,9 +789,7 @@ test "metrics that have less than half go by their age, like traces and logs" {
 
 test "points that are dated ahead go first if the database is too large, and their series end with the points that are left" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 store_points("fresh", -600_000, 200)?
@@ -929,9 +843,7 @@ priv fn run_beside(step: Step, waits: std.sync.Mutex<bool>, path: str, script: s
 }
 
 test "what another server stores or deletes right before a step counts" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-store") { dir =>
         let (old, late) = (NOW - 8 * DAY_MS, period_of(NOW + 2 * DAY_MS))
         let cases: Vec<(str, Step, str, str)> = [
             // A trace that looked expired gets a span.
@@ -951,7 +863,7 @@ test "what another server stores or deletes right before a step counts" {
         ]
         let wrong: Vec<str> = []
         for (name, step, script, expected) in cases {
-            let path = dir.join("$name.sqlite")?
+            let path = "$dir/$name.sqlite"
             provide { sqlite.File.Open(path, .{}) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
@@ -977,14 +889,12 @@ test "what another server stores or deletes right before a step counts" {
             }
         }
         assert std.text.join(wrong, ", ") == ""
-    }
+    }? }
 }
 
 test "deleting points reads no others, however many are left" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let (first, last) = (ChosenPoint { period: 1, series_id: 1, time_ms: 1, variant: 0, bytes: 0, series_bytes: 0 }, ChosenPoint { period: 2, series_id: 1, time_ms: 1, variant: 0, bytes: 0, series_bytes: 0 })
             let plan = sql"EXPLAIN QUERY PLAN DELETE FROM metric_points WHERE ${points_between(first, last)}".query_as<PlanStep>()?
@@ -995,9 +905,7 @@ test "deleting points reads no others, however many are left" {
 
 test "series whose points were dated ahead go with their last one, also while others are left" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 store_points("fresh", -600_000, 20)?
@@ -1012,9 +920,7 @@ test "series whose points were dated ahead go with their last one, also while ot
 
 test "histograms with many buckets push out no logs, although SQLite gives each point a page of its own" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let _ = store_logs("api", [ log(NOW - 3_600_000, "kept", .None, .None)? for _ in 0..1000 ])?
@@ -1031,9 +937,7 @@ test "histograms with many buckets push out no logs, although SQLite gives each 
 
 test "a wrong count of what metrics take is corrected, and what is stored meanwhile counts once" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } { set_up()? }
             for wrong in ["UPDATE maintenance SET value = value + 5000000", "UPDATE maintenance SET value = -7", "DELETE FROM maintenance WHERE key = 'metric_bytes'"] {
                 provide { sqlite.Connection(.Writer) } {
@@ -1064,11 +968,8 @@ test "a wrong count of what metrics take is corrected, and what is stored meanwh
 
 test "a metric whose series from ahead is gone ends with its own last point, whatever others have" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         for others in ["", ",${gauge("fresh", 0, "1", "")}", ",${gauge("both", 0, "1", "")},${gauge("both", 3 * DAY_MS, "1", "")}"] {
-            let path = dir.join("${others.len()}.sqlite")?
-            provide { sqlite.File.Open(path, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     let ahead = label("a", "x".repeat(1_500_000))
@@ -1086,9 +987,7 @@ priv fn errors_of(group: str) -> i64 needs { sqlite.File, std.sys.Fs, std.sys.Cl
 
 test "error expiry breaks ties by event ID and always makes progress past an oversized event" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Upkeep) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Upkeep) } {
             set_up()?
             let cutoff = NOW - DAY_MS
             // The last two arrivals fit together exactly. Their rowids come after the oversized event.
@@ -1110,9 +1009,7 @@ test "error expiry breaks ties by event ID and always makes progress past an ove
 
 test "errors go by their own time, and those dated ahead first if the database is too large" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } {
                 set_up()?
                 let payload = "{\"a\":\"${"x".repeat(60_000)}\"}"
@@ -1131,12 +1028,10 @@ test "errors go by their own time, and those dated ahead first if the database i
 
 test "a flood of errors keeps a quarter of a database that is too large, and pushes out nothing else" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         // Small events, those that just need pages of their own, and large ones. A message is stored twice.
         let cases: [(u64, u64); 5] = [(500, 10), (1100, 1000), (1600, 1000), (5000, 10), (40_000, 1000)]
         for (length, message) in cases {
-            provide { sqlite.File.Open(dir.join("$length.sqlite")?, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     let _ = ingest("api", [ span_json("t$i", "s", "", "op", -9_000_000, -8_999_000, with_attributes([("a", "x".repeat(20_000))])) for i in 0..20 ])?
@@ -1166,11 +1061,9 @@ test "a flood of errors keeps a quarter of a database that is too large, and pus
 
 test "errors that have less than a quarter go by their age, like all other data" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         for errors_first in [true, false] {
             let (errors_at, logs_at): (i64, i64) = if errors_first { (-9_000_000, -1000) } else { (-1000, -9_000_000) }
-            provide { sqlite.File.Open(dir.join("$errors_first.sqlite")?, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     store_errors([ error(i, "a", errors_at + i.to_i64(), "{\"a\":\"${"x".repeat(50_000)}\"}") for i in 0..30 ])?
@@ -1225,10 +1118,8 @@ priv fn rows_left() -> [[i64; 2]; 5] needs { sqlite.File, std.sys.Fs, std.sys.Cl
 
 test "pages lose their oldest data until they have an eighth, and services nothing, whatever both have sent" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         for flood in ["spans", "logs", "points", "errors", "all"] {
-            provide { sqlite.File.Open(dir.join("$flood.sqlite")?, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
@@ -1271,9 +1162,7 @@ test "pages lose their oldest data until they have an eighth, and services nothi
 
 test "a point of a page that is dated ahead leaves series with current points alone" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
                 set_up()?
                 let _ = ingest_metrics([own_point("ahead", 2 * DAY_MS, true)])?
@@ -1290,9 +1179,7 @@ test "a point of a page that is dated ahead leaves series with current points al
 
 test "pages that send little don't make a full database compact its full-text indexes" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
                 set_up()?
                 let _ = ingest_logs([own_log(-1000, true)?])?
@@ -1314,8 +1201,6 @@ priv fn kept() -> [i64; 4] needs { sqlite.File, std.sys.Fs, std.sys.Clock } fail
 
 test "without data of pages, retention does what it did before there was any" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         // How much there is of traces, logs, points, errors and points dated ahead, and how many traces, logs, points and errors
         // the last version before 4.2 kept of it, which was run with the same data.
         let cases: Vec<([u64; 5], [i64; 4])> = [
@@ -1328,7 +1213,7 @@ test "without data of pages, retention does what it did before there was any" {
         ]
         let wrong: Vec<str> = []
         for (counts, expected) in cases {
-            provide { sqlite.File.Open(dir.join("${wrong.len()}${counts[0]}${counts[1]}${counts[3]}${counts[4]}.sqlite")?, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
                     sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
@@ -1355,10 +1240,8 @@ priv fn rare_words(seed: u64, count: u64) -> str { std.text.join([ std.enc.hex_s
 
 test "a service that has three quarters of the limit loses nothing, however odd the data of pages is" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         for flood in ["severity", "prompts", "single spans", "errors"] {
-            provide { sqlite.File.Open(dir.join("$flood.sqlite")?, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 let services: u64 = 0
                 provide { sqlite.Connection(.Writer) } {
                     set_up()?
@@ -1408,9 +1291,7 @@ test "a service that has three quarters of the limit loses nothing, however odd 
 
 test "a page makes room for many small traces at once" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } { set_up()? }
             let now_ms = std.sys.Clock.wall().ns / botel.NS_PER_MS
             for round in 0..5 {
@@ -1426,9 +1307,7 @@ test "a page makes room for many small traces at once" {
 
 test "what is deleted while the full-text indexes are compacted still counts, also if two servers do it" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             sql.tx_write { mut tx => count_deleted(tx, 1000)? }?
             let first = deleted_bytes()?
@@ -1448,11 +1327,9 @@ test "what is deleted while the full-text indexes are compacted still counts, al
 
 test "services lose nothing while entries of deleted rows are to be compacted, if there is data of pages" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         let retention = Retention { max_size_mb: 2, ..default_retention() }
         for has_page in [true, false] {
-            provide { sqlite.File.Open(dir.join("$has_page.sqlite")?, .{}) } {
+            provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
                 provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
                     set_up()?
                     if has_page { let _ = ingest_logs([own_log(-1000, true)?])? }
@@ -1482,9 +1359,7 @@ test "services lose nothing while entries of deleted rows are to be compacted, i
 
 test "a metric of a page is gone with its last point, also if there is room again" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?) } {
             provide { sqlite.Connection(.Writer) } { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
                 set_up()?
                 // Older points of a service keep the usual cleanup of series from getting there.
@@ -1507,10 +1382,8 @@ priv fn body_blocks() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT c
 
 test "compacting drops all entries of deleted rows, however the parts of an index lie" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
         let dirty: Vec<str> = []
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             // Small blocks make many parts of little data.
             sql.exec_script("INSERT INTO log_body_fts(log_body_fts, rank) VALUES ('pgsz', 64)")?

@@ -331,10 +331,8 @@ test "a key in a trace of 10,000 spans copies none of them" {
 }
 
 test "a trace that the database evicted is found out also when only its logs are asked for, and keeps them" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-tui")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let config = botel.Config { database_path: dir.join("t.sqlite")?, ..botel.Config.load("/")? }
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-tui") { dir =>
+        let config = botel.Config { database_path: "$dir/t.sqlite", ..botel.Config.load("/")? }
         store_spans(config.database_path, "shop", ["{\"traceId\":\"kept\",\"spanId\":\"s\",\"name\":\"op\",\"startTimeUnixNano\":\"1000000\",\"endTimeUnixNano\":\"2000000\"}"])?
         for (id, is_kept) in [("kept", true), ("evicted", false)] {
             let screen = open_screen(160, 30)
@@ -348,7 +346,7 @@ test "a trace that the database evicted is found out also when only its logs are
             load_all(mut screen, config)
             assert screen.app.trace.is_gone == !is_kept && screen.app.trace.logs.is_empty() == is_kept && selected_id(screen) == "s"
         }
-    }
+    }? }
 }
 
 test "a trace that was left and opened again gets its spans, also if only its logs were on their way" {
@@ -394,10 +392,8 @@ priv fn json_span(trace: str, id: str, parent: str, from: i64, to: Option<i64>, 
 }
 
 test "an unchanged trace keeps its logs, but a late log replaces the oldest even at the limit" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-tui")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let config = botel.Config { database_path: dir.join("t.sqlite")?, ..botel.Config.load("/")? }
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-tui") { dir =>
+        let config = botel.Config { database_path: "$dir/t.sqlite", ..botel.Config.load("/")? }
         let start = std.sys.Clock.wall().ns / botel.NS_PER_MS - 60_000
         store_spans(config.database_path, "shop", [json_span("t", "s", "", start, .Some(start + 5))])?
         let insert = "INSERT INTO logs (trace_id, span_id, service_name, severity_text, timestamp_ms, body, attributes_json, resource_json)"
@@ -429,15 +425,13 @@ test "an unchanged trace keeps its logs, but a late log replaces the oldest even
         // In the span, move past service.name to the log.
         send(mut screen, "\r\rjy")
         assert take_texts(mut screen) == ["late"]
-    }
+    }? }
 }
 
 test "an open trace that newer ones pushed off the list still grows, and is loaded whole only until it has finished" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-tui")?
-        defer std.test.TempDir.close_quiet(move dir)
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-tui") { dir =>
         // The list has room for one.
-        let config = botel.Config { database_path: dir.join("t.sqlite")?, trace_limit: 1, ..botel.Config.load("/")? }
+        let config = botel.Config { database_path: "$dir/t.sqlite", trace_limit: 1, ..botel.Config.load("/")? }
         let start = std.sys.Clock.wall().ns / botel.NS_PER_MS - 60_000
         store_spans(config.database_path, "shop", [json_span("open", "root", "", start, .Some(start + 50))])?
         let screen = open_screen(160, 30)
@@ -465,7 +459,7 @@ test "an open trace that newer ones pushed off the list still grows, and is load
         screen.app.effects.clear()
         screen.app.on_message(load(.Traces(shop_query()), config), screen.now)
         assert take_loads(mut screen) == "logs open"
-    }
+    }? }
 }
 
 test "when the list cannot be loaded the open trace still is, and the footer says why" {

@@ -14,10 +14,7 @@ priv fn refusals(max_bytes: u64) -> Vec<str> needs { sql.Db, std.sys.Random } fa
 
 test "a trace, a list, a span or a call with more bytes than the limit is refused" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let text = "x".repeat(600_000)
             let event = ",\"events\":[{\"name\":\"e\",\"attributes\":[{\"key\":\"a\",\"value\":{\"stringValue\":\"$text\"}}]}]"
@@ -45,10 +42,7 @@ test "a trace, a list, a span or a call with more bytes than the limit is refuse
 
 test "texts in any column count as JSON has them, where a control character takes six bytes" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             for text in ["\u{1}\n\t\"\\é x", ""] { assert sqlite.json_bytes(text) + 2 == std.json.encode(text).len() }
             let _ = store_logs("svc", [log(NOW, "\u{1}".repeat(1000), .None, .None)?])?
@@ -71,10 +65,7 @@ test "texts in any column count as JSON has them, where a control character take
 
 test "a substring is found only in the first 300,000 characters, and long values are grouped by their beginning" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let long = "é".repeat(MAX_SEARCHED - 1)
             let _ = ingest("svc", [span_json("t1", "a", "", "op", 0, 1, with_attributes([("k", "$long+-")])), span_json("t2", "b", "", "op", 0, 1, with_attributes([("k", "$long+")]))])?
@@ -91,10 +82,7 @@ test "a substring is found only in the first 300,000 characters, and long values
 
 test "names that a list repeats for each span count each time" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let children = [ span_json("t", "c$i", "root", "op", i.to_i64() + 1, i.to_i64() + 2, "") for i in 0..30 ]
             children.push(span_json("t", "root", "", "r".repeat(10_000), 0, 100, ""))
@@ -114,10 +102,8 @@ test "the advice has a limit that fits" {
 }
 
 test "texts that only JSON makes too large are refused like large ones, not like names" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
+    provide { std.sys.Host } { std.test.with_temp_dir("botel-store") { dir =>
+        let path = "$dir/t.sqlite"
         let quotes = "\"".repeat(6000)
         provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
             set_up()?
@@ -128,5 +114,5 @@ test "texts that only JSON makes too large are refused like large ones, not like
         provide { sqlite.File.Open(path, read_only: true, max_result: 10_000), sqlite.Connection(.Reader) } {
             for message in refusals(20_000)? { assert message.contains(" are read at once. ") }
         }
-    }
+    }? }
 }

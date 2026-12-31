@@ -6,10 +6,7 @@ priv fn facets(facet_type: FacetType, field: str, key: Option<str>, service: Opt
 
 test "computes facet status without N+1 queries" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             seed()?
             assert facets(.Traces, "status", .None, .None)? == ["error 2", "ok 1"]
         }
@@ -18,10 +15,7 @@ test "computes facet status without N+1 queries" {
 
 test "facets count traces, and attributes that tell them apart come first" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             seed()?
             let _ = ingest("other", [
                 span_json("trace-3", "a", "", "op", 5, 6, with_attributes([("sessionID", "session-1"), ("prompt", "x".repeat(512)), ("note", "x".repeat(511))])),
@@ -45,10 +39,7 @@ test "facets count traces, and attributes that tell them apart come first" {
 
 test "every attribute key of a service has values, also if another service sent them" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let _ = ingest("api", [span_json("t", "root", "", "GET /orders", 0, 9, "")])?
             let _ = ingest("db", [span_json("t", "child", "root", "SELECT", 1, 2, with_attributes([("sql.db", "orders")]))])?
@@ -82,10 +73,7 @@ test "every attribute key of a service has values, also if another service sent 
 
 test "facets leave out long values, also behind a NUL" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("t.sqlite")?
-        provide { sqlite.File.Open(path, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let widest = "\u{1f389}".repeat(511)
             let _ = ingest("api", [span_json("t", "s", "", "op", 0, 1, with_attributes([("hidden", "hello\0${"x".repeat(10_000)}"), ("wide", widest.clone())]))])?

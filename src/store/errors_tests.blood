@@ -24,9 +24,7 @@ priv fn store_errors(move errors: Vec<ErrorRecord>) needs { sql.Db } fails { sql
 
 test "groups count what is in the time asked for and show the latest error" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             store_errors([error(1, "a", -DAY_MS), error(2, "a", -50), error(3, "a", -10), error(4, "other", -20), error(5, "old", -DAY_MS)])?
             let groups = list_error_groups(NOW - 1000, .None, .None, 20)?
@@ -40,9 +38,7 @@ test "groups count what is in the time asked for and show the latest error" {
 
 test "services are distinct after limiting the groups by latest error and fingerprint" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             store_errors([error(1, "a", -10), error(2, "a", -1), error(3, "other", -5), error(4, "b", -5)])?
             assert error_services(0, 2)? == ["shop"]
@@ -56,9 +52,7 @@ test "services are distinct after limiting the groups by latest error and finger
 
 test "an error that is sent again is stored once, and paging returns each once" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             // Many in one millisecond.
             store_errors([ error(i, "a", -(i / 5).to_i64()) for i in 0..23 ])?
@@ -83,9 +77,7 @@ test "an error that is sent again is stored once, and paging returns each once" 
 
 test "a filtered page finishes a timestamp before taking older errors up to the limit" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let cursor = error(5, "a", 0)
             store_errors([cursor.clone(), error(4, "other", 0), error(3, "a", 0), error(9, "other", -1), error(8, "a", -1), error(7, "a", -1), error(6, "a", -2)])?
@@ -100,9 +92,7 @@ test "a filtered page finishes a timestamp before taking older errors up to the 
 
 test "lists cut long texts, and one error has all that was sent, up to a limit" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let payload = "{\"message\":\"${"é".repeat(500_000)}\"}"
             let long = error(1, "a", 0, payload)
@@ -120,9 +110,7 @@ test "lists cut long texts, and one error has all that was sent, up to a limit" 
 
 test "an error knows its neighbors, its trace and the page that sent it" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             // Two in one millisecond, one of another group between them, and an older one.
             let errors: Vec<ErrorRecord> = [error(4, "a", 0), error(3, "a", 0), error(2, "other", 0), error(1, "a", -5)]
@@ -153,9 +141,7 @@ test "an error knows its neighbors, its trace and the page that sent it" {
 
 test "every list of errors is found by an index" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("botel-store")?
-        defer std.test.TempDir.close_quiet(move dir)
-        provide { sqlite.File.Open(dir.join("t.sqlite")?, .{}), sqlite.Connection(.Writer) } {
+        provide { sqlite.File.Temp(sqlite.temp_dir()?), sqlite.Connection(.Writer) } {
             set_up()?
             let cases: [(str, str); 5] = [
                 ("timestamp_ms >= 1 ORDER BY timestamp_ms DESC, event_id DESC", "idx_error_events_time"),
