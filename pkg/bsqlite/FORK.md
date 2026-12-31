@@ -6,6 +6,14 @@ under the [MIT license](LICENSE). Synced through
 including the CLI and C shim. The fork keeps Botel's expression indexes,
 incremental vacuum, FTS5 maintenance, statement deadlines and query plans.
 
+Of the one engine change in Blood 0.0.28,
+[611eea84f](https://github.com/anomalyco/blood/commit/611eea84fb86d46963ce7c3344749d35596466c6),
+the fork has [only the streaming token lookup](../../docs/specs/5.17-fts5-token-lookup.md).
+Each token keeps a budget of its own, because with upstream's shared one,
+searches that Botel answers today fail with `ResourceLimit`. Leave the rest out
+when merging: direct counting for `bm25()`, the bounded `FtsTombCache` and
+charges for the capacity of vectors.
+
 The [engine](README.md), [command-line
 client](cli/) and [C shim](compat/) share a separate
 workspace, so that Botel's checks don't run their tests. Botel's own workspace

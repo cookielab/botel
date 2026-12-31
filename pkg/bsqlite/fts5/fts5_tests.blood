@@ -2285,3 +2285,100 @@ test "FTS5 LEFT JOIN keeps WHERE rowid predicates out of RHS scan" {
         assert b10e_read_i64(mut db, "SELECT count(*) FROM a LEFT JOIN f ON a.id = f.rowid AND f.rowid = 2 WHERE f.rowid IS NULL")? == 1
     }
 }
+
+test "fts5: token lookup merges many segments, newest first" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fts_stream_lookup.db", "/")?
+        defer Database.close(move db)
+        bm25_exec_all(mut db, [
+            "CREATE VIRTUAL TABLE f USING fts5(title, body);",
+            "INSERT INTO f(rowid, title, body) VALUES (1, 'alpha', 'almond alpha'), (2, 'alpha', 'gone'), (3, 'beta', 'almond');",
+            "DELETE FROM f WHERE rowid = 2;",
+            "UPDATE f SET body = 'almond alpha alpine' WHERE rowid = 1;",
+            "INSERT INTO f(rowid, title, body) VALUES (4, 'rare', 'alpha alpine');",
+        ])?
+
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(fi) = cat.schema.fts_index("f") else { fail Error.Corrupt }
+        let sh = fts_open_shadows_cat(cat, cat.schema.fts[fi])?
+        let dec = decode_new()
+        let st = fts_read_struct(mut db.session.pager, sh, mut dec)?
+        let segs = fts_newest_first(st)
+
+        // Exact streaming lookup respects delete/update overrides.
+        let alpha_k: [u8; 6] = [FTS_TERM_PREFIX, 'a', 'l', 'p', 'h', 'a']
+        let ah = fts_lookup_token(mut db.session.pager, sh, segs.view_of(), .Exact(alpha_k[..]), .None, true, mut dec)?
+        assert ah.len() == 2
+        assert ah[0].rowid == 1
+        assert ah[0].positions == [0u64, (1u64 << 32) | 1u64]
+        assert ah[1].rowid == 4
+
+        // Prefix streaming lookup merges multiple matching terms per rowid with sorted positions.
+        let al_k: [u8; 3] = [FTS_TERM_PREFIX, 'a', 'l']
+        let ph = fts_lookup_token(mut db.session.pager, sh, segs.view_of(), .Prefix(al_k[..]), .None, true, mut dec)?
+        assert ph.len() == 3
+        assert ph[0].rowid == 1
+        assert ph[0].positions == [0u64, (1u64 << 32), (1u64 << 32) | 1u64, (1u64 << 32) | 2u64]
+        assert ph[1].rowid == 3
+        assert ph[2].rowid == 4
+
+        // Min-heap merge across 66 uncompacted segments (64 disjoint + delete + update override)
+        // and prefix SkipTerm across many live cursors.
+        bm25_exec_all(mut db, [
+            "CREATE VIRTUAL TABLE fm USING fts5(body);",
+            "BEGIN IMMEDIATE;",
+        ])?
+        let .Some(cat_m) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(fi_m) = cat_m.schema.fts_index("fm") else { fail Error.Corrupt }
+        let sh_m = fts_open_shadows_cat(cat_m, cat_m.schema.fts[fi_m])?
+        let tag_k: [u8; 4] = [FTS_TERM_PREFIX, 't', 'a', 'g']
+        let za_k: [u8; 3] = [FTS_TERM_PREFIX, 'z', 'a']
+        let zb_k: [u8; 3] = [FTS_TERM_PREFIX, 'z', 'b']
+        let m_oldest: Vec<FtsSeg> = []
+        for i in 0..64 {
+            let sid = i + 1
+            let rid = (64 - i).to_i64()
+            let pb = fts_pb_new(sid, 1024)
+            fts_pb_begin_term(mut db.session.pager, sh_m, mut pb, tag_k[..], rid, 2, mut db.session.tree)?
+            fts_pb_push_posting(mut db.session.pager, sh_m, mut pb, true, rid, 0, false, [2u8], mut db.session.tree)?
+            let zk = if rid % 2 == 0 { za_k[..] } else { zb_k[..] }
+            fts_pb_begin_term(mut db.session.pager, sh_m, mut pb, zk, rid, 2, mut db.session.tree)?
+            fts_pb_push_posting(mut db.session.pager, sh_m, mut pb, true, rid, 0, false, [3u8], mut db.session.tree)?
+            fts_pb_flush(mut db.session.pager, sh_m, mut pb, false, mut db.session.tree)?
+            m_oldest.push(FtsSeg { segid: sid, pgno_first: 1, pgno_last: pb.pgno - 1 })
+        }
+        // Segment 65 deletes rowids 1 and 64; segment 66 overrides rowid 2 with 2 'tag' hits.
+        let pb_del = fts_pb_new(65, 1024)
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_del, tag_k[..], 1, 1, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_del, true, 1, 0, true, [], mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_del, false, 64, 1, true, [], mut db.session.tree)?
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_del, za_k[..], 64, 1, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_del, true, 64, 0, true, [], mut db.session.tree)?
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_del, zb_k[..], 1, 1, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_del, true, 1, 0, true, [], mut db.session.tree)?
+        fts_pb_flush(mut db.session.pager, sh_m, mut pb_del, false, mut db.session.tree)?
+        m_oldest.push(FtsSeg { segid: 65, pgno_first: 1, pgno_last: pb_del.pgno - 1 })
+        let pb_upd = fts_pb_new(66, 1024)
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_upd, tag_k[..], 2, 5, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_upd, true, 2, 0, true, [2u8, 3u8], mut db.session.tree)?
+        fts_pb_begin_term(mut db.session.pager, sh_m, mut pb_upd, za_k[..], 2, 3, mut db.session.tree)?
+        fts_pb_push_posting(mut db.session.pager, sh_m, mut pb_upd, true, 2, 0, true, [4u8], mut db.session.tree)?
+        fts_pb_flush(mut db.session.pager, sh_m, mut pb_upd, false, mut db.session.tree)?
+        m_oldest.push(FtsSeg { segid: 66, pgno_first: 1, pgno_last: pb_upd.pgno - 1 })
+        let m_segs: Vec<FtsSeg> = []
+        let mk = m_oldest.len()
+        while mk > 0 {
+            mk -= 1
+            m_segs.push(m_oldest[mk])
+        }
+        assert m_segs.len() == 66
+        let m_hits = fts_lookup_token(mut db.session.pager, sh_m, m_segs.view_of(), .Exact(tag_k[..]), .None, true, mut dec)?
+        assert m_hits.len() == 62
+        for i in 0..62 { assert m_hits[i].rowid == (i + 2).to_i64() }
+        assert m_hits[0].positions == [0u64, 1u64]
+        let z_k: [u8; 2] = [FTS_TERM_PREFIX, 'z']
+        let z_top = lookup_token_bounded(mut db.session.pager, sh_m, m_segs.view_of(), .Prefix(z_k[..]), .None, [], 3, 0, mut dec)?
+        assert z_top == [2i64, 3i64, 4i64]
+        let _ = db.exec("ROLLBACK;")?
+    }
+}

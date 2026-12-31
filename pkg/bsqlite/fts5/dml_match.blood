@@ -581,70 +581,60 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
 priv fn fts_cmp_hit(a: FtsTokenHit, b: FtsTokenHit) -> std.Ordering { a.rowid.cmp(b.rowid) }
 priv fn fts_cmp_u64(a: u64, b: u64) -> std.Ordering { a.cmp(b) }
 
+/// Stream-merge all live hits for one exact or prefix token across `segs` (ordered newest first)
+/// into sorted hits with distinct rowids. Every token has a budget of its own.
 priv fn fts_lookup_token(
     mut p: Pager,
     sh: FtsShadows,
     segs: [FtsSeg],
-    key: [u8],
-    is_prefix: bool,
+    bound: TermBound,
     col_filter: Option<u32>,
     want_pos: bool,
     mut d: Decode,
 ) -> Vec<FtsTokenHit> needs { std.sys.Fs } fails { Error } {
     let keep_pos = want_pos || col_filter is .Some
-    let raw: Vec<FtsRawPosting> = []
-    let retained: u64 = 0
-    let si: u64 = 0
-    while si < segs.len {
-        fts_scan_segment(mut p, sh, segs[si], si.to_u32(), key, is_prefix, keep_pos, mut retained, mut raw, mut d)?
-        si += 1
-    }
-    if raw.len() == 0 { return [] }
-    raw.sort_by(fts_cmp_raw)
+    let pos_mode = if keep_pos { PoslistMode.Keep } else { PoslistMode.Skip }
+    let merge = open_token_cursors(mut p, sh, segs, bound, pos_mode, 0, mut d)?
     let hits: Vec<FtsTokenHit> = []
-    let has_prev = false
-    let prev_term: Vec<u8> = []
-    let prev_rowid: i64 = 0
-    for r in move raw {
-        check_progress(p.progress)?
-        let same_key = has_prev && r.rowid == prev_rowid &&
-            (std.slice.cmp<u8>(r.term.view_of(), prev_term.view_of()) is .Equal)
-        if same_key { continue }
-        has_prev = true
-        prev_term = r.term
-        prev_rowid = r.rowid
+    let retained: u64 = 0
+    loop {
+        let .Some(bi) = peek_next_cursor(merge) else { break }
         // In FTS5 v4, bit 0 marks an override/delete of older segments; an entry
         // is live whenever its position list is non-empty (e.g. merged UPDATEs).
-        if !r.has_pos { continue }
-        let positions: Vec<u64> = []
-        if keep_pos {
-            let ok = fts_decode_poslist(r.poslist.view_of(), col_filter, want_pos, mut retained, mut positions)?
-            if !ok { continue }
-        }
-        charge(mut retained, 48)?
-        if retained > MAX_RETAINED { fail Error.ResourceLimit }
-        hits.push(FtsTokenHit { rowid: r.rowid, positions })
-    }
-    if hits.len() <= 1 { return hits }
-    hits.sort_by(fts_cmp_hit)
-    let merged: Vec<FtsTokenHit> = []
-    for h in move hits {
-        if merged.len() > 0 && merged[merged.len() - 1].rowid == h.rowid {
-            if want_pos {
-                for ps in h.positions { merged[merged.len() - 1].positions.push(ps) }
+        if merge.cursors[bi].has_pos {
+            // Each position takes at least a byte, so this rarely grows. Growing left holes in memory.
+            let room = if want_pos { std.num.min(merge.cursors[bi].poslist.len(), 4_096) } else { 0 }
+            let positions: Vec<u64> = Vec.with_capacity(room)
+            if !keep_pos || fts_decode_poslist(merge.cursors[bi].poslist.view_of(), col_filter, want_pos, mut retained, mut positions)? {
+                charge(mut retained, 48)?
+                hits.push(FtsTokenHit { rowid: merge.cursors[bi].rowid, positions })
             }
-        } else {
-            merged.push(move h)
         }
+        advance_matching_cursors(mut p, sh, mut merge, bi, bound, pos_mode, .Next, retained, mut d)?
     }
-    if want_pos {
-        let mi: u64 = 0
-        while mi < merged.len() {
-            merged[mi].positions.sort_by(fts_cmp_u64)
-            mi += 1
+    // An exact token already yields ascending, distinct rowids with sorted positions.
+    if (bound is .Exact) || hits.len() <= 1 { return hits }
+    hits.sort_unstable_by(fts_cmp_hit)
+    let last: u64 = 0
+    let dirty = false
+    for r in 1..hits.len() {
+        check_progress(p.progress)?
+        if hits[r].rowid == hits[last].rowid {
+            if want_pos {
+                let more = std.mem.replace(mut hits[r].positions, [])
+                hits[last].positions.append_move(move more)
+                dirty = true
+            }
+            continue
         }
+        if dirty { hits[last].positions.sort_unstable() }
+        dirty = false
+        last += 1
+        if last != r { hits[last] = std.mem.replace(mut hits[r], FtsTokenHit { rowid: 0, positions: [] }) }
     }
-    merged
+    if dirty { hits[last].positions.sort_unstable() }
+    hits.truncate(last + 1)
+    hits
 }
 
 priv fn fts_eval_phrase_hits(
@@ -659,11 +649,14 @@ priv fn fts_eval_phrase_hits(
     let m = phrase.tokens.len()
     if m == 0 { return [] }
     let want_pos = m > 1 || mode is .Positions
-    let cur = fts_lookup_token(mut p, sh, segs, phrase.tokens[0].view_of(), m == 1 && phrase.prefix, col_filter, want_pos, mut d)?
+    let first = phrase.tokens[0].view_of()
+    let first_bound = if m == 1 && phrase.prefix { TermBound.Prefix(first) } else { TermBound.Exact(first) }
+    let cur = fts_lookup_token(mut p, sh, segs, first_bound, col_filter, want_pos, mut d)?
     let ti: u64 = 1
     while ti < m && cur.len() > 0 {
-        let is_pref = ti + 1 == m && phrase.prefix
-        let nxt = fts_lookup_token(mut p, sh, segs, phrase.tokens[ti].view_of(), is_pref, col_filter, true, mut d)?
+        let key = phrase.tokens[ti].view_of()
+        let bound = if ti + 1 == m && phrase.prefix { TermBound.Prefix(key) } else { TermBound.Exact(key) }
+        let nxt = fts_lookup_token(mut p, sh, segs, bound, col_filter, true, mut d)?
         let joined: Vec<FtsTokenHit> = []
         let keep_ret: u64 = 0
         let a: u64 = 0
@@ -752,6 +745,189 @@ priv fn step_bounded_cursor(
     cursor_bytes = other + next_self
 }
 
+priv struct FtsCursorMerge {
+    priv cursors: Vec<FtsSegCursor>,
+    /// Binary min-heap of live indices into `cursors` ordered by [[fts_sc_better]] when
+    /// `cursors.len() > 1` (empty for 0 or 1 cursors to avoid extra allocation). Uses `u32`
+    /// indices rather than `std.BinaryHeap` so sifts avoid moving full `FtsSegCursor` values
+    /// and equal winners can be staged in the popped tail with zero allocation.
+    priv heap: Vec<u32>,
+    /// Live cursor buffers plus `cursors` and `heap` backing-capacity bytes.
+    priv cursor_bytes: u64,
+    priv tomb_ret: u64,
+}
+
+@inline
+priv fn cursor_before(a: FtsSegCursor, b: FtsSegCursor, bound: TermBound) -> bool {
+    if bound is .Exact {
+        return if a.rowid != b.rowid { a.rowid < b.rowid } else { a.rank < b.rank }
+    }
+    fts_sc_better(a, b)
+}
+
+@inline
+priv fn cursor_matches(a: FtsSegCursor, b: FtsSegCursor, bound: TermBound, step: CursorStep) -> bool {
+    if !(step is .SkipTerm) && a.rowid != b.rowid { return false }
+    (bound is .Exact) || (std.slice.cmp<u8>(a.cur_term.view_of(), b.cur_term.view_of()) is .Equal)
+}
+
+priv fn cursor_heap_sift_up(cursors: [FtsSegCursor], mut heap: Vec<u32>, start: u64, bound: TermBound) {
+    let i = start
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !cursor_before(cursors[heap[i].to_u64()], cursors[heap[parent].to_u64()], bound) { break }
+        let tmp = heap[i]
+        heap[i] = heap[parent]
+        heap[parent] = tmp
+        i = parent
+    }
+}
+
+priv fn cursor_heap_sift_down(cursors: [FtsSegCursor], mut heap: Vec<u32>, start: u64, len: u64, bound: TermBound) {
+    let i = start
+    loop {
+        let left = i * 2 + 1
+        if left >= len { break }
+        let right = left + 1
+        let best = if right < len && cursor_before(cursors[heap[right].to_u64()], cursors[heap[left].to_u64()], bound) {
+            right
+        } else {
+            left
+        }
+        if !cursor_before(cursors[heap[best].to_u64()], cursors[heap[i].to_u64()], bound) { break }
+        let tmp = heap[i]
+        heap[i] = heap[best]
+        heap[best] = tmp
+        i = best
+    }
+}
+
+@inline
+priv fn peek_next_cursor(merge: FtsCursorMerge) -> Option<u64> {
+    if merge.cursors.len() == 1 {
+        return if merge.cursors[0].done { .None } else { .Some(0) }
+    }
+    if merge.heap.len() == 0 { .None } else { .Some(merge.heap[0].to_u64()) }
+}
+
+/// Open live segment cursors for `bound` across `segs` (ordered newest first), skipping
+/// exhausted segments and charging cursor buffers plus backing-capacity growth.
+priv fn open_token_cursors(
+    mut p: Pager,
+    sh: FtsShadows,
+    segs: [FtsSeg],
+    bound: TermBound,
+    pos_mode: PoslistMode,
+    base_retained: u64,
+    mut d: Decode,
+) -> FtsCursorMerge needs { std.sys.Fs } fails { Error } {
+    let _ = cursor_step_budget(0, base_retained, 0)?
+    let tomb_ret = 0u64
+    let cursor_bytes = 0u64
+    let cursor_elem = std.mem.size_of<FtsSegCursor>()
+    let cursors: Vec<FtsSegCursor> = []
+    for si in 0..segs.len() {
+        let (base, budget) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        let sc = fts_sc_open(mut p, sh, segs[si], si.to_u32(), bound, pos_mode, mut budget, mut d)?
+        tomb_ret = budget - base
+        if !sc.done {
+            let sc_bytes = fts_sc_bytes(sc)
+            let cap0 = cursors.cap()
+            let used = budget
+            charge(mut used, sc_bytes)?
+            charge_vec_grow(mut used, cursors.len(), cap0, 1, cursor_elem)?
+            cursors.push(move sc)
+            cursor_bytes += sc_bytes + vec_cap_delta(cap0, cursors.cap(), cursor_elem)
+        }
+    }
+    let heap: Vec<u32> = []
+    let n = cursors.len()
+    if n > 1 {
+        cursor_bytes += vec_alloc_bytes(n, 4)
+        let _ = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        heap = Vec.with_capacity(n)
+        for i in 0..n { heap.push(i.to_u32()) }
+        let i = n / 2
+        while i > 0 {
+            i -= 1
+            cursor_heap_sift_down(cursors.view_of(), mut heap, i, n, bound)
+        }
+    }
+    FtsCursorMerge { cursors: move cursors, heap: move heap, cursor_bytes, tomb_ret }
+}
+
+/// Pop the heap root `bi` and every live sibling at the same `(term, rowid)` (for `.Next`)
+/// or on the same `term` (for `.SkipTerm`) into the heap tail, step each once, and reinsert
+/// survivors in `O(k log N)` without cloning `cur_term` or allocating.
+priv fn advance_matching_cursors(
+    mut p: Pager,
+    sh: FtsShadows,
+    mut merge: FtsCursorMerge,
+    bi: u64,
+    bound: TermBound,
+    pos_mode: PoslistMode,
+    step: CursorStep,
+    hold: u64,
+    mut d: Decode,
+) needs { std.sys.Fs } fails { Error } {
+    if merge.cursors.len() == 1 {
+        step_bounded_cursor(
+            mut p, sh, mut merge.cursors[0], bound, pos_mode, step,
+            hold, mut merge.cursor_bytes, mut merge.tomb_ret, mut d,
+        )?
+        return
+    }
+    let total = merge.heap.len()
+    // Any node tied with the min-heap root has a tied parent, so checking the direct children
+    // suffices to take the single-sift in-place replacement path when no sibling matches.
+    let tied = (total > 1 && cursor_matches(merge.cursors[merge.heap[1].to_u64()], merge.cursors[bi], bound, step))
+        || (total > 2 && cursor_matches(merge.cursors[merge.heap[2].to_u64()], merge.cursors[bi], bound, step))
+    if !tied {
+        step_bounded_cursor(
+            mut p, sh, mut merge.cursors[bi], bound, pos_mode, step,
+            hold, mut merge.cursor_bytes, mut merge.tomb_ret, mut d,
+        )?
+        if merge.cursors[bi].done {
+            let live = total - 1
+            if live > 0 { merge.heap[0] = merge.heap[live] }
+            merge.heap.truncate(live)
+            if live > 1 { cursor_heap_sift_down(merge.cursors.view_of(), mut merge.heap, 0, live, bound) }
+        } else if total > 1 {
+            cursor_heap_sift_down(merge.cursors.view_of(), mut merge.heap, 0, total, bound)
+        }
+        return
+    }
+    let live = total - 1
+    let root = merge.heap[0]
+    merge.heap[0] = merge.heap[live]
+    merge.heap[live] = root
+    if live > 1 { cursor_heap_sift_down(merge.cursors.view_of(), mut merge.heap, 0, live, bound) }
+    while live > 0 {
+        let oi = merge.heap[0].to_u64()
+        if !cursor_matches(merge.cursors[oi], merge.cursors[bi], bound, step) { break }
+        live -= 1
+        let popped = merge.heap[0]
+        merge.heap[0] = merge.heap[live]
+        merge.heap[live] = popped
+        if live > 1 { cursor_heap_sift_down(merge.cursors.view_of(), mut merge.heap, 0, live, bound) }
+    }
+    // Invariant: live <= idx throughout, so reinserting at heap[live] never clobbers unread slots.
+    let start = live
+    for idx in start..total {
+        let ci = merge.heap[idx].to_u64()
+        step_bounded_cursor(
+            mut p, sh, mut merge.cursors[ci], bound, pos_mode, step,
+            hold, mut merge.cursor_bytes, mut merge.tomb_ret, mut d,
+        )?
+        if !merge.cursors[ci].done {
+            merge.heap[live] = ci.to_u32()
+            cursor_heap_sift_up(merge.cursors.view_of(), mut merge.heap, live, bound)
+            live += 1
+        }
+    }
+    merge.heap.truncate(live)
+}
+
 /// Merge `pending` into the sorted, distinct `best` vector, keeping at most
 /// the `cap` smallest rowids. `live_bytes` counts all currently retained
 /// memory, including `best` and `pending` before deduplication.
@@ -818,81 +994,33 @@ priv fn lookup_token_bounded(
     } else {
         (std.i64.MIN, std.i64.MAX)
     }
-    let _ = cursor_step_budget(0, base_retained, 0)?
     let pos_mode = if col_filter is .Some { PoslistMode.Keep } else { PoslistMode.Skip }
-    let tomb_ret = 0u64
-    // Live cursor buffers plus Vec<FtsSegCursor> backing-capacity growth.
-    let cursor_bytes = 0u64
-    let cursor_elem = std.mem.size_of<FtsSegCursor>()
-    let cursors: Vec<FtsSegCursor> = []
-    let si = 0u64
-    while si < segs.len() {
-        let (base, budget) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
-        let sc = fts_sc_open(mut p, sh, segs[si], si.to_u32(), bound, pos_mode, mut budget, mut d)?
-        tomb_ret = budget - base
-        if !sc.done {
-            let sc_bytes = fts_sc_bytes(sc)
-            let cap0 = cursors.cap()
-            let .Some(grow) = vec_grow_delta_bytes(cursors.len(), cap0, 1, cursor_elem) else {
-                fail Error.ResourceLimit
-            }
-            let used = budget
-            charge(mut used, sc_bytes)?
-            charge(mut used, grow)?
-            cursors.push(move sc)
-            cursor_bytes += sc_bytes + vec_cap_delta(cap0, cursors.cap(), cursor_elem)
-        }
-        si += 1
-    }
+    let merge = open_token_cursors(mut p, sh, segs, bound, pos_mode, base_retained, mut d)?
     let best: Vec<i64> = []
     let pending: Vec<i64> = []
     let unused_pos: Vec<u64> = []
     loop {
-        let pick: Option<u64> = .None
-        let ci = 0u64
-        while ci < cursors.len() {
-            if !cursors[ci].done {
-                match pick {
-                    .None => pick = .Some(ci),
-                    .Some(bi) => if fts_sc_better(cursors[ci], cursors[bi]) { pick = .Some(ci) },
-                }
-            }
-            ci += 1
-        }
-        let .Some(bi) = pick else { break }
-        let win_rowid = cursors[bi].rowid
+        let .Some(bi) = peek_next_cursor(merge) else { break }
+        let win_rowid = merge.cursors[bi].rowid
         let ids_bytes = (best.len() + pending.len()) * 8u64
         let past_cap = best.len() == cap && win_rowid >= best[cap - 1]
         if past_cap || win_rowid > hi {
             if bound is .Exact { break }
-            let skip_term = cursors[bi].cur_term.clone()
-            let hold = 0u64
-            charge(mut hold, base_retained)?
+            let hold = base_retained
             charge(mut hold, ids_bytes)?
-            charge(mut hold, skip_term.len())?
-            let oi = 0u64
-            while oi < cursors.len() {
-                if !cursors[oi].done &&
-                    (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), skip_term.view_of()) is .Equal) {
-                    step_bounded_cursor(
-                        mut p, sh, mut cursors[oi], bound, pos_mode, .SkipTerm,
-                        hold, mut cursor_bytes, mut tomb_ret, mut d,
-                    )?
-                }
-                oi += 1
-            }
+            advance_matching_cursors(mut p, sh, mut merge, bi, bound, pos_mode, .SkipTerm, hold, mut d)?
             continue
         }
-        let live = cursors[bi].has_pos && win_rowid >= lo
+        let live = merge.cursors[bi].has_pos && win_rowid >= lo
         if live && (col_filter is .Some) {
             let pos_ret = 0u64
-            live = fts_decode_poslist(cursors[bi].poslist.view_of(), col_filter, false, mut pos_ret, mut unused_pos)?
+            live = fts_decode_poslist(merge.cursors[bi].poslist.view_of(), col_filter, false, mut pos_ret, mut unused_pos)?
         }
         if live && preds.len() > 0 {
             live = fts_rowid_matches_preds(win_rowid, preds)
         }
         if live {
-            let (_, used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+            let (_, used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
             charge(mut used, ids_bytes)?
             charge(mut used, 8u64)?
             if bound is .Exact {
@@ -905,29 +1033,12 @@ priv fn lookup_token_bounded(
                 }
             }
         }
-        let win_term = cursors[bi].cur_term.clone()
-        let hold = 0u64
-        charge(mut hold, base_retained)?
+        let hold = base_retained
         charge(mut hold, (best.len() + pending.len()) * 8u64)?
-        charge(mut hold, win_term.len())?
-        step_bounded_cursor(
-            mut p, sh, mut cursors[bi], bound, pos_mode, .Next,
-            hold, mut cursor_bytes, mut tomb_ret, mut d,
-        )?
-        let oi = 0u64
-        while oi < cursors.len() {
-            if oi != bi && !cursors[oi].done && cursors[oi].rowid == win_rowid &&
-                (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), win_term.view_of()) is .Equal) {
-                step_bounded_cursor(
-                    mut p, sh, mut cursors[oi], bound, pos_mode, .Next,
-                    hold, mut cursor_bytes, mut tomb_ret, mut d,
-                )?
-            }
-            oi += 1
-        }
+        advance_matching_cursors(mut p, sh, mut merge, bi, bound, pos_mode, .Next, hold, mut d)?
     }
     if pending.len() > 0 {
-        let (_, end_used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        let (_, end_used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
         charge(mut end_used, (best.len() + pending.len()) * 8u64)?
         merge_pending_ids(mut best, mut pending, cap, end_used)?
     }
