@@ -41,7 +41,7 @@ Researched 2026-12-22 against Blood 0.0.19 (`anomalyco/blood` at `dd1c870d`, rel
 | Log export | `log.otlp` | Sends `std.Log` records over OTLP. `drain_once` sends a batch from a task of ours. `with_worker` has its own, which can go on for 5 s after its end. |
 | Metrics primitives | `metrics` | Prometheus-style counters, gauges, histograms. There is no OTLP metrics exporter, so that one is ours to write. |
 | Terminal UI | `tui`, `terminal` | Has a headless `TestApp`. Needs `allow_ffi`. `tui.run` is the whole loop, and `terminal` restores the screen after signals, a suspension and traps. The rest is in the spec of [1.12](../specs/1.12-tui.md). |
-| JSON-RPC, for MCP | `jsonrpc` | |
+| MCP | `mcp` | Built on `jsonrpc` |
 | gzip, zstd, deflate | `std.compress` | Sentry envelopes and OTLP bodies arrive compressed. `http.decode_content` unpacks with a limit. |
 
 ## What `bsqlite` cannot do that Motel does
