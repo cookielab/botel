@@ -165,6 +165,24 @@ spans, logs and metric points each, all 28 reads took 2,137 ms instead of
 2,279 ms. With 16,000 of each they took the same 277 ms. The largest loss was
 `/api/ai/stats` on the small database, 3%.
 
+The one engine change of 0.0.28 streams the lookup of words in the full-text
+index. We took [only that part](../specs/5.17-fts5-token-lookup.md) on the same
+day. Searches with 160,000 spans and logs each, one core, medians of four
+requests, and the peak of private memory over twelve:
+
+| Search | Before | After | Memory before | Memory after |
+|---|---:|---:|---:|---:|
+| Logs, five common words | 309 ms | 220 ms | 97 MiB | 66 MiB |
+| Logs, one rare and three common words | 171 ms | 109 ms | 113 MiB | 61 MiB |
+| Logs, `session_id` | 79 ms | 48 ms | 86 MiB | 53 MiB |
+| Spans, `db.query select_user` | 66 ms | 44 ms | 44 MiB | 36 MiB |
+| AI calls, four names and words | 199 ms | 152 ms | 91 MiB | 87 MiB |
+| AI calls, one word | 107 ms | 101 ms | 94 MiB | 91 MiB |
+
+With prompts of 5,000 words, `session_id` takes 10 MiB more, 96 instead of 86.
+Upstream's version was no faster for Botel, and its shared budget made
+`user_id` fail in 600,000 short logs that all have it.
+
 ## What is left
 
 - **`EXISTS` for each row of a CTE** reads all matching rows of the inner
@@ -225,6 +243,9 @@ as at the start.
   in the new path and count how many queries fail.
 - **Runs at the same time.** They slow each other down, and two runs on one
   database file fail with `database is locked`, in C too.
+- **Peak RSS counts the database file.** Each connection maps the file, so RSS
+  grows by its size with every reader that a request reaches, up to 1.9 GiB
+  for 560 MB. Compare private memory, `RssAnon`.
 - **A machine that changes its speed.** On an RK3588 the latency of the shared
   cache rises from 16 to 44 ns for seconds at a time, and ingest takes up to
   10% longer. Six runs in turn suggested a loss that didn't exist. A busy
