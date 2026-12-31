@@ -431,3 +431,119 @@ test "schema_exec: Database.exec samples the mapped WAL index without read_at" {
         assert wc_int(mut reader, "SELECT v FROM t WHERE k = 1")? == 99
     }
 }
+
+@derive(Copy)
+priv enum EagerBeginPath { Script, Prepared }
+
+priv fn run_eager_begin(mut db: Database, sql: str, path: EagerBeginPath) needs { std.sys.Fs } fails { Error } {
+    match path {
+        .Script => { let _ = db.exec(sql)? },
+        .Prepared => {
+            let st = db.prepare(sql)?
+            defer { let _ = wc_finish_stmt(move st, mut db) }
+            assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 1
+            assert st.step(mut db)? == .Done
+        },
+    }
+}
+
+priv fn assert_eager_begin_defer_fk(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id)); PRAGMA foreign_keys = ON")?
+    let next_id: i64 = 1
+    for sql in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+        for path in [EagerBeginPath.Script, EagerBeginPath.Prepared] {
+            let id = next_id
+            next_id += 1
+            // Uncontended eager BEGIN keeps defer_foreign_keys for child-before-parent inserts.
+            let _ = db.exec("PRAGMA defer_foreign_keys = ON")?
+            run_eager_begin(mut db, sql, path)?
+            assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 1
+            // Nested eager BEGIN fails without clearing defer_foreign_keys.
+            assert (try db.exec(sql)) is .Err(.Transaction)
+            assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 1
+            let _ = db.exec("INSERT INTO c VALUES ($id, $id)")?
+            let _ = db.exec("INSERT INTO p VALUES ($id)")?
+            let _ = db.exec("COMMIT")?
+            assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 0
+
+            // Unresolved FK fails COMMIT while staying in the transaction; ROLLBACK clears it.
+            let bad = next_id
+            next_id += 1
+            let _ = db.exec("PRAGMA defer_foreign_keys = ON")?
+            run_eager_begin(mut db, sql, path)?
+            let _ = db.exec("INSERT INTO c VALUES ($bad, $bad)")?
+            assert (try db.exec("COMMIT")) is .Err(.Constraint)
+            assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 1
+            let _ = db.exec("ROLLBACK")?
+            assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 0
+        }
+    }
+    // Malformed BEGIN fails at parse time and preserves defer_foreign_keys.
+    let _ = db.exec("PRAGMA defer_foreign_keys = ON")?
+    assert (try db.exec("BEGIN IMMEDIATE bogus")) is .Err(.Sql)
+    assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 1
+    // Other page-reading controls still clear defer_foreign_keys in autocommit.
+    let _ = db.exec("PRAGMA user_version")?
+    assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 0
+    let _ = db.exec("PRAGMA defer_foreign_keys = ON")?
+    let uv = db.prepare("PRAGMA user_version")?
+    defer { let _ = wc_finish_stmt(move uv, mut db) }
+    assert uv.step(mut db)? == .Row
+    assert !db.session.rules.defer_all
+    assert uv.step(mut db)? == .Done
+    assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 0
+}
+
+priv fn assert_eager_begin_contended(mut writer: Database, mut peer: Database) needs { std.sys.Fs } fails { Error } {
+    for sql in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+        let st = writer.prepare(sql)?
+        defer { let _ = wc_finish_stmt(move st, mut writer) }
+
+        let _ = writer.exec("PRAGMA defer_foreign_keys = ON")?
+        let _ = peer.exec("BEGIN IMMEDIATE")?
+        assert (try writer.exec(sql)) is .Err(.Busy)
+        assert !writer.session.rules.defer_all
+        let _ = peer.exec("ROLLBACK")?
+        assert wc_int(mut writer, "PRAGMA defer_foreign_keys")? == 0
+
+        let _ = writer.exec("PRAGMA defer_foreign_keys = ON")?
+        let _ = peer.exec("BEGIN IMMEDIATE")?
+        assert (try st.step(mut writer)) is .Err(.Busy)
+        assert !writer.session.rules.defer_all
+        let _ = peer.exec("ROLLBACK")?
+        let _ = try st.reset(mut writer)
+        assert wc_int(mut writer, "PRAGMA defer_foreign_keys")? == 0
+    }
+}
+
+test "schema_exec: eager BEGIN preserves defer_foreign_keys on success and clears on contention" {
+    provide { std.sys.MemFs } {
+        {
+            let mem = Database.open_memory([], .Exclusive)?
+            defer Database.close(move mem)
+            assert_eager_begin_defer_fk(mut mem)?
+        }
+        {
+            let del_w = Database.open_writer("/del", "/")?
+            defer Database.close(move del_w)
+            let _ = del_w.exec("PRAGMA journal_mode = DELETE")?
+            assert_eager_begin_defer_fk(mut del_w)?
+            if rollback_dynamic_supported() {
+                assert is_rollback_dynamic(del_w.session.pager)
+                let del_peer = Database.open_writer("/del", "/")?
+                defer Database.close(move del_peer)
+                assert_eager_begin_contended(mut del_w, mut del_peer)?
+            }
+        }
+        if shared_wal_supported() {
+            wc_seed("/wal", "/")?
+            let wal_w = Database.open_writer("/wal", "/")?
+            defer Database.close(move wal_w)
+            assert wal_w.session.pager.lease.access is .SharedWriter
+            assert_eager_begin_defer_fk(mut wal_w)?
+            let wal_peer = Database.open_writer("/wal", "/")?
+            defer Database.close(move wal_peer)
+            assert_eager_begin_contended(mut wal_w, mut wal_peer)?
+        }
+    }
+}

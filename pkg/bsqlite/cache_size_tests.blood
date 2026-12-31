@@ -111,3 +111,232 @@ test "seek_layout fails Corrupt instead of trapping on a Ticket past a shrunken 
         assert (try seek_layout(mut db.session.pager.pool, t)) is .Err(.Corrupt)
     }
 }
+
+priv fn count_private_frames(pool: BufferPool) -> u32 {
+    let n = 0u32
+    for i in 0..pool.frames.len() {
+        if pool.frames[i] is .Some(f) && f.tag.version is .Private { n += 1 }
+    }
+    n
+}
+
+priv fn park_hand_on_cold_private(mut pool: BufferPool, clean_heat: Heat) -> bool {
+    let found = false
+    for i in 0..pool.frames.len() {
+        if pool.frames[i] is .Some(f0) {
+            let f = f0
+            if f.tag.version is .Private {
+                f.heat = .Cold
+                if !found {
+                    pool.hand = i.to_u32()
+                    found = true
+                }
+            } else {
+                f.heat = clean_heat
+            }
+            pool.frames[i] = .Some(f)
+        }
+    }
+    found
+}
+
+test "victim prefers clean frames over private frames down to the clean floor" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cs-victim")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        std.sys.Fs.write(path, numbered_pages(64)?)?
+
+        // 8-frame pool: clean_floor = max(1, 8 / 16) = 1.
+        {
+            let p = vt_pager(path, dir, 8)?
+            defer Pager.close(move p)
+            for n in 1..9u32 { let _ = fetch(mut p, pg(n), .Current, .Seek)? }
+            assert p.pool.frames.len() == 8
+            assert p.pool.free == 0
+            assert p.pool.private_count == 0
+
+            begin(mut p, .Explicit)?
+            for n in 2..5u32 { vt_put(mut p, n, 8, b"edit")? }
+            assert p.pool.private_count == 3
+            assert count_private_frames(p.pool) == 3
+            assert p.work.bodies is .None
+
+            // Even with the hand parked on a cold private frame and every clean frame
+            // marked Branch, clean misses evict clean frames instead of spilling.
+            for n in 10..15u32 {
+                assert park_hand_on_cold_private(mut p.pool, .Branch)
+                let _ = fetch(mut p, pg(n), .Current, .Seek)?
+            }
+            assert p.work.bodies is .None
+            assert p.work.body_high == 0
+            assert p.pool.private_count == 3
+            assert count_private_frames(p.pool) == 3
+
+            // Fill remaining 5 clean slots with private frames (3 -> 8) without spilling.
+            for n in 20..25u32 { vt_put(mut p, n, 8, b"more")? }
+            assert p.work.bodies is .None
+            assert p.pool.private_count == 8
+            assert count_private_frames(p.pool) == 8
+
+            // Once all 8 slots are private, the next edit spills a private body.
+            vt_put(mut p, 25, 8, b"over")?
+            assert p.work.bodies is .Some
+            assert p.work.body_high > 0
+            assert p.pool.private_count == count_private_frames(p.pool)
+
+            resize_pool(mut p, 4)?
+            assert p.pool.private_count == count_private_frames(p.pool)
+            abort(mut p)?
+            assert p.pool.private_count == 0
+            assert count_private_frames(p.pool) == 0
+        }
+
+        // 32-frame pool: clean_floor = 32 / 16 = 2 (skips private while <= 30, spills at 31).
+        {
+            let p = vt_pager(path, dir, 32)?
+            defer Pager.close(move p)
+            for n in 1..33u32 { let _ = fetch(mut p, pg(n), .Current, .Seek)? }
+            begin(mut p, .Explicit)?
+            for n in 2..32u32 { vt_put(mut p, n, 8, b"fill")? }
+            assert p.pool.private_count == 30
+            assert p.work.bodies is .None
+
+            assert park_hand_on_cold_private(mut p.pool, .Referenced)
+            let _ = fetch(mut p, pg(40), .Current, .Seek)?
+            assert p.work.bodies is .None
+            assert p.pool.private_count == 30
+
+            // Editing resident clean page 40 reuses its slot, leaving 1 clean frame (< 2).
+            vt_put(mut p, 40, 8, b"edge")?
+            assert p.pool.private_count == 31
+            assert p.work.bodies is .None
+
+            assert park_hand_on_cold_private(mut p.pool, .Referenced)
+            let _ = fetch(mut p, pg(41), .Current, .Seek)?
+            assert p.work.bodies is .Some
+            assert p.pool.private_count == 30
+            assert count_private_frames(p.pool) == 30
+
+            abort(mut p)?
+            assert p.pool.private_count == 0
+        }
+
+        // 32-frame pool at the clean floor (30 private, 2 clean): invalidating and
+        // refilling a private vacancy must not rewind the eviction hand, so
+        // repeated cold seek misses keep rotating across both clean slots.
+        {
+            let p = vt_pager(path, dir, 32)?
+            defer Pager.close(move p)
+            for n in 1..33u32 { let _ = fetch(mut p, pg(n), .Current, .Seek)? }
+            begin(mut p, .Explicit)?
+            for n in 2..32u32 { vt_put(mut p, n, 8, b"fill")? }
+            assert p.pool.private_count == 30
+            assert p.pool.free == 0
+            assert park_hand_on_cold_private(mut p.pool, .Cold)
+
+            let clean: Vec<u32> = []
+            for i in 0..p.pool.frames.len() {
+                if p.pool.frames[i] is .Some(f) && !(f.tag.version is .Private) {
+                    clean.push(i.to_u32())
+                }
+            }
+            assert clean.len() == 2
+            // Pick a private slot immediately past one clean slot so rewinding
+            // `hand` there would always land on the same opposite clean slot.
+            let cand0 = (clean[0] + 1) % 32
+            let priv_idx = if cand0 != clean[1] { cand0 } else { (clean[1] + 1) % 32 }
+            let .Some(pf) = p.pool.frames[priv_idx] else { fail Error.Corrupt }
+            assert pf.tag.version is .Private
+            let ptag = pf.tag
+
+            let evicted: Vec<u32> = []
+            for page_no in 42..45u32 {
+                let saved_hand = p.pool.hand
+                invalidate(mut p.pool, ptag)
+                assert p.pool.hand == saved_hand
+                assert p.pool.free_hint == priv_idx
+                let .Some(free_slot) = vacancy(p.pool) else { fail Error.Corrupt }
+                assert free_slot.raw == priv_idx
+                let stamp = tick(mut p.clock)?
+                let _ = assign_frame(mut p.pool, free_slot, ptag, stamp)?
+                assert p.pool.hand == saved_hand
+                assert p.pool.free == 0
+
+                let hit = fetch(mut p, pg(page_no), .Current, .Seek)?
+                assert hit.slot.raw == clean[0] || hit.slot.raw == clean[1]
+                evicted.push(hit.slot.raw)
+                assert p.pool.private_count == 30
+                assert count_private_frames(p.pool) == 30
+                assert p.work.bodies is .None
+            }
+            assert evicted[0] != evicted[1]
+            assert evicted[1] != evicted[2]
+
+            // retag_bucket_hashed dropping `from` when `to` is already resident
+            // must also update free_hint without rewinding hand. Three misses leave
+            // both cursors away from priv_idx so reverting either write fails here.
+            let saved_hand2 = p.pool.hand
+            assert saved_hand2 != priv_idx
+            assert saved_hand2 != (priv_idx + 1) % 32
+            assert p.pool.free_hint != priv_idx
+            let .Some(c_frame) = p.pool.frames[clean[0]] else { fail Error.Corrupt }
+            let .Some(p_at) = bucket(p.pool, ptag) else { fail Error.Corrupt }
+            let stamp2 = tick(mut p.clock)?
+            assert retag_bucket_hashed(mut p.pool, p_at, c_frame.tag, tag_hash(c_frame.tag), stamp2)?
+            assert p.pool.hand == saved_hand2
+            assert p.pool.free_hint == priv_idx
+            let stamp3 = tick(mut p.clock)?
+            let _ = assign_frame(mut p.pool, FrameId { raw: priv_idx }, ptag, stamp3)?
+            assert p.pool.hand == saved_hand2
+
+            abort(mut p)?
+            assert p.pool.private_count == 0
+        }
+    }
+}
+
+test "batched writes into a full clean cache commit without spilling to scratch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cs-batch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db = Database.open_writer("$dir/db", dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA cache_size = 32; CREATE TABLE t(k INTEGER PRIMARY KEY, pad BLOB)")?
+        let ins = db.prepare("INSERT INTO t(k, pad) VALUES (?1, zeroblob(1024))")?
+        let res = try {
+            let next_k = 1i64
+            for batch in 0..12 {
+                let _ = db.exec("BEGIN")?
+                for _ in 0..16 {
+                    ins.bind(1, .Int(next_k))?
+                    if ins.step(mut db)? != .Done { fail Error.Corrupt }
+                    ins.reset(mut db)?
+                    next_k += 1
+                }
+                let _ = db.exec("COMMIT")?
+                assert db.session.pager.pool.private_count == 0
+                assert count_private_frames(db.session.pager.pool) == 0
+                assert db.session.pager.work.bodies is .None
+                if batch == 5 {
+                    assert connection_int(mut db, "SELECT count(*) FROM t")? == 96
+                }
+            }
+            let _ = db.exec("BEGIN")?
+            for j in 0..16i64 {
+                ins.bind(1, .Int(10_000 + j))?
+                if ins.step(mut db)? != .Done { fail Error.Corrupt }
+                ins.reset(mut db)?
+            }
+            let _ = db.exec("ROLLBACK")?
+        }
+        checked_finish(move ins, mut db)?
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+        assert db.session.pager.pool.frames.len() == 32
+        assert db.session.pager.pool.private_count == 0
+        assert db.session.pager.work.bodies is .None
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 192
+    }
+}

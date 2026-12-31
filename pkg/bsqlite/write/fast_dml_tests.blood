@@ -1127,8 +1127,7 @@ test "fast UPDATE keeps ordinary DML's literal-arena limit on matched and missin
     }? }
 }
 
-/// Create w with n rows and close it: a writer that opens the file admits
-/// it and tracks the kind and score class histograms.
+/// Create unindexed w with n rows and close it.
 priv fn fd_w_seed(path: str, n: i64) needs { std.sys.Fs } fails { Error } {
     let db = Database.open_writer(path, "")?
     defer Database.close(move db)
@@ -1193,6 +1192,14 @@ priv fn fd_w_pair(mode: u64, n: i64) -> FdPair needs { std.sys.Fs } fails { Erro
     let rows: i64 = if mode == 2 { 0 } else { n }
     fd_w_seed("/a", rows)?
     fd_w_seed("/b", rows)?
+    if mode == 4 {
+        // Add a secondary index on untouched val so admission tracks kind and score.
+        for path in ["/a", "/b"] {
+            let setup = Database.open_writer(path, "")?
+            defer Database.close(move setup)
+            let _ = setup.exec("CREATE INDEX ix_val ON w(val)")?
+        }
+    }
     let a = Database.open_writer("/a", "")?
     defer Database.close(move a)
     let b = Database.open_writer("/b", "")?
@@ -1244,8 +1251,8 @@ priv fn fd_w_pair(mode: u64, n: i64) -> FdPair needs { std.sys.Fs } fails { Erro
             }
         }
         // The histograms ordinary DML keeps are the ones the fast rows kept:
-        // both whole, except kind after mode 4's REAL.
-        let whole = if mode == 4 { CLASS_BUCKETS } else { 2 * CLASS_BUCKETS }
+        // unindexed modes track none; mode 4 retains score after REAL retires kind.
+        let whole = if mode == 4 { CLASS_BUCKETS } else { 0u64 }
         if fd_w_classes(a, b, 1)? != whole { fail Error.NotFound }
         let _ = a.exec("COMMIT")?
         let _ = b.exec("COMMIT")?
@@ -1309,7 +1316,7 @@ priv fn fd_p_seeded(id: i64) -> FdRow {
 
 /// Create w (indexed on tag, so integrity_check walks real entries) and d
 /// (no index, so DELETE is fast too), seed both and close: a writer that
-/// opens the file admits it and tracks the kind and score histograms.
+/// opens the file admits it and tracks w's kind and score histograms.
 priv fn fd_p_seed(path: str) needs { std.sys.Fs } fails { Error } {
     let db = Database.open_writer(path, "")?
     defer Database.close(move db)
@@ -1479,8 +1486,8 @@ priv fn fd_p_run_both(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Erro
         for i in 0..notes.len { t.show<str>(notes[i].name, notes[i].value) }
     }
     if run_d is .Err(e) { fail e }
-    // Admission on the first write tracks kind and score of both tables.
-    if fd_w_classes(a, b, 2)? != 4 * CLASS_BUCKETS {
+    // Admission tracks kind and score on indexed w only; unindexed d tracks none.
+    if fd_w_classes(a, b, 2)? != 2 * CLASS_BUCKETS {
         t.show<str>("phase", "classes")
         return false
     }
@@ -1688,7 +1695,7 @@ test "fast UPDATE scans grow, shrink, split and rebalance leaves like ordinary D
         let _ = a.exec("BEGIN")?
         let _ = b.exec("BEGIN")?
         // Equal size, then 4 -> 0, 0 -> 7, 7 -> 127, 127 -> 134, 134 -> 120,
-        // 7 -> 0, 120 -> 0 and 32767 -> 32774 bytes of val; tracked kind and
+        // 7 -> 0, 120 -> 0 and 32767 -> 32774 bytes of val; untracked kind and
         // score through integers and NULL; a no-op and an empty range.
         for sql in ["UPDATE w SET val = val + 7", "UPDATE w SET val = val * 0 WHERE id > 1000", "UPDATE w SET val = val + 7 WHERE id > 1000",
                     "UPDATE w SET val = val + 120 WHERE id > 2000", "UPDATE w SET val = val + 7 WHERE id > 2000 AND kind < 50",
@@ -1705,7 +1712,7 @@ test "fast UPDATE scans grow, shrink, split and rebalance leaves like ordinary D
             let text = std.text.from_utf8_slice(word.view_of()) ?? ""
             assert fd_s_pair(mut a, mut b, "UPDATE w SET txt = ?1 WHERE kind < 9", [OwnedVal.Text(word.clone())], "UPDATE w SET txt = '$text' WHERE kind < 9")?
         }
-        assert fd_w_classes(a, b, 1)? == 2 * CLASS_BUCKETS
+        assert fd_w_classes(a, b, 1)? == 0
         let _ = a.exec("COMMIT")?
         let _ = b.exec("COMMIT")?
         assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || quote(kind) || ':' || quote(score) || ':' || quote(val) || ':' || quote(txt), ',') FROM w")?
@@ -1713,6 +1720,35 @@ test "fast UPDATE scans grow, shrink, split and rebalance leaves like ordinary D
         let x = try { std.sys.Fs.read("/a")? } catch { e => fail Error.Corrupt }
         let y = try { std.sys.Fs.read("/b")? } catch { e => fail Error.Corrupt }
         assert std.slice.cmp<u8>(x.view_of(), y.view_of()) is .Equal
+
+        // With an untouched secondary index, FastUpdateScan keeps kind/score histograms in sync.
+        for path in ["/ia", "/ib"] {
+            fd_w_seed(path, 200)?
+            let setup = Database.open_writer(path, "")?
+            defer Database.close(move setup)
+            let _ = setup.exec("CREATE INDEX ix_txt ON w(txt)")?
+        }
+        let ia = Database.open_writer("/ia", "")?
+        defer Database.close(move ia)
+        let ib = Database.open_writer("/ib", "")?
+        defer Database.close(move ib)
+        let _ = ia.exec("BEGIN")?
+        let _ = ib.exec("BEGIN")?
+        assert fd_w_classes(ia, ib, 1)? == 2 * CLASS_BUCKETS
+        // Unfiltered single-column arithmetic exercises the fd_try_arith1 tracked bailout.
+        for sql in ["UPDATE w SET kind = kind + 1",
+                    "UPDATE w SET kind = kind + 1, score = score * 2 WHERE val IS NOT NULL AND id < 150",
+                    "UPDATE w SET score = NULL WHERE kind = 7"] {
+            assert fd_s_pair(mut ia, mut ib, sql, [], sql)?
+        }
+        assert fd_w_classes(ia, ib, 1)? == 2 * CLASS_BUCKETS
+        assert fd_s_pair(mut ia, mut ib, "UPDATE w SET kind = ?1 WHERE id <= 3", [.Real(1.5)], "UPDATE w SET kind = 1.5 WHERE id <= 3")?
+        assert fd_w_classes(ia, ib, 1)? == CLASS_BUCKETS
+        let _ = ia.exec("COMMIT")?
+        let _ = ib.exec("COMMIT")?
+        assert fd_same(mut ia, mut ib, "SELECT group_concat(id || ':' || quote(kind) || ':' || quote(score), ',') FROM w")?
+        assert fd_ok(mut ia)?
+        assert fd_ok(mut ib)?
     }
 }
 
@@ -2122,6 +2158,7 @@ priv fn fd_bs_err_tag(e: Error) -> u8 {
         .Mismatch => 25,
         .Transaction => 26,
         .Interrupted => 9,
+        .UnseededRandom => 27,
     }
 }
 
@@ -2834,7 +2871,7 @@ test "fast WrInsert and Upsert direct edge paths, no-op mutation, arith overflow
 
 test "fast WrInsert and Upsert preserve tracked class histograms like fast_paths=0" {
     provide { std.sys.MemFs } {
-        let ddl = "CREATE TABLE w(id INTEGER PRIMARY KEY, kind INT, score INT); CREATE TABLE uq(k TEXT PRIMARY KEY, kind INT, score INT); CREATE TABLE wr(k TEXT PRIMARY KEY, kind INT, score INT) WITHOUT ROWID"
+        let ddl = "CREATE TABLE w(id INTEGER PRIMARY KEY, kind INT, score INT); CREATE TABLE uq(k TEXT PRIMARY KEY, kind INT, score INT); CREATE TABLE wr(k TEXT PRIMARY KEY, kind INT, score INT) WITHOUT ROWID; CREATE INDEX ix_wr_k ON wr(k)"
         for path in ["/ha", "/hb"] {
             let db = Database.open_writer(path, "")?
             defer Database.close(move db)
@@ -2852,7 +2889,8 @@ test "fast WrInsert and Upsert preserve tracked class histograms like fast_paths
         let b = Database.open_writer("/hb", "")?
         defer Database.close(move b)
         let _ = a.exec("BEGIN")?; let _ = b.exec("BEGIN")?
-        assert fd_w_classes(a, b, 3)? == 6 * CLASS_BUCKETS
+        // uq (autoindex) and wr (ix_wr_k) have secondary indexes; w is unindexed.
+        assert fd_w_classes(a, b, 3)? == 4 * CLASS_BUCKETS
         // Certify uq unique secondary index before fast execution.
         a.session.pager.fast_paths = false
         b.session.pager.fast_paths = false
@@ -2880,10 +2918,12 @@ test "fast WrInsert and Upsert preserve tracked class histograms like fast_paths
         let q_wr = "INSERT INTO wr VALUES(?1, ?2, ?3) ON CONFLICT(k) DO UPDATE SET kind = excluded.kind, score = score + excluded.score"
         assert fd_try_one(mut a, q_wr, [.Text(fd_bytes("k3")), .Null, .Int(20)])?
         let _ = b.exec("INSERT INTO wr VALUES('k3', NULL, 20) ON CONFLICT(k) DO UPDATE SET kind = excluded.kind, score = score + excluded.score")?
-        assert fd_w_classes(a, b, 3)? == 6 * CLASS_BUCKETS
-        // Writing a REAL value retires that column's histogram identically on both connections.
+        assert fd_w_classes(a, b, 3)? == 4 * CLASS_BUCKETS
+        // Writing a REAL value retires wr.kind and uq.kind identically on both connections.
         fd_pair_one(mut a, mut b, q_wr, [.Text(fd_bytes("k4")), .Real(1.5), .Int(1)])?
-        assert fd_w_classes(a, b, 3)? == 5 * CLASS_BUCKETS
+        assert fd_w_classes(a, b, 3)? == 3 * CLASS_BUCKETS
+        fd_pair_one(mut a, mut b, q_u, [.Text(fd_bytes("k4")), .Real(1.5), .Int(1)])?
+        assert fd_w_classes(a, b, 3)? == 2 * CLASS_BUCKETS
         let _ = a.exec("COMMIT")?; let _ = b.exec("COMMIT")?
         assert fd_ok(mut a)? && fd_ok(mut b)?
     }
@@ -3997,7 +4037,7 @@ test "seek_page and kp_slot boundary guards, 4..7 and 8..16 fast paths, and fd_f
 // - seek_page_text_bin_4_7 branchless cmov parity & duplicates
 // - seek_page_int_eq_arity1 ASC/DESC hit/miss/end/bailout & bounds
 // - record_prefix_fast parity & exact error propagation
-// - mu_account_ints and fast_append_ints end-to-end & bailouts
+// - fast_append_ints facts promotion and end-to-end & bailouts
 // - fd_find_adj_index_cell & fast_update_checked in-place unique index updates (and fallback parity)
 // - CachedJoinSteps 2-slot cached_alt, fk==5 BETWEEN point, empty-range .Done
 
@@ -4080,21 +4120,21 @@ priv fn w10_make_plan(count: u64, need: u64, fields: [PointField; 8]) -> FastPoi
 
 priv fn w10_query_digest(mut db: Database, sql: str, params: [OwnedVal]) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
     let res = db.query_params(sql, params)?
-    let h = 0xcbf2_9ce4_8422_2325u64
+    let h = std.hash.FNV_BASIS
     let n = res.rows.len()
     for r in res.rows {
         for v in r.vals {
             match v {
-                .Null => h = (h ^ 1u64).wrapping_mul(0x100_0000_01b3u64),
-                .Int(i) => h = (h ^ 2u64 ^ i.to_u64()).wrapping_mul(0x100_0000_01b3u64),
-                .Real(x) => h = (h ^ 3u64 ^ x.to_bits()).wrapping_mul(0x100_0000_01b3u64),
+                .Null => h = (h ^ 1u64).wrapping_mul(std.hash.FNV_PRIME),
+                .Int(i) => h = (h ^ 2u64 ^ i.to_u64()).wrapping_mul(std.hash.FNV_PRIME),
+                .Real(x) => h = (h ^ 3u64 ^ x.to_bits()).wrapping_mul(std.hash.FNV_PRIME),
                 .Text(b) => {
-                    h = (h ^ 4u64).wrapping_mul(0x100_0000_01b3u64)
-                    for byte in b.view_of() { h = (h ^ byte.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+                    h = (h ^ 4u64).wrapping_mul(std.hash.FNV_PRIME)
+                    h = std.hash.fnv1a_from(h, b.view_of())
                 }
                 .Blob(b) => {
-                    h = (h ^ 5u64).wrapping_mul(0x100_0000_01b3u64)
-                    for byte in b.view_of() { h = (h ^ byte.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+                    h = (h ^ 5u64).wrapping_mul(std.hash.FNV_PRIME)
+                    h = std.hash.fnv1a_from(h, b.view_of())
                 }
             }
         }
@@ -4117,7 +4157,7 @@ priv fn w10_stmt_join_digest(st: u64, lo: i64, hi: i64, use_null_lo: bool) -> (u
         assert rc == ABI_ROW
         let a = w9_col_i64(st, 0)?
         let b = w9_col_i64(st, 1)?
-        let rh = w9_mix(w9_mix(0xcbf2_9ce4_8422_2325u64, a), b)
+        let rh = w9_mix(w9_mix(std.hash.FNV_BASIS, a), b)
         sum = sum.wrapping_add(rh)
         n += 1u64
     }
@@ -4444,26 +4484,63 @@ test "record_prefix_fast matches SerialCursor on valid records, clears stale out
     assert try { let _ = record_prefix(b"\x02\x09\x00", 3u64, 1u64, mut types, mut offs)?; false } catch { e => e is .Corrupt }
 }
 
-test "mu_account_ints guards and fast_append_ints match SQL semantics" {
-    // 1. mu_account_ints transitions .Unavailable -> .Active([]) and handles saturation/OOB.
-    let ev = Evidence { coverage: [], committed: [], current: .Unavailable }
-    let vs = [10i64, 20i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
-    mu_account_ints(mut ev, TableId { raw: 0u32 }, vs, 9u64)
-    assert ev.current is .Unavailable
-    mu_account_ints(mut ev, TableId { raw: 0u32 }, vs, 2u64)
-    assert ev.current is .Active
-    let buckets = Vec.filled(CLASS_BUCKETS, 0u16)
-    buckets[20] = 65534u16
-    let cls: Vec<WorkClass> = [WorkClass {
-        table: TableId { raw: 0u32 }, column: ColumnId { raw: 1u32 },
-        state: .Owned(.Ready(move buckets)),
-    }]
-    ev.current = .Active(move cls)
-    mu_account_ints(mut ev, TableId { raw: 0u32 }, vs, 2u64)
-    mu_account_ints(mut ev, TableId { raw: 0u32 }, vs, 2u64)
-    match ev.current {
-        .Active(cs) => assert cs[0].state is .Owned(.Unavailable),
-        _ => assert false,
+test "fast_append_ints promotes facts and matches SQL semantics" {
+    // 1. Unindexed fast_append_ints leaves an indexed sibling's histogram intact and
+    //    promotes .Unavailable -> .Active([]) after an in-transaction DROP INDEX.
+    provide { std.sys.MemFs } {
+        {
+            let setup = Database.open_writer("/w10_ev", "")?
+            defer Database.close(move setup)
+            let _ = setup.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, kind INT, score INT); CREATE TABLE sib(id INTEGER PRIMARY KEY, kind INT, score INT); CREATE INDEX ix_sib ON sib(score); INSERT INTO u VALUES(1, 1, 1); INSERT INTO sib VALUES(1, 5, 10)")?
+        }
+        let db = Database.open_writer("/w10_ev", "")?
+        defer Database.close(move db)
+        let _ = db.exec("BEGIN")?
+        let st = db.prepare("INSERT INTO u VALUES(?1, ?2, ?3)")?
+        let r1 = try {
+            let .Some(.Insert(fi)) = st.plan.fast else { fail Error.Unsupported }
+            let .Some(found) = fi.int_shape else { fail Error.Unsupported }
+            fd_bind_all(mut st, [.Int(2), .Int(5), .Int(10)])?
+            assert fd_try(mut st, mut db)?
+            found
+        }
+        checked_finish(move st, mut db)?
+        let shape = match r1 { .Ok(v) => v, .Err(e) => fail e }
+        let .Some(mark) = db.session.insert.mark else { fail Error.Corrupt }
+        assert mark.table.raw == 0
+        assert fast_append_ints(mut db.session, mark.table, mark.epoch, shape, .None, [.Int(10), .Int(5), .Int(10)])? is .Done
+        assert fast_append_ints(mut db.session, mark.table, mark.epoch, shape, .None, [.Int(5), .Int(5), .Int(10)])? is .Done
+        assert db.session.facts.current is .Same
+        assert class_bound(db.session.facts, TableId { raw: 0 }, ColumnId { raw: 1 }, 5) is .None
+        assert class_bound(db.session.facts, TableId { raw: 1 }, ColumnId { raw: 1 }, 5) == .Some(1)
+        assert class_bound(db.session.facts, TableId { raw: 1 }, ColumnId { raw: 2 }, 10) == .Some(1)
+        let _ = db.exec("CREATE INDEX ix_u ON u(score); DROP INDEX ix_u")?
+        assert db.session.facts.current is .Unavailable
+        // An ignored duplicate seeds the right-edge mark without promoting .Unavailable.
+        assert fd_try_one(mut db, "INSERT OR IGNORE INTO u VALUES(?1, ?2, ?3)", [.Int(1), .Int(1), .Int(1)])?
+        assert db.session.facts.current is .Unavailable
+        let .Some(m2) = db.session.insert.mark else { fail Error.Corrupt }
+        let st2 = db.prepare("INSERT INTO u VALUES(?1, ?2, ?3)")?
+        let r2 = try {
+            let .Some(.Insert(fi)) = st2.plan.fast else { fail Error.Unsupported }
+            let .Some(found) = fi.int_shape else { fail Error.Unsupported }
+            found
+        }
+        checked_finish(move st2, mut db)?
+        let sh2 = match r2 { .Ok(v) => v, .Err(e) => fail e }
+        assert fast_append_ints(mut db.session, m2.table, m2.epoch, sh2, .None, [.Int(20), .Int(5), .Int(10)])? is .Done
+        match db.session.facts.current { .Active(cs) => assert cs.len() == 0, _ => assert false }
+        // In-tree fast_append_ints branch also promotes .Unavailable -> .Active([]).
+        let _ = std.mem.replace(mut db.session.facts.current, .Unavailable)
+        assert fast_append_ints(mut db.session, m2.table, m2.epoch, sh2, .None, [.Int(15), .Int(5), .Int(10)])? is .Done
+        match db.session.facts.current { .Active(cs) => assert cs.len() == 0, _ => assert false }
+        // Multi-row mu_insert simple right-edge branch promotes .Unavailable -> .Active([]).
+        let _ = db.exec("DROP INDEX ix_sib")?
+        assert db.session.facts.current is .Unavailable
+        let _ = db.exec("INSERT INTO u VALUES(30, 1, 2), (31, 1, 2)")?
+        match db.session.facts.current { .Active(cs) => assert cs.len() == 0, _ => assert false }
+        let _ = db.exec("COMMIT")?
+        assert fd_ok(mut db)?
     }
 
     // 2. End-to-end fast_append_ints across page splits, wide ints, out-of-order, NULL, TEXT/REAL, STRICT.
@@ -4789,7 +4866,7 @@ test "cached join cached_alt, fk==5 BETWEEN point, and empty-range exit" {
             let sql = b"SELECT t1.a, t3.a FROM t1, t2, t3 WHERE t1.a=t2.b AND t2.a=t3.b AND t3.a BETWEEN ?1 AND ?2"
             let st = api_prepare(db, sql)?
             let acc_n = 0u64
-            let acc_h = 0xcbf2_9ce4_8422_2325u64
+            let acc_h = std.hash.FNV_BASIS
             // Autocommit: alternate point (fk==5 -> cached), empty past end (cached_alt + scan_rowid_outer_fast .Done),
             // empty before start, inverted empty, gap/hit range (3rd shape -> discard), and NULL bound.
             for r in 0..6i64 {
@@ -6377,8 +6454,8 @@ test "open_memory keep_main commit retires read-ahead window and handles savepoi
     }
 }
 
-priv fn fdt_dirty_count(p: Pager) -> u64 {
-    let n = 0u64
+priv fn fdt_dirty_count(p: Pager) -> u32 {
+    let n = 0u32
     for slot in p.pool.frames {
         if slot is .Some(f) && f.memory_dirty { n += 1 }
     }
@@ -6655,7 +6732,7 @@ test "open_memory inline 12-byte page-1 header patch matches encode_head, guards
     }
 }
 
-test "open_memory lazy memory_dirty flushes on resize_pool, fork_frame steal, read_run, export_volume, VACUUM, and preserves rollback" {
+test "open_memory memory_dirty flushes (resize, fork_frame_mode, read, export, VACUUM, rollback)" {
     provide { std.sys.MemFs } {
         let db = Database.open_memory([], .Exclusive)?
         defer Database.close(move db)
@@ -6770,7 +6847,7 @@ test "open_memory lazy memory_dirty flushes on resize_pool, fork_frame steal, re
         assert fd_ok(mut rdr_vac)?
     }
 
-    // fork_frame steal-at-capacity flushes a memory_dirty .Main frame before stealing its slot.
+    // fork_frame_mode steal at capacity flushes a memory_dirty .Main frame before stealing it.
     provide { std.sys.MemFs } {
         let d = Database.open_memory([], .Exclusive)?
         defer Database.close(move d)

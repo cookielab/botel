@@ -240,10 +240,6 @@ priv fn eval_unicode(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.
     Val.Int(sqlite_utf8_read(s, 0).0.to_i64())
 }
 
-priv fn random_word(seed: u64) -> u64 {
-    std.rand.splitmix_mix(seed.wrapping_add(std.rand.SPLITMIX_GAMMA))
-}
-
 priv fn eval_core(q: Query, row: RowView, f: CoreFn, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     match f {
         .Substr => return eval_substr(q, row, args, mut tmp)?,
@@ -273,10 +269,7 @@ priv fn eval_core(q: Query, row: RowView, f: CoreFn, args: [ExprId], mut tmp: st
         .TotalChanges => return Val.Int(row.sql.total_changes),
         .LastInsertRowid => return Val.Int(row.sql.last_insert_rowid),
         .SqliteVersion => return computed(b"3.55.0", true, mut tmp)?,
-        .Random => {
-            let seed: u64 = clock_mono_ns() ^ clock_wall_ns().to_u64().wrapping_mul(0x9e3779b97f4a7c15)
-            return Val.Int(random_word(seed).to_i64())
-        }
+        .Random => return Val.Int(rng_next_i64(row.sql.rng)?),
         .RandomBlob => {
             let nval: Val = arg_at(q, row, args, 0, mut tmp)?
             let nbuf: Buf = row.buf(q, tmp)
@@ -285,29 +278,7 @@ priv fn eval_core(q: Query, row: RowView, f: CoreFn, args: [ExprId], mut tmp: st
             let count: u64 = mut_n.to_u64()
             let at: u64 = tmp.len()
             check_tmp_fit(at, count)?
-            let seed: u64 = clock_mono_ns() ^ clock_wall_ns().to_u64().wrapping_mul(0x9e3779b97f4a7c15)
-            let _: u64 = tmp.write_spare(count, |mut sw: std.bytes.SpareWriter| -> () {
-                let k: u64 = 0u64
-                while k + 8u64 <= count {
-                    seed = seed.wrapping_add(std.rand.SPLITMIX_GAMMA)
-                    let w: u64 = std.rand.splitmix_mix(seed)
-                    sw.push((w >> 56u64).to_u8())
-                    sw.push((w >> 48u64).to_u8())
-                    sw.push((w >> 40u64).to_u8())
-                    sw.push((w >> 32u64).to_u8())
-                    sw.push((w >> 24u64).to_u8())
-                    sw.push((w >> 16u64).to_u8())
-                    sw.push((w >> 8u64).to_u8())
-                    sw.push(w.to_u8())
-                    k += 8u64
-                }
-                if k < count {
-                    seed = seed.wrapping_add(std.rand.SPLITMIX_GAMMA)
-                    let w: u64 = std.rand.splitmix_mix(seed)
-                    let rem: u64 = count - k
-                    for j in 0u64..rem { sw.push((w >> ((7u64 - j) * 8u64)).to_u8()) }
-                }
-            })
+            rng_append_bytes(row.sql.rng, count, mut tmp)?
             return byte_value(false, at.to_u32(), count.to_u32(), .Computed)
         }
         .Soundex => return eval_soundex(q, row, args, mut tmp)?,
@@ -736,6 +707,17 @@ priv fn printf_real(v: Val, buf: Buf) -> f64 {
     real_of(numeric(v, buf))
 }
 
+priv fn parse_format_uint(fmt: [u8], mut i: u64) -> u64 fails { Error } {
+    let val: u64 = 0
+    while i < fmt.len() && is_digit(fmt[i]) {
+        let d: u64 = (fmt[i] - '0').to_u64()
+        if val > (MAX_BUFFERED_RECORD - d) / 10 { fail Error.ResourceLimit }
+        val = val * 10 + d
+        i += 1
+    }
+    val
+}
+
 priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     let fval: Val = arg_at(q, row, args, 0, mut tmp)?
     if fval is .Null { return Val.Null }
@@ -784,24 +766,13 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
             argi += 1
             let wb: Buf = row.buf(q, tmp)
             let w: i64 = integer_value(wv, wb)
-            if w < 0 {
-                left = true
-                if w == std.i64.MIN { fail Error.ResourceLimit }
-                let mag: u64 = (0 - w).to_u64()
-                if mag > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
-                width = mag
-            } else {
-                let mag: u64 = w.to_u64()
-                if mag > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
-                width = mag
-            }
+            if w == std.i64.MIN { fail Error.ResourceLimit }
+            if w < 0 { left = true }
+            let mag: u64 = if w < 0 { (0 - w).to_u64() } else { w.to_u64() }
+            if mag > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+            width = mag
         } else {
-            while i < fmt.len() && is_digit(fmt[i]) {
-                let d: u64 = (fmt[i] - '0').to_u64()
-                if width > (MAX_BUFFERED_RECORD - d) / 10 { fail Error.ResourceLimit }
-                width = width * 10 + d
-                i += 1
-            }
+            width = parse_format_uint(fmt, mut i)?
         }
         let has_prec: bool = false
         let prec: u64 = 0
@@ -822,12 +793,7 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
                     prec = mag
                 }
             } else {
-                while i < fmt.len() && is_digit(fmt[i]) {
-                    let d: u64 = (fmt[i] - '0').to_u64()
-                    if prec > (MAX_BUFFERED_RECORD - d) / 10 { fail Error.ResourceLimit }
-                    prec = prec * 10 + d
-                    i += 1
-                }
+                prec = parse_format_uint(fmt, mut i)?
             }
         }
         if i < fmt.len() && fmt[i] == 'l' {

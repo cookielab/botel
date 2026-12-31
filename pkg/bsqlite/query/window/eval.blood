@@ -66,7 +66,8 @@ priv fn charge_tracked(mut retained: u64, mut bucket: u64, n: u64) fails { Error
 priv fn win_rebase_val(v: Val, buf: Buf, base: u64, mut bytes: std.bytes.Bytes, mut retained: u64) -> Val fails { Error } {
     match v {
         .Null | .Int | .Real | .LitText | .LitBlob => v,
-        .Text | .AggText | .JsonText => {
+        .LitJsonText { off, len } => Val.LitText { off, len },
+        .Text | .JsonText | .AggText | .AggJsonText => {
             let s: [u8] = val_bytes(v, buf)
             charge(mut retained, s.len)?
             check_u32_add(bytes.len(), s.len)?

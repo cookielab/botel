@@ -28,10 +28,6 @@ priv fn prepare_owned_next_in(mut db: Database, move sql: str, mut tail: u64, mo
     .Some(move st)
 }
 
-priv fn prepare_owned_next(mut db: Database, move sql: str, mut tail: u64) -> Option<Statement> needs { std.sys.Fs } fails { Error } {
-    prepare_owned_next_in(mut db, move sql, mut tail, .Normal)?
-}
-
 pub fn Database.prepare(mut db: Database, sql: str) -> Statement needs { std.sys.Fs } fails { Error } {
     prepare_owned(mut db, sql.clone())?
 }
@@ -224,7 +220,6 @@ priv fn plan_allowed_while_active(plan: PreparedSql, access: ActiveAccess) -> bo
 /// Fast-path reader entry when the connection is already known idle.
 @inline
 priv fn enter_reader_unchecked(mut db: Database, mut st: Statement) {
-    db.active_readers = 1
     db.session.active_readers = 1
     db.active_serial = st.serial
     st.active_kind = .Reader
@@ -233,15 +228,13 @@ priv fn enter_reader_unchecked(mut db: Database, mut st: Statement) {
 @inline
 priv fn enter_activity(mut db: Database, mut st: Statement, kind: ActiveKind) {
     if kind == .Writer {
-        db.active_writer = st.serial
         db.session.active_writer = st.serial
         db.active_serial = st.serial
         st.active_kind = .Writer
         return
     }
-    db.active_readers += 1
-    db.session.active_readers = db.active_readers
-    if db.active_writer == 0 && db.active_serial == 0 { db.active_serial = st.serial }
+    db.session.active_readers += 1
+    if db.session.active_writer == 0 && db.active_serial == 0 { db.active_serial = st.serial }
     st.active_kind = .Reader
 }
 
@@ -252,24 +245,22 @@ priv fn leave_activity(mut db: Database, mut st: Statement) {
     match st.active_kind {
         .None => return,
         .Writer => {
-            if db.active_writer == st.serial {
-                db.active_writer = 0
+            if db.session.active_writer == st.serial {
                 db.session.active_writer = 0
             }
             st.active_kind = .None
-            if db.active_writer == 0 {
-                db.active_serial = if db.active_readers != 0 { 1 } else { 0 }
+            if db.session.active_writer == 0 {
+                db.active_serial = if db.session.active_readers != 0 { 1 } else { 0 }
             }
         }
         .Reader => {
-            if db.active_readers > 0 {
-                db.active_readers -= 1
-                db.session.active_readers = db.active_readers
+            if db.session.active_readers > 0 {
+                db.session.active_readers -= 1
             }
             st.active_kind = .None
-            if db.active_writer != 0 {
-                db.active_serial = db.active_writer
-            } else if db.active_readers == 0 {
+            if db.session.active_writer != 0 {
+                db.active_serial = db.session.active_writer
+            } else if db.session.active_readers == 0 {
                 db.active_serial = 0
             } else if db.active_serial == st.serial {
                 db.active_serial = 1
@@ -635,10 +626,11 @@ priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, skip
                 return .Row
             }
             let out = Output { buf: std.bytes.Bytes.new(), destination: .Typed }
-            if st.plan.page_access { end_read_rules(mut s) }
             errdefer { if s.reading.len() != 0 { s.reading.clear() } }
             stamp_sql_clock(mut s.pager)
-            control(mut s, op.clone(), false, mut out)?
+            let ran = try control(mut s, op.clone(), false, mut out)
+            if st.plan.page_access { end_read_rules(mut s) }
+            if ran is .Err(e) { fail e }
             if s.reading.len() != 0 {
                 st.reading = std.mem.replace(mut s.reading, [])
                 return resume_read_in(mut s, mut st.reading, mut st.cells)?
@@ -654,14 +646,16 @@ priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, skip
                 start_read(mut s, prog, st.values.view_of(), st.plan.fragments.view_of())?
                 st.reading = std.mem.replace(mut s.reading, [])
             } else {
-                if !skip_fast_dml && s.pager.fast_paths && st.plan.fast is .Some(fast) {
+                if !skip_fast_dml && s.pager.fast_paths && in_transaction(s.pager) && st.plan.fast is .Some(fast) {
                     if is_rollback_dynamic(s.pager) && writer_access(s.pager.lease.access) &&
-                        !(s.pager.main_lock is .Exclusive) && s.pager.files.main is .Some && in_transaction(s.pager) {
+                        !(s.pager.main_lock is .Exclusive) && s.pager.files.main is .Some {
                         upgrade_rollback_write_lock(mut s.pager)?
                     }
                     if fast_dml(mut s, fast, prog, st.values.view_of())? { return .Done }
                 }
-                start_change(mut s, prog, st.values.view_of(), st.plan.fragments.view_of(), st.plan.fast)?
+                if start_change(mut s, prog, st.values.view_of(), st.plan.fragments.view_of(), st.plan.fast)? is .Done {
+                    return .Done
+                }
             }
         }
     }
@@ -702,7 +696,9 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
         s.pager.stepped = false
     }
     let pre_locked = false
+    let settle_read_rules = false
     defer {
+        if settle_read_rules { end_read_rules(mut s) }
         if s.pager.phase is .Poisoned { release_tx_locks(mut s.pager) }
         else if pre_locked && !in_transaction(s.pager) { release_session_locks(mut s) }
     }
@@ -744,11 +740,15 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
                 s.pager.lease.access is .SharedWriter {
                 if eager_begin {
                     ss_page_access(mut s)
-                    end_read_rules(mut s)
+                    settle_read_rules = true
                 }
                 acquire_wal_write_lock(mut s.pager)?
                 pre_locked = true
             } else if eager_rb && is_rollback_dynamic(s.pager) && writer_access(s.pager.lease.access) && s.pager.files.main is .Some {
+                if eager_begin {
+                    ss_page_access(mut s)
+                    settle_read_rules = true
+                }
                 ensure_rollback_write_in(mut s, maps)?
                 pre_locked = true
             }
@@ -800,7 +800,7 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
                 }
             }
         }
-        fresh_catalog(mut s)?
+        if !catalog_current(s) { fresh_catalog(mut s)? }
         if !(st.plan.body is .Command) && !st.plan.writes { fts_flush(mut s)? }
         if st.plan.page_access { ss_page_access(mut s) }
         if s.pager.fast_paths && st.plan.body is .Single(fast) {
@@ -820,15 +820,35 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
         if was_pull_read {
             if st.cells.len() != st.column_count().to_u64() { fail Error.Corrupt }
         } else {
-            let width = if st.state is .BoundRow | .SingleRow { 1u64 } else { st.cells.len() }
-            if width != st.column_count().to_u64() { fail Error.Corrupt }
-            if st.state is .Ready {
-                st.state = .Pull
-                st.clock = .Some(save_sql_clock(s.pager))
-            }
+            park_first_row(s, mut st)?
         }
     }
     result
+}
+
+/// Validate a freshly produced first row's width and park a .Ready statement
+/// on .Pull with its SQL clock snapshot.
+@inline
+priv fn park_first_row(s: Session, mut st: Statement) fails { Error } {
+    let width = if st.state is .BoundRow | .SingleRow { 1u64 } else { st.cells.len() }
+    if width != st.column_count().to_u64() { fail Error.Corrupt }
+    if st.state is .Ready {
+        st.state = .Pull
+        st.clock = .Some(save_sql_clock(s.pager))
+    }
+}
+
+/// Release any active cursor and clear per-row state when a step ends or fails.
+@inline
+priv fn clear_finished_stmt(mut s: Session, mut st: Statement) {
+    if !(st.state is .SingleRow | .BoundRow) &&
+        (st.reading.len() != 0 || s.frame_owner == st.serial || st.frame.len() == 1) {
+        stop_stmt_read(mut s, mut st)
+    }
+    if st.state is .SingleRow { clear_owned_val(mut st.single) }
+    if st.cells.len() != 0 { st.cells.clear() }
+    st.clock = .None
+    st.eager_done = false
 }
 
 @inline
@@ -886,7 +906,6 @@ priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) 
         if !st.plan.writes && !(st.plan.body is .Command) &&
             !in_transaction(db.session.pager) && active_access(db.session) is .Idle &&
             rollback_deferred_lease_check(db.session.pager) {
-            if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
             if db.session.pager.files.main is .None { fail Error.Io }
         } else {
             if (st.plan.writes || st.plan.body is .Command) && writer_access(db.session.pager.lease.access) && pinned_rollback_read(db.session.pager) {
@@ -895,7 +914,7 @@ priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) 
             step_idle(mut db, st.plan)?
         }
         if plan_is_writer(st.plan) { .Writer } else {
-            if db.active_readers == std.u32.MAX { fail Error.ResourceLimit }
+            if db.session.active_readers == std.u32.MAX { fail Error.ResourceLimit }
             .Reader
         }
     } else {
@@ -916,14 +935,7 @@ priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) 
         clear_pager_err(mut db.session.pager)
         return .Row
     }
-    if !(st.state is .SingleRow | .BoundRow) &&
-        (st.reading.len() != 0 || db.session.frame_owner == st.serial || st.frame.len() == 1) {
-        stop_stmt_read(mut db.session, mut st)
-    }
-    if st.state is .SingleRow { st.single = .Null }
-    if st.cells.len() != 0 { st.cells.clear() }
-    st.clock = .None
-    st.eager_done = false
+    clear_finished_stmt(mut db.session, mut st)
     if !was_ready { leave_activity(mut db, mut st) }
     if result is .Err(e) {
         let ext = if e is .Constraint { db.session.pager.err_ext } else { 0i32 }

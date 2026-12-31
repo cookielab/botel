@@ -2,9 +2,9 @@
 Package {
     name: "bsqlite.cabi"
     src: "."
-    caps: [.Clock, .Fs, .Stdio]
+    caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
-        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     ffi: Ffi { symbols: ["bsqlite_*"] }
 }

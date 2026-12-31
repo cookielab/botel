@@ -283,6 +283,10 @@ priv fn start_read(mut s: Session, prog: Program, values: [OwnedVal], fragments:
     // hand: a private expression arena while binding resolves names and
     // specializes comparisons. The parsed plan never sees execution values.
     let q = src.clone()
+    if q.bounds.len() > 0 {
+        stamp_sql_clock(mut s.pager)
+        q.sql = live_sql(s.pager)
+    }
     resolve_operands(mut q, values)?
     let env = Scope { tables: [], retained: 0, statements: 0, params: values, pass: .Execute(fragments), hash_key: s.hash_key }
     let rel = relation()
@@ -330,10 +334,12 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
         }
     }
     defer { restore_join_plan(mut jp) }
+    stamp_sql_clock(mut s.pager)
+    let live: SqlState = live_sql(s.pager)
+    jp.query.sql = live
     if jp.query.operands.len() > 0 || jp.query.bounds.len() > 0 {
         resolve_operands_unfolded(mut jp.query, values)?
     }
-    stamp_sql_clock(mut s.pager)
     if jp.query.bad_limit is .Some(at) { fail Error.Sql { at } }
     if jp.query.limit == .Some(0) {
         if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
@@ -341,8 +347,6 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
         ss_page_access(mut s)
         return
     }
-    let live: SqlState = live_sql(s.pager)
-    jp.query.sql = live
     jp.tuple.sql = live
     jp.tuple.steps = 0
     for i in 0..n {
@@ -415,30 +419,14 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
 
 /// Whether an expression can reach an operand. Unknown forms count as yes.
 priv fn mentions_operand(q: Query, e: ExprId) -> bool {
-    match q.exprs[e.raw].kind {
-        .Extension(_) => true,
-        .Lit(_) | .Truth(_) | .Col(_) | .Rowid | .CmpCol(_) | .Star => false,
-        .Neg(x) | .Not(x) | .Alias(x) | .Positive(x) => mentions_operand(q, x),
-        .Bin(b) => mentions_operand(q, b.lhs) || mentions_operand(q, b.rhs),
-        .And(a, b) | .Or(a, b) => mentions_operand(q, a) || mentions_operand(q, b),
-        .IsNull(x) => mentions_operand(q, x.operand),
-        .Between(x) => mentions_operand(q, x.operand) || mentions_operand(q, x.lo) || mentions_operand(q, x.hi),
-        .Like(x) => {
-            if mentions_operand(q, x.operand) || mentions_operand(q, x.pattern) { return true }
-            if x.escape is .Some(esc) { return mentions_operand(q, esc) }
-            false
-        }
-        .InList(x) => {
-            if mentions_operand(q, x.operand) { return true }
-            for k in 0..x.count.to_u64() { if mentions_operand(q, q.args[x.first.to_u64() + k]) { return true } }
-            false
-        }
-        .Call(x) => {
-            for k in 0..x.count.to_u64() { if mentions_operand(q, q.args[x.first.to_u64() + k]) { return true } }
-            false
-        }
-        _ => true,
+    let kind = q.exprs[e.raw].kind
+    if kind is .Lit(_) | .Truth(_) | .Col(_) | .Rowid | .CmpCol(_) | .Star { return false }
+    let .Some(ch) = expr_std_children(kind) else { return true }
+    let args = q.args.view_of()
+    for i in 0..expr_children_len(ch) {
+        if mentions_operand(q, expr_child_at(ch, args, i)) { return true }
     }
+    false
 }
 
 /// `rowid op operand` in either order for a `rowid_op`, before any coercion:
@@ -742,7 +730,7 @@ priv fn session_frame(mut frame: Vec<ReadCursor>, source: ScanSpec, cap: u64) {
 /// Stepped readers validate at delivery; writers also check before reading.
 @inline
 priv fn plan_rules(mut s: Session, root: u32) needs { std.sys.Fs } fails { Error } {
-    if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
+    if !(s.pager.stepped && s.pager.lease.access is .Reader) { check_watch_lease(s.pager)? }
     settle_plan_rules(mut s, root)
 }
 
@@ -825,6 +813,7 @@ priv fn point_root_current(p: Pager, schema: Schema, root: u32, table: u64) -> b
 /// lies past the leaf, so only the full cursor can read it.
 priv enum PointAnswer { Row(OwnedVal), Absent, Spilled }
 
+@inline
 priv fn point_answer(field: PointField, k: i64, found: LocalRow) -> PointAnswer fails { Error } {
     match found {
         .Missing => .Absent,
@@ -834,8 +823,11 @@ priv fn point_answer(field: PointField, k: i64, found: LocalRow) -> PointAnswer 
             .Stored { slot, affinity } => {
                 let v = decode_local_col(payload, slot, affinity, Val.Null)?
                 let buf = Buf { row: payload, lits: [], agg: [] }
-                let bytes = 0u64
-                charge(mut bytes, 32 + val_bytes(v, buf).len)?
+                // Scalar values carry 0 payload bytes (32 <= MAX_RETAINED).
+                if !(v is .Int || v is .Null || v is .Real) {
+                    let bytes = 0u64
+                    charge(mut bytes, 32 + val_bytes(v, buf).len)?
+                }
                 .Row(owned_of(v, buf))
             }
         },

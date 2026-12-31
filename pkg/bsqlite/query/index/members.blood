@@ -120,7 +120,8 @@ priv fn member_path(s: Schema, q: Query, t: TableRef, name: str, index: Option<I
 /// The rowids to visit, ascending, when the set names at most a fraction of the table. Each row still has to pass the
 /// filter, and a rowid of the set can be missing from the table.
 priv fn member_rowids(mut p: Pager, s: Schema, q: Query, t: TableRef, path: MemberPath) -> Option<Vec<i64>> needs { std.sys.Fs } fails { Error } {
-    let few = estimate_table_rows(mut p, t.root)? / 4
+    let (rows, _) = estimate_table_rows(mut p, t.root)?
+    let few = rows / 4
     let (set, i) = match path {
         .Rowids(e) => {
             let found = rowid_members(q, e)

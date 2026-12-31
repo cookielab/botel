@@ -92,7 +92,7 @@ priv fn abi_code(e: Error) -> i32 {
         .Full => ABI_FULL,
         .Constraint => ABI_CONSTRAINT,
         .Mismatch => ABI_MISMATCH,
-        .Usage => ABI_MISUSE,
+        .Usage | .UnseededRandom => ABI_MISUSE,
         .InvalidHeader => ABI_NOTADB,
         .Unsupported => ABI_UNSUPPORTED,
         .Transaction => ABI_TX,

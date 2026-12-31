@@ -48,10 +48,13 @@ test "lookup_set_index handles scratch-backed probes, numeric coercion, NULL, an
     tmp.push_bytes(b"nope")
     let before = tmp.len()
 
-    let row_bytes = b"xxalpha"
-    let cases: [(Val, Option<u64>); 8] = [
+    let .LitText { off: jl_off, len: jl_len } = json else { fail Error.Corrupt }
+    let row_bytes = b"xxalpha{\"a\":1}"
+    let cases: [(Val, Option<u64>); 10] = [
         (.AggText { off: a_off, len: 5 }, .Some(0)),
-        (.JsonText { off: j_off, len: 7 }, .Some(1)),
+        (.AggJsonText { off: j_off, len: 7 }, .Some(1)),
+        (.JsonText { off: 7, len: 7 }, .Some(1)),
+        (.LitJsonText { off: jl_off, len: jl_len }, .Some(1)),
         (.AggBlob { off: b_off, len: 2 }, .Some(2)),
         (alpha, .Some(0)),
         (.Text { off: 2, len: 5 }, .Some(0)),

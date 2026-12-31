@@ -26,7 +26,7 @@ test "local ownership: an overflow chain in another table's index claims every p
         assert c.total > c.local + 508
         let edit = "UPDATE t SET v='new' WHERE id=1 RETURNING id"
         assert write_test_script(edit)? == "1\n"
-        put_be32(mut image, 1536 + c.payload_off + c.local, 2)
+        image.put_u32_be(1536 + c.payload_off + c.local, 2)
         refuse_shared_leaf(image, edit)?
     }
 }
@@ -39,15 +39,15 @@ test "local ownership: a secondary child cannot also be a primary leaf" {
         assert image[512] == PAGE_INTERIOR_TABLE && image[1024] == PAGE_INTERIOR_INDEX
         let last = be32(image.view_of(), 512 + 8)?
         assert image[(last.to_u64() - 1) * 512] == PAGE_LEAF_TABLE
-        put_be32(mut image, 1024 + 8, last)
+        image.put_u32_be(1024 + 8, last)
         refuse_shared_leaf(image, "UPDATE t SET v='edit' WHERE id=144 RETURNING id")?
     }
 }
 
 // Adapted helper (test bodies stay verbatim): the frozen version called
-// catalog_row, link_freelist, bump_header and zero_image, writer internals
+// catalog_row, link_freelist, bump_header and a zeroed-image helper, writer internals
 // that were later removed. The same image is built here with island pack_tree and
-// the bk_t32 header writes those helpers performed.
+// the put_u32_be header writes those helpers performed.
 priv fn ownership_wal() -> Vec<u8> fails { Error } {
     let image = bk_header_image(512, 4)
     image[18] = 2
@@ -64,16 +64,16 @@ priv fn ownership_wal() -> Vec<u8> fails { Error } {
     let other: Vec<WriteRow> = [WriteRow { id: 1, vals: [.Blob(Vec.filled(1000, 0u8))] }]
     pack_tree(mut image, 512, 3, .Table, other, [], [])?
     // link_freelist(image, 512, [4]): one trunk page with no leaves.
-    bk_t32(mut image, 32, 4)
-    bk_t32(mut image, 36, 1)
-    bk_t32(mut image, 3 * 512, 0)
-    bk_t32(mut image, 3 * 512 + 4, 0)
+    image.put_u32_be(32, 4)
+    image.put_u32_be(36, 1)
+    image.put_u32_be(3 * 512, 0)
+    image.put_u32_be(3 * 512 + 4, 0)
     // bump_header(image, 512): change counter, page count, version-valid-for, writer version.
     let counter: u32 = be32(image.view_of(), 24)?.wrapping_add(1)
-    bk_t32(mut image, 24, counter)
-    bk_t32(mut image, 28, (image.len() / 512).to_u32())
-    bk_t32(mut image, 92, counter)
-    bk_t32(mut image, 96, 3_055_000)
+    image.put_u32_be(24, counter)
+    image.put_u32_be(28, (image.len() / 512).to_u32())
+    image.put_u32_be(92, counter)
+    image.put_u32_be(96, 3_055_000)
     image
 }
 
@@ -81,7 +81,7 @@ priv fn borrow_target(mut image: Vec<u8>) fails { Error } {
     let page = image.view_of()[1024..1536]
     let c = table_leaf_cell(page, page_cell_off(page, 0, 0)?, 512)?
     assert c.total > c.local + 508
-    put_be32(mut image, 1024 + c.payload_off + c.local, 2)
+    image.put_u32_be(1024 + c.payload_off + c.local, 2)
 }
 
 test "local ownership: WAL validates resident and staged writers before publishing pages" {
@@ -130,7 +130,7 @@ test "local ownership: trailing leaf index cell overflow cannot alias the target
         assert c.total > c.local + 508
         let edit = "UPDATE t SET v='new' WHERE id=1 RETURNING id"
         assert write_test_script(edit)? == "1\n"
-        put_be32(mut image, 1536 + c.payload_off + c.local, 2)
+        image.put_u32_be(1536 + c.payload_off + c.local, 2)
         refuse_shared_leaf(image, edit)?
     }
 }

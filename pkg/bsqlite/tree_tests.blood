@@ -281,10 +281,7 @@ priv fn tt_node(mut p: Pager, spec: TreeSpec, id: u32) -> Node needs { std.sys.F
 }
 
 test "tree table rows split the fixed root, scan both ways and seek both bounds at 512 bytes with four frames" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-table")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-table") { dir =>
         let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -315,14 +312,11 @@ test "tree table rows split the fixed root, scan both ways and seek both bounds 
         assert tt_seek(mut p, spec, .Desc, 0, .Upper)? is .None
         assert tt_seek(mut p, spec, .Asc, -5, .Lower)? == .Some(0)
         assert try { tt_put(mut p, spec, 10, 8, mut w)?; false } catch { e => e is .Corrupt }
-    }
+    }? }
 }
 
 test "tree table deletes shrink to one row, then an empty root leaf, with every page accounted" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-shrink")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-shrink") { dir =>
         let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -346,14 +340,11 @@ test "tree table deletes shrink to one row, then an empty root leaf, with every 
         assert empty.kind is .TableLeaf && empty.count == 0
         assert tt_account(mut p, [tt_table(2)], [1])?
         assert freelist_pages(mut p)?.len() == page_count(p) - 2
-    }
+    }? }
 }
 
 test "tree replace moves a row into overflow and back, freeing the old chain once" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-replace")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-replace") { dir =>
         let image = tt_image(512, 32, [PAGE_LEAF_TABLE], 0)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -378,14 +369,11 @@ test "tree replace moves a row into overflow and back, freeing the old chain onc
         load_payload(mut p, .Current, data, mut d.bytes)?
         assert d.bytes.view_of().eq(small.view_of())
         assert try { let x = tt_row(99, 4)?; change_cell(mut p, spec, .Replace(.Rowid(99), x.view_of()), mut w)?; false } catch { e => e is .Corrupt }
-    }
+    }? }
 }
 
 test "tree index entries promote real records and branch deletes keep every other key exactly once" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-index")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-index") { dir =>
         let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -432,14 +420,11 @@ test "tree index entries promote real records and branch deletes keep every othe
         let empty = tt_node(mut p, spec, 3)?
         assert empty.kind is .IndexLeaf && empty.count == 0
         assert tt_account(mut p, [tt_table(2), tt_index(3)], [1])?
-    }
+    }? }
 }
 
 test "tree P05 page 1 takes a zero-cell 0x05 top for one 445-byte schema record and collapses on delete" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-genesis")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-genesis") { dir =>
         let image = tt_image(512, 0, [], 0)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -470,14 +455,11 @@ test "tree P05 page 1 takes a zero-cell 0x05 top for one 445-byte schema record 
         let free = freelist_pages(mut p)?
         assert free.len() == 1 && free[0] == 2
         assert tt_account(mut p, [tt_schema()], [])?
-    }
+    }? }
 }
 
 test "tree a three-level index root delete installs the wider predecessor exactly once" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-donor")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-donor") { dir =>
         for wide in [34u64, 110] {
             let image = tt_image(512, 0, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
             let p = tt_open(dir, "db$wide", image.view_of(), 4)?
@@ -509,14 +491,11 @@ test "tree a three-level index root delete installs the wider predecessor exactl
             assert tt_account(mut p, [tt_table(2), tt_index(3)], [1])?
             assert tt_node(mut p, spec, 3)?.kind is .IndexBranch
         }
-    }
+    }? }
 }
 
 test "tree committed trees reopen intact and an aborted transaction leaves no trace" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-reopen")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-reopen") { dir =>
         let image = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
         lp_seed("$dir/db", image.view_of())?
         let spec = tt_table(2)
@@ -541,14 +520,11 @@ test "tree committed trees reopen intact and an aborted transaction leaves no tr
         abort(mut q)?
         let ids = tt_scan(mut q, spec, .Asc)?
         assert ids.len() == 150 && ids[0] == 0 && ids[149] == 149
-    }
+    }? }
 }
 
 test "space freelist pops the head trunk's last leaf, then the empty trunk, then extends; frees respect U/4-8" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-free")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-free") { dir =>
         let image = tt_image(512, 32, [], 140)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -583,14 +559,11 @@ test "space freelist pops the head trunk's last leaf, then the empty trunk, then
             assert did == pg(want)
         }
         assert header(q).freelist_trunk == 0 && header(q).freelist_pages == 0 && page_count(q) == 143
-    }
+    }? }
 }
 
 test "space a trunk over floor(U/4)-2 leaves is Corrupt before any grant" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-trunk")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-trunk") { dir =>
         let image = tt_image(512, 32, [], 130)?
         let bytes = std.bytes.Bytes.from_vec(move image)
         bytes.put_u32_le(32, 2u32.swap_bytes())
@@ -601,14 +574,11 @@ test "space a trunk over floor(U/4)-2 leaves is Corrupt before any grant" {
         defer Pager.close(move p)
         begin(mut p, .Explicit)?
         assert try { let d = allocate_page(mut p, .FreeTrunk)?; abort_detached(mut p, move d); false } catch { e => e is .Corrupt }
-    }
+    }? }
 }
 
 test "space freelist_pages preserves encounter order across trunks and rejects cycles, duplicates and huge counts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-free-dup")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-free-dup") { dir =>
 
         // Large valid multi-trunk chain: 6 trunks of 100 leaves each (606 free pages, 512B page, usable 480).
         let (trunks, per_trunk) = (6u64, 100u64)
@@ -671,14 +641,11 @@ test "space freelist_pages preserves encounter order across trunks and rejects c
             begin(mut p, .Explicit)?
             assert (try freelist_pages(mut p)) is .Err(.Corrupt)
         }
-    }
+    }? }
 }
 
 test "space overflow chains take ceil(len/(U-4)) pages, end in a zero link and free exactly once" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-chain")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-chain") { dir =>
         let image = tt_image(512, 32, [PAGE_LEAF_TABLE], 0)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -699,14 +666,11 @@ test "space overflow chains take ceil(len/(U-4)) pages, end in a zero link and f
         let freed = try free_chain(mut p, move bad)
         assert broke is .Ok
         assert match freed { .Ok(_) => false, .Err(e) => e is .Corrupt }
-    }
+    }? }
 }
 
 test "space trailers survive reuse at their physical addresses and new addresses get zero trailers" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-trailer")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-trailer") { dir =>
         let image = tt_image(512, 32, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -743,14 +707,11 @@ test "space trailers survive reuse at their physical addresses and new addresses
             }
         }
         assert original >= 8
-    }
+    }? }
 }
 
 test "space the extent skips the lock page when it grows past 1 GiB at 4096 bytes" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-lock")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-lock") { dir =>
         uj_sparse("$dir/db", 262144)?
         let p = lp_open("$dir/db", dir, 4)?
         defer Pager.close(move p)
@@ -761,14 +722,11 @@ test "space the extent skips the lock page when it grows past 1 GiB at 4096 byte
         free_page(mut p, move d)?
         assert did == pg(262146) && count == 262146
         assert freelist_pages(mut p)?.len() == 1
-    }
+    }? }
 }
 
 test "tree a full 65536-byte leaf spells its empty content area as zero" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-wide")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-wide") { dir =>
         let image = tt_image(65536, 0, [PAGE_LEAF_TABLE], 0)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -782,14 +740,11 @@ test "tree a full 65536-byte leaf spells its empty content area as zero" {
         let v = page_view(p, t)?
         assert v[0] == PAGE_LEAF_TABLE && v[3] == 0 && v[4] == 0 && v[5] == 0 && v[6] == 0
         assert tt_account(mut p, [tt_table(2)], [1])?
-    }
+    }? }
 }
 
 test "tree random long sequences at 512 bytes and four frames match a model, commit and reopen" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-random")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-random") { dir =>
         let image = tt_image(512, 16, [PAGE_LEAF_TABLE, PAGE_LEAF_INDEX], 0)?
         lp_seed("$dir/db", image.view_of())?
         let spec = tt_table(2)
@@ -861,7 +816,7 @@ test "tree random long sequences at 512 bytes and four frames match a model, com
                 }
             }
         }
-    }
+    }? }
 }
 
 test "tree codec varints round-trip every width, including negative rowids" {
@@ -912,10 +867,7 @@ test "tree codec slots encode NULL and the rowid in the caller's field order" {
 
 
 test "tree a virtual database materializes page 1 once, before its first node write or grant" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-virtual")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-virtual") { dir =>
         let p = acquire("$dir/db", .Exclusive, dir)?
         defer Pager.close(move p)
         virtual_geometry(mut p, 512, 0)?
@@ -949,7 +901,7 @@ test "tree a virtual database materializes page 1 once, before its first node wr
         defer Pager.close(move q)
         let got = tt_scan(mut q, tt_table(2), .Asc)?
         assert got.len() == 1 && got[0] == 7
-    }
+    }? }
 }
 
 priv fn tt_leaf_root(mut p: Pager, grant: Detached) needs { std.sys.Fs } fails { Error } {
@@ -962,10 +914,7 @@ priv fn tt_leaf_root(mut p: Pager, grant: Detached) needs { std.sys.Fs } fails {
 }
 
 test "tree local edits patch the leaf in place, keep its trailer and fall back to balance when full" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-local")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-local") { dir =>
         let image = tt_image(512, 16, [PAGE_LEAF_TABLE], 0)?
         let p = tt_open(dir, "db", image.view_of(), 4)?
         defer Pager.close(move p)
@@ -998,14 +947,11 @@ test "tree local edits patch the leaf in place, keep its trailer and fall back t
             .None => fail Error.Corrupt
         }
         assert tt_scan(mut p, spec, .Asc)?.len() == (id - 10 + 3).to_u64()
-    }
+    }? }
 }
 
 test "tree a failed cell operation is close-only once editing started and recoverable before" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("w2-poison")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("w2-poison") { dir =>
         let page = ne_table(2, 512, 0, [(1i64, 99u64)])?
         page.put_u16_le(1, (399u16).swap_bytes())
         page.put_u16_le(5, (399u16).swap_bytes())
@@ -1031,7 +977,7 @@ test "tree a failed cell operation is close-only once editing started and recove
         // An abort after an edit started pins the pager even with nothing staged.
         tr_abort(mut p, .None)
         assert p.phase is .Poisoned
-    }
+    }? }
 }
 
 priv fn tt_check_ovf_bounds(mut p: Pager, first_page: PageId, data: [u8]) needs { std.sys.Fs } fails { Error } {
@@ -1233,5 +1179,11 @@ test "serial_int and tr_int_width match SQLite integer serial boundaries" {
     // Values above 6, including u8 truncation edges and low bytes in 1..=6, must return 0.
     for t in [127u64, 128u64, 255u64, 256u64, 257u64, 262u64, 0x1_0000_0001u64, std.u64.MAX] {
         assert tr_int_width(t) == 0
+    }
+    for t in 0..256u64 {
+        assert int_width(t.to_u8()) == tr_int_width(t)
+        if t < 0x80u64 && t != 10u64 && t != 11u64 {
+            assert serial_width_1b(t.to_u8()) == serial_len(t)?
+        }
     }
 }

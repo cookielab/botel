@@ -202,3 +202,109 @@ test "point fast path matches general rowid alias column collation metadata" {
         }
     }
 }
+
+priv fn collect_std_child_raws(kind: ExprKind, args: [ExprId]) -> Option<Vec<u32>> {
+    let .Some(ch) = expr_std_children(kind) else { return .None }
+    let out: Vec<u32> = Vec.with_capacity(expr_children_len(ch))
+    for i in 0..expr_children_len(ch) { out.push(expr_child_at(ch, args, i).raw) }
+    .Some(out)
+}
+
+test "expr_std_children covers every ExprKind in order and checks arg bounds" {
+    let a = ExprId { raw: 1 }
+    let b = ExprId { raw: 2 }
+    let c = ExprId { raw: 3 }
+    let args: [ExprId] = [ExprId { raw: 10 }, ExprId { raw: 11 }, ExprId { raw: 12 }]
+
+    let unary: [ExprKind] = [
+        .Alias(a), .Positive(a), .Neg(a), .Not(a),
+        .IsNull(BoolArg { operand: a, negated: true }),
+    ]
+    for k in unary {
+        let .Some(got) = collect_std_child_raws(k, args) else { assert false; return }
+        assert got.len() == 1
+        assert got[0] == 1
+    }
+
+    let binary: [ExprKind] = [
+        .And(a, b), .Or(a, b),
+        .Bin(ExprBin { op: CMP_EQ, lhs: a, rhs: b }),
+        .Like(LikeArg { operand: a, pattern: b, escape: .None, negated: false }),
+    ]
+    for k in binary {
+        let .Some(got) = collect_std_child_raws(k, args) else { assert false; return }
+        assert got.len() == 2
+        assert got[0] == 1
+        assert got[1] == 2
+    }
+
+    let ternary: [ExprKind] = [
+        .Between(BetweenArg { operand: a, lo: b, hi: c, negated: false }),
+        .Like(LikeArg { operand: a, pattern: b, escape: .Some(c), negated: true }),
+    ]
+    for k in ternary {
+        let .Some(got) = collect_std_child_raws(k, args) else { assert false; return }
+        assert got.len() == 3
+        assert got[0] == 1
+        assert got[1] == 2
+        assert got[2] == 3
+    }
+
+    let in_kind = ExprKind.InList(InList { operand: a, first: 1, count: 2, negated: false })
+    let .Some(in_got) = collect_std_child_raws(in_kind, args) else { assert false; return }
+    assert in_got.len() == 3
+    assert in_got[0] == 1
+    assert in_got[1] == 11
+    assert in_got[2] == 12
+
+    let call_kind = ExprKind.Call(Call { func: .Length, first: 0, count: 2 })
+    let .Some(call_got) = collect_std_child_raws(call_kind, args) else { assert false; return }
+    assert call_got.len() == 2
+    assert call_got[0] == 10
+    assert call_got[1] == 11
+
+    let non_std: [ExprKind] = [
+        .Lit(.Int(7)), .Extension(0), .Col(0), .Rowid, .Star,
+        .CmpCol(CmpCol { col: 0, op: CMP_EQ, lit: .Int(1), aff: .None, coll: .Binary }),
+        .Truth(true), .Name(StrSpan { off: 0, len: 0 }),
+        .SetTest(SetTest { probe: a, id: 0, kind: .RowHold }),
+        .Agg(0), .Win(0),
+    ]
+    for k in non_std {
+        assert expr_std_children(k) is .None
+    }
+
+    // Argument-slice bounds: exact end, zero-length past end, and u32.MAX overflow.
+    let .Some(ch_end) = expr_std_children(.Call(Call { func: .Length, first: 3, count: 0 })) else { assert false; return }
+    assert expr_children_in_bounds(ch_end, 3)
+    assert !expr_children_in_bounds(ch_end, 2)
+    let .Some(ch_in_ok) = expr_std_children(in_kind) else { assert false; return }
+    assert expr_children_in_bounds(ch_in_ok, 3)
+    assert !expr_children_in_bounds(ch_in_ok, 2)
+    let .Some(ch_ovf) = expr_std_children(.InList(InList { operand: a, first: std.u32.MAX, count: 2, negated: false })) else { assert false; return }
+    assert !expr_children_in_bounds(ch_ovf, 10)
+
+    // Walkers that exclude .Alias or fail closed on out-of-bounds InList keep doing so.
+    let q = empty_query()
+    let lit = push_node(mut q, .Lit(.Int(1)))
+    q.args.push(lit)
+    let al = push_node(mut q, .Alias(lit))
+    let ok_in = push_node(mut q, .InList(InList { operand: lit, first: 0, count: 1, negated: false }))
+    let bad_in = push_node(mut q, .InList(InList { operand: lit, first: 5, count: 1, negated: false }))
+    let fn_call = push_node(mut q, .Call(Call { func: .Length, first: 0, count: 1 }))
+    let al_fn = push_node(mut q, .Alias(fn_call))
+    for _ in 0..q.exprs.len() { q.facts.push(ExprFacts {}) }
+    assert is_const_frame_offset(q, lit, 0)
+    assert is_const_frame_offset(q, ok_in, 0)
+    assert !is_const_frame_offset(q, al, 0)
+    let budget: u32 = 16
+    assert expr_partial_safe(q, lit, 0, mut budget)
+    assert expr_partial_safe(q, ok_in, 0, mut budget)
+    assert !expr_partial_safe(q, al, 0, mut budget)
+    assert !expr_partial_safe(q, bad_in, 0, mut budget)
+    let ep_memo = std.BTreeMap.new<EvalKey, EpMemo>()
+    let .Exact(fn_h) = ep_height_in(q, fn_call, 0, .Off, mut ep_memo) else { assert false; return }
+    assert fn_h == MAX_EXPR_DEPTH
+    assert ep_height_in(q, al_fn, 0, .On, mut ep_memo) is .Exact(0)
+    assert ep_memo.is_empty()
+}

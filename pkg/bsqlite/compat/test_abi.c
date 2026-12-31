@@ -636,6 +636,7 @@ int32_t bsqlite_total_changes(uint64_t d, int64_t *v) { (void)d; *v = 0; return 
 int32_t bsqlite_last_insert_rowid(uint64_t d, int64_t *v) { (void)d; *v = 0; return BSQLITE_OK; }
 int32_t bsqlite_set_clock_ns(uint64_t d, int64_t w, int32_t z) { (void)d; (void)w; (void)z; return BSQLITE_OK; }
 int32_t bsqlite_set_real_clock(uint64_t d, uint32_t e) { (void)d; (void)e; return g_mock_real_clock_rc; }
+int32_t bsqlite_set_random_seed(uint64_t d, const uint8_t *p, size_t n) { (void)d; (void)p; return n == 32 ? BSQLITE_OK : BSQLITE_MISUSE; }
 int32_t bsqlite_bind_parameter_name(uint64_t s, uint32_t i, uint8_t *o, size_t n, uint64_t *need) { (void)s; (void)i; (void)o; (void)n; *need = 0; return BSQLITE_OK; }
 int32_t bsqlite_bind_parameter_index(uint64_t s, const uint8_t *p, size_t n, uint32_t *idx) { (void)s; (void)p; (void)n; *idx = 0; return BSQLITE_OK; }
 int32_t bsqlite_export_db(uint64_t d, uint8_t *o, size_t n, uint64_t *need) { (void)d; (void)o; (void)n; *need = 0; return BSQLITE_OK; }

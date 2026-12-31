@@ -438,6 +438,7 @@ priv fn fast_dml(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal
     }
 }
 
+@inline(always)
 priv fn fd_route(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
     match fast {
         .Insert(plan) => {
@@ -577,7 +578,7 @@ priv fn fd_integer(k: FastValue, values: [OwnedVal]) -> Option<Option<i64>> {
 }
 
 /// Whether a fast edit must keep a class histogram of table current: one on
-/// a SET column, or (`all`, a DELETE) any column of the table.
+/// a SET column, or (when `all` is true) any column of the table.
 @inline(always)
 priv fn fd_tracked(facts: Evidence, table: TableId, sets: [FastSet], all: bool) -> bool {
     evidence_has_tracked(facts, table) { col =>
@@ -825,8 +826,8 @@ priv fn fd_splice(sets: [FastSet], t: Table, rules: Rules, record: [u8], rec: Re
     let (removed, added) = (0u64, 0u64)
     for r in 0..k {
         let (ot, nt) = (rec.types[sets[order[r]].field], new_tys[order[r]])
-        let rl = if ot < 0x80u64 && ot != 10u64 && ot != 11u64 { fast_serial_len(ot.to_u8()) } else { serial_len(ot)? }
-        let al = if nt < 0x80u64 && nt != 10u64 && nt != 11u64 { fast_serial_len(nt.to_u8()) } else { serial_len(nt)? }
+        let rl = if ot < 0x80u64 && ot != 10u64 && ot != 11u64 { serial_width_1b(ot.to_u8()) } else { serial_len(ot)? }
+        let al = if nt < 0x80u64 && nt != 10u64 && nt != 11u64 { serial_width_1b(nt.to_u8()) } else { serial_len(nt)? }
         if rl > record.len() || al > max_local { return .Reject }
         removed += rl; added += al
     }
@@ -1011,10 +1012,6 @@ priv fn fd_append_small(mut out: std.bytes.Bytes, src: [u8]) {
     out.push_bytes(src)
 }
 
-/// Body width of a single-byte SQLite serial type (`b < 0x80`, `b != 10`, `b != 11`).
-@inline
-priv fn fd_small_serial_len(b: u64) -> u64 { serial_width_1b(b.to_u8()) }
-
 /// Validated coordinates and replacement bytes for an in-place 1-to-3-byte integer column shrink.
 @derive(Copy)
 priv struct FastUpdate.IntShrinkPatch {
@@ -1176,7 +1173,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                         let b = page[off + k].to_u64()
                         if b >= 0x80 { break false }
                         if b == 10 || b == 11 { fail Error.Unsupported }
-                        let w = fd_small_serial_len(b)
+                        let w = serial_width_1b(b.to_u8())
                         if w > total - body { fail Error.Corrupt }
                         if col == f { f_ty = b; f_off = body; f_hdr = k }
                         if col == sf { sf_ty = b; sf_off = body }
@@ -1217,7 +1214,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                                         kind = 3; patch_off = off + f_off; patch_w = nw; patch_val = nv
                                     }
                                 } else {
-                                    let ow = fd_small_serial_len(f_ty)
+                                    let ow = serial_width_1b(f_ty.to_u8())
                                     let nw = tr_int_width(nt)
                                     if nw == ow && nw == 0 {
                                         kind = 4; patch_off = off + f_hdr; patch_ty = nt.to_u8()

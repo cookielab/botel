@@ -587,13 +587,19 @@ priv struct FastAggHdrCache {
 @cold @overflow(wrap)
 priv fn fast_agg_hdr_miss(page: [u8], body: u64, total: u64, need: u64,
                     mut hc: FastAggHdrCache) -> Option<(u64, u64)> {
-    let hdr = PackedHdr8 {}
-    if !fast_pack_hdr8(page, body, total, need, mut hdr) { return .None }
-    if hdr.fcount < need { return .None }
-    let types = hdr.types
-    let offs = hdr.offs
-    if hdr.hdr_len <= 8 && total < 128 && page.len() - body >= 8 &&
-        hdr_tail_matches(page, body, total, hdr.hdr_len, hdr.at, hdr.boff) {
+    if total > 255 { return .None }
+    let hdr = ShortHdr8 {}
+    if !parse_short_hdr8(page, body, total, need, mut hdr) { return .None }
+    if hdr.fcount.to_u64() < need { return .None }
+    // ShortHdr8 zero-initializes unused lanes and total <= 255 keeps every offset in u8.
+    let types = std.bytes.load_u64_le(hdr.stypes, 0)
+    let offs = hdr.offs[0].to_u64() | (hdr.offs[1].to_u64() << 8) |
+        (hdr.offs[2].to_u64() << 16) | (hdr.offs[3].to_u64() << 24) |
+        (hdr.offs[4].to_u64() << 32) | (hdr.offs[5].to_u64() << 40) |
+        (hdr.offs[6].to_u64() << 48) | (hdr.offs[7].to_u64() << 56)
+    let hlen = hdr.hdr_len.to_u64()
+    if hlen <= 8 && total < 128 && page.len() - body >= 8 &&
+        hdr_tail_matches(page, body, total, hlen, 1 + need, hdr.boff.to_u64()) {
         let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
         if key != 0 {
             let ci = hdr_cache_slot(key)
@@ -1155,7 +1161,7 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
                     while k < fl_col && at < h {
                         let sb = payload[at]
                         if sb >= 0x80 || sb == 10 || sb == 11 { ok = false; break }
-                        let w = fast_serial_len(sb)
+                        let w = serial_width_1b(sb)
                         if w > pn - body { ok = false; break }
                         body += w; at += 1; k += 1
                     }

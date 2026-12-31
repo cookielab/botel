@@ -104,7 +104,7 @@ priv fn fts_prepare_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope,
             let all_pushed = true
             // Keep WHERE predicates out of a LEFT JOIN RHS so dropping a match
             // cannot fabricate a NULL-extended row before WHERE runs (matching
-            // plan_fixed in query/join/scan.blood).
+            // plan_fixed in query/join/order.blood).
             if q.filter is .Some(fe) {
                 if src.join is .Left || !fts_collect_rowid_preds(q, src_i, ft, fe, 0, mut key_budget, mut preds) {
                     all_pushed = false
@@ -352,7 +352,7 @@ priv fn fts_val_to_rowid_key(v: Val, buf: Buf) -> Option<FtsRowidKey> {
         .Null => .Some(.Null),
         .Int(n) => .Some(.Int(n)),
         .Real(f) => .Some(if std.f64.is_nan(f) { .Null } else { .Real(f) }),
-        .Text | .LitText | .AggText | .JsonText => {
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText => {
             let bytes = val_bytes(v, buf)
             if bytes.len > FTS_MAX_ROWID_TEXT_BYTES { return .None }
             match parse_numeric(bytes, true) {

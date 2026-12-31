@@ -159,6 +159,32 @@ pub fn c_bs_set_real_clock(db: u64, enabled: u32) -> i32 {
     abi_set_real_clock(db, enabled)
 }
 
+priv fn abi_set_random_seed(db: u64, seed: [u8]) -> i32 {
+    if seed.len() != 32u64 { return ABI_MISUSE }
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    let _ = std.slice.copy_bytes(mut key, seed)
+    match (try c.data[0].db.set_random_seed(key)) {
+        .Ok(()) => {
+            clear_diag(mut c.data[0].last, mut c.data[0].meta)
+            ABI_OK
+        }
+        .Err(e) => set_simple_err(mut c.data[0].last, mut c.data[0].meta, e),
+    }
+}
+
+/// Set or replace the 32-byte seed backing SQL `random()` and `randomblob()` on
+/// `db`. Returns `ABI_MISUSE` before claiming `db` unless `seed.len() == 32`,
+/// `ABI_IO` when poisoned, and `ABI_LIMIT` if the shared handle table is full.
+/// Through the C/Wasm `@export` wrapper, a null pointer with a non-zero length
+/// traps in the slice trampoline (returning `ABI_TRAP` (`0`) on native and
+/// raising a Wasm trap on `wasm32`); `(NULL, 0)` returns `ABI_MISUSE`.
+pub fn c_bs_set_random_seed(db: u64, seed: [u8]) -> i32 {
+    abi_set_random_seed(db, seed)
+}
+
 priv fn abi_prepare_next_in(db: u64, sql: [u8], mode: PrepareMode, mut stmt: u64, mut tail: u64, mut is_empty: u32) -> i32 needs { std.sys.Fs } {
     stmt = 0
     tail = 0
@@ -575,46 +601,13 @@ priv fn export_db_image(mut db: Database, mut out: [u8]) -> u64 needs { std.sys.
     if !is_priv && !in_tx {
         ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
     }
-    if current_head(db.session.pager).extent is .Virtual {
-        if !is_priv { check_lease(db.session.pager)? }
-        return 0
-    }
-    let ps = page_size(db.session.pager)
-    let pc = page_count(db.session.pager)
-    if pc == 0 || ps == 0 {
-        if !is_priv { check_lease(db.session.pager)? }
-        return 0
-    }
-    if pc > MAX_RETAINED / ps { fail Error.ResourceLimit }
-    let total = pc * ps
-    if out.len == 0 {
+    let (pc, ps, total) = export_extent(db.session.pager)?
+    if total == 0 || out.len == 0 {
         if !is_priv { check_lease(db.session.pager)? }
         return total
     }
-    let cap = std.num.min(out.len, total)
-    let written = 0u64
     let vis: VisibilityAt = if in_tx { .Current } else { .Committed }
-    for pg in 1..(pc + 1) {
-        let tk = fetch(mut db.session.pager, PageId { raw: pg.to_u32() }, vis, .Scan)?
-        let view = page_view(db.session.pager, tk)?
-        let n = std.num.min(ps, cap - written)
-        if n > 0 {
-            let _ = std.slice.copy_bytes(mut out[written..(written + n)], view[0..n])
-            if pg == 1 && in_tx && db.session.pager.edits.live is .Some(head) && view.len >= DB_HEADER_LEN {
-                let hdr = std.bytes.Bytes.with_capacity(DB_HEADER_LEN)
-                hdr.push_bytes(view[0..DB_HEADER_LEN])
-                encode_head(head, mut hdr)?
-                let hn = std.num.min(n, DB_HEADER_LEN)
-                let _ = std.slice.copy_bytes(mut out[0..hn], hdr.view_of()[0..hn])
-            }
-            if pg == 1 && written + n >= 20 && out[18] == 2u8 && out[19] == 2u8 {
-                out[18] = 1u8
-                out[19] = 1u8
-            }
-            written += n
-        }
-        if written >= cap { break }
-    }
+    copy_export_pages(mut db, pc, ps, vis, mut out)?
     // Resident fetch hits skip lease checks and watch_lease skips idle dynamic
     // rollback pagers, so validate the named lease before returning.
     if !is_priv { check_lease(db.session.pager)? }

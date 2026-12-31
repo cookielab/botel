@@ -447,7 +447,7 @@ priv fn group_result(a: AggState, func: Aggregate, aux: AggAux, mut tmp: std.byt
         tmp.push_byte('[')
         tmp.push_bytes(bytes)
         tmp.push_byte(']')
-        return Val.JsonText { off: at.to_u32(), len: (bytes.len + 2).to_u32() }
+        return Val.AggJsonText { off: at.to_u32(), len: (bytes.len + 2).to_u32() }
     }
     if func is .Concat {
         if a.count == 0 { return Val.Null }

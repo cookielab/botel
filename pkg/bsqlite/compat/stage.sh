@@ -15,7 +15,7 @@ sed -i.bak '/^    test_deps:/d; /^    caps:/a\
     ffi: Ffi { symbols: ["bsqlite_poll_progress"], common: Link { c_sources: ["compat/progress.c"] } }
 ' package.blood
 sed -i.bak 's/Dep { name: "bsqlite",/Dep { name: "bsqlite", allow_ffi: true,/' cabi/package.blood
-sed -i.bak 's/provide { std.sys./provide { bsqlite.ProgressBridge, std.sys./g' cabi/abi.blood
+sed -i.bak 's/provide { std.sys./provide { bsqlite.ProgressBridge, std.sys./g;s/needs { std.sys.Fs/needs { bsqlite.ProgressBridge, std.sys.Fs/g' cabi/abi.blood
 cp compat/progress.blood.in progress.blood
 cat >>cabi/abi.blood <<'BLOOD'
 @export("bsqlite_progress")

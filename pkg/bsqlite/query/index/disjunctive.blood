@@ -145,14 +145,14 @@ priv fn same_lit_handle(a: Val, b: Val) -> bool {
             b is .LitText { off: bo, len: bl } && ao == bo && al == bl,
         .LitBlob { off: ao, len: al } =>
             b is .LitBlob { off: bo, len: bl } && ao == bo && al == bl,
-        .Null | .Text | .Blob | .AggText | .AggBlob | .JsonText => false,
+        .Null | .Text | .Blob | .AggText | .AggBlob | .JsonText | .LitJsonText | .AggJsonText => false,
     }
 }
 
 priv fn lit_span(v: Val) -> (u32, u32) {
     match v {
         .LitText { off, len } | .LitBlob { off, len } => (off, len),
-        .Null | .Int | .Real | .Text | .Blob | .AggText | .AggBlob | .JsonText => (0, 0),
+        .Null | .Int | .Real | .Text | .Blob | .AggText | .AggBlob | .JsonText | .LitJsonText | .AggJsonText => (0, 0),
     }
 }
 
@@ -176,7 +176,7 @@ priv fn push_disj_val(
                     let l = len.to_u64()
                     if o > lits.len() || l > lits.len() - o { return false }
                 }
-                .Text | .Blob | .AggText | .AggBlob | .JsonText => return false,
+                .Text | .Blob | .AggText | .AggBlob | .JsonText | .LitJsonText | .AggJsonText => return false,
             }
             v
         }
@@ -187,7 +187,7 @@ priv fn push_disj_val(
         }
         let check_bytes = match kept {
             .LitText { len, .. } | .LitBlob { len, .. } => len <= DISJ_DEDUP_MAX_BYTES,
-            .Null | .Int | .Real | .Text | .Blob | .AggText | .AggBlob | .JsonText => false,
+            .Null | .Int | .Real | .Text | .Blob | .AggText | .AggBlob | .JsonText | .LitJsonText | .AggJsonText => false,
         }
         if check_bytes {
             for prev in out {
@@ -360,7 +360,7 @@ priv fn val_lit_class(v: Val) -> Option<LitClass> {
         .Real => .Some(.Real),
         .LitText => .Some(.Text),
         .LitBlob => .Some(.Blob),
-        .Null | .Text | .Blob | .AggText | .AggBlob | .JsonText => .None,
+        .Null | .Text | .Blob | .AggText | .AggBlob | .JsonText | .LitJsonText | .AggJsonText => .None,
     }
 }
 

@@ -9,8 +9,6 @@ priv fn fd_finish_rowid_insert(mut s: Session, table: TableId, epoch: Epoch, bef
     fast_counted_opt(mut s, table, epoch, before, id, tracked)
 }
 
-/// Editing-epoch leaf-cached descent for a 1-term leading INTEGER key on an
-/// index or WITHOUT ROWID B-tree. Returns `.None` (restoring `seek_mark`) when
 /// Swap the primary and secondary rowid root-branch separator cache slots in `tmp`.
 @inline
 priv fn fd_rt_swap(mut tmp: TreeWork) {
@@ -42,6 +40,8 @@ priv fn fd_fk_lookup_rowid(mut p: Pager, ptree: TreeSpec, pid: i64, primary_root
     tr_rowid_lookup(mut p, ptree, pid, mut tmp, mut fhit)?
 }
 
+/// Editing-epoch leaf-cached descent for a 1-term leading INTEGER key on an
+/// index or WITHOUT ROWID B-tree. Returns `.None` (restoring `seek_mark`) when
 /// any page needs the general `tr_find_record` path (overflow, non-INT, etc.).
 @inline(always)
 priv fn fd_find_index_leaf1(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64, rk: [u8], flags: u8, mut tmp: TreeWork) -> Option<(bool, Node, Ticket)> needs { std.sys.Fs } fails { Error } {
@@ -614,7 +614,7 @@ priv fn fd_upsert_splice(sets: [FastUpsertSet], rules: Rules, args: [FastArg], r
             same_types = false
             if ty >= 0x80u64 || old_ty >= 0x80u64 || ty == 10u64 || ty == 11u64 || old_ty == 10u64 || old_ty == 11u64 {
                 if varint_len(ty) != varint_len(old_ty) || serial_len(ty)? != serial_len(old_ty)? { same_widths = false }
-            } else if fast_serial_len(ty.to_u8()) != fast_serial_len(old_ty.to_u8()) { same_widths = false }
+            } else if serial_width_1b(ty.to_u8()) != serial_width_1b(old_ty.to_u8()) { same_widths = false }
         }
         let pos = k
         while pos > 0 && sets[order[pos - 1]].field > sets[j].field { order[pos] = order[pos - 1]; pos -= 1 }
@@ -642,8 +642,8 @@ priv fn fd_upsert_splice(sets: [FastUpsertSet], rules: Rules, args: [FastArg], r
     for r in 0..k {
         let ot = rec.types[sets[order[r]].field]
         let nt = new_tys[order[r]]
-        let rl = if ot < 0x80u64 && ot != 10u64 && ot != 11u64 { fast_serial_len(ot.to_u8()) } else { serial_len(ot)? }
-        let al = if nt < 0x80u64 && nt != 10u64 && nt != 11u64 { fast_serial_len(nt.to_u8()) } else { serial_len(nt)? }
+        let rl = if ot < 0x80u64 && ot != 10u64 && ot != 11u64 { serial_width_1b(ot.to_u8()) } else { serial_len(ot)? }
+        let al = if nt < 0x80u64 && nt != 10u64 && nt != 11u64 { serial_width_1b(nt.to_u8()) } else { serial_len(nt)? }
         if rl > record.len() || al > max_local { return .Reject }
         removed += rl; added += al
     }
@@ -684,7 +684,7 @@ priv fn fd_upsert_splice(sets: [FastUpsertSet], rules: Rules, args: [FastArg], r
                 pos = fd_put_arg_slice(out_args[j], new_tys[j], defaults, values, fields, ov, mut buf, pos)
                 if pos > 64u64 { break }
                 let old_t = rec.types[f]
-                cursor = at + (if old_t < 0x80u64 && old_t != 10u64 && old_t != 11u64 { fast_serial_len(old_t.to_u8()) } else { serial_len(old_t)? })
+                cursor = at + (if old_t < 0x80u64 && old_t != 10u64 && old_t != 11u64 { serial_width_1b(old_t.to_u8()) } else { serial_len(old_t)? })
             }
             if pos <= 64u64 && record.len() > cursor {
                 let seg = record.len() - cursor
@@ -797,6 +797,43 @@ priv fn fd_apply_inplace(mut s: Session, page_id: PageId, ticket: Ticket, off: u
     (true, nt)
 }
 
+@derive(Copy)
+priv enum UpsertEdit { Reject, Program, Unchanged, Slice(u64, u64), Resized }
+
+@inline(always)
+priv fn prepare_upsert_edit(mut s: Session, table: TableId, t: Table, rules: Rules,
+    primary: TreeSpec, sets: [FastUpsertSet], id: i64, ticket: Ticket, off: u64, total: u64,
+    max_local: u64, args: [FastArg], defaults: [OwnedVal], values: [OwnedVal],
+    fields: [ValueField], mut new_args: [FastArg; 8], mut old_row: WriteRow,
+) -> (UpsertEdit, bool) fails { Error } {
+    let tracked = fd_tracked_upsert(s.facts, table, sets)
+    let page = page_view(s.pager, ticket)?
+    if off > page.len || total > page.len - off { fail Error.Corrupt }
+    let record = page[off..off + total]
+    checked_record(record, total, mut s.exec.decode.left)?
+    if s.exec.decode.left.types.len() != primary.slots.len() { return (.Reject, false) }
+    let plan = fd_upsert_splice(sets, rules, args, record, s.exec.decode.left, defaults, values,
+        fields, max_local, mut s.insert.row.vals, mut new_args, mut s.insert.record.bytes)?
+    if plan is .Reject { return (.Reject, false) }
+    if tracked && !fd_class_row(s.facts, t, primary, table, id, record, s.exec.decode.left,
+        mut old_row)? { return (.Reject, false) }
+    if !(plan is .Spliced) {
+        s.tree.out.ops.clear()
+        s.tree.out.bytes.clear()
+        fd_upsert_emit_same(sets, new_args, s.exec.decode.left, record, off, plan, defaults, values,
+            fields, s.insert.row.vals.view_of(), mut s.tree.out)?
+        return (.Program, tracked)
+    }
+    if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(), id,
+        live_sql(s.pager), mut s.exec.decode.right, mut s.exec.decode.bytes) {
+        return (.Reject, false)
+    }
+    let next = s.insert.record.bytes.view_of()
+    if next.len != total { return (.Resized, tracked) }
+    if fd_diff(record, next) is .Some((a, b)) { return (.Slice(a, b), tracked) }
+    (.Unchanged, tracked)
+}
+
 /// Patch one landed local rowid cell for UPSERT DO UPDATE.
 priv fn fd_upsert_patch_rowid(mut s: Session, table: TableId, t: Table, rules: Rules, primary: TreeSpec,
                          sets: [FastUpsertSet], id: i64, hit: RowidHit, ticket: Ticket,
@@ -805,63 +842,36 @@ priv fn fd_upsert_patch_rowid(mut s: Session, table: TableId, t: Table, rules: R
     let usable = s.pager.pool.geometry.usable
     let off = hit.off.to_u64()
     let total = hit.total
-    let tracked = fd_tracked_upsert(s.facts, table, sets)
     let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
     let keep_free: Option<u32> = if hit.has_free { .Some(hit.free_bytes) } else { .None }
     let new_args = [FastArg.Null; 8]
     let old_row = WriteRow { id, vals: [] }
-    let (is_spliced, resized, has_diff, df, dl) = (false, false, false, 0u64, 0u64)
-    {
-        let page = page_view(s.pager, ticket)?
-        if off > page.len || total > page.len - off { fail Error.Corrupt }
-        let record = page[off..off + total]
-        checked_record(record, total, mut s.exec.decode.left)?
-        if s.exec.decode.left.types.len() != primary.slots.len() { return .Reject }
-        let plan = fd_upsert_splice(sets, rules, args, record, s.exec.decode.left, defaults, values, fields,
-                                    usable - 35, mut s.insert.row.vals, mut new_args, mut s.insert.record.bytes)?
-        if plan is .Reject { return .Reject }
-        if tracked && !fd_class_row(s.facts, t, primary, table, id, record, s.exec.decode.left, mut old_row)? { return .Reject }
-        if !(plan is .Spliced) {
-            s.tree.out.ops.clear()
-            s.tree.out.bytes.clear()
-            fd_upsert_emit_same(sets, new_args, s.exec.decode.left, record, off, plan,
-                                defaults, values, fields, s.insert.row.vals.view_of(), mut s.tree.out)?
-        } else {
-            if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(),
-                                      id, live_sql(s.pager), mut s.exec.decode.right,
-                                      mut s.exec.decode.bytes) {
-                return .Reject
-            }
-            is_spliced = true
-            let next = s.insert.record.bytes.view_of()
-            if next.len != total {
-                resized = true
-            } else if fd_diff(record, next) is .Some((a, b)) {
-                has_diff = true; df = a; dl = b
-            }
-        }
-    }
+    let (edit, tracked) = prepare_upsert_edit(mut s, table, t, rules, primary, sets, id, ticket,
+        off, total, usable - 35, args, defaults, values, fields, mut new_args, mut old_row)?
     let outcome = PatchOutcome.Applied
-    if !resized {
-        if !is_spliced || has_diff {
-            let (edited, nt) = fd_apply_inplace(mut s, hit.leaf, ticket, off, if is_spliced { .Slice } else { .Program }, df, dl)?
-            if edited { fd_lc_finish(mut s.tree, hit.leaf, nt, was_virtual, keep_free, s.pager.mutation) }
-        }
-    } else {
-        let payload = s.insert.record.bytes.view_of()
-        let next_t: Option<Ticket> = .None
-        if tr_local_leaf_swap(mut s.pager, primary, hit.leaf, ticket, hit.node, hit.slot,
-                              hit.begin.to_u64(), (hit.end - hit.begin).to_u64(),
-                              id, payload, mut s.tree, mut next_t)? {
-            fd_lc_finish(mut s.tree, hit.leaf, next_t, was_virtual, .None, s.pager.mutation)
-        } else {
-            cell_body(.TableLeaf, .Some(id), payload, .None, usable, mut s.tree.cell)?
-            s.tree.pending_replace = .None
-            tr_regroup(mut s.pager, primary, hit.leaf, hit.slot, .Some(id), mut s.tree)?
-            balance(mut s.pager, primary, hit.depth, .None, mut s.tree)?
-            outcome = .Rebalanced
-        }
+    let (edited, nt): (bool, Option<Ticket>) = match edit {
+        .Reject => return .Reject,
+        .Unchanged => (false, .None),
+        .Program => fd_apply_inplace(mut s, hit.leaf, ticket, off, .Program, 0, 0)?,
+        .Slice(a, b) => fd_apply_inplace(mut s, hit.leaf, ticket, off, .Slice, a, b)?,
+        .Resized => {
+            let payload = s.insert.record.bytes.view_of()
+            let next_t: Option<Ticket> = .None
+            if tr_local_leaf_swap(mut s.pager, primary, hit.leaf, ticket, hit.node, hit.slot,
+                                  hit.begin.to_u64(), (hit.end - hit.begin).to_u64(),
+                                  id, payload, mut s.tree, mut next_t)? {
+                fd_lc_finish(mut s.tree, hit.leaf, next_t, was_virtual, .None, s.pager.mutation)
+            } else {
+                cell_body(.TableLeaf, .Some(id), payload, .None, usable, mut s.tree.cell)?
+                s.tree.pending_replace = .None
+                tr_regroup(mut s.pager, primary, hit.leaf, hit.slot, .Some(id), mut s.tree)?
+                balance(mut s.pager, primary, hit.depth, .None, mut s.tree)?
+                outcome = .Rebalanced
+            }
+            (false, .None)
+        },
     }
+    if edited { fd_lc_finish(mut s.tree, hit.leaf, nt, was_virtual, keep_free, s.pager.mutation) }
     if tracked { fd_upsert_account(mut s.facts, table, sets, new_args, defaults, values, fields, mut old_row) }
     outcome
 }
@@ -872,61 +882,35 @@ priv fn fd_upsert_patch_record(mut s: Session, table: TableId, t: Table, rules: 
                           node: Node, ticket: Ticket, off: u64, total: u64, max_local: u64,
                           args: [FastArg], defaults: [OwnedVal], values: [OwnedVal],
                           fields: [ValueField]) -> bool needs { std.sys.Fs } fails { Error } {
-    let tracked = fd_tracked_upsert(s.facts, table, sets)
     let new_args = [FastArg.Null; 8]
     let old_row = WriteRow { id: 0, vals: [] }
-    let (is_spliced, resized, has_diff, df, dl) = (false, false, false, 0u64, 0u64)
-    {
-        let page = page_view(s.pager, ticket)?
-        if off > page.len || total > page.len - off { fail Error.Corrupt }
-        let record = page[off..off + total]
-        checked_record(record, total, mut s.exec.decode.left)?
-        if s.exec.decode.left.types.len() != primary.slots.len() { return false }
-        let plan = fd_upsert_splice(sets, rules, args, record, s.exec.decode.left, defaults, values, fields,
-                                    max_local, mut s.insert.row.vals, mut new_args, mut s.insert.record.bytes)?
-        if plan is .Reject { return false }
-        if tracked && !fd_class_row(s.facts, t, primary, table, 0, record, s.exec.decode.left, mut old_row)? { return false }
-        if !(plan is .Spliced) {
-            s.tree.out.ops.clear()
-            s.tree.out.bytes.clear()
-            fd_upsert_emit_same(sets, new_args, s.exec.decode.left, record, off, plan,
-                                defaults, values, fields, s.insert.row.vals.view_of(), mut s.tree.out)?
-        } else {
-            if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(),
-                                      0, live_sql(s.pager), mut s.exec.decode.right,
-                                      mut s.exec.decode.bytes) {
-                return false
-            }
-            is_spliced = true
-            let next = s.insert.record.bytes.view_of()
-            if next.len != total {
-                resized = true
-            } else if fd_diff(record, next) is .Some((a, b)) {
-                has_diff = true; df = a; dl = b
-            }
-        }
-    }
+    let (edit, tracked) = prepare_upsert_edit(mut s, table, t, rules, primary, sets, 0, ticket,
+        off, total, max_local, args, defaults, values, fields, mut new_args, mut old_row)?
+    if edit is .Reject { return false }
     s.insert.mark = .None
-    if !resized {
-        if !is_spliced || has_diff {
-            let _ = fd_apply_inplace(mut s, page_id, ticket, off, if is_spliced { .Slice } else { .Program }, df, dl)?
-        }
-    } else if node.kind is .IndexLeaf {
-        let payload = s.insert.record.bytes.view_of()
-        tr_cell_body_local(.IndexLeaf, .None, payload, payload.len, .None, mut s.tree.cell)?
-        if !tr_local_node(mut s.pager, primary, page_id, ticket, node, .Swap(slot), mut s.tree)? {
-            s.tree.pending_replace = .None
-            tr_regroup(mut s.pager, primary, page_id, slot, .None, mut s.tree)?
-            balance(mut s.pager, primary, depth, .None, mut s.tree)?
-        }
-    } else {
-        // Spliced record preserves all non-SET fields, including the exact stored PK.
-        let payload = s.insert.record.bytes.view_of()
-        let key = Key.Record(payload, primary.order.len().to_u32())
-        match tr_record_hint_of(s.pager, primary, true, node, ticket, s.tree.path.view_of()) {
-            .Some(hint) => change_cell_at(mut s.pager, primary, .Replace(key, payload), hint, mut s.tree)?,
-            .None => change_cell(mut s.pager, primary, .Replace(key, payload), mut s.tree)?,
-        }
+    match edit {
+        .Reject | .Unchanged => {},
+        .Program => { let _ = fd_apply_inplace(mut s, page_id, ticket, off, .Program, 0, 0)? },
+        .Slice(a, b) => { let _ = fd_apply_inplace(mut s, page_id, ticket, off, .Slice, a, b)? },
+        .Resized => if node.kind is .IndexLeaf {
+            let payload = s.insert.record.bytes.view_of()
+            tr_cell_body_local(.IndexLeaf, .None, payload, payload.len, .None, mut s.tree.cell)?
+            if !tr_local_node(mut s.pager, primary, page_id, ticket, node, .Swap(slot),
+                              mut s.tree)? {
+                s.tree.pending_replace = .None
+                tr_regroup(mut s.pager, primary, page_id, slot, .None, mut s.tree)?
+                balance(mut s.pager, primary, depth, .None, mut s.tree)?
+            }
+        } else {
+            // Spliced record preserves all non-SET fields, including the exact stored PK.
+            let payload = s.insert.record.bytes.view_of()
+            let key = Key.Record(payload, primary.order.len().to_u32())
+            match tr_record_hint_of(s.pager, primary, true, node, ticket, s.tree.path.view_of()) {
+                .Some(hint) => change_cell_at(mut s.pager, primary, .Replace(key, payload), hint,
+                                              mut s.tree)?,
+                .None => change_cell(mut s.pager, primary, .Replace(key, payload), mut s.tree)?,
+            }
+        },
     }
     if tracked { fd_upsert_account(mut s.facts, table, sets, new_args, defaults, values, fields, mut old_row) }
     true
@@ -1122,7 +1106,7 @@ priv fn fd_sec_trailing_rowid(entry: [u8], nslots: u64, mut rec: Rec) -> i64 fai
         let ty0 = entry[1].to_u64()
         let ty1 = entry[2].to_u64()
         if ty0 < 0x80 && ty0 != 10 && ty0 != 11 && serial_is_int(ty1) {
-            let w0 = fd_small_serial_len(ty0)
+            let w0 = serial_width_1b(ty0.to_u8())
             let w1 = tr_int_width(ty1)
             if 3 + w0 + w1 == entry.len { return fd_int_be(entry, 3 + w0, ty1) }
         }

@@ -497,32 +497,6 @@ priv fn bind_windows(mut q: Query) fails { Error } {
     for i in 0..q.exprs.len() {
         let f: ExprFacts = q.facts[i]
         match q.exprs[i].kind {
-            .Neg(e) | .Not(e) | .Positive(e) | .Alias(e) => merge_fact_child(mut f, q.facts[e.raw]),
-            .IsNull(x) => merge_fact_child(mut f, q.facts[x.operand.raw]),
-            .Bin(x) => {
-                merge_fact_child(mut f, q.facts[x.lhs.raw])
-                merge_fact_child(mut f, q.facts[x.rhs.raw])
-            },
-            .And(a, b) | .Or(a, b) => {
-                merge_fact_child(mut f, q.facts[a.raw])
-                merge_fact_child(mut f, q.facts[b.raw])
-            },
-            .Between(x) => {
-                merge_fact_child(mut f, q.facts[x.operand.raw])
-                merge_fact_child(mut f, q.facts[x.lo.raw])
-                merge_fact_child(mut f, q.facts[x.hi.raw])
-            },
-            .Like(x) => {
-                merge_fact_child(mut f, q.facts[x.operand.raw])
-                merge_fact_child(mut f, q.facts[x.pattern.raw])
-                if x.escape is .Some(es) { merge_fact_child(mut f, q.facts[es.raw]) }
-            },
-            .InList(x) => {
-                merge_fact_child(mut f, q.facts[x.operand.raw])
-                for k in 0..x.count.to_u64() {
-                    merge_fact_child(mut f, q.facts[q.args[x.first.to_u64() + k].raw])
-                }
-            },
             .SetTest(x) => {
                 merge_fact_child(mut f, q.facts[x.probe.raw])
                 if x.id.to_u64() < q.sets.len() {
@@ -533,18 +507,18 @@ priv fn bind_windows(mut q: Query) fails { Error } {
                     }
                 }
             },
-            .Call(x) => {
-                for k in 0..x.count.to_u64() {
-                    merge_fact_child(mut f, q.facts[q.args[x.first.to_u64() + k].raw])
-                }
-            },
             .Agg(ai) => {
                 let spec: AggArg = q.agg_args[ai]
                 if spec.arg is .Some(e) && q.facts[e.raw].window { fail Error.Sql { at: 0 } }
                 if spec.separator is .Some(e) && q.facts[e.raw].window { fail Error.Sql { at: 0 } }
                 if spec.filter is .Some(e) && q.facts[e.raw].window { fail Error.Sql { at: 0 } }
             },
-            _ => (),
+            _ => if expr_std_children(q.exprs[i].kind) is .Some(ch) {
+                let args = q.args.view_of()
+                for k in 0..expr_children_len(ch) {
+                    merge_fact_child(mut f, q.facts[expr_child_at(ch, args, k).raw])
+                }
+            },
         }
         q.facts[i] = f
     }

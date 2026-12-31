@@ -58,7 +58,7 @@ priv const EXPR_HINT_LIFTED_IN: u8 = 128
 
 /// JSON subtype provenance for a materialized `.Lit` node:
 /// - `Tvf`: TVF `.value` column or a scalar subquery preserving its subtype.
-/// - `Fn`: pinned non-deterministic guard evaluating to `JsonText` with subtype capability.
+/// - `Fn`: pinned non-deterministic guard evaluating to JSON-subtype text with subtype capability.
 /// - `FnPlain`: pinned guard with subtype capability that yielded a non-JSON value on this row.
 @derive(Copy, Eq)
 priv enum JsonLit { None, Tvf, Fn, FnPlain }
@@ -139,6 +139,58 @@ priv struct LikeArg {
     priv fast_mode: u8 = 0,
     priv fast_p0: u16 = 0,
     priv fast_len: u16 = 0,
+}
+
+/// Direct child `ExprId`s of a standard compound `ExprKind`: up to three inline
+/// operands followed by an optional `args[args_first..args_first + args_count]`
+/// slice. Leaves and nodes with side-table children (`.SetTest`, `.Agg`, `.Win`)
+/// return `.None` from `expr_std_children`.
+@derive(Copy, Eq)
+priv struct ExprChildren {
+    priv fixed: [ExprId; 3],
+    priv fixed_len: u8,
+    priv args_first: u32 = 0,
+    priv args_count: u32 = 0,
+}
+
+priv fn expr_children_len(c: ExprChildren) -> u64 {
+    c.fixed_len.to_u64() + c.args_count.to_u64()
+}
+
+priv fn expr_children_in_bounds(c: ExprChildren, args_len: u64) -> bool {
+    expr_args_in_bounds(args_len, c.args_first.to_u64(), c.args_count.to_u64())
+}
+
+priv fn expr_child_at(c: ExprChildren, args: [ExprId], i: u64) -> ExprId {
+    let fl = c.fixed_len.to_u64()
+    if i < fl { c.fixed[i] } else { args[c.args_first.to_u64() + (i - fl)] }
+}
+
+/// Single exhaustive child table for standard compound `ExprKind` nodes.
+priv fn expr_std_children(kind: ExprKind) -> Option<ExprChildren> {
+    let z = ExprId { raw: 0 }
+    match kind {
+        .Alias(a) | .Positive(a) | .Neg(a) | .Not(a) =>
+            .Some(ExprChildren { fixed: [a, z, z], fixed_len: 1 }),
+        .IsNull(x) =>
+            .Some(ExprChildren { fixed: [x.operand, z, z], fixed_len: 1 }),
+        .And(a, b) | .Or(a, b) =>
+            .Some(ExprChildren { fixed: [a, b, z], fixed_len: 2 }),
+        .Bin(x) =>
+            .Some(ExprChildren { fixed: [x.lhs, x.rhs, z], fixed_len: 2 }),
+        .Between(x) =>
+            .Some(ExprChildren { fixed: [x.operand, x.lo, x.hi], fixed_len: 3 }),
+        .Like(x) => match x.escape {
+            .Some(es) => .Some(ExprChildren { fixed: [x.operand, x.pattern, es], fixed_len: 3 }),
+            .None => .Some(ExprChildren { fixed: [x.operand, x.pattern, z], fixed_len: 2 }),
+        },
+        .InList(x) =>
+            .Some(ExprChildren { fixed: [x.operand, z, z], fixed_len: 1, args_first: x.first, args_count: x.count }),
+        .Call(c) =>
+            .Some(ExprChildren { fixed: [z, z, z], fixed_len: 0, args_first: c.first, args_count: c.count }),
+        .Lit(_) | .Extension(_) | .Col(_) | .Rowid | .Star | .CmpCol(_) |
+        .Truth(_) | .Name(_) | .SetTest(_) | .Agg(_) | .Win(_) => .None,
+    }
 }
 
 @derive(Copy, Eq, Show)

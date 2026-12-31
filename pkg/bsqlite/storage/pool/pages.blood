@@ -4,14 +4,18 @@ namespace bsqlite;
 /// Remember a slot that now holds a private frame, so the transaction's
 /// teardown visits only these. Past twice the pool's size (spill churn), the
 /// list is rebuilt from the frames that still hold private tags: amortized O(1).
+@inline(always)
 priv fn note_private(mut pool: BufferPool, slot: FrameId) {
-    if pool.private_slots.len() >= 2 * pool.frames.len() + 16 {
-        pool.private_slots.clear()
-        for i in 0..pool.frames.len() {
-            if pool.frames[i] is .Some(f) && f.tag.version is .Private { pool.private_slots.push(i.to_u32()) }
-        }
-    }
+    if pool.private_slots.len() >= 2 * pool.frames.len() + 16 { compact_private_slots(mut pool) }
     pool.private_slots.push(slot.raw)
+}
+
+@cold
+priv fn compact_private_slots(mut pool: BufferPool) {
+    pool.private_slots.clear()
+    for i in 0..pool.frames.len() {
+        if pool.frames[i] is .Some(f) && f.tag.version is .Private { pool.private_slots.push(i.to_u32()) }
+    }
 }
 
 priv fn load_bytes(mut pool: BufferPool, slot: FrameId, tag: Tag, stamp: Epoch, data: [u8]) -> Ticket fails { Error } {
@@ -33,6 +37,7 @@ priv fn resize_pool(mut p: Pager, frames: u64) needs { std.sys.Fs } fails { Erro
         p.pool.frames.truncate(frames)
         p.pool.slabs.truncate(frames)
         if p.pool.hand.to_u64() >= frames { p.pool.hand = 0 }
+        if p.pool.free_hint.to_u64() >= frames { p.pool.free_hint = 0 }
     }
     p.pool.ceiling = frames.to_u32()
     if p.pool.recent.len() != 0 { reset_ghosts(mut p.pool) }
@@ -46,23 +51,55 @@ priv fn require_edit(p: Pager) fails { Error } {
     }
 }
 
+/// `CopyChanged` and `StealChanged` also stamp `proven_changed` on a newly
+/// created single-level non-page-1 version; callers must immediately perform an
+/// edit that always changes the page bytes and poisons the pager on failure.
+@derive(Copy, Eq)
+priv enum ForkMode { Copy, CopyChanged, StealChanged }
+
+@inline
+priv fn fork_steals_wal(p: Pager, from: VersionKey, mode: ForkMode) -> bool {
+    (mode is .StealChanged) && !(p.lease.scope is .PrivateVolume) &&
+        (p.snap.base is .Wal) && (from is .Wal | .Main)
+}
+
+@inline
+priv fn fork_marks_changed(mode: ForkMode) -> bool {
+    mode is .CopyChanged | .StealChanged
+}
+
 /// The source borrow ends before eviction. Only a clean tag with durable
-/// backing may be stolen at capacity. A private predecessor must spill.
-priv fn fork_frame(mut p: Pager, from: Ticket, version: VersionId) -> Ticket needs { std.sys.Fs } fails { Error } {
+/// backing may be stolen at capacity (or in WAL mode under `StealChanged`).
+/// A private predecessor must spill. Returns the new ticket
+/// and whether `from` was retagged in place instead of copied into a fresh frame.
+priv fn fork_frame_mode(mut p: Pager, from: Ticket, version: VersionId, mode: ForkMode) -> (Ticket, bool) needs { std.sys.Fs } fails { Error } {
     require_edit(p)?
     require_current(p.pool, from)?
+    fork_current_frame(mut p, from, version, mode)?
+}
+
+/// `fork_frame_mode` after the caller has already verified `require_edit(p)`
+/// and `require_current(p.pool, from)`.
+priv fn fork_current_frame(mut p: Pager, from: Ticket, version: VersionId, mode: ForkMode) -> (Ticket, bool) needs { std.sys.Fs } fails { Error } {
     let tag = Tag { page: from.tag.page, version: .Private(version) }
-    if version.raw == 0 || resident(p.pool, tag) is .Some { fail Error.Corrupt }
+    if version.raw == 0 { fail Error.Corrupt }
+    let h = tag_hash(tag)
+    let .Some(chk) = probe(p.pool, tag, h) else { fail Error.Corrupt }
+    if p.pool.buckets[chk].frame.raw != NO_FRAME { fail Error.Corrupt }
     let stamp = tick(mut p.clock)?
-    if !(from.tag.version is .Private) && p.pool.frames.len() == p.pool.ceiling.to_u64() && vacancy(p.pool) is .None {
+    let steal_wal = fork_steals_wal(p, from.tag.version, mode)
+    if !(from.tag.version is .Private) &&
+        (steal_wal || (p.pool.frames.len() == p.pool.ceiling.to_u64() && vacancy(p.pool) is .None)) {
         if p.lease.scope is .PrivateVolume && p.pool.memory_dirty_count != 0 {
             match p.pool.frames[from.slot.raw] {
                 .Some(sf) => if sf.memory_dirty { flush_memory_frame(mut p, from.slot)? },
                 .None => (),
             }
         }
-        invalidate(mut p.pool, from.tag)
-        return assign_frame(mut p.pool, from.slot, tag, stamp)?
+        let .Some(at) = bucket(p.pool, from.tag) else { fail Error.Corrupt }
+        if p.pool.buckets[at].frame.raw != from.slot.raw { fail Error.Corrupt }
+        if !retag_bucket_hashed(mut p.pool, at, tag, h, stamp)? { fail Error.Corrupt }
+        return (Ticket { slot: from.slot, tag, incarnation: stamp, content: stamp }, true)
     }
     // One copy: the page goes to the fork buffer before eviction can touch
     // its source, then that buffer becomes the reserved frame's slab.
@@ -70,7 +107,7 @@ priv fn fork_frame(mut p: Pager, from: Ticket, version: VersionId) -> Ticket nee
     p.io.fork.push_bytes(frame_view(p.pool, from)?)
     let slot = reserve_frame(mut p)?
     std.mem.swap(mut p.pool.slabs[slot.raw], mut p.io.fork)
-    assign_frame(mut p.pool, slot, tag, stamp)?
+    (assign_frame(mut p.pool, slot, tag, stamp)?, false)
 }
 
 priv fn fault_private(mut p: Pager, tag: Tag, v: VersionId) -> Ticket needs { std.sys.Fs } fails { Error } {
@@ -82,7 +119,7 @@ priv fn fault_private(mut p: Pager, tag: Tag, v: VersionId) -> Ticket needs { st
     let slot = reserve_frame(mut p)?
     let stamp = tick(mut p.clock)?
     let hit = load_bytes(mut p.pool, slot, tag, stamp, p.io.read.view_of())?
-    node.body = .Resident(.Some(body))
+    node.body = .ResidentSpare(body)
     put_version(mut p.work, v, node)?
     hit
 }
@@ -606,6 +643,8 @@ priv fn stamped_unchecked_frame(f: Frame, stamp: Epoch) -> Frame {
 
 /// Check whether ticket t still names id's live top-level private frame;
 /// returns the slab slot index (>= 0) or -1 without mutating p.
+/// A return value >= 0 is a strict superset of `require_edit(p)`, so callers
+/// may skip `require_edit` on a hit; keep its preconditions in sync.
 @inline(always)
 priv fn private_known_slot(p: Pager, id: PageId, t: Ticket) -> i64 {
     if !(p.phase is .Editing) || id.raw == 0u32 || id.raw.to_u64() > MAX_DB_PAGES || t.tag.page.raw != id.raw { return -1i64 }

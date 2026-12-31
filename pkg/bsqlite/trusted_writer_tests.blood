@@ -24,10 +24,6 @@ priv fn tw_query_params_tsv(mut db: Database, sql: str, params: [OwnedVal]) -> (
     (tw_format_rows(rs), plan)
 }
 
-priv fn tw_integrity_ok(mut db: Database) -> bool needs { std.sys.Fs } fails { Error } {
-    fs_prepared(mut db, "PRAGMA integrity_check", [])? == "ok\n"
-}
-
 priv fn tw_open_err(path: str, scratch: str) -> Option<Error> needs { std.sys.Fs } {
     match (try Database.open_writer_trusted(path, scratch)) {
         .Ok(db) => {
@@ -53,7 +49,7 @@ priv fn tw_same_res(
     a.0 == b.0 && a.1 == b.1 && a.2 == b.2
 }
 
-priv fn tw_index_root(path: str, name: str) -> u32 needs { std.sys.Fs } fails { Error } {
+priv fn read_index_root(path: str, name: str) -> u32 needs { std.sys.Fs } fails { Error } {
     let p: Pager = Pager.open(path)?
     defer Pager.close(move p)
     let s: Schema = load_schema(mut p)?
@@ -61,14 +57,6 @@ priv fn tw_index_root(path: str, name: str) -> u32 needs { std.sys.Fs } fails { 
         if name_eq(ix.name, name) { return ix.root }
     }
     fail Error.NotFound
-}
-
-priv fn tw_put_empty_idx_interior(mut img: Vec<u8>, pgno: u32, right_child: u32) {
-    let base: u64 = (pgno.to_u64() - 1) * 512
-    for i in 0u64..12u64 { img[base + i] = 0u8 }
-    img[base] = PAGE_INTERIOR_INDEX
-    h_put_be16(mut img, base + 5, 512u16)
-    h_put_be32(mut img, base + 8, right_child)
 }
 
 test "trusted writer: open modes, persistence, admission skip, and header/admit guards" {
@@ -108,13 +96,13 @@ test "trusted writer: open modes, persistence, admission skip, and header/admit 
                  CREATE INDEX ix_k ON items(k);
                  INSERT INTO items VALUES (1, 'alpha', 10), (2, 'beta', 20);",
             )?
-            assert tw_integrity_ok(mut db)?
+            assert integrity_ok(mut db)?
         }
         {
             let ro = Database.open("/tw_fresh.db")?
             defer Database.close(move ro)
             assert tw_query_tsv(mut ro, "SELECT id, k, n FROM items ORDER BY id")?.0 == "1\talpha\t10\n2\tbeta\t20\n"
-            assert tw_integrity_ok(mut ro)?
+            assert integrity_ok(mut ro)?
         }
 
         // Reopen existing DB via open_writer_trusted skips the full admission walk.
@@ -140,7 +128,7 @@ test "trusted writer: open modes, persistence, admission skip, and header/admit 
             defer Database.close(move db)
             assert db.session.trusted && db.session.facts.trusted
             let _ = db.exec("UPDATE items SET n = 99 WHERE k = 'beta'; INSERT INTO items VALUES (3, 'gamma', 30);")?
-            assert tw_integrity_ok(mut db)?
+            assert integrity_ok(mut db)?
         }
         {
             let ro = Database.open("/tw_fresh.db")?
@@ -175,14 +163,14 @@ test "trusted writer: open modes, persistence, admission skip, and header/admit 
             )?
             assert connection_int(mut tw, "SELECT count(*) FROM a")? == 2
             assert connection_int(mut tw, "SELECT v FROM b WHERE ref_k = 's1'")? == 42
-            assert tw_integrity_ok(mut tw)?
+            assert integrity_ok(mut tw)?
         }
         {
             let ro = Database.open("/tw_wal.db")?
             defer Database.close(move ro)
             assert tw_query_tsv(mut ro, "SELECT id, k FROM a ORDER BY id")?.0 == "1\ts1\n2\ts2\n"
             assert tw_query_tsv(mut ro, "SELECT id, ref_k, v FROM b ORDER BY id")?.0 == "10\ts1\t42\n"
-            assert tw_integrity_ok(mut ro)?
+            assert integrity_ok(mut ro)?
         }
 
         // Refresh after a peer writer commits preserves trusted mode and releases locks.
@@ -238,12 +226,12 @@ test "trusted writer: open modes, persistence, admission skip, and header/admit 
         assert tw_open_err("/tw_bad_ver.db", "") == .Some(.InvalidHeader)
 
         let bad_lr = base.clone()
-        h_put_be32(mut bad_lr, 52, 2u32)
+        bad_lr.put_u32_be(52, 2u32)
         std.sys.Fs.write("/tw_bad_lr.db", bad_lr)?
         assert tw_open_err("/tw_bad_lr.db", "") == .Some(.Unsupported)
 
         let bad_inc = base.clone()
-        h_put_be32(mut bad_inc, 64, 1u32)
+        bad_inc.put_u32_be(64, 1u32)
         std.sys.Fs.write("/tw_bad_inc.db", bad_inc)?
         assert tw_open_err("/tw_bad_inc.db", "") == .Some(.Unsupported)
 
@@ -417,14 +405,14 @@ test "trusted writer: COUNT(*) parity vs open_writer and fast-path gating" {
 test "trusted writer: count_index_cells and count_index_eq bounds and error checks" {
     provide { std.sys.MemFs } {
         let img_cyc = numbered_pages(8)?
-        tw_put_empty_idx_interior(mut img_cyc, 2, 2)
-        tw_put_empty_idx_interior(mut img_cyc, 3, 4)
-        tw_put_empty_idx_interior(mut img_cyc, 4, 3)
+        put_empty_idx_interior(mut img_cyc, 2, 2)
+        put_empty_idx_interior(mut img_cyc, 3, 4)
+        put_empty_idx_interior(mut img_cyc, 4, 3)
         let tbl_off: u64 = 4 * 512
         for i in 0u64..8u64 { img_cyc[tbl_off + i] = 0u8 }
         img_cyc[tbl_off] = PAGE_LEAF_TABLE
-        h_put_be16(mut img_cyc, tbl_off + 5, 512u16)
-        tw_put_empty_idx_interior(mut img_cyc, 6, 99)
+        img_cyc.put_u16_be(tbl_off + 5, 512u16)
+        put_empty_idx_interior(mut img_cyc, 6, 99)
         std.sys.Fs.write("/tw_cyc.db", img_cyc)?
         {
             let p = test_pager("/tw_cyc.db", 4)?
@@ -437,11 +425,11 @@ test "trusted writer: count_index_cells and count_index_eq bounds and error chec
         }
 
         let img_deep = numbered_pages(40)?
-        for pg in 2u32..35u32 { tw_put_empty_idx_interior(mut img_deep, pg, pg + 1) }
+        for pg in 2u32..35u32 { put_empty_idx_interior(mut img_deep, pg, pg + 1) }
         let leaf_off: u64 = 34 * 512
         for i in 0u64..8u64 { img_deep[leaf_off + i] = 0u8 }
         img_deep[leaf_off] = PAGE_LEAF_INDEX
-        h_put_be16(mut img_deep, leaf_off + 5, 512u16)
+        img_deep.put_u16_be(leaf_off + 5, 512u16)
         std.sys.Fs.write("/tw_deep.db", img_deep)?
         {
             let p = test_pager("/tw_deep.db", 4)?
@@ -454,7 +442,7 @@ test "trusted writer: count_index_cells and count_index_eq bounds and error chec
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size=512; CREATE TABLE s(id INTEGER PRIMARY KEY, k TEXT); CREATE INDEX ixs ON s(k); INSERT INTO s VALUES (1, 'aaa'), (2, 'bbb');")?
         }
-        let s_root = tw_index_root("/tw_eq.db", "ixs")?
+        let s_root = read_index_root("/tw_eq.db", "ixs")?
         {
             let p = test_pager("/tw_eq.db", 4)?
             defer Pager.close(move p)
@@ -562,7 +550,7 @@ test "trusted writer: DML parity across secondary indexes, affinity, DESC, subqu
         assert u_err.1 == .Some(.Constraint) && u_err.2 == .Some(.Unique)
         let pk_err = tw_exec_res(mut dbt, "INSERT INTO t VALUES (8, 'u88', 1, 'x', 1, 1, 0)")
         assert pk_err.1 == .Some(.Constraint) && pk_err.2 == .Some(.PrimaryKey)
-        assert tw_integrity_ok(mut dbt)?
+        assert integrity_ok(mut dbt)?
     }
 }
 
@@ -648,7 +636,7 @@ test "trusted writer: FK parity across actions, multi-column, self-referencing, 
         ] {
             assert tw_query_tsv(mut dbu, tbl)?.0 == tw_query_tsv(mut dbt, tbl)?.0
         }
-        assert tw_integrity_ok(mut dbt)?
+        assert integrity_ok(mut dbt)?
     }
 }
 
@@ -728,7 +716,7 @@ test "trusted writer: FK actions on unordered secondary index preserve primary-k
         assert tw_query_tsv(mut dbt, nlog_q)?.0 == want_nlog
         assert tw_query_tsv(mut dbt, "SELECT id, pid FROM node ORDER BY id")?.0 == "4\t4\n5\t4\n15\t4\n"
         assert tw_query_tsv(mut dbt, "SELECT id FROM wlog ORDER BY seq")?.0 == "a\nb\nc\n"
-        assert tw_integrity_ok(mut dbt)?
+        assert integrity_ok(mut dbt)?
     }
 }
 
@@ -764,7 +752,7 @@ test "trusted writer: schema changes and VACUUM preserve trusted mode and index 
         let _ = db.exec("VACUUM;")?
         assert db.session.trusted && db.session.facts.trusted
         assert connection_int(mut db, "SELECT count(*) FROM t WHERE tag = 'y'")? == 2
-        assert tw_integrity_ok(mut db)?
+        assert integrity_ok(mut db)?
     }
 }
 
@@ -799,7 +787,7 @@ test "trusted writer: untrusted open and open_writer never use stale or short se
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size=512; CREATE TABLE cm(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ixcm ON cm(k); INSERT INTO cm VALUES (1, 10), (2, 20), (3, 30);")?
         }
-        let cm_root = tw_index_root("/tw_short.db", "ixcm")?
+        let cm_root = read_index_root("/tw_short.db", "ixcm")?
         let cm_base = std.sys.Fs.read("/tw_short.db")?
         let cm_short = cm_base.clone()
         let short_rows: Vec<WriteRow> = [WriteRow { id: 1, vals: [.Int(10)] }]
@@ -869,15 +857,15 @@ test "partial index: qualified predicate UPDATE maintenance and implied INDEXED 
                 // Leading key narrowing still works alongside the implied partial predicate.
                 let (hk, hkp) = tw_query_tsv(mut db, "SELECT id FROM session_v2 INDEXED BY session_v2_doorbell_idx WHERE doorbell = 1 AND id = 's1'")?
                 assert hk == "s1\n" && hkp is .IndexEq
-                assert tw_integrity_ok(mut db)?
+                assert integrity_ok(mut db)?
 
                 // UPDATE 1 -> 0 removes the entry from the partial index.
                 let _ = db.exec_params("UPDATE session_v2 SET doorbell = 0, time_updated = time_updated WHERE id = ? AND doorbell = 1 AND revert IS NULL", [OwnedVal.Text(std.bytes.of_str("s2"))])?
                 let (h2, _) = tw_query_tsv(mut db, ring_hint)?
                 assert h2 == "s1\n"
-                assert tw_integrity_ok(mut db)?
+                assert integrity_ok(mut db)?
             }
-            let root = tw_index_root(p, "session_v2_doorbell_idx")?
+            let root = read_index_root(p, "session_v2_doorbell_idx")?
             let pg = Pager.open(p)?
             defer Pager.close(move pg)
             // s1, s3, s4 have doorbell = 1 (s2 was flipped back to 0).
@@ -885,7 +873,7 @@ test "partial index: qualified predicate UPDATE maintenance and implied INDEXED 
 
             let db2 = Database.open_writer(p, "")?
             defer Database.close(move db2)
-            assert tw_integrity_ok(mut db2)?
+            assert integrity_ok(mut db2)?
             let (h3, hp3) = tw_query_tsv(mut db2, "SELECT id FROM session_v2 INDEXED BY session_v2_doorbell_idx WHERE doorbell = 1 ORDER BY id")?
             assert h3 == "s1\ns3\ns4\n" && hp3 is .IndexScan
         }
@@ -954,6 +942,6 @@ test "partial index: INDEXED BY reordered conjuncts, prepared params, WITHOUT RO
         let _ = db.exec("UPDATE wr SET v = 2 WHERE k = 'a';")?
         let (wre, wrep) = tw_query_tsv(mut db, "SELECT k FROM wr INDEXED BY ix_wr WHERE v = 1")?
         assert wre == "" && wrep is .IndexEq
-        assert tw_integrity_ok(mut db)?
+        assert integrity_ok(mut db)?
     }
 }

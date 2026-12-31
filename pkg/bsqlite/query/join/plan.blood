@@ -59,16 +59,88 @@ priv fn pick_inner_step(q: Query, t: TableRef, schema: Schema, env: Scope, ids: 
     best_score
 }
 
-/// Checks whether the greedy order starting at `first > 0` actually probes
-/// unmaterialized source 0 via `ProbeRowid` or `ProbeIndex` without reading
-/// pages or mutating planner state.
-priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct], first: u64) -> bool fails { Error } {
-    if env.tables[ids[0]].outer is .None { return true }
+@derive(Copy)
+priv enum DryRunMode { ProbeZeroOnly, Full }
+
+@derive(Copy, Eq)
+priv enum OrderMode { Baseline, AllowOverride, Overrode }
+
+@derive(Copy)
+priv struct OrderEstimate {
+    priv probes_zero: bool,
+    priv mat_rows: u64,
+    priv hash_rows: u64,
+    /// Sum of estimated joined rows across steps `k >= 1`, uncapped by `LIMIT`.
+    priv join_rows: u64,
+    /// Conservative `join_step` bound across all steps (excluding `ProbeInt`
+    /// bucket-collision ticks on unique hashes): unique matches keep factor 1;
+    /// non-unique index probes multiply by `row_cap`; hashes and walks multiply
+    /// by `upper_source_rows`.
+    priv worst_steps: u64,
+    priv first_rows: u64,
+}
+
+priv fn upper_source_rows(est: SourceEstimate) -> u64 {
+    match est.access {
+        .Empty => 0,
+        .RowidPoint(_) => 1,
+        .Materialized(_) => est.est_rows,
+        .IndexScan(_, unique_eq, _) => if unique_eq { 1 } else { est.row_cap },
+        .RowidRange(r) => if r.lo > r.hi { 0 } else {
+            std.num.min(est.row_cap, r.hi.to_u64().wrapping_sub(r.lo.to_u64()).saturating_add(1))
+        },
+        .FullTable | .RowidMembers(_) => est.row_cap,
+    }
+}
+
+
+priv fn keys_cover_unique(schema: Schema, table: Table, hint: IndexHint, keys: [JoinKey]) -> bool {
+    let .Some(pm) = find_best_join_probe(schema, table, hint, keys) else { return false }
+    match pm.target {
+        .Rowid => return true,
+        .Clustered(unique_full) | .Index { unique_full, .. } => if !unique_full { return false },
+    }
+    // `match_index_prefix` already guards `.Number` against non-numeric columns;
+    // also skip `.Text` coercion so distinct `1` and `'1'` in a NONE-affinity
+    // UNIQUE column are not treated as one key.
+    for j in 0..pm.eq_count.to_u64() {
+        if keys[pm.key_idxs[j].to_u64()].mode is .Text { return false }
+    }
+    true
+}
+
+priv fn has_unassigned_single(conjuncts: [Conjunct], s: u64) -> bool {
+    for ci in 0..conjuncts.len {
+        if !conjuncts[ci].assigned && conjuncts[ci].srcs.len() == 1 && conjuncts[ci].srcs[0] == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn better_order_estimate(a: OrderEstimate, b: OrderEstimate) -> bool {
+    if a.mat_rows != b.mat_rows { return a.mat_rows < b.mat_rows }
+    if a.hash_rows != b.hash_rows { return a.hash_rows < b.hash_rows }
+    if a.join_rows != b.join_rows { return a.join_rows < b.join_rows }
+    a.first_rows < b.first_rows
+}
+
+/// Dry-runs the greedy inner-join order starting at `first` without reading
+/// pages or mutating planner state. `ProbeZeroOnly` stops as soon as source 0
+/// is placed; `Full` also totals estimated retention and join-step work.
+priv fn estimate_inner_order(q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct], first: u64, mode: DryRunMode) -> OrderEstimate fails { Error } {
     let n: u64 = ids.len
     let placed: Vec<bool> = Vec.filled(n, false)
     let assigned: Vec<bool> = Vec.with_capacity(conjuncts.len)
     for ci in 0..conjuncts.len { assigned.push(conjuncts[ci].assigned) }
+    let probes_zero: bool = first == 0 || env.tables[ids[0]].outer is .None
+    let mat_rows: u64 = 0
+    let hash_rows: u64 = 0
+    let join_rows: u64 = 0
+    let worst_steps: u64 = 0
     let outer_est: u64 = 1
+    let raw_outer: u64 = 1
+    let worst_outer: u64 = 1
     for k in 0..n {
         let score: CandScore = if k == 0 {
             CandScore { tier: 0, probe_rank: 0, equi: 0, rows: 0, preds: 0, source: first }
@@ -79,22 +151,46 @@ priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Sco
         let inner_est: u64 = ests[s].est_rows
         if k == 0 {
             outer_est = limit_cap_est(q, std.num.max(1u64, inner_est))
+            raw_outer = std.num.max(1u64, inner_est)
+            worst_outer = std.num.max(1u64, upper_source_rows(ests[s]))
+            if env.tables[ids[s]].outer is .None { worst_steps = inner_est }
         } else {
             let step_keys: Vec<JoinKey> = []
             let _ = collect_ready_equi_keys(q, t, s, starts[s], placed.view_of(), conjuncts, assigned.view_of(), .Collect, mut step_keys) { _ => () }
-            let equi = step_keys.len()
-            let idx_step: Option<(JoinStep, Vec<u64>)> = if equi > 0 && env.tables[ids[s]].outer is .Some(ti) {
+            let tidx: Option<u64> = env.tables[ids[s]].outer
+            let idx_step: Option<(JoinStep, Vec<u64>)> = if step_keys.len() > 0 && tidx is .Some(ti) {
                 add_conjunct_literals(q, t, s, starts[s], conjuncts, mut step_keys)
                 try_build_index_step_many(q, schema, ti, q.sources[s].hint, step_keys.view_of(), [], .None, outer_est, inner_est)?
             } else { .None }
-            if s == 0 { return idx_step is .Some }
+            if idx_step is .Some {
+                if s == 0 { probes_zero = true }
+            } else {
+                if tidx is .Some { mat_rows = mat_rows.saturating_add(inner_est) }
+                if step_keys.len() > 0 { hash_rows = hash_rows.saturating_add(inner_est) }
+            }
+            if mode is .ProbeZeroOnly {
+                if s == 0 { break }
+            } else {
+                let is_unique: bool = match idx_step {
+                    .Some((step, _)) => step_join_fan(step) is .Unique,
+                    .None => step_keys.len() > 0 && tidx is .Some(ti) &&
+                        keys_cover_unique(schema, schema.tables[ti], q.sources[s].hint, step_keys.view_of()),
+                }
+                let rfan: JoinFan = if is_unique { .Unique } else if step_keys.len() > 0 { .Equi } else { .Walk }
+                let raw_joined: u64 = est_join_rows(raw_outer, inner_est, rfan)
+                join_rows = join_rows.saturating_add(raw_joined)
+                raw_outer = std.num.max(1u64, raw_joined)
+                let fan: u64 = if is_unique { 1 }
+                    else if idx_step is .Some { std.num.max(1u64, ests[s].row_cap) }
+                    else { std.num.max(1u64, upper_source_rows(ests[s])) }
+                worst_outer = worst_outer.saturating_mul(fan)
+                worst_steps = worst_steps.saturating_add(worst_outer)
+            }
+            // Use the same `outer_est` formula as `plan_inner_order` (actual
+            // materialization can still refine `est_rows` at planning time).
             let joined: u64 = match idx_step {
                 .Some((step, _)) => next_outer_est(outer_est, inner_est, step, false),
-                .None => if equi > 0 {
-                    std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est))
-                } else {
-                    outer_est.saturating_mul(std.num.max(1u64, inner_est))
-                },
+                .None => est_join_rows(outer_est, inner_est, if step_keys.len() > 0 { .Equi } else { .Walk }),
             }
             outer_est = limit_cap_est(q, std.num.min(MAX_EST_ROWS, std.num.max(1u64, joined)))
         }
@@ -105,7 +201,58 @@ priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Sco
             }
         }
     }
-    false
+    OrderEstimate { probes_zero, mat_rows, hash_rows, join_rows, worst_steps, first_rows: ests[first].est_rows }
+}
+
+/// Picks an outer source before the first `CROSS JOIN` fence that strictly
+/// lowers estimated `(mat_rows, hash_rows)` relative to the baseline choice
+/// (`forced_first`, or `pick_inner_step` at `k = 0`) without raising either
+/// count or risking a join-step blowup. Bounded by `q.sources.len() <= 16`.
+priv fn choose_first_by_retention(
+    q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64],
+    starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct],
+    forced_first: Option<u64>,
+) -> Option<u64> fails { Error } {
+    let n: u64 = ids.len
+    if n < 2 || q.sources[1].cross { return .None }
+    let has_base = for s in 0..n {
+        if env.tables[ids[s]].outer is .Some { break true }
+    } else { false }
+    if !has_base { return .None }
+    let base_first: u64 = match forced_first {
+        .Some(first) => first,
+        .None => {
+            let placed: Vec<bool> = Vec.filled(n, false)
+            let assigned: Vec<bool> = Vec.with_capacity(conjuncts.len)
+            for ci in 0..conjuncts.len { assigned.push(conjuncts[ci].assigned) }
+            pick_inner_step(q, t, schema, env, ids, starts, ests, conjuncts, assigned.view_of(), placed.view_of(), 0, 1).source
+        }
+    }
+    let cur = estimate_inner_order(q, t, schema, env, ids, starts, ests, conjuncts, base_first, .Full)?
+    if cur.mat_rows == 0 && cur.hash_rows == 0 { return .None }
+    let work_cap: u64 = cur.join_rows.saturating_add(cur.mat_rows)
+    let full_two_way: bool = n == 2 && env.tables[ids[1]].outer is .Some &&
+        !has_unassigned_single(conjuncts, 0) &&
+        (q.limit is .None || q.order.len() > 0 || q.has_agg || has_win(q))
+    let best: Option<u64> = .None
+    let best_est = cur
+    for s in 0..n {
+        if s > 0 && q.sources[s].cross { break }
+        if s == base_first { continue }
+        let cand = estimate_inner_order(q, t, schema, env, ids, starts, ests, conjuncts, s, .Full)?
+        if cand.mat_rows > cur.mat_rows || cand.hash_rows > cur.hash_rows { continue }
+        if cand.mat_rows == cur.mat_rows && cand.hash_rows == cur.hash_rows { continue }
+        // Without an early-stopping LIMIT, flipping a 2-way join to stream base
+        // source 1 against an already-filtered source 0 visits the same pairs.
+        if !(full_two_way && s == 1) && (cand.join_rows > work_cap || cand.worst_steps > MAX_JOIN_STEPS) {
+            continue
+        }
+        if best is .None || better_order_estimate(cand, best_est) {
+            best = .Some(s)
+            best_est = cand
+        }
+    }
+    best
 }
 
 /// Builds the greedy inner-join plan from `forced_first`. When
@@ -137,34 +284,37 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
         if !is_outer_stream && k > 0 {
             let _ = collect_ready_equi_keys(q, t, s, starts[s], placed.view_of(), conjuncts.view_of(), assigned.view_of(), .Collect, mut step_keys) { ci => step_cis.push(ci) }
         }
+        let equi = step_keys.len()
+        if equi > 0 && tidx is .Some { add_conjunct_literals(q, t, s, starts[s], conjuncts.view_of(), mut step_keys) }
         let step: JoinStep = if is_outer_stream {
-            JoinStep.Walk(.None)
-        } else if step_keys.len() > 0 {
-            let equi = step_keys.len()
-            let idx_step: Option<(JoinStep, Vec<u64>)> = if tidx is .Some(ti) {
-                add_conjunct_literals(q, t, s, starts[s], conjuncts.view_of(), mut step_keys)
-                try_build_index_step_many(q, schema, ti, q.sources[s].hint, step_keys.view_of(), [], .None, outer_est, ests[s].est_rows)?
-            } else { .None }
+            .Walk(.None)
+        } else if step_keys.len() > 0 && tidx is .Some(ti) && try_build_index_step_many(
+            q, schema, ti, q.sources[s].hint, step_keys.view_of(),
+            [], .None, outer_est, ests[s].est_rows,
+        )? is .Some((built, stripped)) {
+            let sec_inline: bool = tail_where == .Inline && is_secondary_index_step(built)
+            for ki in stripped {
+                let ci: u64 = step_cis[ki]
+                if !(sec_inline && conjuncts[ci].from_where) { stripped_cis.push(ci) }
+            }
+            move built
+        } else if step_keys.len() == 0 && use_keep {
+            .WalkRows(std.mem.replace(mut kept[s].rows, []), .None)
+        } else {
             step_keys.truncate(equi)
-            if idx_step is .Some((built, stripped)) {
-                let sec_inline: bool = tail_where == .Inline && is_secondary_index_step(built)
-                for ki in stripped {
-                    let ci: u64 = step_cis[ki]
-                    if !(sec_inline && conjuncts[ci].from_where) {
-                        stripped_cis.push(ci)
-                    }
-                }
-                move built
-            } else {
-                if require_probe_zero && s == 0 && tidx is .Some { return .None }
-                if tidx is .Some {
-                    let (count, filtered, pk_flag, pk_locs) = materialize_src(mut p, q, t, schema, mut env, ids, s, starts[s], scans[s], ests[s].access, single_exprs_by_src[s].view_of(), mut retained, mut tuple, mut tmp)?
-                    if filtered { for sci in single_ids_by_src[s] { assigned[sci] = true } }
-                    if count == 0 { return .Some(InnerPlan { steps: [], plan, empty: true }) }
-                    ests[s].est_rows = count
-                    packed = pk_flag
-                    packed_locals = pk_locs
-                }
+            if tidx is .Some {
+                if require_probe_zero && s == 0 { return .None }
+                let (count, filtered, pk_flag, pk_locs) = materialize_src(
+                    mut p, q, t, schema, mut env, ids, s, starts[s], scans[s], ests[s].access,
+                    single_exprs_by_src[s].view_of(), mut retained, mut tuple, mut tmp,
+                )?
+                if filtered { for sci in single_ids_by_src[s] { assigned[sci] = true } }
+                if count == 0 { return .Some(InnerPlan { steps: [], plan, empty: true }) }
+                ests[s].est_rows = count
+                packed = pk_flag
+                packed_locals = pk_locs
+            }
+            if step_keys.len() > 0 {
                 let pkeys: Vec<JoinKey> = pack_join_keys(step_keys.view_of(), packed, packed_locals.view_of())?
                 let (built, stripped) = build_probe_with_keys(q, pkeys.view_of(), [], env.tables[id], kept[s].rows.view_of(), use_keep, .None, env.hash_key, mut retained)?
                 for ki in stripped { stripped_cis.push(step_cis[ki]) }
@@ -174,20 +324,9 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
                 }
                 plan = .HashJoin
                 move built
+            } else {
+                .Walk(.None)
             }
-        } else if use_keep {
-            JoinStep.WalkRows(std.mem.replace(mut kept[s].rows, []), .None)
-        } else {
-            if require_probe_zero && s == 0 && tidx is .Some { return .None }
-            if tidx is .Some {
-                let (count, filtered, pk_flag, pk_locs) = materialize_src(mut p, q, t, schema, mut env, ids, s, starts[s], scans[s], ests[s].access, single_exprs_by_src[s].view_of(), mut retained, mut tuple, mut tmp)?
-                if filtered { for sci in single_ids_by_src[s] { assigned[sci] = true } }
-                if count == 0 { return .Some(InnerPlan { steps: [], plan, empty: true }) }
-                ests[s].est_rows = count
-                packed = pk_flag
-                packed_locals = pk_locs
-            }
-            JoinStep.Walk(.None)
         }
         if k == 0 {
             outer_est = limit_cap_est(q, std.num.max(1u64, ests[s].est_rows))
@@ -313,39 +452,16 @@ priv fn mark_has_operand(q: Query, id: ExprId, depth: u32, mut state: Vec<u8>) -
     if cur == 2 || cur == 3 { return true }
     state[idx] = 3
     let next: u32 = depth + 1
-    let hit: bool = match q.exprs[idx].kind {
-        .Extension(_) => true,
-        .Lit(_) | .Truth(_) | .Col(_) | .Rowid | .CmpCol(_) | .Star => false,
-        .Neg(x) | .Not(x) | .Alias(x) | .Positive(x) => mark_has_operand(q, x, next, mut state),
-        .Bin(b) => mark_has_operand(q, b.lhs, next, mut state) || mark_has_operand(q, b.rhs, next, mut state),
-        .And(a, b) | .Or(a, b) => mark_has_operand(q, a, next, mut state) || mark_has_operand(q, b, next, mut state),
-        .IsNull(x) => mark_has_operand(q, x.operand, next, mut state),
-        .Between(x) => mark_has_operand(q, x.operand, next, mut state) ||
-            mark_has_operand(q, x.lo, next, mut state) ||
-            mark_has_operand(q, x.hi, next, mut state),
-        .Like(x) => mark_has_operand(q, x.operand, next, mut state) ||
-            mark_has_operand(q, x.pattern, next, mut state) ||
-            (x.escape is .Some(esc) && mark_has_operand(q, esc, next, mut state)),
-        .InList(x) => {
-            let found: bool = mark_has_operand(q, x.operand, next, mut state)
-            if !found {
-                for k in 0..x.count.to_u64() {
-                    if mark_has_operand(q, q.args[x.first.to_u64() + k], next, mut state) {
-                        found = true
-                        break
-                    }
-                }
-            }
-            found
-        }
-        .Call(x) => {
-            for k in 0..x.count.to_u64() {
-                if mark_has_operand(q, q.args[x.first.to_u64() + k], next, mut state) {
-                    break true
-                }
-            } else { false }
-        }
-        _ => true,
+    let kind = q.exprs[idx].kind
+    let hit: bool = if kind is .Lit(_) | .Truth(_) | .Col(_) | .Rowid | .CmpCol(_) | .Star {
+        false
+    } else if expr_std_children(kind) is .Some(ch) {
+        let args = q.args.view_of()
+        for i in 0..expr_children_len(ch) {
+            if mark_has_operand(q, expr_child_at(ch, args, i), next, mut state) { break true }
+        } else { false }
+    } else {
+        true
     }
     state[idx] = if hit { 2 } else { 1 }
     hit
@@ -422,7 +538,7 @@ priv fn compile_join_read(p: Pager, schema: Schema, move q: Query) -> CompiledJo
         q.sources[i].is_base_table = true
         if q.sources[i].join is .Left { has_left = true }
         for col in table.cols {
-            if col.dflt is .CurrentDate | .CurrentTime | .CurrentTimestamp { has_clock_default = true }
+            if dflt_is_clock(col.dflt) { has_clock_default = true }
         }
         let desc: Relation = table_description(table, !table.without_rowid)
         let start: u64 = cols.len()
@@ -596,49 +712,43 @@ priv fn bin_eq_param_raw(q: Query, ce: ExprId, col: u32) -> Option<u32> {
 priv fn classify_outer_fast(q: Query, t: TableRef, table: Table, start: u64, width: u64, outer_kind: u8, est0: SourceEstimate, outer_conj: [ExprId], outer_indexes: [u64]) -> (u8, u32, u32, u64) {
     if outer_conj.len != 1 || table.without_rowid { return (0u8, 0u32, 0u32, 0u64) }
     let ce: ExprId = outer_conj[0]
-    if outer_kind == ACCESS_ROWID_POINT {
-        if as_col_lit_cmp(q, t, ce) is .Some(x) && x.op == CMP_EQ {
+    if outer_kind == ACCESS_ROWID_POINT || outer_kind == ACCESS_ROWID_RANGE {
+        if outer_kind == ACCESS_ROWID_POINT &&
+            as_col_lit_cmp(q, t, ce) is .Some(x) && x.op == CMP_EQ {
             let cu: u64 = x.col.to_u64()
-            if cu >= start && cu < start + width && is_src_rowid_local(table, cu - start) {
-                if bin_eq_param_raw(q, ce, x.col) is .Some(eraw) { return (1u8, eraw, 0u32, 0u64) }
+            if cu >= start && cu < start + width && is_src_rowid_local(table, cu - start) &&
+                bin_eq_param_raw(q, ce, x.col) is .Some(eraw) {
+                return (1u8, eraw, 0u32, 0u64)
             }
-        } else if q.exprs[ce.raw].kind is .Between(bt) && !bt.negated && q.exprs[bt.operand.raw].kind is .Col(c) {
+        } else if q.exprs[ce.raw].kind is .Between(bt) && !bt.negated &&
+            q.exprs[bt.operand.raw].kind is .Col(c) {
             let cu: u64 = c.to_u64()
             if cu >= start && cu < start + width && is_src_rowid_local(table, cu - start) &&
                 q.facts[bt.operand.raw].aff is .Integer {
-                return (5u8, bt.lo.raw, bt.hi.raw, 0u64)
+                let kind: u8 = if outer_kind == ACCESS_ROWID_POINT { 5u8 } else { 2u8 }
+                return (kind, bt.lo.raw, bt.hi.raw, 0u64)
             }
         }
-    } else if outer_kind == ACCESS_ROWID_RANGE {
-        if q.exprs[ce.raw].kind is .Between(bt) && !bt.negated && q.exprs[bt.operand.raw].kind is .Col(c) {
-            let cu: u64 = c.to_u64()
-            if cu >= start && cu < start + width && is_src_rowid_local(table, cu - start) &&
-                q.facts[bt.operand.raw].aff is .Integer {
-                return (2u8, bt.lo.raw, bt.hi.raw, 0u64)
-            }
-        }
-    } else if (outer_kind == ACCESS_INDEX_EQ || outer_kind == ACCESS_INDEX_UNIQUE_EQ) &&
-        outer_indexes.len == 1 && est0.table_rows > 0 {
-        if est0.access is .IndexScan(ip, _, _) && ip.access is .Bounded(key, aff, b) && b.equal && !(aff is .Real | .Text) {
-            let gcol: u32 = (start + 1 + key.column.to_u64()).to_u32()
+    } else if outer_indexes.len == 1 && est0.table_rows > 0 &&
+        est0.access is .IndexScan(ip, _, _) && ip.access is .Bounded(key, aff, b) &&
+        !(aff is .Real | .Text) {
+        let gcol: u32 = (start + 1 + key.column.to_u64()).to_u32()
+        if (outer_kind == ACCESS_INDEX_EQ || outer_kind == ACCESS_INDEX_UNIQUE_EQ) && b.equal {
             if as_col_lit_cmp(q, t, ce) is .Some(x) && x.op == CMP_EQ && x.col == gcol &&
-                x.coll == key.coll && x.aff == aff {
-                if bin_eq_param_raw(q, ce, gcol) is .Some(eraw) { return (3u8, eraw, 0u32, 0u64) }
+                x.coll == key.coll && x.aff == aff &&
+                bin_eq_param_raw(q, ce, gcol) is .Some(eraw) {
+                return (3u8, eraw, 0u32, 0u64)
             }
-        }
-    } else if outer_kind == ACCESS_INDEX_CLOSED_RANGE && outer_indexes.len == 1 && est0.table_rows > 0 {
-        if est0.access is .IndexScan(ip, _, _) && ip.access is .Bounded(key, aff, b) && !b.equal && !(aff is .Real | .Text) {
-            if b.lo is .Some(le) && b.hi is .Some(he) && le.inclusive && he.inclusive &&
-                le.value is .Int(lv) && he.value is .Int(hv) && lv < hv {
-                let gcol: u32 = (start + 1 + key.column.to_u64()).to_u32()
-                if q.exprs[ce.raw].kind is .Between(bt) && !bt.negated &&
-                    q.exprs[bt.operand.raw].kind is .Col(c) && c == gcol && q.facts[bt.operand.raw].aff == aff &&
-                    comparison_coll(q, bt.operand, bt.lo) == key.coll &&
-                    comparison_coll(q, bt.operand, bt.hi) == key.coll &&
-                    q.facts[bt.lo.raw].aff is .None && q.facts[bt.hi.raw].aff is .None {
-                    return (4u8, bt.lo.raw, bt.hi.raw, hv.to_u64().wrapping_sub(lv.to_u64()))
-                }
-            }
+        } else if outer_kind == ACCESS_INDEX_CLOSED_RANGE && !b.equal &&
+            b.lo is .Some(le) && b.hi is .Some(he) && le.inclusive && he.inclusive &&
+            le.value is .Int(lv) && he.value is .Int(hv) && lv < hv &&
+            q.exprs[ce.raw].kind is .Between(bt) && !bt.negated &&
+            q.exprs[bt.operand.raw].kind is .Col(c) && c == gcol &&
+            q.facts[bt.operand.raw].aff == aff &&
+            comparison_coll(q, bt.operand, bt.lo) == key.coll &&
+            comparison_coll(q, bt.operand, bt.hi) == key.coll &&
+            q.facts[bt.lo.raw].aff is .None && q.facts[bt.hi.raw].aff is .None {
+            return (4u8, bt.lo.raw, bt.hi.raw, hv.to_u64().wrapping_sub(lv.to_u64()))
         }
     }
     (0u8, 0u32, 0u32, 0u64)
@@ -673,44 +783,42 @@ priv fn eval_cached_outer_fast(q: Query, cs: CachedJoinSteps) -> Option<SourceEs
             if lv > hv { return .Some(SourceEstimate { access: .Empty, table_rows: 0, est_rows: 0, selective: true }) }
             if lv < hv && lv != std.i64.MIN && hv != std.i64.MAX && cs.outer_table_rows > 0 {
                 let span: u64 = hv.to_u64().wrapping_sub(lv.to_u64())
-                let est: u64 = if span == std.u64.MAX { cs.outer_table_rows } else { std.num.min(cs.outer_table_rows, span + 1) }
+                let est: u64 = std.num.min(cs.outer_table_rows, span.saturating_add(1))
                 let sel: bool = est <= 64 || est.saturating_mul(4) <= cs.outer_table_rows
                 return .Some(SourceEstimate { access: .RowidRange(RowRange { lo: lv, hi: hv }), table_rows: cs.outer_table_rows, est_rows: est, selective: sel })
             }
         }
         return .None
     }
-    if fk == 3u8 {
+    let pair: Option<(i64, i64)> = if fk == 3u8 {
         match q.exprs[cs.outer_fast_e0.to_u64()].kind {
-            .Lit(.Null) => return .Some(SourceEstimate { access: .Empty, table_rows: 0, est_rows: 0, selective: true }),
-            .Lit(.Int(v)) => {
-                if cs.outer_fixed_access is .IndexScan(bp, ueq, heq) && bp.access is .Bounded(key, aff, _) {
-                    let edge: Edge = Edge { value: Val.Int(v), inclusive: true }
-                    let ip: IndexPlan = IndexPlan {
-                        tail: bp.tail, root: bp.root, unique_eq: bp.unique_eq, arity: bp.arity,
-                        access: .Bounded(key, aff, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }),
-                    }
-                    return .Some(SourceEstimate { access: .IndexScan(ip, ueq, heq), table_rows: cs.outer_table_rows, est_rows: cs.outer_est_rows, selective: cs.outer_selective })
-                }
-            }
-            _ => (),
+            .Lit(.Null) => return .Some(SourceEstimate {
+                access: .Empty, table_rows: 0, est_rows: 0, selective: true,
+            }),
+            .Lit(.Int(v)) => .Some((v, v)),
+            _ => .None,
         }
-        return .None
-    }
-    if fk == 4u8 {
-        if q.exprs[cs.outer_fast_e0.to_u64()].kind is .Lit(.Int(lv)) &&
-            q.exprs[cs.outer_fast_e1.to_u64()].kind is .Lit(.Int(hv)) && lv < hv &&
-            hv.to_u64().wrapping_sub(lv.to_u64()) == cs.outer_fast_span {
-            if cs.outer_fixed_access is .IndexScan(bp, ueq, heq) && bp.access is .Bounded(key, aff, _) {
-                let le: Edge = Edge { value: Val.Int(lv), inclusive: true }
-                let he: Edge = Edge { value: Val.Int(hv), inclusive: true }
-                let ip: IndexPlan = IndexPlan {
-                    tail: bp.tail, root: bp.root, unique_eq: bp.unique_eq, arity: bp.arity,
-                    access: .Bounded(key, aff, Bounds { lo: .Some(le), hi: .Some(he), equal: false }),
-                }
-                return .Some(SourceEstimate { access: .IndexScan(ip, ueq, heq), table_rows: cs.outer_table_rows, est_rows: cs.outer_est_rows, selective: cs.outer_selective })
-            }
+    } else if fk == 4u8 &&
+        q.exprs[cs.outer_fast_e0.to_u64()].kind is .Lit(.Int(lv)) &&
+        q.exprs[cs.outer_fast_e1.to_u64()].kind is .Lit(.Int(hv)) && lv < hv &&
+        hv.to_u64().wrapping_sub(lv.to_u64()) == cs.outer_fast_span {
+        .Some((lv, hv))
+    } else { .None }
+    if pair is .Some((lv, hv)) && cs.outer_fixed_access is .IndexScan(bp, ueq, heq) &&
+        bp.access is .Bounded(key, aff, _) {
+        let bounds = Bounds {
+            lo: .Some(Edge { value: .Int(lv), inclusive: true }),
+            hi: .Some(Edge { value: .Int(hv), inclusive: true }),
+            equal: lv == hv,
         }
+        let ip = IndexPlan {
+            tail: bp.tail, root: bp.root, unique_eq: bp.unique_eq, arity: bp.arity,
+            access: .Bounded(key, aff, bounds),
+        }
+        return .Some(SourceEstimate {
+            access: .IndexScan(ip, ueq, heq), table_rows: cs.outer_table_rows,
+            est_rows: cs.outer_est_rows, selective: cs.outer_selective,
+        })
     }
     .None
 }
@@ -769,11 +877,9 @@ priv fn cached_join_match(p: Pager, jp: JoinPlan, t: TableRef, schema: Schema, c
         (jp.query.limit == cs.saved_limit && jp.query.offset == cs.saved_offset)
     if !same_bounds { return .None }
     if !cs.outer_has_param { return .Some(cs.outer_fixed_access) }
-    let new_est: SourceEstimate = if p.fast_paths {
-        match eval_cached_outer_fast(jp.query, cs) {
-            .Some(fast_est) => fast_est
-            .None => eval_cached_outer_est(jp.query, t, schema, cs, jp.starts.view_of(), jp.widths.view_of())
-        }
+    let new_est: SourceEstimate = if p.fast_paths &&
+        eval_cached_outer_fast(jp.query, cs) is .Some(fast_est) {
+        fast_est
     } else {
         eval_cached_outer_est(jp.query, t, schema, cs, jp.starts.view_of(), jp.widths.view_of())
     }
@@ -854,6 +960,72 @@ priv fn plan_and_run_relations(
     mut tuple: Tuple, mut probes: Vec<ProbeState>, mut outer_walk: TableCursor,
     mut acc: Acc, mut out: Output, cache_mode: StepCacheMode,
 ) -> (Plan, Option<Box<CachedJoinSteps>>) needs { std.sys.Fs } fails { Error } {
+    let n: u64 = ids.len
+    let has_tvf: bool = for src in q.sources { if !(src.tvf_kind is .None) { break true } } else { false }
+    // Only override on buffered (`!q.stream`) inner joins so `out` is untouched
+    // and any planning- or execution-time `ResourceLimit` can retry `.Baseline`.
+    let can_override: bool = n >= 2 && n <= 16 && !has_left && !has_tvf && !q.stream
+    let orig_outer: [Option<u64>; 16] = [.None; 16]
+    if can_override {
+        for s in 0..n { orig_outer[s] = env.tables[ids[s]].outer }
+    }
+    let saved_env_retained: u64 = env.retained
+    let saved_tvf_ret: u64 = acc.tvf_retained
+    let saved_steps: u64 = tuple.steps
+    let order_mode: OrderMode = if can_override { .AllowOverride } else { .Baseline }
+    let attempt = try plan_and_run_once(
+        mut p, mut q, t, schema, mut env, ids, starts, widths, scans, has_left,
+        has_operand, mut tuple, mut probes, mut outer_walk, mut acc, mut out,
+        cache_mode, mut order_mode,
+    )
+    match move attempt {
+        .Ok((pl, cs)) => return (pl, move cs),
+        .Err(.ResourceLimit) => if !(order_mode is .Overrode) { fail Error.ResourceLimit },
+        .Err(err) => fail err,
+    }
+    restore_outer_tables(schema, mut env, ids, orig_outer[0..n], saved_env_retained)
+    for i in 0..tuple.values.len() { tuple.values[i] = Val.Null }
+    tuple.bytes.clear()
+    tuple.key.clear()
+    tuple.key_peak = 0
+    tuple.steps = saved_steps
+    for i in 0..probes.len() { probes[i] = empty_probe_state() }
+    outer_walk = idle_walk()
+    acc = accumulator_with_key(q, acc.header, env.hash_key)
+    acc.tvf_retained = saved_tvf_ret
+    order_mode = .Baseline
+    plan_and_run_once(
+        mut p, mut q, t, schema, mut env, ids, starts, widths, scans, has_left,
+        has_operand, mut tuple, mut probes, mut outer_walk, mut acc, mut out,
+        cache_mode, mut order_mode,
+    )?
+}
+
+@inline
+priv fn collect_outer_conjuncts_into(
+    conjs: [Conjunct], has_operand: [bool], s0: u64,
+    mut outer_conj: Vec<ExprId>, mut outer_has_param: bool,
+) -> bool {
+    for c in conjs {
+        let c_has_op: bool = expr_has_op(has_operand, c.expr)
+        if c.srcs.len() == 1 && c.srcs[0] == s0 {
+            outer_conj.push(c.expr)
+            if c_has_op { outer_has_param = true }
+        } else if c_has_op {
+            return false
+        }
+    }
+    true
+}
+
+priv fn plan_and_run_once(
+    mut p: Pager, mut q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64],
+    starts: [u64], widths: [u64], scans: [SourceScan], has_left: bool,
+    has_operand: [bool],
+    mut tuple: Tuple, mut probes: Vec<ProbeState>, mut outer_walk: TableCursor,
+    mut acc: Acc, mut out: Output, cache_mode: StepCacheMode,
+    mut order_mode: OrderMode,
+) -> (Plan, Option<Box<CachedJoinSteps>>) needs { std.sys.Fs } fails { Error } {
     let saved_fast: bool = tuple.fast
     let saved_skip: bool = tuple.skip_filter
     let saved_gen: u64 = tuple.memo_gen
@@ -889,16 +1061,12 @@ priv fn plan_and_run_relations(
     let has_tvf: bool = for src in q.sources { if !(src.tvf_kind is .None) { break true } } else { false }
     if has_tvf && n >= 2 { tuple.tvf_guard_end = n - 1 }
     let can_cache_steps: bool = want_cache && n >= 2 && !has_tvf
-    let collect_outer_src: Option<u64> = .None
     let filter_done: bool = false
     let join_extra: u64 = 0
     if n == 1 {
-        if env.tables[ids[0]].outer is .Some(tidx) {
-            ests.push(plan_src_access(mut p, q, t, schema, tidx, q.sources[0].hint, 0, widths[0], [])?)
-        } else {
-            let rows: u64 = env.tables[ids[0]].rows.len()
-            ests.push(SourceEstimate { access: .Materialized(rows), table_rows: rows, est_rows: rows, selective: false })
-        }
+        collect_estimates_in(
+            mut p, q, t, schema, env, ids, starts, widths, [], .None, mut ests,
+        )?
         steps.push(StepPlan { source: 0, start: 0, width: widths[0], packed: false, packed_locals: [], step: JoinStep.Walk(.All), on_filters: [], post_filters: [] })
     } else {
         let retained: u64 = env.retained
@@ -934,28 +1102,15 @@ priv fn plan_and_run_relations(
         if !has_left && !has_tvf && all_safe {
             conjuncts.append_move(move wconj)
             collect_estimates_in(mut p, q, t, schema, env, ids, starts, widths, conjuncts.view_of(), .All, mut ests)?
-            let built: InnerPlan = plan_inner_with(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, base_plan, mut conjuncts, tail_where, mut retained, mut tuple, mut acc.tmp)?
+            let built: InnerPlan = plan_inner_with(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, base_plan, mut conjuncts, tail_where, mut order_mode, mut retained, mut tuple, mut acc.tmp)?
             if built.empty { return (built.plan, .None) }
             let InnerPlan { steps: is_steps, plan: is_plan, .. } = move built
             steps = move is_steps
             plan = is_plan
-            if can_cache_steps && steps.len() == n {
-                let s0: u64 = steps[0].source
-                collect_outer_src = .Some(s0)
-                for ci in 0..conjuncts.len() {
-                    let ce: ExprId = conjuncts[ci].expr
-                    let c_has_op: bool = expr_has_op(has_operand, ce)
-                    if conjuncts[ci].srcs.len() == 1 && conjuncts[ci].srcs[0] == s0 {
-                        outer_conj.push(ce)
-                        if c_has_op { outer_has_param = true }
-                    } else if c_has_op {
-                        can_cache_steps = false
-                        break
-                    }
-                }
-            } else {
-                can_cache_steps = false
-            }
+            can_cache_steps = can_cache_steps && steps.len() == n && collect_outer_conjuncts_into(
+                conjuncts.view_of(), has_operand, steps[0].source,
+                mut outer_conj, mut outer_has_param,
+            )
         } else {
             let scope: EstScope = if all_safe { .OuterOnly } else { .None }
             collect_estimates_in(mut p, q, t, schema, env, ids, starts, widths, wconj.view_of(), scope, mut ests)?
@@ -963,39 +1118,19 @@ priv fn plan_and_run_relations(
             if empty { return (fplan, .None) }
             steps = move fsteps
             plan = fplan
-            if can_cache_steps && steps.len() == n {
-                if !all_safe {
-                    if has_operand.len > 0 {
-                        can_cache_steps = false
-                    } else {
-                        collect_outer_src = .Some(steps[0].source)
-                    }
-                } else if steps[0].source != 0 {
-                    can_cache_steps = false
-                } else {
-                    collect_outer_src = .Some(0)
-                    for ci in 0..conjuncts.len() {
-                        if expr_has_op(has_operand, conjuncts[ci].expr) {
-                            can_cache_steps = false
-                            break
-                        }
-                    }
-                    if can_cache_steps {
-                        for ci in 0..wconj.len() {
-                            let ce: ExprId = wconj[ci].expr
-                            let c_has_op: bool = expr_has_op(has_operand, ce)
-                            if wconj[ci].srcs.len() == 1 && wconj[ci].srcs[0] == 0 {
-                                outer_conj.push(ce)
-                                if c_has_op { outer_has_param = true }
-                            } else if c_has_op {
-                                can_cache_steps = false
-                                break
-                            }
-                        }
-                    }
-                }
-            } else {
+            if !can_cache_steps || steps.len() != n {
                 can_cache_steps = false
+            } else if !all_safe {
+                can_cache_steps = has_operand.len == 0
+            } else if steps[0].source != 0 {
+                can_cache_steps = false
+            } else {
+                let on_clean: bool = for c in conjuncts {
+                    if expr_has_op(has_operand, c.expr) { break false }
+                } else { true }
+                can_cache_steps = on_clean && collect_outer_conjuncts_into(
+                    wconj.view_of(), has_operand, 0, mut outer_conj, mut outer_has_param,
+                )
             }
         }
         if retained > env.retained { join_extra = retained - env.retained }
@@ -1011,7 +1146,7 @@ priv fn plan_and_run_relations(
     }
 
     let saved_tvf_ret: u64 = acc.tvf_retained
-    acc.tvf_retained = if saved_tvf_ret > std.u64.MAX - join_extra { std.u64.MAX } else { saved_tvf_ret + join_extra }
+    acc.tvf_retained = saved_tvf_ret.saturating_add(join_extra)
     defer {
         acc.tvf_retained = saved_tvf_ret
         acc.tvf_cache.clear()
@@ -1033,7 +1168,6 @@ priv fn plan_and_run_relations(
     }
     if !can_cache_steps || n < 2 || steps.len() != n { return (plan, .None) }
     let .Some(tidx0) = outer_tidx else { return (plan, .None) }
-    if collect_outer_src != .Some(s0) { return (plan, .None) }
     for s in 0..n {
         if env.tables[ids[s]].outer is .None { return (plan, .None) }
     }
@@ -1041,7 +1175,6 @@ priv fn plan_and_run_relations(
         if !(steps[k].step is .ProbeRowid | .ProbeIndex) { return (plan, .None) }
     }
     let est0: SourceEstimate = ests[s0]
-    if est0.access is .Empty | .Materialized(_) { return (plan, .None) }
     if outer_has_param && (est0.access is .FullTable) { return (plan, .None) }
     let (outer_kind, outer_root): (u8, u32) = access_kind_and_root(est0.access)
     if outer_kind == ACCESS_INVALID { return (plan, .None) }

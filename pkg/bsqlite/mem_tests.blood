@@ -15,12 +15,6 @@ priv fn accumulator(q: Query, header: bool) -> Acc {
     accumulator_with_key(q, header, default_hash_key())
 }
 
-priv fn mem_fixture(b: [u8]) -> Vec<u8> {
-    let v: Vec<u8> = []
-    v.push_bytes(b)
-    v
-}
-
 /// Runs one query over the bytes at `/m.db`.
 priv fn mem_run(sql: str) -> Outcome needs { std.sys.Fs } fails { Error } {
     let p: Pager = Pager.open("/m.db")?
@@ -56,7 +50,7 @@ priv fn mem_error(sql: str) -> str needs { std.sys.Fs } {
 /// file of this size has. Reading that row's blob must fail; reading any other column
 /// of it must not even look.
 priv fn mem_broken_overflow() -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    let v: Vec<u8> = mem_fixture(FIXTURE_BASIC)
+    let v: Vec<u8> = fixture(FIXTURE_BASIC)
     let wrote: bool = try { std.sys.Fs.write("/m0.db", v)?; true } catch { std.sys.IoError { .. } => false }
     if !wrote { fail Error.Io }
     let p: Pager = Pager.open("/m0.db")?
@@ -94,7 +88,7 @@ priv fn mem_broken_overflow() -> Vec<u8> needs { std.sys.Fs } fails { Error } {
 
 test "a projection that needs no payload column never reads an overflow page" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/m.db", fixture(FIXTURE_BASIC))?
         let base: str = mem_sql("SELECT a FROM t ORDER BY a")?
         assert base == "-9223372036854775808\n-3\n1\n2\n7\n8\n9\n9223372036854775807\n"
         // the same file with the overflow chain of row 5 pointing at no page at all:
@@ -114,7 +108,7 @@ test "a projection that needs no payload column never reads an overflow page" {
 
 test "and the same query over the intact file still prints every row" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/m.db", fixture(FIXTURE_BASIC))?
         let got: str = mem_sql("SELECT a, b FROM t ORDER BY a")?
         assert got.contains("alpha")
         assert mem_run("SELECT a FROM t")?.rows == 8
@@ -123,7 +117,7 @@ test "and the same query over the intact file still prints every row" {
 
 test "a bounded ORDER BY keeps only LIMIT plus OFFSET rows" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/m.db", fixture(FIXTURE_BASIC))?
         // eight rows, one kept: a batch sort would have held all eight
         let one: Outcome = mem_run("SELECT a FROM t ORDER BY a+0 LIMIT 1")?
         assert one.rows == 1
@@ -139,7 +133,7 @@ test "a bounded ORDER BY keeps only LIMIT plus OFFSET rows" {
 
 test "a plain WHERE streams its rows and holds none of them" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/m.db", fixture(FIXTURE_BASIC))?
         let res: Outcome = mem_run("SELECT a FROM t WHERE a > 0")?
         assert res.rows == 6
         assert res.peak_rows == 0
@@ -150,7 +144,7 @@ test "a plain WHERE streams its rows and holds none of them" {
 
 test "the payload a query must hold is only what it compares, sorts or groups" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/m.db", fixture(FIXTURE_BASIC))?
         let p: Pager = Pager.open("/m.db")?
         defer Pager.close(move p)
         let s: Schema = load_schema(mut p)?
@@ -177,7 +171,7 @@ test "the payload a query must hold is only what it compares, sorts or groups" {
 
 test "a LIMIT whose OFFSET is past any run answers without wrapping" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/m.db", fixture(FIXTURE_BASIC))?
         // The maximum signed OFFSET must never be added to a signed LIMIT.
         let res: Outcome = mem_run("SELECT a FROM t ORDER BY a LIMIT 5 OFFSET 9223372036854775807")?
         assert res.rows == 0
@@ -190,7 +184,7 @@ test "a REAL column past an overflow prefix still prints as REAL" {
     provide { std.sys.MemFs } {
         // `x` sits after a 4,000-byte text, past the assembled prefix: its value is an
         // integer serial on disk and must still read back as `5.0`, never `5`
-        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_REAL))?
+        std.sys.Fs.write("/m.db", fixture(FIXTURE_REAL))?
         let got: str = mem_sql("SELECT x FROM r")?
         assert got == "5.0\n"
     }
@@ -198,7 +192,7 @@ test "a REAL column past an overflow prefix still prints as REAL" {
 
 test "LIMIT stops before the next leaf even when that leaf is corrupt" {
     provide { std.sys.MemFs } {
-        let bytes: Vec<u8> = mem_fixture(FIXTURE_BASIC)
+        let bytes: Vec<u8> = fixture(FIXTURE_BASIC)
         // Replace the root with a two-child branch. The original leaf becomes
         // its left child; the right child has an invalid page type.
         let first: u64 = 512
@@ -206,14 +200,14 @@ test "LIMIT stops before the next leaf even when that leaf is corrupt" {
         let divider: u64 = usable - 13
         bytes.push_bytes(FIXTURE_BASIC[512..1024])
         bytes.append_move(h_zero_page(512, 0))
-        h_put_be32(mut bytes, 28, 15)
+        bytes.put_u32_be(28, 15)
         for i in first..(first + 512) { bytes[i] = 0 }
         bytes[first] = PAGE_INTERIOR_TABLE
-        h_put_be16(mut bytes, first + 3, 1)
-        h_put_be16(mut bytes, first + 5, divider.to_u16())
-        h_put_be32(mut bytes, first + 8, 15)
-        h_put_be16(mut bytes, first + 12, divider.to_u16())
-        h_put_be32(mut bytes, first + divider, 14)
+        bytes.put_u16_be(first + 3, 1)
+        bytes.put_u16_be(first + 5, divider.to_u16())
+        bytes.put_u32_be(first + 8, 15)
+        bytes.put_u16_be(first + 12, divider.to_u16())
+        bytes.put_u32_be(first + divider, 14)
         bytes[first + divider + 4] = 0xbf
         for i in (first + divider + 5)..(first + usable) { bytes[i] = 0xff }
         std.sys.Fs.write("/m.db", bytes)?
@@ -233,15 +227,15 @@ test "LIMIT stops before the next leaf even when that leaf is corrupt" {
 
 test "a repeated rowid pointer and a freeblock cycle are clean errors" {
     provide { std.sys.MemFs } {
-        let bytes: Vec<u8> = mem_fixture(FIXTURE_BASIC)
+        let bytes: Vec<u8> = fixture(FIXTURE_BASIC)
         bytes[522] = bytes[520]
         bytes[523] = bytes[521]
         std.sys.Fs.write("/m.db", bytes)?
         assert mem_error("SELECT a FROM t") == "corrupt page, cell, or record"
-        let bad: Vec<u8> = mem_fixture(FIXTURE_BASIC)
-        h_put_be16(mut bad, 513, 480)
-        h_put_be16(mut bad, 512 + 480, 480)
-        h_put_be16(mut bad, 512 + 482, 4)
+        let bad: Vec<u8> = fixture(FIXTURE_BASIC)
+        bad.put_u16_be(513, 480)
+        bad.put_u16_be(512 + 480, 480)
+        bad.put_u16_be(512 + 482, 4)
         std.sys.Fs.write("/m.db", bad)?
         assert mem_error("SELECT a FROM t") == "corrupt page, cell, or record"
     }
@@ -251,7 +245,7 @@ test "a clipped projection can advance, revisit a REAL, and rewind the overflow 
     provide { std.sys.MemFs } {
         // r.big has 445 local z's followed by seven 512-byte pages.
         // Terminate in the first overflow page. r.x is the final byte.
-        let image = mem_fixture(FIXTURE_REAL)
+        let image = fixture(FIXTURE_REAL)
         image[2 * 512 + 4 + 19] = 0
         std.sys.Fs.write("/m.db", image)?
         let p = Pager.open("/m.db")?
@@ -282,7 +276,7 @@ priv fn mem_repeat_str(n: u64, ch: u8) -> str {
 
 test "predicate scratch is cleared before projection and aggregation" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/m.db", mem_fixture(FIXTURE_REAL))?
+        std.sys.Fs.write("/m.db", fixture(FIXTURE_REAL))?
         // Each expression is MAX_BUFFERED_RECORD / 2 + 1 (33,554,433 bytes); together they
         // exceed 64 MiB if predicate scratch survives into projection or aggregation.
         assert mem_sql("SELECT length(zeroblob(33554433)) FROM r WHERE length(zeroblob(33554433)) = 33554433")? == "33554433\n"

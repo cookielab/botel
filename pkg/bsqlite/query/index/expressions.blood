@@ -1,9 +1,9 @@
 namespace bsqlite
 
-priv fn indexed_expression(layout: IndexLayout, t: TableRef, q: Query, id: ExprId) -> Option<u32> {
+priv fn indexed_expression(expressions: [Query], t: TableRef, q: Query, id: ExprId) -> Option<u32> {
     if !(q.exprs[id.raw].kind is .Call) { return .None }
-    for i in 0..layout.expressions.len() {
-        let expr = layout.expressions[i]
+    for i in 0..expressions.len {
+        let expr = expressions[i]
         let root = expr.cols[0].expr
         let budget = PARTIAL_NODE_BUDGET
         if same_expr(expr, root, q, id) && partial_expr_same_facts(expr, root, q, id, 0, mut budget) {
@@ -15,18 +15,18 @@ priv fn indexed_expression(layout: IndexLayout, t: TableRef, q: Query, id: ExprI
 
 // Substitute only in the planner copy. A table fallback or residual filter
 // must evaluate the original expression against the base row.
-priv fn narrow_layout(q: Query, t: TableRef, layout: IndexLayout, fe: ExprId, params: bool,
+priv fn narrow_layout(q: Query, t: TableRef, keys: [IndexKey], expressions: [Query], fe: ExprId, params: bool,
                       mut strip: ExprStripSet) -> Option<IndexAccess> {
-    if layout.expressions.is_empty() {
-        return .Some(pack_access(narrow_keys(q, t, layout.keys.view_of(), fe, params, .None, mut strip)?.spec))
+    if expressions.len == 0 {
+        return .Some(pack_access(narrow_keys(q, t, keys, fe, params, .None, mut strip)?.spec))
     }
     let bound = q.clone()
     for i in 0..q.exprs.len() {
-        if indexed_expression(layout, t, q, ExprId { raw: i.to_u32() }) is .Some(col) {
+        if indexed_expression(expressions, t, q, ExprId { raw: i.to_u32() }) is .Some(col) {
             bound.exprs[i].kind = .Col(col)
         }
     }
-    .Some(pack_access(narrow_keys(bound, t, layout.keys.view_of(), fe, params, .None, mut strip)?.spec))
+    .Some(pack_access(narrow_keys(bound, t, keys, fe, params, .None, mut strip)?.spec))
 }
 
 /// A scalar MIN over the leading ascending key needs just the first
@@ -65,7 +65,7 @@ priv fn covering_slots(s: Schema, t: TableRef, q: Query, plan: IndexPlan) -> Vec
             let ci = match q.exprs[proj.expr.raw].kind {
                 .Rowid => ROWID_COL,
                 .Col(c) => c,
-                _ => indexed_expression(ix.layout, t, q, proj.expr) ?? ROWID_COL,
+                _ => indexed_expression(ix.layout.expressions.view_of(), t, q, proj.expr) ?? ROWID_COL,
             }
             if is_rowid_col(t, ci) {
                 if !(q.exprs[proj.expr.raw].kind is .Rowid | .Col(_)) { return [] }

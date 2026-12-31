@@ -213,7 +213,7 @@ priv fn clustered_order_prefix(payload: [u8], total: u64, plan: IndexPlan, lits:
                         }
                     } else if e.value is .Int(ei) {
                         if !(aff is .Real) && st >= 1 && st <= 9 && st != 7 {
-                            let w = int_w(st)
+                            let w = serial_width_1b(st)
                             let rem = total - hlen
                             if w <= rem && w <= plen - hlen && (hlen != 2 || w == rem) {
                                 return apply_desc(read_int_fast(payload, hlen, st).cmp(ei), key.desc)
@@ -275,9 +275,9 @@ priv fn index_entry(payload: [u8], plan: IndexPlan, lits: [u8], mut rec: Rec) ->
             let t1 = payload[2]
             let t2 = payload[3]
             if t0 >= 1 && t0 <= 9 && t0 != 7 && t1 >= 1 && t1 <= 9 && t1 != 7 && t2 >= 1 && t2 <= 9 && t2 != 7 {
-                let w0 = int_w(t0)
-                let w1 = int_w(t1)
-                let w2 = int_w(t2)
+                let w0 = serial_width_1b(t0)
+                let w1 = serial_width_1b(t1)
+                let w2 = serial_width_1b(t2)
                 if 4 + w0 + w1 + w2 == plen && plan.access is .Composite(s) && s.like_byte == 0 && s.eq_count >= 1 && !(s.eq_affs[0] is .Real) {
                     if s.eq_vals[0] is .Lit(.Int(eq0)) {
                         let rid = read_int_fast(payload, 4 + w0 + w1, t2)
@@ -315,10 +315,10 @@ priv fn index_entry(payload: [u8], plan: IndexPlan, lits: [u8], mut rec: Rec) ->
             let t0 = payload[1]
             let t1 = payload[2]
             if t1 >= 1 && t1 <= 9 && t1 != 7 {
-                let w1 = int_w(t1)
+                let w1 = serial_width_1b(t1)
                 if plan.access is .Bounded(key, aff, bounds) {
                     if t0 >= 1 && t0 <= 9 && t0 != 7 && !(aff is .Real) {
-                        let w0 = int_w(t0)
+                        let w0 = serial_width_1b(t0)
                         if 3 + w0 + w1 == plen {
                             let v0 = read_int_fast(payload, 3, t0)
                             let rid = read_int_fast(payload, 3 + w0, t1)
@@ -493,7 +493,7 @@ priv fn index_cmp_local(h: PageLayout, page: [u8], i: u64, access: IndexAccess, 
             let st = page[poff + 1]
             if st < 0x80 && st != 10 && st != 11 {
                 let hlen = hb.to_u64()
-                let w: u64 = if st >= 12 { ((st - 12) >> 1).to_u64() } else if st == 0 { 0 } else if st == 7 { 8 } else { int_w(st) }
+                let w: u64 = serial_width_1b(st)
                 let rem = plen - hlen
                 if w <= rem && (hlen != 2 || w == rem) {
                     return .Some(access_col_order(page[poff..(poff + plen)], st.to_u64(), hlen, 0, access, lits)?)
@@ -590,6 +590,27 @@ priv fn store_seek_plan_general(mut c: IndexCursor, pl: IndexPlan) {
     if c.seek_plan.len() == 0 { c.seek_plan.push(pl) } else { c.seek_plan[0] = pl }
 }
 
+
+@inline
+priv fn decode_int_seek_bounds(lo: Option<KeyEdge>, hi: Option<KeyEdge>, base_flags: u8) -> Option<(u8, i64, i64)> {
+    let fl = base_flags
+    let lv = 0i64
+    let hv = 0i64
+    if lo is .Some(e) {
+        let .Lit(.Int(v)) = e.value else { return .None }
+        fl |= SF_HAS_LO
+        if e.inclusive { fl |= SF_LO_INC }
+        lv = v
+    }
+    if hi is .Some(e) {
+        let .Lit(.Int(v)) = e.value else { return .None }
+        fl |= SF_HAS_HI
+        if e.inclusive { fl |= SF_HI_INC }
+        hv = v
+    }
+    .Some((fl, lv, hv))
+}
+
 @inline
 priv fn store_seek_plan(mut c: IndexCursor, pl: IndexPlan) {
     c.has_seek = true
@@ -629,26 +650,9 @@ priv fn store_seek_plan(mut c: IndexCursor, pl: IndexPlan) {
                     }
                 }
             } else if !(aff is .Real) && key.coll is .Binary {
-                let ok = true
-                let lv = 0i64
-                let hv = 0i64
-                if bounds.lo is .Some(e) {
-                    if e.value is .Int(v) {
-                        fl |= SF_HAS_LO
-                        if e.inclusive { fl |= SF_LO_INC }
-                        lv = v
-                    } else { ok = false }
-                }
-                if ok && bounds.hi is .Some(e) {
-                    if e.value is .Int(v) {
-                        fl |= SF_HAS_HI
-                        if e.inclusive { fl |= SF_HI_INC }
-                        hv = v
-                    } else { ok = false }
-                }
-                if ok {
+                if decode_int_seek_bounds(wrap_val_edge(bounds.lo), wrap_val_edge(bounds.hi), fl) is .Some((rfl, lv, hv)) {
                     c.seek_mode = 4u8
-                    c.seek_flags = fl
+                    c.seek_flags = rfl
                     c.seek_aff = aff
                     c.seek_lo = lv
                     c.seek_hi = hv
@@ -689,26 +693,9 @@ priv fn store_seek_plan(mut c: IndexCursor, pl: IndexPlan) {
                 if !(s.range_aff is .Real) && s.range_key.coll is .Binary {
                     fl |= SF_HAS_RANGE
                     if s.range_key.desc { fl |= SF_RNG_DESC }
-                    let ok = true
-                    let lv = 0i64
-                    let hv = 0i64
-                    if s.range_lo is .Some(e) {
-                        if e.value is .Lit(.Int(v)) {
-                            fl |= SF_HAS_LO
-                            if e.inclusive { fl |= SF_LO_INC }
-                            lv = v
-                        } else { ok = false }
-                    }
-                    if ok && s.range_hi is .Some(e) {
-                        if e.value is .Lit(.Int(v)) {
-                            fl |= SF_HAS_HI
-                            if e.inclusive { fl |= SF_HI_INC }
-                            hv = v
-                        } else { ok = false }
-                    }
-                    if ok {
+                    if decode_int_seek_bounds(s.range_lo, s.range_hi, fl) is .Some((rfl, lv, hv)) {
                         c.seek_mode = 5u8
-                        c.seek_flags = fl
+                        c.seek_flags = rfl
                         c.seek_aff = s.eq_affs[0]
                         c.seek_rng_aff = s.range_aff
                         c.seek_eq = v0

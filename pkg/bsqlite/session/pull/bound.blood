@@ -93,7 +93,7 @@ priv fn may_bound_select(q: Query, schema: Schema) -> bool {
     if src.sql.len() > 0 || !(src.tvf_kind is .None) || src.on is .Some || src.hint is .Force {
         return false
     }
-    if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") { return false }
+    if is_schema_table(src.name) { return false }
     schema.table_index(src.name) is .Some
 }
 
@@ -105,17 +105,25 @@ priv fn schema_has_table_index(schema: Schema, table: Table) -> bool {
 }
 
 /// Whether `q` has a parameter operand in any expression that can affect
-/// `choose_index` (the filter, or projections of an `ORDER BY ... LIMIT` read).
+/// `choose_index` (the filter, projections of an `ORDER BY ... LIMIT` read, or
+/// projections and `ORDER BY` terms of an unfiltered single-aggregate `max()`).
 /// Reuses `mark_has_operand` with one memo table so shared aliases stay linear.
 priv fn bound_index_has_operand(q: Query) -> bool {
     if q.operands.len() == 0 { return false }
-    let check_proj = q.order.len() > 0 && q.limit is .Some
+    let check_max = q.has_agg && q.agg_args.len() == 1 && q.group_by.len() == 0 &&
+        q.filter is .None && q.agg_args[0].func is .Max
+    let check_proj = (q.order.len() > 0 && q.limit is .Some) || check_max
     if q.filter is .None && !check_proj { return false }
     let state: Vec<u8> = Vec.filled(q.exprs.len(), 0u8)
     if q.filter is .Some(fe) && mark_has_operand(q, fe, 0, mut state) { return true }
     if check_proj {
         for col in q.cols {
             if mark_has_operand(q, col.expr, 0, mut state) { return true }
+        }
+    }
+    if check_max {
+        for ord in q.order {
+            if mark_has_operand(q, ord.expr, 0, mut state) { return true }
         }
     }
     false
@@ -232,10 +240,11 @@ priv fn start_bound_select(
     if !point_root_current(s.pager, schema, bp.table_root, bp.table_idx) { fail Error.Corrupt }
     let t = table_ref_of(schema.tables[bp.table_idx])
     defer { restore_bound_select(mut bp) }
+    stamp_sql_clock(mut s.pager)
+    bp.query.sql = live_sql(s.pager)
     if bp.query.operands.len() > 0 || bp.query.bounds.len() > 0 {
         resolve_operands_unfolded(mut bp.query, values)?
     }
-    stamp_sql_clock(mut s.pager)
     if bp.query.bad_limit is .Some(at) { fail Error.Sql { at } }
     if bp.query.limit == .Some(0) {
         if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
@@ -243,7 +252,6 @@ priv fn start_bound_select(
         ss_page_access(mut s)
         return
     }
-    bp.query.sql = live_sql(s.pager)
     apply_fold_sites(mut bp, t)
     bp.query.stream = bp.pull is .Stream
     let index: Option<IndexPlan> = match bp.index {

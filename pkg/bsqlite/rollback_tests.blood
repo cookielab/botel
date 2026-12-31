@@ -7,17 +7,17 @@ test "DELETE leaf: a fixed replacement preserves every other page and wraps the 
     provide { std.sys.MemFs } {
         let _ = write_test_script("${edit_seed(1200)}; PRAGMA journal_mode=DELETE")?
         let old = std.sys.Fs.read("/db")?
-        put_be32(mut old, 24, 0xffff_ffff)
-        put_be32(mut old, 92, 0xffff_ffff)
-        put_be32(mut old, 96, 3_054_000)
+        old.put_u32_be(24, 0xffff_ffff)
+        old.put_u32_be(92, 0xffff_ffff)
+        old.put_u32_be(96, 3_054_000)
         std.sys.Fs.write("/db", old)?
         let edit = "BEGIN IMMEDIATE; UPDATE t SET v='read' WHERE id=1111 RETURNING v; COMMIT"
         assert write_test_script(edit)? == "read\n"
         let after = std.sys.Fs.read("/db")?
         assert after.len() == old.len() && !std.sys.Fs.exists("/db-journal")?
-        put_be32(mut old, 24, 0)
-        put_be32(mut old, 92, 0)
-        put_be32(mut old, 96, 3_055_000)
+        old.put_u32_be(24, 0)
+        old.put_u32_be(92, 0)
+        old.put_u32_be(96, 3_055_000)
         assert old.view_of()[0..512].eq(after.view_of()[0..512])
         let changed: u64 = 0
         for i in 1..(old.len() / 512) {
@@ -96,7 +96,7 @@ test "DELETE leaf: distinct table roots cannot share the page to overwrite" {
         // tell that updating the last row of a would also change b.
         let child = be32(image.view_of(), 512 + 8)?
         assert image[(child.to_u64() - 1) * 512] == PAGE_LEAF_TABLE
-        put_be32(mut image, 1024 + 8, child)
+        image.put_u32_be(1024 + 8, child)
         std.sys.Fs.write("/db", image)?
         let refused = try {
             let _ = write_test_script("UPDATE a SET v='new' WHERE id=144 RETURNING id")?

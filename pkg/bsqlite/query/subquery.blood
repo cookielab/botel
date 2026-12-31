@@ -435,7 +435,7 @@ priv fn lookup_set_index(set: Membership, v: Val, row_bytes: [u8], lits: [u8], m
     if v is .Null { return .None }
     let mark: u64 = tmp.len()
     let pos: Option<u64> = match v {
-        .AggText { off, len } | .JsonText { off, len } => {
+        .AggText { off, len } | .AggJsonText { off, len } => {
             lookup_tmp_bytes(set, off.to_u64(), len.to_u64(), true, mark, mut tmp)
         }
         .AggBlob { off, len } => {
@@ -494,7 +494,7 @@ priv fn eval_set(q: Query, row: RowView, lookup: SetTest, mut tmp: std.bytes.Byt
         let at: u64 = set_index_entry(set, i)?
         if lookup.kind is .Scalar && at < set.payload_json.len() && set.payload_json[at] && at < set.payload.len() {
             if set.payload[at] is .LitText { off, len } {
-                return computed_json(q.lits.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())], mut tmp)?
+                return Val.LitJsonText { off, len }
             }
         }
     }
@@ -848,10 +848,7 @@ priv fn parent_has_column(parent: Query, name: str, s: Schema, env: Scope) -> bo
         for pc in ptbl.cols {
             if name_eq(pc.name, name) { return true }
         }
-        if !ptbl.without_rowid &&
-            (name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid")) {
-            return true
-        }
+        if !ptbl.without_rowid && is_rowid_alias(name) { return true }
     }
     false
 }
@@ -860,7 +857,7 @@ priv fn table_has_col_or_rowid(tbl: Table, name: str) -> bool {
     for c in tbl.cols {
         if name_eq(c.name, name) { return true }
     }
-    !tbl.without_rowid && (name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid"))
+    !tbl.without_rowid && is_rowid_alias(name)
 }
 
 priv fn is_base_table_source(src: Source, env: Scope) -> bool {
@@ -1127,7 +1124,12 @@ priv fn sources_truth_col(sources: [Source], s: Schema, env: Scope, outer_ctes: 
 priv fn query_uses_outer_truth(child: Query, s: Schema, mut env: Scope, ctes: [CommonTable], mask: OuterTruthCols, depth: u64, nested_only: bool, mut seen_ctes: Vec<u8>) -> bool fails { Error } {
     if depth > 16 { return true }
     let saved_frag: u64 = env.fragments.len()
-    defer { env.fragments.truncate(saved_frag) }
+    let saved_desc: bool = env.describe_only
+    env.describe_only = true
+    defer {
+        env.describe_only = saved_desc
+        env.fragments.truncate(saved_frag)
+    }
     let all_ctes: Vec<CommonTable> = []
     let has_all: bool = child.ctes.len() > 0
     if has_all {
@@ -1347,40 +1349,16 @@ priv fn order_term_is_const(q: Query, e: ExprId, depth: u32) -> bool {
     }
     let next: u32 = depth + 1
     match node.kind {
-        .Lit(_) | .Truth(_) => true,
-        .Col(_) | .CmpCol(_) | .Rowid | .Star | .Agg(_) | .Win(_) | .Name(_) | .Extension(_) => false,
-        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => order_term_is_const(q, x, next),
-        .IsNull(x) => order_term_is_const(q, x.operand, next),
-        .Bin(x) => order_term_is_const(q, x.lhs, next) && order_term_is_const(q, x.rhs, next),
-        .And(a, b) => (expr_eval_class(q, e, true, false, depth) is .LitZero) ||
-            (order_term_is_const(q, a, next) && order_term_is_const(q, b, next)),
-        .Or(a, b) => order_term_is_const(q, a, next) && order_term_is_const(q, b, next),
-        .Between(x) => order_term_is_const(q, x.operand, next) && order_term_is_const(q, x.lo, next) && order_term_is_const(q, x.hi, next),
-        .Like(x) => order_term_is_const(q, x.operand, next) && order_term_is_const(q, x.pattern, next) &&
-            (match x.escape { .Some(es) => order_term_is_const(q, es, next), .None => true }),
-        .InList(x) => {
-            if x.count == 0 { return !expr_has_ep_func(q, x.operand, 0) || order_term_is_const(q, x.operand, next) }
-            if !expr_args_in_bounds(q.args.len(), x.first.to_u64(), x.count.to_u64()) { return false }
-            if !order_term_is_const(q, x.operand, next) { return false }
-            for k in 0..x.count.to_u64() {
-                if !order_term_is_const(q, q.args[x.first.to_u64() + k], next) { return false }
-            }
-            true
-        }
-        .Call(c) => {
-            if c.func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid | .Bm25 | .FtsBm25) {
-                return false
-            }
-            if !expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) { return false }
-            for k in 0..c.count.to_u64() {
-                if !order_term_is_const(q, q.args[c.first.to_u64() + k], next) { return false }
-            }
-            true
-        }
+        .Lit(_) | .Truth(_) => return true,
+        .And(_, _) => if expr_eval_class(q, e, true, false, depth) is .LitZero { return true },
+        .InList(x) if x.count == 0 =>
+            return !expr_has_ep_func(q, x.operand, 0) || order_term_is_const(q, x.operand, next),
+        .Call(c) if c.func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid | .Bm25 | .FtsBm25) =>
+            return false,
         .SetTest(x) => {
             if x.kind is .RowListIn(_, 0) {
                 if !empty_in_has_ep_func(q, e) { return true }
-            } else if !(x.kind is .RowListCmp(_) | .RowListBetween(_) | .RowCase(_)) {
+            } else if !is_pure_row_list_kind(x.kind) {
                 return false
             }
             let .Some((base, n, visit_probe)) = set_test_children(q, x) else { return false }
@@ -1388,9 +1366,17 @@ priv fn order_term_is_const(q: Query, e: ExprId, depth: u32) -> bool {
             for k in 0..n {
                 if !order_term_is_const(q, q.args[base + k], next) { return false }
             }
-            true
+            return true
         }
+        _ => (),
     }
+    let .Some(ch) = expr_std_children(node.kind) else { return false }
+    if !expr_children_in_bounds(ch, q.args.len()) { return false }
+    let args = q.args.view_of()
+    for i in 0..expr_children_len(ch) {
+        if !order_term_is_const(q, expr_child_at(ch, args, i), next) { return false }
+    }
+    true
 }
 
 priv fn expr_has_dup_coll(q: Query, raw: u32) -> bool {
@@ -1462,7 +1448,7 @@ priv fn order_strips_tvf_subtype(q: Query, t: TableRef) -> bool {
 }
 
 priv fn preserves_col0_json(q: Query, t: TableRef, ce: ExprId, v: Val) -> bool {
-    (v is .JsonText) && q.arms.len() == 0 && q.value_rows.len() <= 1 && q.group_by.len() == 0 &&
+    is_json_text(v) && q.arms.len() == 0 && q.value_rows.len() <= 1 && q.group_by.len() == 0 &&
         !order_strips_tvf_subtype(q, t) && !expr_can_return_subtype(q, ce, 0)
 }
 
@@ -1668,27 +1654,10 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
 }
 priv fn expr_has_nondet(q: Query, e: ExprId, depth: u32) -> bool {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
-    match q.exprs[e.raw].kind {
-        .Alias(a) | .Neg(a) | .Not(a) | .Positive(a) => expr_has_nondet(q, a, depth + 1),
-        .Bin(bn) => expr_has_nondet(q, bn.lhs, depth + 1) || expr_has_nondet(q, bn.rhs, depth + 1),
-        .And(a, b) | .Or(a, b) => expr_has_nondet(q, a, depth + 1) || expr_has_nondet(q, b, depth + 1),
-        .IsNull(ba) => expr_has_nondet(q, ba.operand, depth + 1),
-        .Between(bt) => expr_has_nondet(q, bt.operand, depth + 1) || expr_has_nondet(q, bt.lo, depth + 1) || expr_has_nondet(q, bt.hi, depth + 1),
-        .Like(lk) => expr_has_nondet(q, lk.operand, depth + 1) || expr_has_nondet(q, lk.pattern, depth + 1) ||
-            (lk.escape is .Some(es) && expr_has_nondet(q, es, depth + 1)),
-        .InList(il) => {
-            if il.count == 0 { return false }
-            if !expr_args_in_bounds(q.args.len(), il.first.to_u64(), il.count.to_u64()) { return true }
-            if expr_has_nondet(q, il.operand, depth + 1) { return true }
-            for k in 0..il.count.to_u64() { if expr_has_nondet(q, q.args[il.first.to_u64() + k], depth + 1) { return true } }
-            false
-        }
-        .Call(c) => {
-            if c.func is .Core(.Random | .RandomBlob | .Bm25) { return true }
-            if !expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) { return true }
-            for k in 0..c.count.to_u64() { if expr_has_nondet(q, q.args[c.first.to_u64() + k], depth + 1) { return true } }
-            false
-        }
+    let kind = q.exprs[e.raw].kind
+    match kind {
+        .InList(il) if il.count == 0 => return false,
+        .Call(c) if c.func is .Core(.Random | .RandomBlob | .Bm25) => return true,
         .SetTest(x) => {
             if x.kind is .RowListIn(_, 0) { return false }
             let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
@@ -1698,10 +1667,17 @@ priv fn expr_has_nondet(q: Query, e: ExprId, depth: u32) -> bool {
             for k in 0..n {
                 if expr_has_nondet(q, q.args[base + k], depth + 1) { return true }
             }
-            false
+            return false
         }
-        _ => false,
+        _ => (),
     }
+    let .Some(ch) = expr_std_children(kind) else { return false }
+    if !expr_children_in_bounds(ch, q.args.len()) { return true }
+    let args = q.args.view_of()
+    for i in 0..expr_children_len(ch) {
+        if expr_has_nondet(q, expr_child_at(ch, args, i), depth + 1) { return true }
+    }
+    false
 }
 
 priv fn pin_guard_val(mut q: Query, row: RowView, e: ExprId, v: Val, tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>) fails { Error } {
@@ -1712,8 +1688,8 @@ priv fn pin_guard_val(mut q: Query, row: RowView, e: ExprId, v: Val, tmp: std.by
     pinned.push((e.raw, q.exprs[e.raw].kind, q.exprs[e.raw].json_lit))
     q.exprs[e.raw].kind = ExprKind.Lit(lit)
     q.exprs[e.raw].json_lit = if can_st {
-        if v is .JsonText { .Fn } else { .FnPlain }
-    } else if v is .JsonText {
+        if is_json_text(v) { .Fn } else { .FnPlain }
+    } else if is_json_text(v) {
         .Tvf
     } else {
         .None
@@ -1912,10 +1888,7 @@ priv fn sub_needed_in_expr(mut q: Query, row: RowView, e: ExprId, target: ExprId
 }
 
 priv fn query_exprs_nondet(q: Query) -> bool {
-    for node in q.exprs {
-        if node.kind is .Call(c) && c.func is .Core(.Random | .RandomBlob) { return true }
-    }
-    false
+    exprs_have_random(q.exprs.view_of())
 }
 
 priv fn pin_expr_val(mut q: Query, e: ExprId, lv: Val, mut pinned: Vec<(u32, ExprKind, JsonLit)>) {
@@ -2107,44 +2080,8 @@ priv fn pin_absorbed_consts(mut q: Query, e: ExprId, mut pinned: Vec<(u32, ExprK
             else if is_const_false(raw) { pin_expr_val(mut q, e, Val.Int(0), mut pinned) }
             apply_coll_class(raw, has_coll, false, true)
         }
-        .Positive(x) | .Neg(x) | .Not(x) => {
-            let _ = pin_absorbed_consts(mut q, x, mut pinned, next)
-            .Pure
-        }
-        .IsNull(x) => { let _ = pin_absorbed_consts(mut q, x.operand, mut pinned, next); .Pure }
-        .Bin(x) => {
-            let _ = pin_absorbed_consts(mut q, x.lhs, mut pinned, next)
-            let _ = pin_absorbed_consts(mut q, x.rhs, mut pinned, next)
-            .Pure
-        }
-        .Between(x) => {
-            let _ = pin_absorbed_consts(mut q, x.operand, mut pinned, next)
-            let _ = pin_absorbed_consts(mut q, x.lo, mut pinned, next)
-            let _ = pin_absorbed_consts(mut q, x.hi, mut pinned, next)
-            .Pure
-        }
-        .Like(x) => {
-            let _ = pin_absorbed_consts(mut q, x.operand, mut pinned, next)
-            let _ = pin_absorbed_consts(mut q, x.pattern, mut pinned, next)
-            if x.escape is .Some(es) { let _ = pin_absorbed_consts(mut q, es, mut pinned, next) }
-            .Pure
-        }
-        .InList(x) => {
-            if x.count == 0 {
-                return empty_in_class(q, e, x.negated, has_coll, false, true, next)
-            }
-            if expr_args_in_bounds(q.args.len(), x.first.to_u64(), x.count.to_u64()) {
-                let _ = pin_absorbed_consts(mut q, x.operand, mut pinned, next)
-                for k in 0..x.count.to_u64() { let _ = pin_absorbed_consts(mut q, q.args[x.first.to_u64() + k], mut pinned, next) }
-            }
-            .Pure
-        }
-        .Call(c) => {
-            if expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) {
-                for k in 0..c.count.to_u64() { let _ = pin_absorbed_consts(mut q, q.args[c.first.to_u64() + k], mut pinned, next) }
-            }
-            .Pure
-        }
+        .InList(x) if x.count == 0 =>
+            return empty_in_class(q, e, x.negated, has_coll, false, true, next),
         .SetTest(x) => {
             if x.kind is .RowListIn(neg, 0) {
                 return empty_in_class(q, e, neg, has_coll, false, true, next)
@@ -2157,7 +2094,15 @@ priv fn pin_absorbed_consts(mut q: Query, e: ExprId, mut pinned: Vec<(u32, ExprK
             }
             .Pure
         }
-        _ => .Pure,
+        _ => {
+            if expr_std_children(node.kind) is .Some(ch) && expr_children_in_bounds(ch, q.args.len()) {
+                for i in 0..expr_children_len(ch) {
+                    let c = expr_child_at(ch, q.args.view_of(), i)
+                    let _ = pin_absorbed_consts(mut q, c, mut pinned, next)
+                }
+            }
+            .Pure
+        }
     }
     if is_sub_target && !has_coll { .HasSub } else { res }
 }
@@ -2169,21 +2114,34 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
     let eff_mode: BetweenMode = if q.exprs[e.raw].collate is .Some { .Value } else { mode }
     let next = depth + 1
     match q.exprs[e.raw].kind {
-        .And(a, b) => {
+        .And(a, b) | .Or(a, b) => {
+            let is_and = q.exprs[e.raw].kind is .And
+            let (absorb_val, absorb_tv, unknown_skips) = if is_and {
+                (Val.Int(0), Tri.False, eff_mode is .CondTrue)
+            } else {
+                (Val.Int(1), Tri.True, eff_mode is .CondFalse)
+            }
             let ca = expr_eval_class(q, a, false, true, 0)
             let cb_nc = expr_eval_class(q, b, false, true, 0)
-            if is_const_false(ca) || is_const_false(cb_nc) {
-                pin_expr_val(mut q, e, Val.Int(0), mut pinned)
+            let ca_abs = if is_and { is_const_false(ca) } else { is_const_true(ca) }
+            let cb_nc_abs = if is_and { is_const_false(cb_nc) } else { is_const_true(cb_nc) }
+            if ca_abs || cb_nc_abs {
+                pin_expr_val(mut q, e, absorb_val, mut pinned)
                 return .Skip
             }
-            let cb = if q.exprs[b.raw].collate is .Some { expr_eval_class(q, b, true, true, 0) } else { cb_nc }
-            let swap: bool = is_sub_bearing(ca) && (is_const_false(cb) || !is_sub_bearing(cb))
+            let cb = if q.exprs[b.raw].collate is .Some {
+                expr_eval_class(q, b, true, true, 0)
+            } else {
+                cb_nc
+            }
+            let cb_abs = if is_and { is_const_false(cb) } else { is_const_true(cb) }
+            let swap: bool = is_sub_bearing(ca) && (cb_abs || !is_sub_bearing(cb))
             let in_a: bool = expr_reaches(q, a, target, 0)
             let in_b: bool = expr_reaches(q, b, target, 0)
             if swap && in_a && !in_b {
-                // SQLite evaluates the non-subquery operand of AND before a subquery operand.
-                if is_const_false(cb) {
-                    pin_expr_val(mut q, e, Val.Int(0), mut pinned)
+                // SQLite evaluates the non-subquery operand of AND/OR before a subquery operand.
+                if cb_abs {
+                    pin_expr_val(mut q, e, absorb_val, mut pinned)
                     return .Skip
                 }
                 if first_pending_per_row(q, b, done) is .Some(sj) { return .Defer(sj) }
@@ -2191,25 +2149,31 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
                 tmp.clear()
                 let tv = predicate(q, row, b, mut tmp)?
                 pin_guard_pred(mut q, b, tv, mut pinned)
-                if tv is .False {
-                    pin_expr_val(mut q, e, Val.Int(0), mut pinned)
+                if tv == absorb_tv {
+                    pin_expr_val(mut q, e, absorb_val, mut pinned)
                     return .Skip
                 }
-                if (tv is .Unknown) && (eff_mode is .CondTrue) {
+                if (tv is .Unknown) && unknown_skips {
                     pin_expr_val(mut q, e, Val.Null, mut pinned)
                     return .Skip
                 }
-                return sub_needed_in_expr_mode(mut q, row, a, target, eff_mode, done, mut tmp, mut pinned, next)?
+                return sub_needed_in_expr_mode(
+                    mut q, row, a, target, eff_mode, done, mut tmp, mut pinned, next,
+                )?
             }
             if swap && in_b && !in_a {
-                if is_const_false(cb) {
-                    pin_expr_val(mut q, e, Val.Int(0), mut pinned)
+                if cb_abs {
+                    pin_expr_val(mut q, e, absorb_val, mut pinned)
                     return .Skip
                 }
-                return sub_needed_in_expr_mode(mut q, row, b, target, eff_mode, done, mut tmp, mut pinned, next)?
+                return sub_needed_in_expr_mode(
+                    mut q, row, b, target, eff_mode, done, mut tmp, mut pinned, next,
+                )?
             }
             if in_a {
-                let ra = sub_needed_in_expr_mode(mut q, row, a, target, eff_mode, done, mut tmp, mut pinned, next)?
+                let ra = sub_needed_in_expr_mode(
+                    mut q, row, a, target, eff_mode, done, mut tmp, mut pinned, next,
+                )?
                 if !(ra is .Skip) { return ra }
             }
             if !in_b { return .Skip }
@@ -2218,60 +2182,10 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
             tmp.clear()
             let tv = predicate(q, row, a, mut tmp)?
             pin_guard_pred(mut q, a, tv, mut pinned)
-            if (tv is .False) || ((tv is .Unknown) && (eff_mode is .CondTrue)) { return .Skip }
-            sub_needed_in_expr_mode(mut q, row, b, target, eff_mode, done, mut tmp, mut pinned, next)?
-        }
-        .Or(a, b) => {
-            let ca = expr_eval_class(q, a, false, true, 0)
-            let cb_nc = expr_eval_class(q, b, false, true, 0)
-            if is_const_true(ca) || is_const_true(cb_nc) {
-                pin_expr_val(mut q, e, Val.Int(1), mut pinned)
-                return .Skip
-            }
-            let cb = if q.exprs[b.raw].collate is .Some { expr_eval_class(q, b, true, true, 0) } else { cb_nc }
-            let swap: bool = is_sub_bearing(ca) && (is_const_true(cb) || !is_sub_bearing(cb))
-            let in_a: bool = expr_reaches(q, a, target, 0)
-            let in_b: bool = expr_reaches(q, b, target, 0)
-            if swap && in_a && !in_b {
-                // SQLite evaluates the non-subquery operand of OR before a subquery operand.
-                if is_const_true(cb) {
-                    pin_expr_val(mut q, e, Val.Int(1), mut pinned)
-                    return .Skip
-                }
-                if first_pending_per_row(q, b, done) is .Some(sj) { return .Defer(sj) }
-                let _ = pin_absorbed_consts(mut q, b, mut pinned, 0)
-                tmp.clear()
-                let tv = predicate(q, row, b, mut tmp)?
-                pin_guard_pred(mut q, b, tv, mut pinned)
-                if tv is .True {
-                    pin_expr_val(mut q, e, Val.Int(1), mut pinned)
-                    return .Skip
-                }
-                if (tv is .Unknown) && (eff_mode is .CondFalse) {
-                    pin_expr_val(mut q, e, Val.Null, mut pinned)
-                    return .Skip
-                }
-                return sub_needed_in_expr_mode(mut q, row, a, target, eff_mode, done, mut tmp, mut pinned, next)?
-            }
-            if swap && in_b && !in_a {
-                if is_const_true(cb) {
-                    pin_expr_val(mut q, e, Val.Int(1), mut pinned)
-                    return .Skip
-                }
-                return sub_needed_in_expr_mode(mut q, row, b, target, eff_mode, done, mut tmp, mut pinned, next)?
-            }
-            if in_a {
-                let ra = sub_needed_in_expr_mode(mut q, row, a, target, eff_mode, done, mut tmp, mut pinned, next)?
-                if !(ra is .Skip) { return ra }
-            }
-            if !in_b { return .Skip }
-            if first_pending_per_row(q, a, done) is .Some(sj) { return .Defer(sj) }
-            let _ = pin_absorbed_consts(mut q, a, mut pinned, 0)
-            tmp.clear()
-            let tv = predicate(q, row, a, mut tmp)?
-            pin_guard_pred(mut q, a, tv, mut pinned)
-            if (tv is .True) || ((tv is .Unknown) && (eff_mode is .CondFalse)) { return .Skip }
-            sub_needed_in_expr_mode(mut q, row, b, target, eff_mode, done, mut tmp, mut pinned, next)?
+            if tv == absorb_tv || ((tv is .Unknown) && unknown_skips) { return .Skip }
+            sub_needed_in_expr_mode(
+                mut q, row, b, target, eff_mode, done, mut tmp, mut pinned, next,
+            )?
         }
         .Call(c) => {
             let base: u64 = c.first.to_u64()
@@ -2916,6 +2830,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 env.min_outer_depth = std.u32.MAX
                 let kind = q.subqueries[si].kind
                 let child = parse_subquery(q.subqueries[si], mut env)?
+                eval_scoped_bounds(mut child, q.subqueries[si].values.view_of(), mut env)?
                 let c_charge: u64 = 0
                 defer { env.retained -= c_charge }
                 let (co, ce, cb) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), mode.depth + 1)?

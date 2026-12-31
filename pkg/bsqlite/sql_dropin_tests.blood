@@ -13,6 +13,14 @@ priv fn drop_script(sql: str) -> str needs { std.sys.Fs } fails { Error } {
     std.text.from_utf8_slice(bytes.view_of()) ?? ""
 }
 
+priv fn drop_script_seeded(sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.clear_stdout()
+        let _ = execute_script_stdio("/db", sql, false, "")?
+        std.sys.Stdio.Capture.stdout_text() ?? ""
+    }
+}
+
 priv fn drop_sql(sql: str) -> str needs { std.sys.Fs } fails { Error } {
     drop_script(sql)?
 }
@@ -256,13 +264,18 @@ priv const DROPIN_CORE: [(str, str, str); 24] = [
     ("dropin core q21", "SELECT min(1,2,3), max(1,2,3), min(1,NULL), max(NULL,1), min('a',1), max('a',1), min(1,'a',NULL), max(3,2,1)", "1\t3\t\t\t1\ta\t\t3\n"),
     ("dropin core q22", "SELECT typeof(cast('12abc' as integer)), cast('12abc' as integer), cast('  -4.5x' as real), cast('12.0' as numeric), typeof(cast('12.0' as numeric)), cast(12 as text), cast(12 as blob), cast(x'31' as integer), cast(NULL as integer), cast('99999999999999999999' as integer)", "integer\t12\t-4.5\t12\tinteger\t12\t12\t1\t\t9223372036854775807\n"),
     ("dropin core q24", "SELECT unicode(char(0x80)), hex(cast(1.0 as blob)), typeof(cast(1.0 as text)), cast(1.0 as text), cast(1.5 as text), cast(-0.0 as text)", "128\t312E30\ttext\t1.0\t1.5\t0.0\n"),
-    ("dropin randomblob and zeroblob sizes", "SELECT length(randomblob(0)), length(randomblob(-1)), length(randomblob(NULL)), typeof(randomblob(0)), length(zeroblob(0)), length(zeroblob(-1)), hex(zeroblob(3)), quote(zeroblob(-1)), length(randomblob(4)), typeof(random())", "1\t1\t1\tblob\t0\t0\t000000\tX''\t4\tinteger\n"),
+    ("dropin zeroblob sizes", "SELECT length(zeroblob(0)), length(zeroblob(-1)), hex(zeroblob(3)), quote(zeroblob(-1))", "0\t0\t000000\tX''\n"),
     ("dropin glob bracket sets and like function", "SELECT glob('a*','abc'), glob('a*','Abc'), glob('a[^b]c','abc'), glob('a[!b]c','abc'), glob('a[b-d]c','acc'), glob('a[b-d]c','aec'), glob(NULL,'a'), glob('a',NULL), like('a%','abc'), like('a%','Abc'), like(NULL,'a'), like('a',NULL)", "1\t0\t0\t1\t1\t0\t\t\t1\t1\t\t\n"),
     ("dropin printf percent z q Q w", "SELECT printf('%z|%q|%Q|%w', 'a''b', 'a''b', 'a''b', 'a''b'), printf('[%5z]|[%-5z]|[%.2z]', 'abc', 'abc', 'abc'), quote(printf('%z', NULL)), quote(printf('X%zY', NULL)), quote(printf('X%qY', NULL)), quote(printf('X%QY', NULL)), quote(printf('X%wY', NULL))", "a'b|a''b|'a''b'|a'b\t[  abc]|[abc  ]|[ab]\t''\t'XY'\t'X(NULL)Y'\t'XNULLY'\t'X(NULL)Y'\n"),
     ("dropin current date time timestamp and defaults", "SELECT CURRENT_DATE = date('now'), CURRENT_TIME = time('now'), CURRENT_TIMESTAMP = datetime('now'), CURRENT_DATE = CURRENT_DATE, CURRENT_TIMESTAMP = CURRENT_TIMESTAMP, length(CURRENT_DATE), length(CURRENT_TIME), length(CURRENT_TIMESTAMP), substr(CURRENT_TIMESTAMP, 5, 1), substr(CURRENT_TIMESTAMP, 11, 1); CREATE TABLE d(id INT, a DEFAULT CURRENT_DATE, b DEFAULT CURRENT_TIME, c DEFAULT CURRENT_TIMESTAMP); INSERT INTO d(id) VALUES(1); SELECT a = date('now'), b = time('now'), c = datetime('now'), typeof(a), typeof(b), typeof(c), length(a), length(b), length(c) FROM d;", "1\t1\t1\t1\t1\t10\t8\t19\t-\t \n1\t1\t1\ttext\ttext\ttext\t10\t8\t19\n"),
 ]
 
-test "dropin core and trigger scripts match SQLite output" { check_dropin(DROPIN_CORE)? }
+test "dropin core and trigger scripts match SQLite output" {
+    check_dropin(DROPIN_CORE)?
+    provide { std.sys.MemFs } {
+        assert drop_script_seeded("SELECT length(randomblob(0)), length(randomblob(-1)), length(randomblob(NULL)), typeof(randomblob(0)), length(randomblob(4)), typeof(random())")? == "1\t1\t1\tblob\t4\tinteger\n"
+    }
+}
 
 test "dropin changes API outcomes and getters" {
     provide { std.sys.MemFs } {
@@ -980,8 +993,8 @@ test "dropin join pushdown preserves fallible errors, nondeterminism, rtrim and 
         // Fallible ON must not be bypassed by pushing down a FALSE WHERE filter on the left table.
         assert (try drop_script("SELECT fa.k FROM fa LEFT JOIN fb ON fa.k=fb.k AND abs(fb.v) WHERE fa.f=9")) is .Err(.IntegerOverflow)
         // random() in ON/WHERE fails closed to the generic path.
-        assert drop_script("SELECT fa.k FROM fa JOIN fb ON fa.k=fb.k AND random() IS NOT NULL")? == "1\n"
-        assert drop_script("SELECT fa.k FROM fa, fb WHERE fa.k=fb.k AND random() IS NOT NULL")? == "1\n"
+        assert drop_script_seeded("SELECT fa.k FROM fa JOIN fb ON fa.k=fb.k AND random() IS NOT NULL")? == "1\n"
+        assert drop_script_seeded("SELECT fa.k FROM fa, fb WHERE fa.k=fb.k AND random() IS NOT NULL")? == "1\n"
         // LEFT JOIN with WHERE equality and no ON equi-key.
         assert drop_script("SELECT fa.k, fb.k FROM fa LEFT JOIN fb ON 1=1 WHERE fa.k=fb.k")? == "1\t1\n"
         // COLLATE RTRIM and LHS precedence across reordered inner join.

@@ -321,10 +321,7 @@ test "in-memory index build handles ALTER TABLE defaults, overflow rows, and mem
 }
 
 test "in-memory index build enforces exact radix-scratch budget boundaries on unordered keys" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("bsqlite-ix-budget")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("bsqlite-ix-budget") { dir =>
 
         // General IndexKeys: 80 unordered TEXT rows, exact = sum(rec_len) + 48 * 80.
         let txt_db = "$dir/txt.db"
@@ -376,7 +373,7 @@ test "in-memory index build enforces exact radix-scratch budget boundaries on un
         assert !index_takes_int_fast_path(dir, wide_db, wide_exact - 1)?
         // Excluding the 8 B/row sort_u64 scratch (24 B/row) must spill on wide span.
         assert !index_takes_int_fast_path(dir, wide_db, narrow_exact)?
-    }
+    }? }
 }
 
 test "in-memory UNIQUE index build allows repeated NULLs and keeps SAVEPOINT live on conflict" {
@@ -1106,10 +1103,7 @@ test "REINDEX rebuilds WITHOUT ROWID primary trees by target and collation" {
 }
 
 test "REINDEX on WITHOUT ROWID rejects duplicate PK and rolls back only the statement" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("bsqlite-reindex-wr-dup")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+    provide { SystemEnvFs } { std.test.with_temp_dir("bsqlite-reindex-wr-dup") { dir =>
         let path = "$dir/dup.db"
         let seed = "CREATE TABLE t(id TEXT PRIMARY KEY, v INT) WITHOUT ROWID;"
         seed.push(" CREATE TABLE log(x INT);")
@@ -1129,7 +1123,7 @@ test "REINDEX on WITHOUT ROWID rejects duplicate PK and rolls back only the stat
             assert b10e_read_i64(mut db, "SELECT x FROM log")? == 42
             assert b10e_read_i64(mut db, "SELECT count(*) FROM t")? == 3
         }
-    }
+    }? }
 }
 
 test "REINDEX rebuilds spilling multi-level WITHOUT ROWID overflow tree and honors ROLLBACK" {

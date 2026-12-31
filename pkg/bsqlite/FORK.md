@@ -2,7 +2,7 @@
 
 Imported from [Blood at 4f1f5c7](https://github.com/anomalyco/blood/tree/4f1f5c7422eca9eb875983041877acf238437243)
 under the [MIT license](LICENSE). Synced through
-[Blood v0.0.26](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/bsqlite),
+[Blood v0.0.27](https://github.com/anomalyco/blood/tree/635fdfc3b31d20361847ba01d5da6d3fd8193937/pkg/bsqlite),
 including the CLI and C shim. The fork keeps Botel's expression indexes,
 incremental vacuum, FTS5 maintenance, statement deadlines and query plans.
 
@@ -10,8 +10,10 @@ The [engine](README.md), [command-line
 client](cli/) and [C shim](compat/) share a separate
 workspace, so that Botel's checks don't run their tests. Botel's own workspace
 has only the engine, as a member.
-In Blood's repository the client is in `apps/bsqlite`. Paths such as
-`pkg/bsqlite/oracle` in the engine's documentation start at Botel's root.
+In Blood's repository the client is in `apps/bsqlite` and the oracle in
+`tools/bsqlite-trust`. Botel keeps the oracle of 0.0.26 in `oracle/`. Paths
+such as `pkg/bsqlite/oracle` in the engine's documentation start at Botel's
+root.
 
 From this directory, with Botel's pinned Blood compiler, run
 

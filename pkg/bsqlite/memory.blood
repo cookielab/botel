@@ -70,6 +70,117 @@ pub fn Database.open_memory_rw() -> Database needs { std.sys.Fs } fails { Error 
     Database.open_memory_rw_with_key(default_hash_key())?
 }
 
+/// Normalize a copied SQLite header from WAL (2, 2) to rollback (1, 1) for
+/// standalone loading.
+@inline
+priv fn normalize_export_header(mut out: [u8]) {
+    if out.len >= 20 && out[18] == 2u8 && out[19] == 2u8 {
+        out[18] = 1u8
+        out[19] = 1u8
+    }
+}
+
+/// Return `(page_count, page_size, total_bytes)` for an export, `(0, 0, 0)` for
+/// an empty or virtual database, or `Error.ResourceLimit` past `MAX_RETAINED`.
+priv fn export_extent(p: Pager) -> (u64, u64, u64) fails { Error } {
+    if current_head(p).extent is .Virtual { return (0, 0, 0) }
+    let ps = page_size(p)
+    let pc = page_count(p)
+    if pc == 0 || ps == 0 { return (0, 0, 0) }
+    if pc > MAX_RETAINED / ps { fail Error.ResourceLimit }
+    (pc, ps, pc * ps)
+}
+
+/// Flush dirty resident frames and match `p.memory.bytes` to the committed
+/// `.Main` extent of a private volume.
+priv fn sync_memory_image(mut p: Pager) fails { Error } {
+    flush_memory(mut p)?
+    if p.snap.base is .Main {
+        let total = extent_pages(p.snap.head) * p.pool.geometry.size
+        if p.memory.bytes.len() != total {
+            p.memory.bytes.resize(total, 0)
+        }
+    }
+}
+
+/// Copy up to `out.len` bytes of pages `1..=pc` at `vis` into `out`, encoding
+/// any live uncommitted page-1 header for `.Current` and normalizing WAL header
+/// bytes 18..19 to (1, 1).
+priv fn copy_export_pages(
+    mut db: Database,
+    pc: u64,
+    ps: u64,
+    vis: VisibilityAt,
+    mut out: [u8],
+) needs { std.sys.Fs } fails { Error } {
+    let cap = std.num.min(out.len, pc * ps)
+    let written = 0u64
+    for pg in 1..(pc + 1) {
+        let tk = fetch(mut db.session.pager, PageId { raw: pg.to_u32() }, vis, .Scan)?
+        let view = page_view(db.session.pager, tk)?
+        let n = std.num.min(ps, cap - written)
+        if n > 0 {
+            let _ = std.slice.copy_bytes(mut out[written..(written + n)], view[0..n])
+            if pg == 1 && vis is .Current && db.session.pager.edits.live is .Some(head) && view.len >= DB_HEADER_LEN {
+                let hdr = std.bytes.Bytes.with_capacity(DB_HEADER_LEN)
+                hdr.push_bytes(view[0..DB_HEADER_LEN])
+                encode_head(head, mut hdr)?
+                let hn = std.num.min(n, DB_HEADER_LEN)
+                let _ = std.slice.copy_bytes(mut out[0..hn], hdr.view_of()[0..hn])
+            }
+            if pg == 1 { normalize_export_header(mut out[0..(written + n)]) }
+            written += n
+        }
+        if written >= cap { break }
+    }
+}
+
+/// Export the committed database as a standalone SQLite image in a single pass,
+/// normalizing WAL header bytes 18..19 from (2, 2) to (1, 1).
+///
+/// Returns `[]` when the database is empty (virtual); `Database.open_memory([],
+/// .Exclusive)` reopens an empty writable database, while `.Reader` fails with
+/// `Error.Usage`. In-memory databases never touch `std.sys.Fs`.
+///
+/// Fails with `Error.Busy` while a statement is active (or a named lease check
+/// detects contention), `Error.Transaction` inside an open transaction,
+/// `Error.ResourceLimit` when the image exceeds 128 MiB (134,217,728 bytes),
+/// and `Error.Io` when the database is poisoned.
+pub fn Database.export_bytes(mut db: Database) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    errdefer signal_poison(mut db)
+    clear_pager_err(mut db.session.pager)
+    db_idle(db)?
+    if in_transaction(db.session.pager) { fail Error.Transaction }
+    if db.session.pager.lease.scope is .PrivateVolume {
+        let (_, _, total) = export_extent(db.session.pager)?
+        if total == 0 { return [] }
+        sync_memory_image(mut db.session.pager)?
+        if db.session.pager.memory.bytes.len() != total { fail Error.Corrupt }
+        let out: Vec<u8> = Vec.with_capacity<u8>(total)
+        out.push_bytes(db.session.pager.memory.bytes.view_of())
+        normalize_export_header(mut out)
+        return out
+    }
+    fts_flush(mut db.session)?
+    defer {
+        if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
+            release_tx_locks(mut db.session.pager)
+        }
+    }
+    ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    let (pc, ps, total) = export_extent(db.session.pager)?
+    if total == 0 {
+        check_lease(db.session.pager)?
+        return []
+    }
+    let out: Vec<u8> = Vec.filled(total, 0u8)
+    copy_export_pages(mut db, pc, ps, .Committed, mut out)?
+    // Resident fetch hits skip lease checks and watch_lease skips idle dynamic
+    // rollback pagers, so validate the named lease before returning.
+    check_lease(db.session.pager)?
+    out
+}
+
 /// Patch only the 12 header bytes that change on a counter/extent-only commit:
 /// change_counter (24..28 BE), page_count (28..32 BE), and version-valid-for
 /// (92..96 BE), matching `encode_head` when `h.rest.count is .Valid`.

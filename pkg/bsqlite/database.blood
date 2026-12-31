@@ -11,10 +11,6 @@ pub linear struct Database {
     // to sentinel 1 if a sibling owning the recorded serial exits first) while
     // other statements remain active.
     priv active_serial: u64 = 0,
-    // Concurrent active non-writing statements (SELECT and read-only PRAGMA).
-    priv active_readers: u32 = 0,
-    // Serial of the currently active writing/control statement (0 if none).
-    priv active_writer: u64 = 0,
     priv family: Option<StatementFamily> = .None,
     // At most one live view of the index the pager's pin holds.
     priv shm: Vec<ShmMap> = Vec.new_linear<ShmMap>(),
@@ -246,6 +242,25 @@ pub fn Database.set_zone_offset_s(mut db: Database, offset_s: i64) {
     db.session.pager.zone_offset_s = .Some(offset_s)
 }
 
+/// Set or replace the 32-byte ChaCha20 seed backing SQL `random()` and
+/// `randomblob()` on this connection, wiping any prior key and resetting the
+/// stream counter. Unseeded connections fail `random()` and `randomblob()` with
+/// `Error.UnseededRandom`. Fails with `Error.Io` when poisoned and `Error.ResourceLimit`
+/// if the shared handle table cannot allocate a slot.
+pub fn Database.set_random_seed(mut db: Database, seed: [u8; 32]) fails { Error } {
+    if db.session.pager.phase is .Poisoned { fail Error.Io }
+    set_pager_random_seed(mut db.session.pager, seed)?
+}
+
+/// Seed SQL `random()` and `randomblob()` on this connection with 32 fresh bytes
+/// drawn from `std.sys.Random`. Fails with `Error.Io` when poisoned, when
+/// `std.sys.Random.bytes` fails, or when it returns a length other than 32, and
+/// with `Error.ResourceLimit` if the shared handle table cannot allocate a slot.
+pub fn Database.seed_random(mut db: Database) needs { std.sys.Random } fails { Error } {
+    if db.session.pager.phase is .Poisoned { fail Error.Io }
+    seed_pager_random(mut db.session.pager)?
+}
+
 /// Configure the busy timeout (truncated toward zero to milliseconds, clamped to 0..2^31-1).
 pub fn Database.set_busy_timeout(mut db: Database, timeout: std.time.Duration) {
     db.session.pager.busy_timeout_ms = clamp_busy_timeout(timeout.ns / 1_000_000)
@@ -258,16 +273,6 @@ pub fn Database.set_busy_timeout(mut db: Database, timeout: std.time.Duration) {
 /// COMMIT, and an EXCLUSIVE WAL lease's before each write or command. A
 /// private volume has no other owner (check_lease).
 @inline
-priv fn db_has_active(db: Database) -> bool {
-    db.active_readers != 0 || db.active_writer != 0 || db.active_serial != 0
-}
-
-@inline
-priv fn db_synthetic_busy(db: Database) -> bool {
-    db.active_serial != 0 && db.active_readers == 0 && db.active_writer == 0
-}
-
-@inline
 priv fn db_check_lease(db: Database) needs { std.sys.Fs } fails { Error } {
     if windows_wal_statement_pinned(db.session.pager) { return }
     if writer_access(db.session.pager.lease.access) { check_read_lease(db.session.pager)? }
@@ -275,8 +280,7 @@ priv fn db_check_lease(db: Database) needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn db_check_active_entry(mut db: Database) needs { std.sys.Fs } fails { Error } {
-    if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
-    if db.active_readers != 0 || db.active_writer != 0 {
+    if session_has_active(db.session) {
         if db.session.pager.phase is .Poisoned { fail Error.Io }
         if !catalog_current(db.session) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
     }
@@ -284,7 +288,7 @@ priv fn db_check_active_entry(mut db: Database) needs { std.sys.Fs } fails { Err
 }
 
 priv fn db_idle(db: Database) needs { std.sys.Fs } fails { Error } {
-    if db_has_active(db) { fail Error.Busy }
+    if session_has_active(db.session) { fail Error.Busy }
     db_check_lease(db)?
 }
 
@@ -297,7 +301,6 @@ priv fn step_idle(mut db: Database, plan: PreparedSql) needs { std.sys.Fs } fail
     // An EXCLUSIVE WAL write or command (COMMIT, ROLLBACK, VACUUM, PRAGMA)
     // proves them at every step, as Database.exec does: it takes no lock.
     if (writes || plan.body is .Command) && exclusive_wal(db.session.pager) { check_lease(db.session.pager)? }
-    if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
     let access = active_access(db.session)
     if !(access is .Idle) {
         if db.session.pager.phase is .Poisoned { fail Error.Io }
@@ -747,7 +750,7 @@ pub fn Database.query_params(mut db: Database, sql: str, params: [OwnedVal]) -> 
     errdefer signal_poison(mut db)
     clear_pager_err(mut db.session.pager)
     db_check_active_entry(mut db)?
-    let active = db.active_readers != 0 || db.active_writer != 0
+    let active = session_has_active(db.session)
     let saved_clock = save_sql_clock(db.session.pager)
     defer {
         if active { restore_sql_clock(mut db.session.pager, saved_clock) }
@@ -782,7 +785,7 @@ pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal],
     clear_pager_err(mut db.session.pager)
     db_check_active_entry(mut db)?
     if fd < 0 { fail Error.Usage }
-    let active = db.active_readers != 0 || db.active_writer != 0
+    let active = session_has_active(db.session)
     let saved_clock = save_sql_clock(db.session.pager)
     defer {
         if active { restore_sql_clock(mut db.session.pager, saved_clock) }

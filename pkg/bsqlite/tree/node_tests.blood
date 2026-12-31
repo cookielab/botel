@@ -415,3 +415,100 @@ test "page_leaf_count_fast matches page_layout on freeblock-free table leaves an
     buf[12] = 0x01; buf[13] = 0xfd
     assert page_interior_child(ih, buf.view_of(), 0, 0) is .None
 }
+
+test "slab_insert_gap_sized and try_local_gap_insert enforce bounds and stage full index cells" {
+    let big = std.bytes.Bytes.new()
+    big.resize(MAX_PAGE_SIZE, 0xaa)
+    big.set(0, PAGE_LEAF_TABLE)
+    big.put_u16_be(1, 0)
+    big.put_u16_be(3, 0)
+    big.put_u16_be(5, 0)
+    big.set(7, 0)
+    // Reject mismatched cell_len, data.len > usable, nbyte < 4, cell_len > nbyte, width < 8, count == 0xffff, gap overlap.
+    assert (try slab_insert_gap(mut big, 0, 0, 512, 508, 8, 0, 0, 4, .Leaf(1), b"\x01")) is .Err(.Corrupt)
+    let over = std.bytes.Bytes.new()
+    over.resize(513, 1)
+    assert (try slab_insert_gap(mut big, 0, 0, 512, 0, 8, 0, 0, 516, .Leaf(1), over.view_of())) is .Err(.Corrupt)
+    assert (try slab_insert_gap_sized(mut big, 0, 0, 512, 508, 8, 0, 0, 3, 3, .Leaf(1), b"\x01")) is .Err(.Corrupt)
+    assert (try slab_insert_gap_sized(mut big, 0, 0, 512, 508, 8, 0, 0, 5, 4, .Leaf(1), b"\x01\x02\x03")) is .Err(.Corrupt)
+    assert (try slab_insert_gap_sized(mut big, 0, 0, 512, 508, 7, 0, 0, 3, 4, .Leaf(1), b"\x01")) is .Err(.Corrupt)
+    assert (try slab_insert_gap_sized(mut big, 0, 0, 512, 508, 8, 0xffff, 0, 3, 4, .Leaf(1), b"\x01")) is .Err(.Corrupt)
+    assert (try slab_insert_gap_sized(mut big, 0, 0, 512, 9, 8, 0, 0, 3, 4, .Leaf(1), b"\x01")) is .Err(.Corrupt)
+
+    // 65,536-byte page: 3-byte cell pads to 4 bytes at 65,532 (0xfffc); second insert at slot 0 shifts ptr.
+    slab_insert_gap_sized(mut big, 0, 0, MAX_PAGE_SIZE, MAX_PAGE_SIZE - 4, 8, 0, 0, 3, 4, .Leaf(7), b"\x2a")?
+    assert be16(big.view_of(), 3)? == 1
+    assert be16(big.view_of(), 5)? == 0xfffc
+    assert be16(big.view_of(), 8)? == 0xfffc
+    assert big.view_of()[MAX_PAGE_SIZE - 1] == 0
+    slab_insert_gap_sized(mut big, 0, 0, MAX_PAGE_SIZE, MAX_PAGE_SIZE - 8, 8, 1, 0, 3, 4, .Leaf(3), b"\x11")?
+    assert be16(big.view_of(), 3)? == 2
+    assert be16(big.view_of(), 5)? == 0xfff8
+    assert be16(big.view_of(), 8)? == 0xfff8
+    assert be16(big.view_of(), 10)? == 0xfffc
+
+    // try_local_gap_insert: outside-edit rejection, non-private and private insert, Full, Slow, and IndexLeaf staging.
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX ix ON t(v); INSERT INTO t VALUES (10, 'aaaaaaaaaa')")?
+        let t_root = pg(connection_int(mut db, "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='t'")?.to_u32())
+        let ix_root = pg(connection_int(mut db, "SELECT rootpage FROM sqlite_schema WHERE type='index' AND name='ix'")?.to_u32())
+        let t_spec = tt_table(t_root.raw)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let tk0 = fetch(mut db.session.pager, t_root, .Current, .Seek)?
+        let n0 = tr_head(page_view(db.session.pager, tk0)?, t_root, db.session.pager.pool.geometry, t_spec)?
+        // Temporarily invalidate proof with a payload that would return .Full (never reaching tr_edit_slow):
+        // private_known_slot returns -1, so require_edit itself must fail Corrupt.
+        let fill = std.bytes.Bytes.new()
+        fill.resize(490, 0)
+        fill.set(0, 2)
+        let saved_proof = db.session.pager.proof
+        db.session.pager.proof = .Needed
+        let out_bad: Option<Ticket> = .None
+        assert (try try_local_gap_insert(mut db.session.pager, t_root, tk0, n0, 0, .Leaf(1), fill.view_of(), mut out_bad)) is .Err(.Corrupt)
+        db.session.pager.proof = saved_proof
+
+        // First edit forks a non-private frame (fs < 0); second edit takes the live private frame (fs >= 0).
+        assert private_known_slot(db.session.pager, t_root, tk0) < 0
+        let out1: Option<Ticket> = .None
+        assert try_local_gap_insert(mut db.session.pager, t_root, tk0, n0, 0, .Leaf(1), b"\x03\x00\x00", mut out1)? == .Inserted
+        let .Some(tk1) = out1 else { fail Error.Corrupt }
+        assert private_known_slot(db.session.pager, t_root, tk1) >= 0
+        let n1 = tr_head(page_view(db.session.pager, tk1)?, t_root, db.session.pager.pool.geometry, t_spec)?
+        let out2: Option<Ticket> = .None
+        assert try_local_gap_insert(mut db.session.pager, t_root, tk1, n1, 1, .Leaf(5), b"\x03\x00\x00", mut out2)? == .Inserted
+        let .Some(tk2) = out2 else { fail Error.Corrupt }
+        let n2 = tr_head(page_view(db.session.pager, tk2)?, t_root, db.session.pager.pool.geometry, t_spec)?
+        assert n2.count == n0.count + 2
+
+        // Full unfragmented leaf returns .Full; nonzero frags returns .Slow; nonzero freeblock returns .Slow.
+        let out_full: Option<Ticket> = .None
+        assert try_local_gap_insert(mut db.session.pager, t_root, tk2, n2, 0, .Leaf(2), fill.view_of(), mut out_full)? == .Full
+        assert out_full is .None
+        let sidx = tk2.slot.raw.to_u64()
+        db.session.pager.pool.slabs[sidx].set(7, 2)
+        assert try_local_gap_insert(mut db.session.pager, t_root, tk2, n2, 0, .Leaf(2), fill.view_of(), mut out_full)? == .Slow
+        db.session.pager.pool.slabs[sidx].set(7, 0)
+        db.session.pager.pool.slabs[sidx].put_u16_be(1, 500)
+        assert try_local_gap_insert(mut db.session.pager, t_root, tk2, n2, 0, .Leaf(2), b"\x03\x00\x00", mut out_full)? == .Slow
+        db.session.pager.pool.slabs[sidx].put_u16_be(1, 0)
+
+        // Full unfragmented IndexLeaf returns false from tr_local_index_add_next AND stages tmp.cell.
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let ix_id = cat.tables[0].secondaries[0]
+        let ix_spec = cat.trees[ix_id.raw]
+        let ix_tk = fetch(mut db.session.pager, ix_root, .Current, .Seek)?
+        let ix_n = tr_head(page_view(db.session.pager, ix_tk)?, ix_root, db.session.pager.pool.geometry, ix_spec)?
+        let tight = Node { kind: .IndexLeaf, first: ix_n.first, count: ix_n.count, content: (ix_n.first + ix_n.count * 2 + 2), right: .None, free_bytes: 0 }
+        let work = tree_work()
+        let ix_out: Option<Ticket> = .None
+        let payload = b"\x03\x13\x01abc\x02"
+        assert !tr_local_index_add_next(mut db.session.pager, ix_spec, ix_root, ix_tk, tight, 0, payload, mut work, mut ix_out)?
+        assert ix_out is .None
+        assert work.cell.len() == 1 + payload.len
+        assert work.cell.view_of()[0] == payload.len.to_u8()
+        let _ = db.exec("ROLLBACK")?
+        assert integrity_ok(mut db)?
+    }
+}

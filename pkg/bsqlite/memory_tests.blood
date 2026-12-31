@@ -171,3 +171,83 @@ test "an ABI private volume steps, resets, finishes, exports and reopens with no
         assert MmCalls.total() == 0
     }
 }
+
+test "Database.export_bytes handles empty, round-trip, WAL header, tx/busy/poison, cap, and file DBs" {
+    provide { MmCallsMem, MmNoFs } {
+        match move (try Database.open_memory([], .Reader)) {
+            .Ok(db) => { Database.close(move db); assert false }
+            .Err(e) => assert e is .Usage,
+        }
+        let image: Vec<u8> = {
+            let db = Database.open_memory([], .Exclusive)?
+            defer Database.close(move db)
+            assert db.export_bytes()?.len() == 0
+            let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'a')")?
+            // Second commit leaves a lazy memory_dirty frame that export_bytes must flush.
+            let _ = db.exec("INSERT INTO t VALUES(2, 'b')")?
+            let _ = db.exec("BEGIN")?
+            assert (try db.export_bytes()) is .Err(.Transaction)
+            let _ = db.exec("INSERT INTO t VALUES(3, 'c')")?
+            assert (try db.export_bytes()) is .Err(.Transaction)
+            let _ = db.exec("ROLLBACK")?
+            {
+                let st = db.prepare("SELECT id FROM t ORDER BY id")?
+                defer { let _ = cs_finish(move st, mut db) }
+                assert st.step(mut db)? is .Row
+                assert (try db.export_bytes()) is .Err(.Busy)
+            }
+            // Enforce MAX_RETAINED (128 MiB) on .PrivateVolume before resizing or allocating.
+            let saved_extent = db.session.pager.snap.head.extent
+            let ps = db.session.pager.pool.geometry.size
+            let before_len = db.session.pager.memory.bytes.len()
+            db.session.pager.snap.head.extent = .Stored((MAX_RETAINED / ps + 1).to_u32())
+            assert (try db.export_bytes()) is .Err(.ResourceLimit)
+            assert db.session.pager.memory.bytes.len() == before_len
+            assert !db.is_poisoned()
+            db.session.pager.snap.head.extent = saved_extent
+            let out = db.export_bytes()?
+            db.session.pager.phase = .Poisoned
+            assert (try db.export_bytes()) is .Err(.Io)
+            out
+        }
+        assert image.len() >= 4096
+        assert image[18] == 1u8
+        assert image[19] == 1u8
+
+        // A private volume opened from a WAL-flagged image exports normalized (1, 1).
+        let wal_img = image.clone()
+        wal_img[18] = 2u8
+        wal_img[19] = 2u8
+        let norm: Vec<u8> = {
+            let db = Database.open_memory(wal_img.view_of(), .Exclusive)?
+            defer Database.close(move db)
+            let _ = db.exec("INSERT INTO t VALUES(4, 'd')")?
+            db.export_bytes()?
+        }
+        assert norm[18] == 1u8
+        assert norm[19] == 1u8
+        let ro = Database.open_memory(norm.view_of(), .Reader)?
+        defer Database.close(move ro)
+        assert connection_int(mut ro, "SELECT count(*) FROM t")? == 3
+        assert MmCalls.total() == 0
+    }
+
+    provide { std.sys.MemFs } {
+        let fimg: Vec<u8> = {
+            let db = Database.open_rw("/export_bytes.db")?
+            defer Database.close(move db)
+            assert db.export_bytes()?.len() == 0
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE k(v INT); INSERT INTO k VALUES(42)")?
+            let _ = db.exec("BEGIN; INSERT INTO k VALUES(99)")?
+            assert (try db.export_bytes()) is .Err(.Transaction)
+            let _ = db.exec("ROLLBACK")?
+            db.export_bytes()?
+        }
+        assert fimg.len() >= 4096
+        assert fimg[18] == 1u8
+        assert fimg[19] == 1u8
+        let ro = Database.open_memory(fimg.view_of(), .Reader)?
+        defer Database.close(move ro)
+        assert connection_int(mut ro, "SELECT sum(v) FROM k")? == 42
+    }
+}

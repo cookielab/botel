@@ -611,7 +611,7 @@ priv fn own_order_cell(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol,
         .Null => vals.push(OrderCell { tag: KEY_NULL, len: 0, data: 0 })
         .Int(iv) => vals.push(OrderCell { tag: KEY_INT, len: 0, data: iv.to_u64() })
         .Real(rv) => vals.push(OrderCell { tag: KEY_REAL, len: 0, data: rv.to_bits() })
-        .Text | .LitText | .AggText | .JsonText => {
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText => {
             let aoff = arena.len()
             if n > 0 { arena.push_bytes(s) }
             vals.push(OrderCell { tag: KEY_TEXT, len: n.to_u32(), data: aoff })

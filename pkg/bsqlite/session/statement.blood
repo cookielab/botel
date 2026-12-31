@@ -814,7 +814,7 @@ priv fn prepare_check_lease(db: Database, will_refresh: bool) needs { std.sys.Fs
 @inline
 priv fn prepare_unpinned_writer(db: Database, active: bool) -> bool {
     let p = db.session.pager
-    if !active || db.active_writer == 0 || db.active_readers != 0 || in_transaction(p) { return false }
+    if !active || db.session.active_writer == 0 || db.session.active_readers != 0 || in_transaction(p) { return false }
     if p.read_lock_held || p.tx_write_lock { return false }
     if is_rollback_dynamic(p) && p.files.main is .Some { return p.main_lock is .None }
     (p.lease.access is .Reader || p.lease.access is .SharedWriter) && p.lease.guard is .Live
@@ -833,8 +833,7 @@ priv struct PrepareEntry {
 @inline
 priv fn prepare_enter(mut db: Database) -> PrepareEntry needs { std.sys.Fs } fails { Error } {
     clear_pager_err(mut db.session.pager)
-    if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
-    let active = db.active_readers != 0 || db.active_writer != 0
+    let active = session_has_active(db.session)
     let saved_sql = db.session.pager.sql
     let saved_live = db.session.pager.live_sql
     if active {
@@ -854,7 +853,7 @@ priv fn prepare_leave(mut db: Database, entry: PrepareEntry) needs { std.sys.Fs 
         db.session.pager.live_sql = entry.saved_live
     }
     if entry.will_refresh && (db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager)) {
-        if entry.unpinned_writer && db.active_readers == 0 {
+        if entry.unpinned_writer && db.session.active_readers == 0 {
             release_tx_locks(mut db.session.pager)
         } else {
             release_session_locks(mut db.session)

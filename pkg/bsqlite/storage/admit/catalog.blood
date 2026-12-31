@@ -574,10 +574,7 @@ priv fn kp_coll_tag(c: Collation) -> u8 {
 @inline
 priv fn kp_serial_width(s: u64) -> u64 {
     if s >= 12 { (s - 12) >> 1 }
-    else if s <= 4 { s }
-    else if s == 8 || s == 9 { 0 }
-    else if s == 6 || s == 7 { 8 }
-    else if s == 5 { 6 }
+    else if s <= 9 { serial_width_1b(s.to_u8()) }
     else { std.u64.MAX }
 }
 
@@ -616,12 +613,6 @@ priv fn kp_cmp_bytes(a: [u8], b: [u8]) -> i8 {
     if a.len < b.len { KP_LESS } else if a.len > b.len { KP_GREATER } else { KP_EQ }
 }
 
-@inline
-priv fn kp_is_int(s: u64) -> bool { s != 0 && s <= 9 && s != 7 }
-
-@inline
-priv fn kp_is_text(s: u64) -> bool { s >= 13 && (s & 1) == 1 }
-
 /// Validate remaining 1-byte serials `start..hlen` inside `bytes[body..body + total]`.
 /// Returns `false` if any serial is multi-byte, reserved (10/11), or sizes mismatch `total`.
 @inline
@@ -631,7 +622,7 @@ priv fn kp_tail_short(bytes: [u8], body: u64, hlen: u64, start: u64, used: u64, 
     while k < hlen {
         let sk = bytes[body + k]
         if sk >= 0x80 || sk == 10 || sk == 11 { return false }
-        let wk = kp_serial_width(sk.to_u64())
+        let wk = serial_width_1b(sk)
         if wk > total - acc { return false }
         acc += wk
         k += 1
@@ -651,15 +642,15 @@ priv fn kp_tail_fast(bytes: [u8], body: u64, hlen: u64, used: u64, total: u64) -
     if hlen == 3u64 {
         let s1 = bytes[body + 2u64]
         if s1 >= 0x80 || s1 == 10 || s1 == 11 { return false }
-        let w1 = fast_serial_len(s1)
+        let w1 = serial_width_1b(s1)
         return w1 == rem
     }
     if hlen == 4u64 {
         let s1 = bytes[body + 2u64]
         let s2 = bytes[body + 3u64]
         if (s1 | s2) >= 0x80 || s1 == 10 || s1 == 11 || s2 == 10 || s2 == 11 { return false }
-        let w1 = fast_serial_len(s1)
-        let w2 = fast_serial_len(s2)
+        let w1 = serial_width_1b(s1)
+        let w2 = serial_width_1b(s2)
         return w1 <= rem && w2 == rem - w1
     }
     kp_tail_short(bytes, body, hlen, 2u64, used, total)
@@ -732,12 +723,12 @@ priv fn kp_leaf_text_voff(bytes: [u8], off: u64, content: u64, rlen: u64, r_st_s
     if total > u - (off + 1u64) || hlen < 3u64 || hlen > 4u64 || end_k > total ||
        s1 >= 0x80u8 || s1 == 10u8 || s1 == 11u8 { return 0u64 }
     let rem = total - end_k
-    let w1 = fast_serial_len(s1)
+    let w1 = serial_width_1b(s1)
     let tail_ok = if hlen == 3u64 {
         w1 == rem
     } else {
         let s2 = bytes[off + 4u64]
-        s2 < 0x80u8 && s2 != 10u8 && s2 != 11u8 && w1 + fast_serial_len(s2) == rem
+        s2 < 0x80u8 && s2 != 10u8 && s2 != 11u8 && w1 + serial_width_1b(s2) == rem
     }
     if tail_ok { off + 1u64 + hlen } else { 0u64 }
 }
@@ -830,7 +821,7 @@ priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
                 let s1 = (w >> 24u32).to_u8()
                 if s0 > 9u32 || ((0x37eu32 >> s0) & 1u32) == 0u32 || s1 == 10u8 || s1 == 11u8 { break }
                 let w0 = serial_width_1b(s0.to_u8())
-                if 3u64 + w0 + fast_serial_len(s1) != total || total > u - (off + 1u64) { break }
+                if 3u64 + w0 + serial_width_1b(s1) != total || total > u - (off + 1u64) { break }
                 let li = page_int_inline(bytes, off + 4u64, s0.to_u8(), w0)
                 let is_eq = li == ri
                 let go_right = li < ri
@@ -866,7 +857,7 @@ priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
         match key {
             .Text1(_) => {
                 let w0 = if (tk.is_4_7 || tk.is_8_16) && s0 == tk.r_st { tk.rlen } else {
-                    if s0 >= 0x80u64 || !kp_is_text(s0) { break }
+                    if s0 >= 0x80u64 || !serial_is_text(s0) { break }
                     (s0 - 13u64) >> 1u64
                 }
                 if w0 > rem || !kp_tail_fast(bytes, body, hlen, hlen + w0, total) { break }
@@ -875,7 +866,7 @@ priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
                 go_right = if ce { strict } else { cl != desc0 }
             }
             .Int1(ri) => {
-                if !kp_is_int(s0) { break }
+                if !serial_is_int(s0) { break }
                 let w0 = serial_width_1b(s0.to_u8())
                 if w0 > rem || !kp_tail_fast(bytes, body, hlen, hlen + w0, total) { break }
                 let li = page_int_inline(bytes, voff, s0.to_u8(), w0)
@@ -884,10 +875,10 @@ priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
             }
             .TextInt2(_, ri1) => {
                 let s1 = bytes[body + 2u64].to_u64()
-                if !kp_is_int(s1) { break }
+                if !serial_is_int(s1) { break }
                 let w1 = serial_width_1b(s1.to_u8())
                 let w0 = if (tk.is_4_7 || tk.is_8_16) && s0 == tk.r_st { tk.rlen } else {
-                    if s0 >= 0x80u64 || !kp_is_text(s0) { break }
+                    if s0 >= 0x80u64 || !serial_is_text(s0) { break }
                     (s0 - 13u64) >> 1u64
                 }
                 if w0 > rem || w1 > rem - w0 || !kp_tail_ok2(bytes, body, hlen, w0 + w1, total) { break }
@@ -902,7 +893,7 @@ priv fn kp_slot_search(bytes: [u8], pg: KpPage, key: KpKey,
             }
             .IntInt2(ri0, ri1) => {
                 let s1 = bytes[body + 2u64].to_u64()
-                if !kp_is_int(s0) || !kp_is_int(s1) { break }
+                if !serial_is_int(s0) || !serial_is_int(s1) { break }
                 let w0 = serial_width_1b(s0.to_u8())
                 let w1 = serial_width_1b(s1.to_u8())
                 if w0 + w1 > rem || !kp_tail_ok2(bytes, body, hlen, w0 + w1, total) { break }
@@ -1210,7 +1201,7 @@ priv fn kp_compare_fast(spec: TreeSpec, left: [u8], right: [u8], terms: u32) -> 
         if !kp_tail_short(left, 0, lh, 2, lh + lw0, ln) || !kp_tail_short(right, 0, rh, 2, rh + rw0, rn) {
             return KP_FALLBACK
         }
-        let ri0 = if kp_is_int(rs0) { page_int(right, rh, rs0.to_u8()) } else { 0i64 }
+        let ri0 = if serial_is_int(rs0) { page_int(right, rh, rs0.to_u8()) } else { 0i64 }
         let o = kp_cmp_term(left, ls0, lh, right, rs0, rh, ri0, kp_coll_tag(t0.coll))
         return if (t0.direction is .Desc) && o != KP_FALLBACK { -o } else { o }
     }
@@ -1228,10 +1219,10 @@ priv fn kp_compare_fast(spec: TreeSpec, left: [u8], right: [u8], terms: u32) -> 
         if !kp_tail_short(left, 0, lh, 3, lo1 + lw1, ln) || !kp_tail_short(right, 0, rh, 3, ro1 + rw1, rn) {
             return KP_FALLBACK
         }
-        let ri0 = if kp_is_int(rs0) { page_int(right, rh, rs0.to_u8()) } else { 0i64 }
+        let ri0 = if serial_is_int(rs0) { page_int(right, rh, rs0.to_u8()) } else { 0i64 }
         let c0 = kp_cmp_term(left, ls0, lh, right, rs0, rh, ri0, kp_coll_tag(t0.coll))
         if c0 != KP_EQ { return if (t0.direction is .Desc) && c0 != KP_FALLBACK { -c0 } else { c0 } }
-        let ri1 = if kp_is_int(rs1) { page_int(right, ro1, rs1.to_u8()) } else { 0i64 }
+        let ri1 = if serial_is_int(rs1) { page_int(right, ro1, rs1.to_u8()) } else { 0i64 }
         let c1 = kp_cmp_term(left, ls1, lo1, right, rs1, ro1, ri1, kp_coll_tag(t1.coll))
         return if (t1.direction is .Desc) && c1 != KP_FALLBACK { -c1 } else { c1 }
     }
@@ -1249,7 +1240,7 @@ priv fn kp_compare_fast(spec: TreeSpec, left: [u8], right: [u8], terms: u32) -> 
             let lw = kp_serial_width(ls)
             let rw = kp_serial_width(rs)
             if lw > ln - lo || rw > rn - ro { return KP_FALLBACK }
-            let ri = if kp_is_int(rs) { page_int(right, ro, rs.to_u8()) } else { 0i64 }
+            let ri = if serial_is_int(rs) { page_int(right, ro, rs.to_u8()) } else { 0i64 }
             let c = kp_cmp_term(left, ls, lo, right, rs, ro, ri, kp_coll_tag(term.coll))
             if c == KP_FALLBACK { return KP_FALLBACK }
             lo += lw

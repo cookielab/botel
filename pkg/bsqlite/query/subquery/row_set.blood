@@ -366,10 +366,9 @@ priv fn child_has_star(child: Query) -> bool {
 /// (`generated_virtual`, `slot < 0`, or a short-row-unsupported `dflt`).
 /// Real rowid aliases (`c.integer_pk`, cleared on `WITHOUT ROWID` and
 /// non-alias PKs by `table_columns_with_options` and `read_table_with_key`)
-/// are served from `row.rowid` (or materialized join `row.values`). Excludes
-/// `is_json_tvf_val`'s `tmp` copy (kept in `guard_col_may_fail` while
-/// `Val.JsonText` only indexes `Buf.agg`) and record-level errors
-/// (`row.values` bounds and `val_from_serial`).
+/// are served from `row.rowid` (or materialized join `row.values`), and
+/// `is_json_tvf_val` borrows `Buf.row` zero-copy via `Val.JsonText`. Excludes
+/// record-level errors (`row.values` bounds and `val_from_serial`).
 @inline
 priv fn col_spec_may_fail(c: ColSpec) -> bool {
     !c.integer_pk && (c.generated_virtual || c.slot < 0 || dflt_short_unsupported(c.dflt))
@@ -424,27 +423,12 @@ priv fn expr_walk_step(q: Query, e: ExprId, mode: ExprWalk, depth: u32, cols: [C
 }
 
 priv fn expr_any_std_child(q: Query, kind: ExprKind, mode: ExprWalk, depth: u32, cols: [ColSpec], was_operand: [bool]) -> bool {
+    let .Some(ch) = expr_std_children(kind) else { return false }
     let check_bounds: bool = mode is .GuardMayFail | .ParamOrSub | .ParamOrSubRow | .SafePrefix
-    let (first, count): (u32, u32) = match kind {
-        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => return expr_walk_step(q, x, mode, depth, cols, was_operand),
-        .IsNull(x) => return expr_walk_step(q, x.operand, mode, depth, cols, was_operand),
-        .And(a, b) | .Or(a, b) => return expr_walk_step(q, a, mode, depth, cols, was_operand) || expr_walk_step(q, b, mode, depth, cols, was_operand),
-        .Bin(x) => return expr_walk_step(q, x.lhs, mode, depth, cols, was_operand) || expr_walk_step(q, x.rhs, mode, depth, cols, was_operand),
-        .Between(x) => return expr_walk_step(q, x.operand, mode, depth, cols, was_operand) || expr_walk_step(q, x.lo, mode, depth, cols, was_operand) || expr_walk_step(q, x.hi, mode, depth, cols, was_operand),
-        .Like(x) => return expr_walk_step(q, x.operand, mode, depth, cols, was_operand) || expr_walk_step(q, x.pattern, mode, depth, cols, was_operand) || (x.escape is .Some(es) && expr_walk_step(q, es, mode, depth, cols, was_operand)),
-        .InList(x) => {
-            if check_bounds && !expr_args_in_bounds(q.args.len(), x.first.to_u64(), x.count.to_u64()) { return true }
-            if expr_walk_step(q, x.operand, mode, depth, cols, was_operand) { return true }
-            (x.first, x.count)
-        }
-        .Call(c) => (c.first, c.count),
-        _ => return false,
-    }
-    let base: u64 = first.to_u64()
-    let n: u64 = count.to_u64()
-    if check_bounds && !expr_args_in_bounds(q.args.len(), base, n) { return true }
-    for k in 0..n {
-        if expr_walk_step(q, q.args[base + k], mode, depth, cols, was_operand) { return true }
+    if check_bounds && !expr_children_in_bounds(ch, q.args.len()) { return true }
+    let args = q.args.view_of()
+    for i in 0..expr_children_len(ch) {
+        if expr_walk_step(q, expr_child_at(ch, args, i), mode, depth, cols, was_operand) { return true }
     }
     false
 }
@@ -454,8 +438,7 @@ priv fn expr_may_fail_mode(q: Query, e: ExprId, cols: [ColSpec], depth: u32, par
     let node = q.exprs[e.raw]
     if expr_col_may_fail(q, node.kind, cols) is .Some(v) { return v }
     match node.kind {
-        .Lit(v) => lit_node_may_fail(node.json_lit, v),
-        .Truth(_) | .Rowid => false,
+        .Lit(_) | .Truth(_) | .Rowid => false,
         .Extension(_) => param_fails,
         _ if expr_op_is_infallible(node.kind, .Absent) =>
             expr_any_std_child(q, node.kind, if param_fails { .MayFailParam } else { .MayFail }, depth + 1, cols, []),
@@ -944,16 +927,6 @@ priv fn bin_op_may_fail(op: u8) -> bool {
     }
 }
 
-/// True when a `.Lit(v)` node with `json_lit` can raise a runtime error on
-/// evaluation (`.Tvf`/`.Fn` text literals append to `tmp` via `computed_json`
-/// and can raise `Error.ResourceLimit`).
-priv fn lit_node_may_fail(json_lit: JsonLit, v: Val) -> bool {
-    match json_lit {
-        .None | .FnPlain => false,
-        .Tvf | .Fn => v is .LitText,
-    }
-}
-
 /// True when a non-leaf `ExprKind` cannot raise a runtime error beyond
 /// evaluating its own children, under the caller's `InfallibleCalls` policy.
 priv fn expr_op_is_infallible(kind: ExprKind, calls: InfallibleCalls) -> bool {
@@ -1039,16 +1012,7 @@ priv fn ep_height_in(q: Query, e: ExprId, depth: u32, cache: EpCache, mut memo: 
         return .Exact(MAX_EXPR_DEPTH)
     } else {
         match node.kind {
-            .Neg(x) | .Not(x) | .Positive(x) => ep_fold_slice(q, [x], depth, mut best, cache, mut memo),
-            .IsNull(x) => ep_fold_slice(q, [x.operand], depth, mut best, cache, mut memo),
-            .And(a, b) | .Or(a, b) => ep_fold_slice(q, [a, b], depth, mut best, cache, mut memo),
-            .Bin(x) => ep_fold_slice(q, [x.lhs, x.rhs], depth, mut best, cache, mut memo),
-            .Between(x) => ep_fold_slice(q, [x.operand, x.lo, x.hi], depth, mut best, cache, mut memo),
-            .Call(c) => ep_fold_args(q, c.first.to_u64(), c.count.to_u64(), depth, mut best, cache, mut memo),
-            .InList(x) => {
-                let r = ep_fold_slice(q, [x.operand], depth, mut best, cache, mut memo)
-                if r is .Some { r } else { ep_fold_args(q, x.first.to_u64(), x.count.to_u64(), depth, mut best, cache, mut memo) }
-            }
+            .Alias(_) => return .Exact(0),
             .SetTest(x) => match set_test_children(q, x) {
                 .None => if x.id == std.u32.MAX { ep_fold_slice(q, [x.probe], depth, mut best, cache, mut memo) } else { return .Exact(MAX_EXPR_DEPTH) },
                 .Some((base, n, visit_probe)) => {
@@ -1057,7 +1021,11 @@ priv fn ep_height_in(q: Query, e: ExprId, depth: u32, cache: EpCache, mut memo: 
                     if r is .Some { r } else { ep_fold_args(q, base, lim, depth, mut best, cache, mut memo) }
                 }
             },
-            _ => return .Exact(0),
+            _ => {
+                let .Some(ch) = expr_std_children(node.kind) else { return .Exact(0) }
+                let r = ep_fold_slice(q, ch.fixed[0..ch.fixed_len.to_u64()], depth, mut best, cache, mut memo)
+                if r is .Some { r } else { ep_fold_args(q, ch.args_first.to_u64(), ch.args_count.to_u64(), depth, mut best, cache, mut memo) }
+            }
         }
     }
     let res: EpMemo = match early { .Some(r) => r, .None => .Exact(best) }
@@ -1135,19 +1103,11 @@ priv fn eval_args_has_sub(q: Query, base: u64, n: u64, coll_drops_sub: bool, dep
 }
 
 priv fn eval_std_child_has_sub(q: Query, kind: ExprKind, coll_drops_sub: bool, depth: u32, mut memo: EvalMemo) -> bool {
-    match kind {
-        .Positive(x) | .Neg(x) | .Not(x) => eval_slice_has_sub(q, [x], coll_drops_sub, depth, mut memo),
-        .IsNull(x) => eval_slice_has_sub(q, [x.operand], coll_drops_sub, depth, mut memo),
-        .Bin(x) => eval_slice_has_sub(q, [x.lhs, x.rhs], coll_drops_sub, depth, mut memo),
-        .Between(x) => eval_slice_has_sub(q, [x.operand, x.lo, x.hi], coll_drops_sub, depth, mut memo),
-        .Like(x) => eval_slice_has_sub(q, [x.operand, x.pattern], coll_drops_sub, depth, mut memo) ||
-            (x.escape is .Some(es) && eval_slice_has_sub(q, [es], coll_drops_sub, depth, mut memo)),
-        .InList(x) => !expr_args_in_bounds(q.args.len(), x.first.to_u64(), x.count.to_u64()) ||
-            eval_slice_has_sub(q, [x.operand], coll_drops_sub, depth, mut memo) ||
-            eval_args_has_sub(q, x.first.to_u64(), x.count.to_u64(), coll_drops_sub, depth, mut memo),
-        .Call(c) => eval_args_has_sub(q, c.first.to_u64(), c.count.to_u64(), coll_drops_sub, depth, mut memo),
-        _ => false,
-    }
+    if kind is .Alias(_) | .And(_, _) | .Or(_, _) { return false }
+    let .Some(ch) = expr_std_children(kind) else { return false }
+    !expr_children_in_bounds(ch, q.args.len()) ||
+        eval_slice_has_sub(q, ch.fixed[0..ch.fixed_len.to_u64()], coll_drops_sub, depth, mut memo) ||
+        eval_args_has_sub(q, ch.args_first.to_u64(), ch.args_count.to_u64(), coll_drops_sub, depth, mut memo)
 }
 
 priv fn eval_set_test_class(q: Query, e: ExprId, x: SetTest, has_coll: bool, allow_root_coll: bool, coll_drops_sub: bool, next: u32, mut memo: EvalMemo) -> ExprEvalClass {

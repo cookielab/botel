@@ -364,3 +364,467 @@ test "materialized join filter split falls back cleanly on ResourceLimit" {
         assert tuple.values[1] is .Null
     }
 }
+
+priv fn run_join_with_headroom(
+    mut p: Pager, s: Schema, sql: str, headroom: u64,
+) -> (Outcome, Relation) needs { std.sys.Fs } fails { Error } {
+    let base = MAX_RETAINED - headroom
+    let env = Scope { tables: [], retained: base, statements: 0, params: [], hash_key: s.hash_key }
+    let q = parse_select(sql)?
+    let rel = relation()
+    let out = Output.memory()
+    let outcome = run_query(mut p, mut q, s, mut env, Run { destination: .Typed }, mut rel, mut out)?
+    assert env.retained == base
+    assert env.tables.len() == 0
+    (outcome, move rel)
+}
+
+test "join: materialized source 0 avoids materializing unindexed bridge tables" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE groups (id TEXT PRIMARY KEY, label TEXT, archived_at INTEGER);
+            CREATE INDEX groups_arch_idx ON groups (archived_at);
+            CREATE TABLE docs (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, grp_id TEXT NOT NULL);
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, grp_id TEXT NOT NULL);
+            CREATE INDEX notes_grp_idx ON notes (grp_id);
+            CREATE TABLE wide (id INTEGER PRIMARY KEY, k INTEGER, grp_id TEXT, payload BLOB);
+            CREATE TABLE walk_src (id INTEGER, z INTEGER);
+            CREATE TABLE walk_a (z INTEGER);
+            CREATE TABLE skew (id INTEGER, k INTEGER);
+            CREATE TABLE skew_pad (k INTEGER, pad BLOB);
+            CREATE VIRTUAL TABLE docs_fts USING fts5(
+                title, body, content='', contentless_delete=1,
+                tokenize='porter unicode61 remove_diacritics 2'
+            );
+            BEGIN;
+        """)?
+        for i in 1i64..201 {
+            let gid = "g$i"
+            let arch: OwnedVal = if i % 2 == 0 { .Int(1) } else { .Null }
+            let _ = db.exec_params(
+                "INSERT INTO groups VALUES (?1, ?2, ?3)",
+                [OwnedVal.text(gid), OwnedVal.text("label-$i"), arch],
+            )?
+        }
+        for i in 1i64..301 {
+            let g = ((i - 1) % 200) + 1
+            let _ = db.exec_params(
+                "INSERT INTO docs VALUES (?1, ?2, ?3)",
+                [.Int(i), OwnedVal.text("code-$i"), OwnedVal.text("g$g")],
+            )?
+        }
+        for i in 1i64..101 {
+            let _ = db.exec_params("INSERT INTO notes VALUES (?1, ?2)", [.Int(i), OwnedVal.text("g$i")])?
+        }
+        let _ = db.exec("""
+            INSERT INTO wide VALUES (1, 0, 'g1', zeroblob(160000));
+            INSERT INTO wide VALUES (2, 0, 'g999', zeroblob(160000));
+            CREATE TABLE digits (x INTEGER);
+            INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+            INSERT INTO walk_a
+                SELECT a.x * 1000 + b.x * 100 + c.x * 10 + e.x + 1
+                FROM digits a JOIN digits b JOIN digits c JOIN digits e
+                WHERE a.x < 8;
+            INSERT INTO walk_src SELECT z, CASE WHEN z <= 10 THEN 7995 ELSE 100000 END FROM walk_a WHERE z <= 5000;
+            INSERT INTO skew SELECT z, 1 FROM walk_a WHERE z <= 6000;
+            INSERT INTO skew_pad VALUES (1, zeroblob(4055)), (1, zeroblob(100));
+            INSERT INTO skew_pad SELECT 1, NULL FROM walk_a WHERE z <= 5998;
+        """)?
+        // 5 FTS5 inserts plus 1 contentless_delete tombstone -> 4 live matches (> 1, so selective=false).
+        let _ = db.exec("""
+            INSERT INTO docs_fts(rowid, title, body) VALUES (1, 'needle needle', 'alpha');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (2, 'needle', 'archived group');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (3, 'other', 'needle');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (5, 'needle', 'beta');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (7, 'needle', 'deleted');
+            DELETE FROM docs_fts WHERE rowid = 7;
+            COMMIT;
+        """)?
+
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let s = cat.schema
+        // 8 KiB headroom fits 4 FTS5/CTE rows and the result, but cannot materialize
+        // 300-row docs (~50 KiB) or 200-row groups.
+        let tight: u64 = 8_192
+
+        // 1. 3-way FTS5 + IPK bridge (no index on grp_id) + filtered TEXT-PK groups + bm25 LIMIT.
+        let fts_sql = """
+            SELECT d.id, g.label, bm25(docs_fts, 3.0, 1.0) AS rk
+            FROM docs_fts
+            JOIN docs d ON d.id = docs_fts.rowid
+            JOIN groups g ON g.id = d.grp_id
+            WHERE docs_fts MATCH '"needle"' AND g.archived_at IS NULL
+            ORDER BY rk ASC LIMIT 2
+        """
+        let (fts_out, fts_rel) = run_join_with_headroom(mut db.session.pager, s, fts_sql, tight)?
+        assert !(fts_out.plan is .HashJoin)
+        assert fts_rel.rows.len() == 2
+        assert fts_rel.rows[0].vals[0] is .Int(1)
+        assert fts_rel.rows[1].vals[0] is .Int(5)
+
+        // 2. Same 3-way shape with a CTE source 0: probes docs (rowid) then groups (unique index).
+        let cte3_sql = """
+            WITH hits(id) AS (VALUES (1), (2), (3), (5))
+            SELECT d.id FROM hits
+            JOIN docs d ON d.id = hits.id
+            JOIN groups g ON g.id = d.grp_id
+            WHERE g.archived_at IS NULL
+            ORDER BY d.id
+        """
+        let (cte3_out, cte3_rel) = run_join_with_headroom(mut db.session.pager, s, cte3_sql, tight)?
+        assert !(cte3_out.plan is .HashJoin)
+        assert cte3_rel.rows.len() == 3
+        assert cte3_rel.rows[0].vals[0] is .Int(1)
+        assert cte3_rel.rows[1].vals[0] is .Int(3)
+        assert cte3_rel.rows[2].vals[0] is .Int(5)
+
+        // 3. 2-way CTE + filtered IPK base table: probes docs by rowid instead of scanning it.
+        let cte2_sql = """
+            WITH hits(id) AS (VALUES (1), (3), (5))
+            SELECT d.id FROM hits JOIN docs d ON d.id = hits.id
+            WHERE d.grp_id IS NOT NULL ORDER BY d.id
+        """
+        let (cte2_out, cte2_rel) = run_join_with_headroom(mut db.session.pager, s, cte2_sql, tight)?
+        assert !(cte2_out.plan is .HashJoin)
+        assert cte2_rel.rows.len() == 3
+
+        // 4. 2-way small CTE + unindexed base table: streams docs instead of materializing it.
+        let unidx_sql = """
+            WITH hits(k) AS (VALUES ('g1'), ('g3'))
+            SELECT d.id FROM hits JOIN docs d ON d.grp_id = hits.k ORDER BY d.id
+        """
+        let (unidx_out, unidx_rel) = run_join_with_headroom(mut db.session.pager, s, unidx_sql, tight)?
+        assert unidx_out.plan is .HashJoin
+        assert unidx_rel.rows.len() == 4
+
+        // 5. CROSS JOIN fence still prevents moving unindexed docs ahead of hits.
+        let cross_sql = """
+            WITH hits(k) AS (VALUES ('g1'), ('g3'))
+            SELECT d.id FROM hits CROSS JOIN docs d ON d.grp_id = hits.k ORDER BY d.id
+        """
+        assert (try run_join_with_headroom(mut db.session.pager, s, cross_sql, tight)) is .Err(.ResourceLimit)
+        let (_, cross_ok) = run_join_with_headroom(mut db.session.pager, s, cross_sql, 1_048_576)?
+        assert cross_ok.rows.len() == 4
+
+        // 6. 4-way join where selective groups can probe notes, yet cannot probe docs:
+        //    overrides choose_first_inner's groups pick to avoid materializing docs.
+        let four_sql = """
+            WITH hits(id) AS (VALUES (1), (2), (3))
+            SELECT d.id, n.id FROM hits
+            JOIN docs d ON d.id = hits.id
+            JOIN groups g ON g.id = d.grp_id
+            JOIN notes n ON n.grp_id = g.id
+            WHERE g.id = 'g1'
+        """
+        let (_, four_rel) = run_join_with_headroom(mut db.session.pager, s, four_sql, tight)?
+        assert four_rel.rows.len() == 1
+        assert four_rel.rows[0].vals[0] is .Int(1)
+
+        // 7. Larger derived table (12 rows) + small wide filtered base table (2 x 160 KB):
+        //    never trades a streaming `mat_rows = 0` plan for materializing `wide`.
+        let wide2_sql = "SELECT w.payload FROM (SELECT id AS k FROM docs WHERE id <= 12) AS h JOIN wide w ON w.k = h.k WHERE w.id BETWEEN 1 AND 2"
+        let (_, wide2_order) = b7_inner_order(mut db.session.pager, s, wide2_sql)?
+        assert wide2_order.len() == 2
+        assert wide2_order[0] == 1
+        assert wide2_order[1] == 0
+        let (_, wide2_rel) = run_join_with_headroom(mut db.session.pager, s, wide2_sql, tight)?
+        assert wide2_rel.rows.len() == 0
+
+        // 8. 3-way wide-row fallback: `hits` first has fewer `mat_rows` (2 vs 300), hits
+        //    `ResourceLimit` materializing `wide` (160 KB > 128 KiB), restores `kept`
+        //    (excluding row 201, which also matches 'g1'), and retries streaming `wide`.
+        let wide3_sql = """
+            WITH hits(id) AS (VALUES (1), (2), (3), (201))
+            SELECT d.id, length(w.payload) FROM hits
+            JOIN docs d ON d.id = hits.id
+            JOIN wide w ON w.grp_id = d.grp_id
+            WHERE hits.id <= 3 AND w.id BETWEEN 1 AND 2
+        """
+        let (_, wide3_rel) = run_join_with_headroom(mut db.session.pager, s, wide3_sql, 131_072)?
+        assert wide3_rel.rows.len() == 1
+        assert wide3_rel.rows[0].vals[0] is .Int(1)
+        assert wide3_rel.rows[0].vals[1] is .Int(160_000)
+
+        // 9. Non-equi 3-way join: keeps small `h2` (10) first (~80k steps) instead of
+        //    streaming `walk_a` (8,000) into a 40M-pair keyless walk of `h` (5,000),
+        //    including with `LIMIT 1` and zero matches.
+        let neq_sql = """
+            WITH h AS (SELECT id AS k, z FROM walk_src),
+                 h2 AS (SELECT id AS k FROM walk_src WHERE id <= 10)
+            SELECT count(*) FROM h
+            JOIN h2 ON h2.k = h.k
+            JOIN walk_a a ON a.z > h.z
+        """
+        let (_, neq_rel) = run_join_with_headroom(mut db.session.pager, s, neq_sql, 16_777_216)?
+        assert neq_rel.rows.len() == 1
+        assert neq_rel.rows[0].vals[0] is .Int(50)
+        let neq_lim_sql = """
+            WITH h AS (SELECT id AS k, z + 100000 AS z FROM walk_src),
+                 h2 AS (SELECT id AS k FROM walk_src WHERE id <= 10)
+            SELECT a.z FROM h
+            JOIN h2 ON h2.k = h.k
+            JOIN walk_a a ON a.z > h.z
+            LIMIT 1
+        """
+        let (_, neq_lim_rel) = run_join_with_headroom(mut db.session.pager, s, neq_lim_sql, 16_777_216)?
+        assert neq_lim_rel.rows.len() == 0
+
+        // 10. Skewed 3-way equi-join: keeps `hits` (2) first (12,000 rows) instead of
+        //     streaming `b` (6,000) into `x` (6,000) for 36M intermediate pairs.
+        let skew_sql = """
+            WITH hits(id) AS (VALUES (1), (2))
+            SELECT count(*) FROM hits
+            JOIN (SELECT id, k FROM skew) x ON x.id = hits.id
+            JOIN skew b ON b.k = x.k
+        """
+        let (_, skew_rel) = run_join_with_headroom(mut db.session.pager, s, skew_sql, 16_777_216)?
+        assert skew_rel.rows.len() == 1
+        assert skew_rel.rows[0].vals[0] is .Int(12_000)
+
+        // 11. Base-table source 0 with a point-rowid filter and no probeable neighbor is
+        //     materialized eagerly, so `docs` streams against its 1-row hash table.
+        let pt_sql = "SELECT d.id FROM groups g JOIN docs d ON d.grp_id = g.id WHERE g.rowid = 1 ORDER BY d.id"
+        let (pt_out, pt_rel) = run_join_with_headroom(mut db.session.pager, s, pt_sql, tight)?
+        assert pt_out.plan is .HashJoin
+        assert pt_rel.rows.len() == 2
+        assert pt_rel.rows[0].vals[0] is .Int(1)
+        assert pt_rel.rows[1].vals[0] is .Int(201)
+
+        // 12. Uneven-leaf skewed 3-way join: leaf 0 holds 1 padded row so `est_rows`
+        //     underestimates 6,000-row `skew_pad`, yet `row_cap` keeps `hits` (12) first.
+        let .Some(sp_ti) = s.table_index("skew_pad") else { fail Error.Corrupt }
+        let (sp_est, sp_cap) = estimate_table_rows(mut db.session.pager, s.tables[sp_ti].root)?
+        assert sp_est > 12
+        assert sp_est < 100
+        assert sp_cap >= 6_000
+        let pad_sql = "SELECT count(*) FROM (SELECT id FROM skew WHERE id <= 12) hits JOIN (SELECT id, k FROM skew) x ON x.id = hits.id JOIN skew_pad b ON b.k = x.k"
+        let (_, pad_order) = b7_inner_order(mut db.session.pager, s, pad_sql)?
+        assert pad_order[0] == 0
+        let (_, pad_rel) = run_join_with_headroom(mut db.session.pager, s, pad_sql, 16_777_216)?
+        assert pad_rel.rows[0].vals[0] is .Int(72_000)
+
+        // 13. Execution-time probe-key fallback: `wide` (2 x 160 KB) fits in 330 KB so
+        //     planning succeeds and row 1 emits into `acc`, then row 250's 20 KB `grp_id`
+        //     exceeds `join_probe_cap`; retries baseline without duplicating row 1.
+        let _ = db.exec("UPDATE docs SET grp_id = hex(zeroblob(10000)) WHERE id = 250")?
+        let .Some(cat2) = db.session.catalog else { fail Error.Corrupt }
+        let wk_sql = "WITH hits(id) AS (VALUES (1), (250)) SELECT d.id, length(w.payload) FROM hits JOIN docs d ON d.id = hits.id JOIN wide w ON w.grp_id = d.grp_id WHERE w.id BETWEEN 1 AND 2"
+        let (_, wk_rel) = run_join_with_headroom(mut db.session.pager, cat2.schema, wk_sql, 330_000)?
+        assert wk_rel.rows.len() == 1
+        assert wk_rel.rows[0].vals[0] is .Int(1)
+        assert wk_rel.rows[0].vals[1] is .Int(160_000)
+    }
+}
+
+test "join: direct 2-table ProbeInt scan matches slow path across shapes and aggregates" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_probe_int.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size = 1024;")?
+        let _ = db.exec("""
+            CREATE TABLE a (id INTEGER PRIMARY KEY, kind INT, val INT);
+            CREATE TABLE b (id INTEGER PRIMARY KEY, k INT, w INT, label TEXT);
+            CREATE TABLE b_narrow (k INT);
+            CREATE TABLE b_empty (id INTEGER PRIMARY KEY, k INT);
+            CREATE TABLE b_nulls (id INTEGER PRIMARY KEY, k INT);
+            INSERT INTO b VALUES (1, 10, 5, 'ten-a'), (2, 10, -2, 'ten-b'), (3, 200, 7, 'two-h'),
+                                 (4, NULL, 99, 'nil'), (5, 0, 3, 'zero'), (6, 1, 4, 'one'),
+                                 (7, -5, 11, 'neg'), (8, 50000, 13, 'wide');
+            INSERT INTO b_narrow VALUES (10), (10), (200), (NULL), (0), (-5);
+            INSERT INTO b_nulls VALUES (1, NULL), (2, NULL);
+            """)?
+        // Mix repeated >= 8-byte shapes, < 8-byte records, 0/1 constants, 1/2/3/4/6/8-byte ints,
+        // negatives, NULLs, REAL, numeric/non-numeric TEXT, BLOB, and an overflow row.
+        let _ = db.exec("""
+            INSERT INTO a VALUES
+                (1, 200, 300),
+                (2, 200, -300),
+                (3, 200, 400),
+                (4, 0, 0),
+                (5, 1, 1),
+                (6, 10, 7),
+                (7, 10, NULL),
+                (8, 10, -100000),
+                (9, 10, 100000000),
+                (10, 10, 5000000000),
+                (11, 10, 1000000000000000),
+                (12, -5, 2.5),
+                (13, 200, '12.5'),
+                (14, 200, 'abc'),
+                (15, 200, X'3432'),
+                (16, NULL, 999),
+                (17, 999, 888),
+                (18, '10', 5),
+                (19, 10.0, 6),
+                (20, 50000, 250);
+            """)?
+        for i in 21i64..45 {
+            let _ = db.exec_params("INSERT INTO a VALUES (?, 200, ?)", [.Int(i), .Int(1000 + i)])?
+        }
+        let big: OwnedVal = .Text(Vec.filled(2000, 'x'))
+        let _ = db.exec_params("INSERT INTO a VALUES (45, 200, ?)", [big])?
+        // Add a trailing column so existing rows are short records (< 4 header slots).
+        let _ = db.exec("ALTER TABLE a ADD COLUMN extra INT DEFAULT 3;")?
+        let _ = db.exec("INSERT INTO a VALUES (46, 200, 12, 9);")?
+
+        let queries: [str] = [
+            "SELECT COUNT(*), SUM(a.val) FROM a JOIN b ON a.kind = b.k",
+            "SELECT COUNT(*), COUNT(a.val), AVG(a.val), TOTAL(a.val) FROM a JOIN b ON a.kind = b.k",
+            "SELECT COUNT(*), SUM(a.val), SUM(b.w), COUNT(b.w) FROM a JOIN b ON a.kind = b.k",
+            "SELECT COUNT(*), SUM(a.extra) FROM a JOIN b ON a.kind = b.k",
+            "SELECT COUNT(*), SUM(a.val) FROM a JOIN b_narrow ON a.kind = b_narrow.k",
+            "SELECT COUNT(*), SUM(a.val) FROM a JOIN b_empty ON a.kind = b_empty.k",
+            "SELECT COUNT(*), SUM(a.val) FROM a JOIN b_nulls ON a.kind = b_nulls.k",
+            "SELECT COUNT(*), SUM(a.val) FROM b JOIN a ON b.k = a.kind",
+            "SELECT COUNT(*), SUM(a.val) FROM a, b WHERE a.kind = b.k",
+            "SELECT COUNT(*), SUM(a.val) FROM a JOIN b ON a.kind = b.k WHERE b.w > 0",
+            "SELECT COUNT(*), SUM(a.val) FROM a JOIN b ON a.kind = b.k WHERE 0",
+            "SELECT COUNT(*), SUM(a.val) FROM a JOIN b ON a.kind = b.k WHERE a.id BETWEEN 2 AND 30",
+            "SELECT COUNT(*), SUM(a.val) FROM a LEFT JOIN b ON a.kind = b.k",
+            "SELECT b.label, COUNT(*), SUM(a.val) FROM a JOIN b ON a.kind = b.k",
+            "SELECT COUNT(DISTINCT a.kind), MIN(a.id), MAX(a.id) FROM a JOIN b ON a.kind = b.k",
+            "SELECT COUNT(*) FILTER (WHERE a.id > 10), SUM(a.val) FROM a JOIN b ON a.kind = b.k",
+            "SELECT COUNT(*) FROM a JOIN b ON a.id = b.k",
+            "SELECT COUNT(*), SUM(a.val) FROM a JOIN (SELECT k FROM b WHERE w > 0) s ON a.kind = s.k",
+            "SELECT COUNT(*), SUM(a.val) FROM a JOIN (SELECT k, w, label FROM b) s ON a.kind = s.k WHERE s.w > 0",
+            "SELECT a.id, b.id FROM a JOIN b ON a.kind = b.k LIMIT 5",
+            "SELECT a.id, b.label FROM a JOIN b ON a.kind = b.k ORDER BY a.id, b.id",
+        ]
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let (hj_out, _) = run_join_with_headroom(mut db.session.pager, cat.schema, queries[0], 16_777_216)?
+            assert hj_out.plan is .HashJoin
+            let (_, hj_order) = b7_inner_order(mut db.session.pager, cat.schema, queries[0])?
+            assert hj_order[0] == 0
+        }
+        for sql in queries {
+            let _ = gsx_check_parity(mut db, sql)?
+        }
+
+        // Exact integer SUM, i64 overflow error, TOTAL promotion, and REAL clearing overflow.
+        let _ = db.exec("""
+            CREATE TABLE ov_a (id INTEGER PRIMARY KEY, k INT, v INT);
+            CREATE TABLE ov_b (id INTEGER PRIMARY KEY, k INT);
+            INSERT INTO ov_b VALUES (1, 1), (2, 1);
+            INSERT INTO ov_a VALUES (1, 1, 10), (2, 1, 20), (3, 2, 999);
+            """)?
+        let exact = db.query("SELECT COUNT(*), SUM(ov_a.v) FROM ov_a JOIN ov_b ON ov_a.k = ov_b.k")?
+        assert exact.rows.len() == 1
+        assert exact.rows[0].vals[0] is .Int(4)
+        assert exact.rows[0].vals[1] is .Int(60)
+        for i in 4i64..20 {
+            let _ = db.exec_params("INSERT INTO ov_a VALUES (?, 9, 1)", [.Int(i)])?
+        }
+        let _ = db.exec("INSERT INTO ov_a VALUES (20, 1, 9223372036854775807);")?
+        let ov_sql = "SELECT COUNT(*), SUM(ov_a.v) FROM ov_a JOIN ov_b ON ov_a.k = ov_b.k"
+        db.session.pager.fast_paths = false
+        let ov_slow = try db.query(ov_sql)
+        db.session.pager.fast_paths = true
+        let ov_fast = try db.query(ov_sql)
+        let .Err(se) = ov_slow else { fail Error.Corrupt }
+        let .Err(fe) = ov_fast else { fail Error.Corrupt }
+        assert error_text(se) == error_text(fe)
+        let _ = gsx_check_parity(mut db, "SELECT COUNT(*), TOTAL(ov_a.v), AVG(ov_a.v) FROM ov_a JOIN ov_b ON ov_a.k = ov_b.k")?
+        let _ = db.exec("INSERT INTO ov_a VALUES (21, 1, 0.5);")?
+        let _ = gsx_check_parity(mut db, ov_sql)?
+
+        // Header wider than 6 bytes bypasses short_shape while still decoding via load_local_fast_cached.
+        let _ = db.exec("""
+            CREATE TABLE wide_a (id INTEGER PRIMARY KEY, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, k INT, v INT);
+            INSERT INTO wide_a VALUES (1, 1, 2, 3, 4, 5, 1, 200), (2, 1, 2, 3, 4, 5, 1, -50), (3, 1, 2, 3, 4, 5, 1, 300);
+            """)?
+        let wr = gsx_check_parity(mut db, "SELECT COUNT(*), SUM(wide_a.v) FROM wide_a JOIN ov_b ON wide_a.k = ov_b.k")?
+        assert wr.rows[0].vals[0] is .Int(6)
+        assert wr.rows[0].vals[1] is .Int(900)
+
+        // Direct LocalHdrCache invalidation on failed parse (reserved serial type and length mismatch).
+        let sscan = empty_source_scan()
+        sscan.fast_load = true
+        sscan.fast_need = 3u8
+        sscan.fast_count = 2u8
+        sscan.fast_slot = [1u8, 2u8, 0u8, 0u8]
+        sscan.fast_dst = [0u16, 1u16, 0u16, 0u16]
+        let tup = Tuple { values: [Val.Null, Val.Null], bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new() }
+        let cache = LocalHdrCache {}
+        let ok1: [u8; 8] = [4u8, 0u8, 2u8, 2u8, 0u8, 10u8, 0u8, 20u8]
+        assert load_local_fast_cached(ok1, 1, sscan, 0, mut cache, mut tup)?
+        let sig1 = cache.shape
+        assert sig1 != 0
+        assert tup.values[0] is .Int(10)
+        assert tup.values[1] is .Int(20)
+        let ok2: [u8; 8] = [4u8, 0u8, 2u8, 2u8, 0xffu8, 0xfeu8, 0x01u8, 0x00u8]
+        assert load_local_fast_cached(ok2, 2, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == sig1
+        assert tup.values[0] is .Int(-2)
+        assert tup.values[1] is .Int(256)
+        let bad_serial: [u8; 8] = [4u8, 0u8, 1u8, 10u8, 0u8, 0u8, 0u8, 0u8]
+        assert !load_local_fast_cached(bad_serial, 3, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == 0
+        let ok3: [u8; 8] = [4u8, 0u8, 2u8, 2u8, 0u8, 3u8, 0u8, 4u8]
+        assert load_local_fast_cached(ok3, 4, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == sig1
+        assert tup.values[0] is .Int(3)
+        assert tup.values[1] is .Int(4)
+        let bad_len: [u8; 9] = [4u8, 0u8, 2u8, 2u8, 0u8, 1u8, 0u8, 2u8, 99u8]
+        assert !load_local_fast_cached(bad_len, 5, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == 0
+        let short_rec: [u8; 6] = [4u8, 0u8, 1u8, 1u8, 0xffu8, 7u8]
+        // Warm cache -> sig == 0 (len < 8) clears shape and still re-parses ok1 cleanly.
+        assert load_local_fast_cached(ok1, 6, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == sig1
+        assert load_local_fast_cached(short_rec, 7, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == 0
+        assert tup.values[0] is .Int(-1)
+        assert tup.values[1] is .Int(7)
+        assert load_local_fast_cached(ok1, 8, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == sig1
+        assert tup.values[0] is .Int(10)
+        assert tup.values[1] is .Int(20)
+        // Warm cache -> sig == 0 (hlen == 7 > 6) clears shape and decodes demanded prefix.
+        let wide_hdr: [u8; 9] = [7u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 5u8, 9u8]
+        assert load_local_fast_cached(wide_hdr, 9, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == 0
+        assert tup.values[0] is .Int(5)
+        assert tup.values[1] is .Int(9)
+        // Short record (fcount < need) and need > 8 (on a valid 9-NULL record) clear a warm cache.
+        assert load_local_fast_cached(ok1, 10, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == sig1
+        let two_col: [u8; 3] = [3u8, 0u8, 0u8]
+        assert !load_local_fast_cached(two_col, 11, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == 0
+        assert load_local_fast_cached(ok1, 12, sscan, 0, mut cache, mut tup)?
+        assert cache.shape == sig1
+        let nine_null: [u8; 10] = [10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let sh = ShortHdr8 {}
+        assert parse_short_hdr8(nine_null, 0, 10, 8, mut sh)
+        assert sh.fcount == 8u8
+        assert !parse_short_hdr8(nine_null, 0, 10, 9, mut sh)
+        // Valid header byte 10 with need = 8 (stops before full-header check) isolates total > len - base.
+        assert !parse_short_hdr8(nine_null, 0, 11, 8, mut sh)
+        assert !parse_short_hdr8(nine_null, 10, 1, 0, mut sh)
+        let over_scan = sscan
+        over_scan.fast_need = 9u8
+        assert !load_local_fast_cached(nine_null, 13, over_scan, 0, mut cache, mut tup)?
+        assert cache.shape == 0
+        assert !load_local_fast(nine_null, 14, over_scan, 0, mut tup)?
+        // ShortHdr8 preserves u16 body offsets past 255 (5 x 57-byte BLOBs, serial 126, then INT8 at 292).
+        let big: Vec<u8> = Vec.filled(293, 0u8)
+        big[0] = 7u8
+        for k in 1u64..6u64 { big[k] = 126u8 }
+        big[6] = 1u8
+        big[292] = 42u8
+        let big_scan = empty_source_scan()
+        big_scan.fast_load = true
+        big_scan.fast_need = 6u8
+        big_scan.fast_count = 1u8
+        big_scan.fast_slot = [5u8, 0u8, 0u8, 0u8]
+        big_scan.fast_dst = [0u16, 0u16, 0u16, 0u16]
+        assert load_local_fast(big.view_of(), 13, big_scan, 0, mut tup)?
+        assert tup.values[0] is .Int(42)
+        // fast_agg_hdr_miss packs offsets into u8 lanes, so total > 255 bails cleanly.
+        let ahc = FastAggHdrCache {}
+        assert fast_agg_hdr_miss(big.view_of(), 0, 293, 6, mut ahc) is .None
+    }
+}

@@ -9,12 +9,6 @@ priv fn fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, mut rel: Relati
     fast_agg_with_key(mut p, q, t, mode, default_hash_key(), mut rel, mut out)?
 }
 
-priv fn gsx_fixture(b: [u8]) -> Vec<u8> {
-    let v: Vec<u8> = []
-    v.push_bytes(b)
-    v
-}
-
 priv fn gsx_run(sql: str) -> Outcome needs { std.sys.Fs } fails { Error } {
     let p: Pager = Pager.open("/gs.db")?
     defer Pager.close(move p)
@@ -36,7 +30,7 @@ priv fn gsx_sql(sql: str) -> str needs { std.sys.Fs } fails { Error } {
 
 test "filtered numeric COUNT and SUM group like sqlite" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         assert gsx_sql("SELECT kind, count(*), sum(val) FROM nums WHERE score > 0.5 GROUP BY kind ORDER BY kind")? == "1\t1\t9223372036854775807\n3\t1\t10\n4\t1\t-4\n"
         // no filter is the same scan with the predicate proven true
         assert gsx_sql("SELECT kind, count(*), sum(val) FROM nums GROUP BY kind ORDER BY kind")? == "1\t1\t9223372036854775807\n3\t2\t10\n4\t1\t-4\n"
@@ -48,7 +42,7 @@ test "filtered numeric COUNT and SUM group like sqlite" {
 
 test "the exact scan equals the boxed aggregate over the same rows" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         let a: str = gsx_sql("SELECT kind, count(*), sum(val) FROM nums WHERE score > 0.5 GROUP BY kind ORDER BY kind")?
         let b: str = gsx_sql("SELECT kind, count(*), sum(val) FROM nums WHERE score+0 > 0.5 GROUP BY kind+0 ORDER BY kind")?
         assert a == b
@@ -64,7 +58,7 @@ test "the exact scan equals the boxed aggregate over the same rows" {
 
 test "a text or overflowed group key falls back and still groups exactly" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         // `t.b` holds NULLs, accented text and a 2,000-byte overflow value: one row
         // past the leaf hands the query to the boxed path.
         let a: str = gsx_sql("SELECT b, count(*) FROM t GROUP BY b ORDER BY b")?
@@ -79,7 +73,7 @@ test "a text or overflowed group key falls back and still groups exactly" {
 
 test "the fast group scan retains only its buckets and rows" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         let res: Outcome = gsx_run("SELECT kind, count(*), sum(val) FROM nums WHERE score > 0.5 GROUP BY kind ORDER BY kind")?
         let boxed: Outcome = gsx_run("SELECT kind, count(*), sum(val) FROM nums WHERE score+0 > 0.5 GROUP BY kind+0 ORDER BY kind")?
         assert res.rows == 3
@@ -113,7 +107,7 @@ test "numeric grouping respects forced index order, samples and rowid intervals"
 
 test "arithmetic grouping retains the sampled key through aliases, ordinals, NULL and HAVING" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         assert gsx_sql("SELECT kind%2 AS k, count(*), sum(kind) FROM nums GROUP BY k ORDER BY k")? ==
             "0\t1\t4\n1\t3\t7\n"
         assert gsx_sql("SELECT kind/2 AS k, count(*) FROM nums GROUP BY 1 HAVING count(*)>1 ORDER BY k")? ==
@@ -363,8 +357,7 @@ test "radix text group order handles long shared prefixes past depth cap with em
         let db = Database.open_memory([], .Exclusive)?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE gpn(k TEXT, v INTEGER);")?
-        let st = db.prepare("INSERT INTO gpn VALUES(?1, ?2)")?
-        let ins = try {
+        with_prepared(mut db, "INSERT INTO gpn VALUES(?1, ?2)") { mut st, mut db =>
             st.bind(1, .Null)?
             st.bind(2, .Int(1))?
             assert st.step(mut db)? == .Done
@@ -376,9 +369,7 @@ test "radix text group order handles long shared prefixes past depth cap with em
                 assert st.step(mut db)? == .Done
                 st.reset(mut db)?
             }
-        }
-        checked_finish(move st, mut db)?
-        if ins is .Err(e) { fail e }
+        }?
         let asc = db.query("SELECT k, v FROM gpn GROUP BY k ORDER BY k")?
         assert asc.rows.len() == 73 && asc.rows[0].vals[0] is .Null
         for i in 0..72u64 {
@@ -736,8 +727,7 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
 
         // 1200 distinct groups (3600 rows) crossing 8 slot-table doublings + duplicate hits.
         let _ = db.exec("CREATE TABLE big(k TEXT, k2 INT, v INT); BEGIN;")?
-        let st = db.prepare("INSERT INTO big VALUES(?1, ?2, ?3)")?
-        let ins = try {
+        with_prepared(mut db, "INSERT INTO big VALUES(?1, ?2, ?3)") { mut st, mut db =>
             for r in 0..3600u64 {
                 let g: u64 = (r * 37) % 1200
                 let kb: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -749,9 +739,7 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
                 assert st.step(mut db)? == .Done
                 st.reset(mut db)?
             }
-        }
-        checked_finish(move st, mut db)?
-        if ins is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT;")?
         let rb = db.query("SELECT count(*), sum(c), sum(dc), sum(ds) FROM (SELECT k, count(*) AS c, count(DISTINCT v) AS dc, sum(DISTINCT v) AS ds FROM big GROUP BY k)")?
         assert rb.rows.len() == 1
@@ -768,8 +756,7 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
 
         // Heavy duplicate low-cardinality hits (2000 rows, 8 groups).
         let _ = db.exec("CREATE TABLE low(k TEXT, v INT); BEGIN;")?
-        let stl = db.prepare("INSERT INTO low VALUES(?1, ?2)")?
-        let insl = try {
+        with_prepared(mut db, "INSERT INTO low VALUES(?1, ?2)") { mut stl, mut db =>
             for r in 0..2000u64 {
                 let kb: std.bytes.Bytes = std.bytes.Bytes.new()
                 kb.push_str("bucket_")
@@ -779,9 +766,7 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
                 assert stl.step(mut db)? == .Done
                 stl.reset(mut db)?
             }
-        }
-        checked_finish(move stl, mut db)?
-        if insl is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT;")?
         let rlow = db.query("SELECT count(*), min(c), max(c) FROM (SELECT k, count(*) AS c FROM low GROUP BY k)")?
         assert rlow.rows.len() == 1 && rlow.rows[0].vals[0] is .Int(nl) && nl == 8
@@ -794,15 +779,12 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
         lk2[4999] = 'b'
         let lk3: Vec<u8> = Vec.filled(5000, 'a')
         lk3[2500] = 0u8
-        let stn = db.prepare("INSERT INTO lng VALUES(?1, ?2)")?
-        let insn = try {
+        with_prepared(mut db, "INSERT INTO lng VALUES(?1, ?2)") { mut stn, mut db =>
             stn.bind(1, .Text(lk1.clone()))?; stn.bind(2, .Int(10))?; assert stn.step(mut db)? == .Done; stn.reset(mut db)?
             stn.bind(1, .Text(lk2.clone()))?; stn.bind(2, .Int(20))?; assert stn.step(mut db)? == .Done; stn.reset(mut db)?
             stn.bind(1, .Text(lk1.clone()))?; stn.bind(2, .Int(5))?;  assert stn.step(mut db)? == .Done; stn.reset(mut db)?
             stn.bind(1, .Text(lk3.clone()))?; stn.bind(2, .Int(30))?; assert stn.step(mut db)? == .Done; stn.reset(mut db)?
-        }
-        checked_finish(move stn, mut db)?
-        if insn is .Err(e) { fail e }
+        }?
         let rlng = db.query("SELECT length(k), sum(v) FROM lng GROUP BY k ORDER BY k")?
         assert rlng.rows.len() == 3
         assert rlng.rows[0].vals[1] is .Int(lv0) && lv0 == 30
@@ -939,17 +921,14 @@ test "multi-col and text group_scan match fast_paths=0 across types, numeric edg
         let m300: Vec<u8> = Vec.filled(300, 'l')
         let m300b: Vec<u8> = Vec.filled(300, 'l')
         m300b[299] = 'z'
-        let stm: Statement = db.prepare("INSERT INTO medrow VALUES(?1, ?2, ?3)")?
-        let insm = try {
+        with_prepared(mut db, "INSERT INTO medrow VALUES(?1, ?2, ?3)") { mut stm, mut db =>
             stm.bind(1, .Text(m100.clone()))?; stm.bind(2, .Int(1))?; stm.bind(3, .Int(10))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m100.clone()))?; stm.bind(2, .Int(1))?; stm.bind(3, .Int(20))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m100b.clone()))?; stm.bind(2, .Int(1))?; stm.bind(3, .Int(30))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m300.clone()))?; stm.bind(2, .Int(2))?; stm.bind(3, .Int(40))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m300.clone()))?; stm.bind(2, .Int(2))?; stm.bind(3, .Int(50))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m300b.clone()))?; stm.bind(2, .Int(2))?; stm.bind(3, .Int(60))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
-        }
-        checked_finish(move stm, mut db)?
-        if insm is .Err(e) { fail e }
+        }?
         let _ = gsx_check_parity(mut db, "SELECT k1, count(*), sum(v) FROM medrow GROUP BY k1 ORDER BY k1")?
         let _ = gsx_check_parity(mut db, "SELECT k1, k2, count(*), sum(v) FROM medrow GROUP BY k1, k2 ORDER BY k1, k2")?
         let _ = gsx_check_parity(mut db, "SELECT k1, count(*), sum(v) FROM medrow GROUP BY k1 HAVING count(*) >= 1 ORDER BY k1")?
@@ -957,14 +936,11 @@ test "multi-col and text group_scan match fast_paths=0 across types, numeric edg
         // Overflowed rows (bails cleanly to generic).
         let _ = db.exec("CREATE TABLE bigrow(k1 TEXT, k2 INT, v INT);")?
         let big_s: Vec<u8> = Vec.filled(6000, 'q')
-        let stb: Statement = db.prepare("INSERT INTO bigrow VALUES(?1, ?2, ?3)")?
-        let insb = try {
+        with_prepared(mut db, "INSERT INTO bigrow VALUES(?1, ?2, ?3)") { mut stb, mut db =>
             stb.bind(1, .Text(big_s.clone()))?; stb.bind(2, .Int(1))?; stb.bind(3, .Int(10))?; assert stb.step(mut db)? == .Done; stb.reset(mut db)?
             stb.bind(1, .Text(big_s.clone()))?; stb.bind(2, .Int(1))?; stb.bind(3, .Int(20))?; assert stb.step(mut db)? == .Done; stb.reset(mut db)?
             stb.bind(1, .Text(big_s.clone()))?; stb.bind(2, .Int(2))?; stb.bind(3, .Int(5))?; assert stb.step(mut db)? == .Done; stb.reset(mut db)?
-        }
-        checked_finish(move stb, mut db)?
-        if insb is .Err(e) { fail e }
+        }?
         let _ = gsx_check_parity(mut db, "SELECT length(k1), k2, count(*), sum(v) FROM bigrow GROUP BY k1, k2 ORDER BY k2")?
 
         // WITHOUT ROWID & generated stored/virtual columns.
@@ -1229,16 +1205,13 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
             let db: Database = Database.open_rw("/r2_8k.db")?
             defer Database.close(move db)
             let _ = db.exec("PRAGMA page_size = 8192; CREATE TABLE t(a BLOB, b INTEGER); BEGIN;")?
-            let st: Statement = db.prepare("INSERT INTO t VALUES(zeroblob(5102), ?1)")?
-            let ins = try {
+            with_prepared(mut db, "INSERT INTO t VALUES(zeroblob(5102), ?1)") { mut st, mut db =>
                 for r in 0..16385u64 {
                     st.bind(1, .Int(r.to_i64()))?
                     assert st.step(mut db)? == .Done
                     st.reset(mut db)?
                 }
-            }
-            checked_finish(move st, mut db)?
-            if ins is .Err(e) { fail e }
+            }?
             let _ = db.exec("COMMIT;")?
         }
         {
@@ -1272,8 +1245,8 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
             let db: Database = Database.open_rw("/r2_64k.db")?
             defer Database.close(move db)
             let _ = db.exec("PRAGMA page_size = 65536; CREATE TABLE ta(id INT, a BLOB, b INTEGER, s TEXT); BEGIN;")?
-            let st1: Statement = db.prepare("INSERT INTO ta VALUES(?1, zeroblob(61422), ?2, NULL)")?
-            let ins1 = try {
+            with_prepared(mut db,
+                "INSERT INTO ta VALUES(?1, zeroblob(61422), ?2, NULL)") { mut st1, mut db =>
                 for r in 0..1025u64 {
                     let bv: i64 = if r == 0 { -9223372036854775808 } else { r.to_i64() }
                     st1.bind(1, .Int((r + 1).to_i64()))?
@@ -1281,11 +1254,8 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
                     assert st1.step(mut db)? == .Done
                     st1.reset(mut db)?
                 }
-            }
-            checked_finish(move st1, mut db)?
-            if ins1 is .Err(e) { fail e }
-            let st2: Statement = db.prepare("INSERT INTO ta VALUES(?1, X'', 1025, ?2)")?
-            let ins2 = try {
+            }?
+            with_prepared(mut db, "INSERT INTO ta VALUES(?1, X'', 1025, ?2)") { mut st2, mut db =>
                 for r in 0..200u64 {
                     let sv: Vec<u8> = Vec.filled(60000, 'x')
                     sv[0] = (65u64 + (r / 26)).to_u8()
@@ -1295,9 +1265,7 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
                     assert st2.step(mut db)? == .Done
                     st2.reset(mut db)?
                 }
-            }
-            checked_finish(move st2, mut db)?
-            if ins2 is .Err(e) { fail e }
+            }?
             let _ = db.exec("COMMIT;")?
         }
         {
@@ -1594,8 +1562,7 @@ test "fast_agg: inline integer leaf scan matches fast_paths 1/0" {
         let _ = db.exec("PRAGMA page_size=512;")?
         let _ = db.exec("CREATE TABLE t_main(id INTEGER PRIMARY KEY, kind INT, score INT, val INT, pad TEXT);")?
         let _ = db.exec("BEGIN;")?
-        let st: Statement = db.prepare("INSERT INTO t_main VALUES(?1, ?2, ?3, ?4, ?5)")?
-        let ins = try {
+        with_prepared(mut db, "INSERT INTO t_main VALUES(?1, ?2, ?3, ?4, ?5)") { mut st, mut db =>
             for i in 1u64..=300u64 {
                 st.bind(1, .Int(i.to_i64()))?
                 if i == 50u64 {
@@ -1633,9 +1600,7 @@ test "fast_agg: inline integer leaf scan matches fast_paths 1/0" {
             st.bind(1, .Int(5_000_000))?; st.bind(2, .Int(3))?; st.bind(3, .Int(80))?; st.bind(4, .Int(250))?; st.bind(5, .Text(own_bytes(b"w4")))?
             assert st.step(mut db)? == .Done
             st.reset(mut db)?
-        }
-        checked_finish(move st, mut db)?
-        if ins is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT;")?
         let rc: RowSet = db.query("SELECT COUNT(*) FROM t_main")?
         assert rc.rows.len() == 1 && rc.rows[0].vals[0] is .Int(nt) && nt == 303
@@ -1696,8 +1661,7 @@ test "fast_agg: inline integer leaf scan matches fast_paths 1/0" {
 
         // An overflowing row bails the whole scan to the general executor.
         let _ = db.exec("CREATE TABLE t_spill(id INTEGER PRIMARY KEY, kind INT, val INT, pad TEXT);")?
-        let tsp: Statement = db.prepare("INSERT INTO t_spill VALUES(?1, ?2, ?3, ?4)")?
-        let sp_ins = try {
+        with_prepared(mut db, "INSERT INTO t_spill VALUES(?1, ?2, ?3, ?4)") { mut tsp, mut db =>
             tsp.bind(1, .Int(1))?; tsp.bind(2, .Int(1))?; tsp.bind(3, .Int(10))?; tsp.bind(4, .Text(own_bytes(b"a")))?
             assert tsp.step(mut db)? == .Done
             tsp.reset(mut db)?
@@ -1707,9 +1671,7 @@ test "fast_agg: inline integer leaf scan matches fast_paths 1/0" {
             tsp.bind(1, .Int(3))?; tsp.bind(2, .Int(1))?; tsp.bind(3, .Int(30))?; tsp.bind(4, .Text(own_bytes(b"b")))?
             assert tsp.step(mut db)? == .Done
             tsp.reset(mut db)?
-        }
-        checked_finish(move tsp, mut db)?
-        if sp_ins is .Err(e) { fail e }
+        }?
         let sp: RowSet = gsx_check_parity_bail(mut db, "SELECT COUNT(*), SUM(val) FROM t_spill WHERE kind = 1")?
         assert sp.rows.len() == 1 && sp.rows[0].vals[0] is .Int(spc) && spc == 3 && sp.rows[0].vals[1] is .Int(sps) && sps == 60
 
@@ -1818,76 +1780,30 @@ test "fast_agg_leaf_int: consumed rows, bounded skips, and corrupt bailout prese
 
     // Corrupt-cell bailout stops before row 1 and leaves row 0's state untouched.
 
-    // Non-monotonic rowid (row 1 rowid 5 <= last_id 10).
-    let cp1: Vec<u8> = Vec.filled<u8>(512, 0)
-    gsx_put_int2_cell(mut cp1, 0, 128, 10, 7u8, 1u8)
-    gsx_put_int2_cell(mut cp1, 1, 144, 5, 9u8, 2u8)
-    let p1: [u8] = cp1.view_of()
-    let has_last_1 = false
-    let last_id_1 = 0i64
-    let regs_1 = [IntAcc {}; 8]
-    let hc_1 = FastAggHdrCache {}
-    let ni_1 = fast_agg_leaf_int(p1, 8, 128, 0, 2, false,
-        std.i64.MIN, std.i64.MAX, true, fp, ft, mut hc_1, mut has_last_1, mut last_id_1, mut regs_1)
-    assert ni_1 == 1 && has_last_1 && last_id_1 == 10
-    assert gsx_int_acc(regs_1[0], 1, 0, 0, false)
-    assert gsx_int_acc(regs_1[1], 1, 7, 0, false)
-    assert gsx_int_acc(regs_1[2], 1, 0, 7, true)
-    assert gsx_int_acc(regs_1[3], 1, 0, 7, true)
-
-    // Header length exceeds total payload (hdr_len 9 > total 5).
-    let cp2: Vec<u8> = Vec.filled<u8>(512, 0)
-    gsx_put_int2_cell(mut cp2, 0, 128, 10, 7u8, 1u8)
-    gsx_put_int2_cell(mut cp2, 1, 144, 20, 9u8, 2u8)
-    cp2[146] = 9u8
-    let p2: [u8] = cp2.view_of()
-    let has_last_2 = false
-    let last_id_2 = 0i64
-    let regs_2 = [IntAcc {}; 8]
-    let hc_2 = FastAggHdrCache {}
-    let ni_2 = fast_agg_leaf_int(p2, 8, 128, 0, 2, false,
-        std.i64.MIN, std.i64.MAX, true, fp, ft, mut hc_2, mut has_last_2, mut last_id_2, mut regs_2)
-    assert ni_2 == 1 && has_last_2 && last_id_2 == 10
-    assert gsx_int_acc(regs_2[0], 1, 0, 0, false)
-    assert gsx_int_acc(regs_2[1], 1, 7, 0, false)
-    assert gsx_int_acc(regs_2[2], 1, 0, 7, true)
-    assert gsx_int_acc(regs_2[3], 1, 0, 7, true)
-
-    // Reserved serial type 10 in row 1's first field.
-    let cp3: Vec<u8> = Vec.filled<u8>(512, 0)
-    gsx_put_int2_cell(mut cp3, 0, 128, 10, 7u8, 1u8)
-    gsx_put_int2_cell(mut cp3, 1, 144, 20, 9u8, 2u8)
-    cp3[147] = 10u8
-    let p3: [u8] = cp3.view_of()
-    let has_last_3 = false
-    let last_id_3 = 0i64
-    let regs_3 = [IntAcc {}; 8]
-    let hc_3 = FastAggHdrCache {}
-    let ni_3 = fast_agg_leaf_int(p3, 8, 128, 0, 2, false,
-        std.i64.MIN, std.i64.MAX, true, fp, ft, mut hc_3, mut has_last_3, mut last_id_3, mut regs_3)
-    assert ni_3 == 1 && has_last_3 && last_id_3 == 10
-    assert gsx_int_acc(regs_3[0], 1, 0, 0, false)
-    assert gsx_int_acc(regs_3[1], 1, 7, 0, false)
-    assert gsx_int_acc(regs_3[2], 1, 0, 7, true)
-    assert gsx_int_acc(regs_3[3], 1, 0, 7, true)
-
-    // Exact-field length mismatch (lim == need == 2, boff 5 != total 6).
-    let cp4: Vec<u8> = Vec.filled<u8>(512, 0)
-    gsx_put_int2_cell(mut cp4, 0, 128, 10, 7u8, 1u8)
-    gsx_put_int2_cell(mut cp4, 1, 144, 20, 9u8, 2u8)
-    cp4[144] = 6u8
-    let p4: [u8] = cp4.view_of()
-    let has_last_4 = false
-    let last_id_4 = 0i64
-    let regs_4 = [IntAcc {}; 8]
-    let hc_4 = FastAggHdrCache {}
-    let ni_4 = fast_agg_leaf_int(p4, 8, 128, 0, 2, false,
-        std.i64.MIN, std.i64.MAX, true, fp, ft, mut hc_4, mut has_last_4, mut last_id_4, mut regs_4)
-    assert ni_4 == 1 && has_last_4 && last_id_4 == 10
-    assert gsx_int_acc(regs_4[0], 1, 0, 0, false)
-    assert gsx_int_acc(regs_4[1], 1, 7, 0, false)
-    assert gsx_int_acc(regs_4[2], 1, 0, 7, true)
-    assert gsx_int_acc(regs_4[3], 1, 0, 7, true)
+    let corrupt: [(u64, Option<(u64, u8)>); 4] = [
+        (5, .None), // Non-monotonic rowid (row 1 rowid 5 <= last_id 10).
+        (20, .Some((146, 9))), // Header length exceeds total payload (hdr_len 9 > total 5).
+        (20, .Some((147, 10))), // Reserved serial type 10 in row 1's first field.
+        (20, .Some((144, 6))), // Exact-field length mismatch (lim == need == 2, boff 5 != total 6).
+    ]
+    for (rowid, patch) in corrupt {
+        let cp: Vec<u8> = Vec.filled<u8>(512, 0)
+        gsx_put_int2_cell(mut cp, 0, 128, 10, 7u8, 1u8)
+        gsx_put_int2_cell(mut cp, 1, 144, rowid, 9u8, 2u8)
+        if patch is .Some((off, byte)) { cp[off] = byte }
+        let pv: [u8] = cp.view_of()
+        let has_last = false
+        let last_id = 0i64
+        let regs = [IntAcc {}; 8]
+        let hc = FastAggHdrCache {}
+        let ni = fast_agg_leaf_int(pv, 8, 128, 0, 2, false, std.i64.MIN, std.i64.MAX, true,
+            fp, ft, mut hc, mut has_last, mut last_id, mut regs)
+        assert ni == 1 && has_last && last_id == 10
+        assert gsx_int_acc(regs[0], 1, 0, 0, false)
+        assert gsx_int_acc(regs[1], 1, 7, 0, false)
+        assert gsx_int_acc(regs[2], 1, 0, 7, true)
+        assert gsx_int_acc(regs[3], 1, 0, 7, true)
+    }
 }
 
 test "fast_agg_leaf_int: cross-leaf header cache hit, page-end tail load, NULL COUNT(col), and overflow bailout" {

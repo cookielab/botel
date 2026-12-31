@@ -52,22 +52,20 @@ priv enum ProbeOn {
     Strip(ExprId),
 }
 
-priv fn probe_residual_many(q: Query, on: ProbeOn, skipped: [ExprId]) -> Residual {
+priv fn probe_residual_many(
+    q: Query, on: ProbeOn, keys: [JoinKey], on_flags: [bool], stripped_idxs: [u64],
+) -> Residual {
     match on {
         .None => .None
         .KeepAll => .All
-        .Strip(root) => strip_on_many(q, root, skipped)
-    }
-}
-
-priv fn collect_stripped_on_exprs(keys: [JoinKey], on_flags: [bool], stripped_idxs: [u64]) -> Vec<ExprId> {
-    let out: Vec<ExprId> = Vec.with_capacity(stripped_idxs.len)
-    for j in stripped_idxs {
-        if on_flags.len == 0 || on_flags[j] {
-            out.push(keys[j].matched)
+        .Strip(root) => {
+            let skipped: Vec<ExprId> = Vec.with_capacity(stripped_idxs.len())
+            for j in stripped_idxs {
+                if on_flags.len() == 0 || on_flags[j] { skipped.push(keys[j].matched) }
+            }
+            strip_on_many(q, root, skipped.view_of())
         }
     }
-    out
 }
 
 priv fn build_probe_with_keys(q: Query, keys: [JoinKey], on_flags: [bool], rel: Relation, keep: [u64], use_keep: bool, on: ProbeOn, hash_key: std.crypto.SipKey, mut retained: u64) -> (JoinStep, Vec<u64>) fails { Error } {
@@ -75,8 +73,7 @@ priv fn build_probe_with_keys(q: Query, keys: [JoinKey], on_flags: [bool], rel: 
         let k: JoinKey = keys[0]
         if build_int_lookup_rows_with_key(k, rel, keep, use_keep, hash_key, mut retained) is .Some(ilookup) {
             let stripped: Vec<u64> = if k.can_strip { [0u64] } else { [] }
-            let on_exprs: Vec<ExprId> = collect_stripped_on_exprs(keys, on_flags, stripped.view_of())
-            let res: Residual = probe_residual_many(q, on, on_exprs.view_of())
+            let res = probe_residual_many(q, on, keys, on_flags, stripped.view_of())
             return (JoinStep.ProbeInt(move ilookup, move res), stripped)
         }
     } else if keys.len == 2 {
@@ -86,8 +83,7 @@ priv fn build_probe_with_keys(q: Query, keys: [JoinKey], on_flags: [bool], rel: 
             let stripped: Vec<u64> = []
             if k0.can_strip { stripped.push(0u64) }
             if k1.can_strip { stripped.push(1u64) }
-            let on_exprs: Vec<ExprId> = collect_stripped_on_exprs(keys, on_flags, stripped.view_of())
-            let res: Residual = probe_residual_many(q, on, on_exprs.view_of())
+            let res = probe_residual_many(q, on, keys, on_flags, stripped.view_of())
             return (JoinStep.ProbeInt2(move ilookup2, move res), stripped)
         }
     }
@@ -99,8 +95,7 @@ priv fn build_probe_with_keys(q: Query, keys: [JoinKey], on_flags: [bool], rel: 
             stripped.push(j)
         }
     }
-    let on_exprs: Vec<ExprId> = collect_stripped_on_exprs(keys, on_flags, stripped.view_of())
-    let res: Residual = probe_residual_many(q, on, on_exprs.view_of())
+    let res = probe_residual_many(q, on, keys, on_flags, stripped.view_of())
     (JoinStep.Probe(move lookup, move res), stripped)
 }
 
@@ -234,39 +229,36 @@ priv fn clear_packed_tuple(packed_locals: [u32], start: u64, bytes: u64, mut tup
     tuple.bytes.truncate(bytes)
 }
 
-/// Decodes demanded fields of a local 1-byte-header SQLite record directly into
-/// `tuple` without filling `Rec` offset vectors. Returns `false` (leaving
-/// `tuple.bytes` untouched) for short records, multi-byte serial types, or
-/// headers requiring full `record_prefix` validation.
-@inline @overflow(wrap)
-priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, mut tuple: Tuple) -> bool fails { Error } {
-    let need: u64 = sscan.fast_need.to_u64()
-    if need == 0 {
-        if sscan.has_rowid && sscan.need_rowid { tuple.values[start] = Val.Int(rowid) }
-        for i in 0..sscan.fast_count.to_u64() {
-            tuple.values[start + sscan.fast_dst[i].to_u64()] = Val.Int(rowid)
-        }
-        return true
-    }
-    if payload.len == 0 { return false }
-    let hb: u8 = payload[0]
-    if hb == 0u8 || hb >= 0x80u8 { return false }
-    let hlen: u64 = hb.to_u64()
-    if payload.len > 65535 || hlen > payload.len || hlen <= need { return false }
-    let stypes: [u8; 8] = [0u8; 8]
-    let offs: [u16; 8] = [0u16; 8]
-    let body: u64 = hlen
-    for k in 0..need {
-        let st: u8 = payload[1 + k]
-        if st >= 0x80u8 || st == 10u8 || st == 11u8 { return false }
-        let w: u64 = fast_serial_len(st)
-        if w > payload.len - body { return false }
-        stypes[k] = st
-        offs[k] = body.to_u16()
-        body += w
-    }
-    if 1 + need == hlen && body != payload.len { return false }
+/// Single-entry cache of validated 1-byte-header record geometry for one fixed
+/// `SourceScan`, keyed by `short_shape` (all 1..=6 header bytes plus exact
+/// payload length in 8..=65535).
+@derive(Copy)
+priv struct LocalHdrCache {
+    priv shape: u64 = 0,
+    priv hdr: ShortHdr8 = ShortHdr8 {},
+}
+
+/// Parses `need` (`<= 8`) 1-byte serial fields via `parse_short_hdr8`, clearing
+/// `c.shape` on entry so failed or uncacheable parses never reuse stale slots.
+@inline(always)
+priv fn LocalHdrCache.parse(mut c: LocalHdrCache, payload: [u8], need: u64) -> bool {
+    c.shape = 0
+    parse_short_hdr8(payload, 0, payload.len, need, mut c.hdr) && c.hdr.fcount.to_u64() == need
+}
+
+@inline(always) @overflow(wrap)
+priv fn load_local_fast_rowid_only(rowid: i64, sscan: SourceScan, start: u64, mut tuple: Tuple) -> bool {
     if sscan.has_rowid && sscan.need_rowid { tuple.values[start] = Val.Int(rowid) }
+    for i in 0..sscan.fast_count.to_u64() {
+        tuple.values[start + sscan.fast_dst[i].to_u64()] = Val.Int(rowid)
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn decode_local_fast_fields(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, hdr: ShortHdr8, mut tuple: Tuple) fails { Error } {
+    if sscan.has_rowid && sscan.need_rowid { tuple.values[start] = Val.Int(rowid) }
+    let wide: bool = payload.len >= 8
     for i in 0..sscan.fast_count.to_u64() {
         let dst: u64 = start + sscan.fast_dst[i].to_u64()
         let slot: u8 = sscan.fast_slot[i]
@@ -274,8 +266,8 @@ priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64
             tuple.values[dst] = Val.Int(rowid)
             continue
         }
-        let st: u8 = stypes[slot.to_u64()]
-        let off: u64 = offs[slot.to_u64()].to_u64()
+        let st: u8 = hdr.stypes[slot.to_u64()]
+        let off: u64 = hdr.offs[slot.to_u64()].to_u64()
         if st == 0u8 {
             tuple.values[dst] = Val.Null
         } else if st <= 9u8 {
@@ -283,7 +275,7 @@ priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64
                 tuple.values[dst] = val_from_serial(payload, 7, off)?
                 continue
             }
-            let iv: i64 = read_int_fast(payload, off, st)
+            let iv: i64 = if wide { fast_page_int_short(payload, payload.len, off, st) } else { read_int_fast(payload, off, st) }
             tuple.values[dst] = if sscan.fast_real[i] { Val.Real(iv.to_f64()) } else { Val.Int(iv) }
         } else {
             let w: u64 = ((st - 12u8) >> 1u8).to_u64()
@@ -293,6 +285,35 @@ priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64
             tuple.values[dst] = byte_value((st & 1u8) == 1u8, at.to_u32(), w.to_u32(), .Row)
         }
     }
+}
+
+/// Decodes demanded fields of a local 1-byte-header SQLite record directly into
+/// `tuple` without filling `Rec` offset vectors. Returns `false` (leaving
+/// `tuple.bytes` untouched) for short records, multi-byte serial types, or
+/// headers requiring full `record_prefix` validation.
+@inline @overflow(wrap)
+priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, mut tuple: Tuple) -> bool fails { Error } {
+    let need: u64 = sscan.fast_need.to_u64()
+    if need == 0 { return load_local_fast_rowid_only(rowid, sscan, start, mut tuple) }
+    let hdr: ShortHdr8 = ShortHdr8 {}
+    if !parse_short_hdr8(payload, 0, payload.len, need, mut hdr) || hdr.fcount.to_u64() != need { return false }
+    decode_local_fast_fields(payload, rowid, sscan, start, hdr, mut tuple)?
+    true
+}
+
+/// `load_local_fast` reusing `cache` across consecutive rows of the same
+/// `SourceScan` when `short_shape` matches. `LocalHdrCache.parse` clears
+/// `cache.shape` on entry so failed or `sig == 0` parses never reuse stale slots.
+@inline @overflow(wrap)
+priv fn load_local_fast_cached(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, mut cache: LocalHdrCache, mut tuple: Tuple) -> bool fails { Error } {
+    let need: u64 = sscan.fast_need.to_u64()
+    if need == 0 { return load_local_fast_rowid_only(rowid, sscan, start, mut tuple) }
+    let sig: u64 = short_shape(payload, 0, payload.len)
+    if sig == 0 || sig != cache.shape {
+        if !cache.parse(payload, need) { return false }
+        cache.shape = sig
+    }
+    decode_local_fast_fields(payload, rowid, sscan, start, cache.hdr, mut tuple)?
     true
 }
 
@@ -408,22 +429,14 @@ priv fn seek_rowid_leaf_fast(mut p: Pager, root: u32, target: i64, gen: u64, max
         slot_still_valid(p.pool, ps.root_slot, root, ps.root_inc, ps.root_content) {
         count_request(mut p)?
         if ps.root_layout.header.kind == PAGE_LEAF_TABLE {
-            if ps.root_layout.header.count == 0 {
-                ps.leaf_gen = 0
-                ps.leaf_layout = ps.root_layout
-                ps.leaf_bounds = RowRange {}
-                ps.leaf_strict_bounds = true
-                ps.leaf_root_budget = 1
-                ps.leaf_sub_budget = 1
-                ps.leaf_depth = 0
-                return ps.root_slot
+            ps.leaf_gen = if ps.root_layout.header.count == 0 { 0 } else { gen }
+            if ps.root_layout.header.count > 0 {
+                ps.leaf_root = root
+                ps.leaf_pgno = root
+                ps.leaf_slot = ps.root_slot
+                ps.leaf_inc = ps.root_inc
+                ps.leaf_content = ps.root_content
             }
-            ps.leaf_gen = gen
-            ps.leaf_root = root
-            ps.leaf_pgno = root
-            ps.leaf_slot = ps.root_slot
-            ps.leaf_inc = ps.root_inc
-            ps.leaf_content = ps.root_content
             ps.leaf_layout = ps.root_layout
             ps.leaf_bounds = RowRange {}
             ps.leaf_strict_bounds = true
@@ -454,7 +467,7 @@ priv fn seek_rowid_leaf_fast(mut p: Pager, root: u32, target: i64, gen: u64, max
         if slot == EMPTY_SLOT {
             slot = fetch_table_layout_cold(mut p, cur, gen)?
         }
-        let s: SeekLayout = SeekLayout { header: PageLayout { kind: 0, first: 0, count: 0, content: 0 }, low: 0, high: 0 }
+        let s: SeekLayout = EMPTY_SEEK_LAYOUT
         let inc: u64 = 0
         let content: u64 = 0
         let have_layout: bool = false
@@ -491,22 +504,15 @@ priv fn seek_rowid_leaf_fast(mut p: Pager, root: u32, target: i64, gen: u64, max
             if h.count == 0 {
                 if depth != 0 { return EMPTY_SLOT }
                 ps.leaf_gen = 0
-                ps.leaf_layout = s
-                ps.leaf_bounds = RowRange {}
-                ps.leaf_strict_bounds = true
-                ps.leaf_root_budget = 1
-                ps.leaf_sub_budget = 1
-                ps.leaf_depth = 0
-                return slot
+            } else {
+                if depth + 1 > sub_budget { sub_budget = depth + 1 }
+                ps.leaf_gen = if p.memo.gen == gen { gen } else { 0 }
+                ps.leaf_root = root
+                ps.leaf_pgno = cur
+                ps.leaf_slot = slot
+                ps.leaf_inc = inc
+                ps.leaf_content = content
             }
-            let leaf_need: u64 = depth + 1
-            if leaf_need > sub_budget { sub_budget = leaf_need }
-            ps.leaf_gen = if p.memo.gen == gen { gen } else { 0 }
-            ps.leaf_root = root
-            ps.leaf_pgno = cur
-            ps.leaf_slot = slot
-            ps.leaf_inc = inc
-            ps.leaf_content = content
             ps.leaf_layout = s
             ps.leaf_bounds = bounds
             ps.leaf_strict_bounds = strict
@@ -1317,10 +1323,12 @@ priv fn filter_source(q: Query, t: TableRef, rel: Relation, start: u64, width: u
     Kept { active: true, applied: true, rows: move keep }
 }
 
+priv const MAX_JOIN_STEPS: u64 = 25_000_000
+
 @inline
 priv fn join_step(mut tuple: Tuple) fails { Error } {
     tuple.steps += 1
-    if tuple.steps > 25_000_000 { fail Error.ResourceLimit }
+    if tuple.steps > MAX_JOIN_STEPS { fail Error.ResourceLimit }
 }
 
 @inline
@@ -1417,23 +1425,34 @@ priv fn join_try_loaded(mut p: Pager, mut q: Query, t: TableRef, schema: Schema,
 }
 
 @inline
-priv fn join_try_row(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, rel: Relation, at: u64, bytes: u64, res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
-    join_step(mut tuple)?
-    let sp: StepPlan = steps[k]
-    let vals: [OwnedVal] = rel.rows[at].vals.view_of()
+priv fn load_join_step_row(sp: StepPlan, vals: [OwnedVal], mut tuple: Tuple) fails { Error } {
     if sp.packed {
         for j in 0..sp.packed_locals.len() {
             tuple.values[sp.start + sp.packed_locals[j].to_u64()] = lend_join_val(vals[j], mut tuple.bytes)?
         }
-        let accept: bool = join_try_loaded(mut p, mut q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
-        clear_packed_tuple(sp.packed_locals.view_of(), sp.start, bytes, mut tuple)
-        return accept
+        return
     }
     for j in 0..sp.width {
         tuple.values[sp.start + j] = lend_join_val(vals[j], mut tuple.bytes)?
     }
-    let accept: bool = join_try_loaded(mut p, mut q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
+}
+
+@inline
+priv fn clear_join_step_row(sp: StepPlan, bytes: u64, mut tuple: Tuple) {
+    if sp.packed {
+        clear_packed_tuple(sp.packed_locals.view_of(), sp.start, bytes, mut tuple)
+        return
+    }
     for j in 0..sp.width { tuple.values[sp.start + j] = Val.Null }
     tuple.bytes.truncate(bytes)
+}
+
+@inline
+priv fn join_try_row(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], k: u64, rel: Relation, at: u64, bytes: u64, res: Residual, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
+    join_step(mut tuple)?
+    let sp: StepPlan = steps[k]
+    load_join_step_row(sp, rel.rows[at].vals.view_of(), mut tuple)?
+    let accept: bool = join_try_loaded(mut p, mut q, t, schema, env, ids, scans, steps, k, res, mut tuple, mut probes, mut acc, mut out)?
+    clear_join_step_row(sp, bytes, mut tuple)
     accept
 }

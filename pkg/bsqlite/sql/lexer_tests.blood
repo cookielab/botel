@@ -9,12 +9,13 @@ priv fn lex_spelling_inline_zero_alloc(q_plain: [u8], t_plain: Token, n_plain: [
 
 // ---- one statement scan, slot numbering and prepared column names ----
 
-priv fn lx_slots_match(a: SlotPlan, b: SlotPlan) -> bool {
-    if a.count != b.count || a.uses.len() != b.uses.len() { return false }
-    for i in 0..a.uses.len() {
-        if a.uses[i].at != b.uses[i].at { return false }
-        if a.uses[i].end != b.uses[i].end { return false }
-        if a.uses[i].slot != b.uses[i].slot { return false }
+priv fn lx_slots_match(a: InlineSlots, b: SlotPlan) -> bool {
+    let uses = a.view()
+    if a.count != b.count || uses.len() != b.uses.len() { return false }
+    for i in 0..uses.len() {
+        if uses[i].at != b.uses[i].at { return false }
+        if uses[i].end != b.uses[i].end { return false }
+        if uses[i].slot != b.uses[i].slot { return false }
     }
     true
 }
@@ -34,7 +35,7 @@ priv fn lx_scan_err(src: str) -> Option<Error> {
 }
 
 priv fn lx_slots_err(text: str) -> Option<Error> {
-    match (try number_slots(text)) {
+    match (try number_slots_with_key(text, default_hash_key())) {
         .Ok(_) => .None,
         .Err(e) => .Some(e),
     }
@@ -45,14 +46,14 @@ priv fn lx_tok_slots_err(text: str) -> Option<Error> {
         .Ok(t) => move t,
         .Err(e) => return .Some(e),
     }
-    match (try slots_from_tokens(text, toks.view_of())) {
+    match (try inline_slots_from_tokens_with_key(text, toks.view_of(), default_hash_key())) {
         .Ok(_) => .None,
         .Err(e) => .Some(e),
     }
 }
 
 /// Collecting tokens leaves the extent unchanged and yields exactly what
-/// tokenize and number_slots see in the statement.
+/// tokenize and number_slots_with_key see in the statement.
 priv fn lx_check_scan(src: str) fails { Error } {
     let b: [u8] = src
     let out = TokenSink.new(b, true)
@@ -64,10 +65,13 @@ priv fn lx_check_scan(src: str) fails { Error } {
     let toks = tokenize(slice)?
     assert out.keep && out.toks.len() == toks.len()
     for i in 0..toks.len() { assert out.toks[i] == toks[i] }
-    assert lx_slots_match(slots_from_tokens(slice, out.toks.view_of())?, number_slots(slice)?)
+    assert lx_slots_match(
+        inline_slots_from_tokens_with_key(slice, out.toks.view_of(), default_hash_key())?,
+        number_slots_with_key(slice, default_hash_key())?,
+    )
 }
 
-test "statement scan tokens match tokenize and number_slots across SQL forms" {
+test "statement scan tokens match tokenize and number_slots_with_key across SQL forms" {
     let nul: str = std.text.from_utf8_slice(b"SELECT 1\0 + ?") ?? ""
     let nul_after: str = std.text.from_utf8_slice(b"SELECT ?\0") ?? ""
     let cases: Vec<str> = [
@@ -137,7 +141,7 @@ test "statement scan detects INSERT VALUES subqueries before tail" {
     }
     assert !sql_extent(b"SELECT ((SELECT 1))", 0)?.has_subquery
     let s: [u8] = "VALUES ((SELECT 1)), ((SELECT ?)), ((SELECT ?)) RETURNING ?1, ?1, ?1"
-    let plan = number_slots(s)?
+    let plan = number_slots_with_key(s, default_hash_key())?
     let ss = SlotSource { uses: plan.uses.view_of(), base: .Some(0) }
     let q = parse_read(s[0..47], [], .Some(ss))?
     assert q.subqueries.len() == 3

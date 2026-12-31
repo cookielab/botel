@@ -439,7 +439,7 @@ priv fn targets_touch_pk(t: Table, primary: TreeSpec, targets: [Target]) -> bool
 priv fn fast_expr_ok(q: Query, e: ExprId, depth: u32) -> bool {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
     match q.exprs[e.raw].kind {
-        .Lit(v) => !(v is .Text | .Blob | .AggText | .AggBlob | .JsonText),
+        .Lit(v) => !(v is .Text | .JsonText | .Blob | .AggText | .AggJsonText | .AggBlob),
         .Truth(_) => true,
         .Extension(_) => true,
         .Alias(inner) => fast_expr_ok(q, inner, depth + 1),

@@ -266,6 +266,48 @@ priv fn page_varint(page: [u8], at: u64) -> (u64, u64) {
     page_varint_slow(page, at)
 }
 
+/// Decode a short (`1..=127`-byte) table-leaf cell header at `page[off..u]`,
+/// using `page_varint` for 4..9-byte rowids. Leaves `total`, `raw_id`, and
+/// `body` untouched on `false`. Caller guarantees `u <= page.len`.
+@inline(always) @overflow(wrap)
+priv fn fast_short_leaf_cell(page: [u8], u: u64, off: u64, mut total: u64, mut raw_id: u64, mut body: u64) -> bool {
+    if off >= u || u - off < 4 { return false }
+    let w = std.bytes.load_u32_be(page, off)
+    let tb = w >> 24
+    if tb == 0 || tb >= 0x80 { return false }
+    let tot = tb.to_u64()
+    let rv = 0u64
+    let b = 0u64
+    let b0 = (w >> 16) & 0xff
+    if b0 < 0x80 {
+        rv = b0.to_u64()
+        b = off + 2
+    } else {
+        let b1 = (w >> 8) & 0xff
+        let v1 = ((b0 & 0x7f) << 7) | (b1 & 0x7f)
+        if b1 < 0x80 {
+            rv = v1.to_u64()
+            b = off + 3
+        } else {
+            let b2 = w & 0xff
+            if b2 < 0x80 {
+                rv = ((v1 << 7) | b2).to_u64()
+                b = off + 4
+            } else {
+                let (p_rv, next) = page_varint(page, off + 1)
+                if next == 0 || next > u { return false }
+                rv = p_rv
+                b = next
+            }
+        }
+    }
+    if tot > u - b { return false }
+    total = tot
+    raw_id = rv
+    body = b
+    true
+}
+
 /// layout_next for the common leaf cell, without building a LocalCell or
 /// Payload. `page` is exactly the usable page. Any other shape returns false
 /// with the pass untouched; layout_next then checks that cell and reports it.
@@ -844,6 +886,16 @@ priv fn ne_diff(page: [u8], low: u64, usable: u64, mut out: Encoded) {
     }
 }
 
+/// Whether a cell of `cell_len` bytes plus its 2-byte pointer fits in `node`'s
+/// unallocated gap without moving existing cell bodies (caller checks freeblock head == 0).
+@inline
+priv fn node_gap_fits_unfragmented(node: Node, cell_len: u64) -> bool {
+    let len = std.num.max(4u64, cell_len)
+    let top = node.content.to_u64()
+    let end = node.first.to_u64() + node.count.to_u64() * 2
+    len <= top && end + 2 <= top - len
+}
+
 /// Plan one local edit of a checked node as a Patch.Program: out.ops with
 /// Copy sources in out.bytes, page-relative offsets in [page_header_off(id), U).
 /// cell is the complete stored cell (child link first on a branch, no padding)
@@ -885,11 +937,10 @@ priv fn plan_node(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Nod
     // the directory tail before installing the new pointer. Keep the
     // allocator's freeblock-first policy on fragmented pages.
     if adds && !drops && be16(page, low + 1)? == 0 {
-        let len = std.num.max(4u64, cell.len)
-        let top = node.content.to_u64()
-        let end = node.first.to_u64() + node.count.to_u64() * 2
-        if len <= top && end + 2 <= top - len {
-            let at = top - len
+        if node_gap_fits_unfragmented(node, cell.len) {
+            let len = std.num.max(4u64, cell.len)
+            let end = node.first.to_u64() + node.count.to_u64() * 2
+            let at = node.content.to_u64() - len
             let dst = node.first + 2 * slot.to_u32()
             out.bytes.resize(4, 0)
             out.bytes.put_u16_be(0, (node.count + 1).to_u16())

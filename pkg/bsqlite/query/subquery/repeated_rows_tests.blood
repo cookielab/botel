@@ -4,6 +4,7 @@ test "correlated subqueries follow the outer values that change and repeat for t
     provide { std.sys.MemFs } {
         let db = Database.open_memory_rw()?
         defer Database.close(move db)
+        db.set_random_seed([7; 32])?
         let _ = db.exec("""
             CREATE TABLE g(id INTEGER PRIMARY KEY, name TEXT);
             CREATE TABLE m(id INTEGER PRIMARY KEY, g INTEGER, name TEXT);

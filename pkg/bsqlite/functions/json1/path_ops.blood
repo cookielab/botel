@@ -455,31 +455,33 @@ priv fn j_fast_emit_raw(x: Val, start: u64, end: u64, compact: bool, emit: JEmit
     let as_json: bool = emit is .Json
     let len: u64 = end - start
     if compact {
+        let s = start.to_u32()
+        let n = len.to_u32()
         if as_json {
-            match x {
-                .Text { off, .. } => return .Some(computed_json(row.payload[(off.to_u64() + start)..(off.to_u64() + end)], mut tmp)?),
-                .LitText { off, .. } => return .Some(computed_json(q.lits.view_of()[(off.to_u64() + start)..(off.to_u64() + end)], mut tmp)?),
-                .AggText { off, .. } | .JsonText { off, .. } => return .Some(Val.JsonText { off: off + start.to_u32(), len: len.to_u32() }),
-                _ => return .Some(Val.Null),
-            }
+            return .Some(match x {
+                .Text { off, .. } | .JsonText { off, .. } => Val.JsonText { off: off + s, len: n },
+                .LitText { off, .. } | .LitJsonText { off, .. } => Val.LitJsonText { off: off + s, len: n },
+                .AggText { off, .. } | .AggJsonText { off, .. } => Val.AggJsonText { off: off + s, len: n },
+                _ => Val.Null,
+            })
         }
-        match x {
-            .Text { off, .. } => return .Some(Val.Text { off: off + start.to_u32(), len: len.to_u32() }),
-            .LitText { off, .. } => return .Some(Val.LitText { off: off + start.to_u32(), len: len.to_u32() }),
-            .AggText { off, .. } | .JsonText { off, .. } => return .Some(Val.AggText { off: off + start.to_u32(), len: len.to_u32() }),
-            _ => return .Some(Val.Null),
-        }
+        return .Some(match x {
+            .Text { off, .. } | .JsonText { off, .. } => Val.Text { off: off + s, len: n },
+            .LitText { off, .. } | .LitJsonText { off, .. } => Val.LitText { off: off + s, len: n },
+            .AggText { off, .. } | .AggJsonText { off, .. } => Val.AggText { off: off + s, len: n },
+            _ => Val.Null,
+        })
     }
     match x {
-        .Text { off, .. } | .LitText { off, .. } => {
+        .Text { off, .. } | .JsonText { off, .. } | .LitText { off, .. } | .LitJsonText { off, .. } => {
             if len > MAX_BUFFERED_RECORD || tmp.len() > MAX_BUFFERED_RECORD - len { return .None }
-            let src: [u8] = if x is .Text { row.payload } else { q.lits.view_of() }
+            let src: [u8] = if x is .Text | .JsonText { row.payload } else { q.lits.view_of() }
             let mark: u64 = tmp.len()
             j_fast_compact_push(src[(off.to_u64() + start)..(off.to_u64() + end)], mut tmp)?
             let out_len: u32 = (tmp.len() - mark).to_u32()
-            .Some(if as_json { Val.JsonText { off: mark.to_u32(), len: out_len } } else { Val.AggText { off: mark.to_u32(), len: out_len } })
+            .Some(if as_json { Val.AggJsonText { off: mark.to_u32(), len: out_len } } else { Val.AggText { off: mark.to_u32(), len: out_len } })
         }
-        .AggText { off, .. } | .JsonText { off, .. } => {
+        .AggText { off, .. } | .AggJsonText { off, .. } => {
             if len > MAX_BUFFERED_RECORD { return .None }
             let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
             j_fast_compact_push(tmp.view_range(off.to_u64() + start, off.to_u64() + end), mut scratch)?
@@ -503,7 +505,7 @@ priv fn j_fast_parse_int(b: [u8]) -> Val {
     j_parse_number_val(b)
 }
 
-/// Mode: 0 = `->` (raw JSON), 1 = `json_extract` (SQL scalar, JsonText container), 2 = `->>` (plain SQL).
+/// Mode: 0 = `->` (raw JSON), 1 = `json_extract` (SQL scalar, JSON-subtype container), 2 = `->>` (plain SQL).
 priv fn j_fast_decode(x: Val, m: JFastMatch, row: RowView, q: Query, mode: u8, mut tmp: std.bytes.Bytes) -> Option<Val> fails { Error } {
     if m.kind == J_TOK_NONE { return .Some(Val.Null) }
     let start: u64 = m.start.to_u64()
@@ -581,8 +583,8 @@ priv fn j_try_fast_extract(q: Query, row: RowView, x: Val, args: [ExprId], mut t
     }
     if npaths > J_FAST_MAX_PATHS { return .None }
     let base: u64 = match x {
-        .Text { off, .. } => off.to_u64(),
-        .LitText { off, .. } => off.to_u64(),
+        .Text { off, .. } | .JsonText { off, .. } |
+        .LitText { off, .. } | .LitJsonText { off, .. } => off.to_u64(),
         _ => return .None,
     }
     let pvals: [Val; 8] = [Val.Null; 8]
@@ -610,7 +612,7 @@ priv fn j_try_fast_extract(q: Query, row: RowView, x: Val, args: [ExprId], mut t
         }
         matches[k] = m
     }
-    let from_row: bool = x is .Text { .. }
+    let from_row: bool = x is .Text | .JsonText
     let mark: u64 = tmp.len()
     let total: u64 = 2
     for k in 0..npaths {
@@ -635,7 +637,7 @@ priv fn j_try_fast_extract(q: Query, row: RowView, x: Val, args: [ExprId], mut t
         }
     }
     tmp.push_byte(']')
-    .Some(Val.JsonText { off: mark.to_u32(), len: (tmp.len() - mark).to_u32() })
+    .Some(Val.AggJsonText { off: mark.to_u32(), len: (tmp.len() - mark).to_u32() })
 }
 
 priv fn j_try_fast_arrow(q: Query, row: RowView, op: u8, a: Val, b: Val, mut tmp: std.bytes.Bytes) -> Option<Val> fails { Error } {

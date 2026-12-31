@@ -283,28 +283,6 @@ priv fn number_slots_with_key(text: [u8], hash_key: std.crypto.SipKey) -> SlotPl
     plan
 }
 
-/// Delegates with the all-zero `default_hash_key()` for test callers; production callers use `number_slots_with_key`.
-priv fn number_slots(text: [u8]) -> SlotPlan fails { Error } {
-    number_slots_with_key(text, default_hash_key())?
-}
-
-/// [[number_slots]] over tokens a statement scan already lexed.
-priv fn slots_from_tokens_with_key(b: [u8], toks: [Token], hash_key: std.crypto.SipKey) -> SlotPlan fails { Error } {
-    let plan = SlotPlan { count: 0, uses: [] }
-    let idx = named_index_with_key(hash_key)
-    let skip_until = 0u64
-    for t in toks {
-        if t.off < skip_until { continue }
-        if is_param_sigil(b, t) { skip_until = scan_slot_number(b, t, mut plan, mut idx)? }
-    }
-    plan
-}
-
-/// Delegates with the all-zero `default_hash_key()` for test callers; production callers use `slots_from_tokens_with_key`.
-priv fn slots_from_tokens(b: [u8], toks: [Token]) -> SlotPlan fails { Error } {
-    slots_from_tokens_with_key(b, toks, default_hash_key())?
-}
-
 /// A parser either reads legacy numbered arguments or emits typed operands
 /// into an immutable plan. An absent base is persisted SQL (no bind slots).
 @derive(Copy)
@@ -439,7 +417,7 @@ priv fn resolve_operands_unfolded(mut q: Query, values: [OwnedVal]) fails { Erro
         q.exprs[site.node.raw].kind = .Lit(v)
     }
     if q.bounds.len() > 0 {
-        apply_limit_plan(mut q, q.bounds[0], values)?
+        apply_limit_plan(mut q, q.bounds[0], values, q.sql)?
     }
 }
 
@@ -449,7 +427,43 @@ priv fn resolve_operands_unfolded(mut q: Query, values: [OwnedVal]) fails { Erro
 /// parse-time folding; cached arenas must call `resolve_operands_unfolded`.
 priv fn resolve_operands(mut q: Query, values: [OwnedVal]) fails { Error } {
     resolve_operands_unfolded(mut q, values)?
+    q.bounds.clear()
     fold_neg_int_lits(mut q)
+}
+
+priv fn resolve_operands_keep_bounds(mut q: Query, values: [OwnedVal]) fails { Error } {
+    let saved = std.mem.replace(mut q.bounds, [])
+    resolve_operands(mut q, values)?
+    q.bounds = move saved
+}
+
+/// Resolve a one-shot nested query's operands against `env.sql`, leaving
+/// `random()`/`randomblob()` `LIMIT`/`OFFSET` bounds unevaluated while
+/// `env.describe_only` is active so describe probes never draw from the RNG.
+priv fn resolve_scoped_operands(mut q: Query, values: [OwnedVal], mut env: Scope) fails { Error } {
+    q.sql = env.sql
+    let has_rand = q.bounds.len() > 0 && limit_plan_has_random(q.bounds[0])
+    if has_rand && env.describe_only {
+        resolve_operands_keep_bounds(mut q, values)?
+        return
+    }
+    resolve_operands(mut q, values)?
+    if has_rand { env.used_nondet = true }
+}
+
+/// Evaluate deferred `LIMIT`/`OFFSET` bounds once execution is committed,
+/// skipping describe probes and untrusted-view queries pending `run_query`.
+priv fn eval_scoped_bounds(mut q: Query, values: [OwnedVal], mut env: Scope) fails { Error } {
+    if q.bounds.len() == 0 || env.describe_only || env.pass is .Describe { return }
+    if env.schema_trust is .Untrusted && view_trust_gated(env.trust_check, env.view_stack.len()) &&
+        query_has_untrusted(q) { return }
+    let has_rand = limit_plan_has_random(q.bounds[0])
+    let vals: [OwnedVal] = if values.len > 0 { values }
+        else if env.view_stack.len() > 0 { [] }
+        else { env.params }
+    apply_limit_plan(mut q, q.bounds[0], vals, env.sql)?
+    q.bounds.clear()
+    if has_rand { env.used_nondet = true }
 }
 
 /// LIMIT has a constant-expression scope of its own. Retain just the
@@ -460,8 +474,9 @@ priv struct LimitTerm {
 }
 struct LimitPlan { first: LimitTerm, second: Option<LimitTerm>, swap: bool }
 
-priv fn limit_eval_val(term: LimitTerm, values: [OwnedVal]) -> LimitVal fails { Error } {
+priv fn limit_eval_val(term: LimitTerm, values: [OwnedVal], sql: SqlState) -> LimitVal fails { Error } {
     let lq = empty_query()
+    lq.sql = sql
     lq.exprs = term.exprs.clone()
     lq.args = term.args.clone()
     lq.lits = term.literals.clone()
@@ -469,11 +484,11 @@ priv fn limit_eval_val(term: LimitTerm, values: [OwnedVal]) -> LimitVal fails { 
     lq.operands = term.sites.clone()
     resolve_operands(mut lq, values)?
     let tmp = std.bytes.Bytes.new()
-    eval_limit_val(lq, TableRef { cols: [], root: 0, rowid_alias: .None }, term.root, term.at, mut tmp)?
+    eval_limit_val(lq, TableRef { cols: [], root: 0, rowid_alias: .None }, term.root, term.at, sql, mut tmp)?
 }
 
-priv fn limit_value(term: LimitTerm, values: [OwnedVal]) -> i64 fails { Error } {
-    match limit_eval_val(term, values)? {
+priv fn limit_value(term: LimitTerm, values: [OwnedVal], sql: SqlState) -> i64 fails { Error } {
+    match limit_eval_val(term, values, sql)? {
         .Int(i) => i,
         .NonInt(at) | .NegZero(at) => fail Error.Sql { at },
     }
@@ -495,20 +510,26 @@ priv enum ReadPass { Direct, Describe([SlotUse]), Execute([ReadFragment]) }
 priv fn child_query(mut env: Scope, sql: str, base: Option<u64>) -> Query fails { Error } {
     let defer_untrusted = env.schema_trust is .Untrusted && view_trust_gated(env.trust_check, env.view_stack.len())
     match env.pass {
-        .Direct => if env.view_stack.len() > 0 {
-            if defer_untrusted {
-                // Defer untrusted LIMIT/OFFSET evaluation until run_query checks
-                // q.has_untrusted and sets env.trust_rejected.
-                let q = parse_read(sql, [], .Some(SlotSource { uses: [], base: .None }))?
-                if q.bounds.len() > 0 && !q.has_untrusted {
-                    apply_limit_plan(mut q, q.bounds[0], [])?
-                    q.bounds.clear()
+        .Direct => {
+            let q = if env.view_stack.len() > 0 {
+                if defer_untrusted {
+                    // Defer untrusted LIMIT/OFFSET evaluation until run_query checks
+                    // q.has_untrusted and sets env.trust_rejected.
+                    parse_read(sql, [], .Some(SlotSource { uses: [], base: .None }))?
+                } else {
+                    parse_bound(sql, [])?
                 }
-                q
-            } else {
-                parse_bound(sql, [])?
+            } else { parse_bound(sql, env.params)? }
+            if q.bounds.len() > 0 && !(defer_untrusted && query_has_untrusted(q)) {
+                let has_rand = limit_plan_has_random(q.bounds[0])
+                if !(has_rand && env.describe_only) {
+                    apply_limit_plan(mut q, q.bounds[0], [], env.sql)?
+                    q.bounds.clear()
+                    if has_rand { env.used_nondet = true }
+                }
             }
-        } else { parse_bound(sql, env.params)? },
+            q
+        }
         .Describe(uses) => {
             // A referenced view is a different definition (base=None).
             // Bind it normally but do not attribute its tokens to this view.
@@ -527,8 +548,8 @@ priv fn child_query(mut env: Scope, sql: str, base: Option<u64>) -> Query fails 
             for fragment in fragments {
                 if fragment.base == base && fragment.sql == sql {
                     let q = fragment.query.clone()
-                    if !(defer_untrusted && q.has_untrusted) {
-                        resolve_operands(mut q, env.params)?
+                    if !(defer_untrusted && query_has_untrusted(q)) {
+                        resolve_scoped_operands(mut q, env.params, mut env)?
                     }
                     return q
                 }

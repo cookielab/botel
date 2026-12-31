@@ -4,12 +4,6 @@ namespace bsqlite;
 // Every test here pins a fail-first fix: before the hardening these inputs hung,
 // recursed without end, allocated from an untrusted size, or read out of bounds.
 
-priv fn h_fixture(b: [u8]) -> Vec<u8> {
-    let v: Vec<u8> = []
-    v.push_bytes(b)
-    v
-}
-
 priv fn h_is_corrupt(e: Error) -> bool {
     match e {
         .Corrupt => true
@@ -22,18 +16,6 @@ priv fn h_is_invalid_header(e: Error) -> bool {
         .InvalidHeader => true
         _ => false
     }
-}
-
-priv fn h_put_be16(mut v: Vec<u8>, at: u64, n: u16) {
-    v[at] = (n >> 8).to_u8()
-    v[at + 1] = n.to_u8()
-}
-
-priv fn h_put_be32(mut v: Vec<u8>, at: u64, n: u32) {
-    v[at] = (n >> 24).to_u8()
-    v[at + 1] = (n >> 16).to_u8()
-    v[at + 2] = (n >> 8).to_u8()
-    v[at + 3] = n.to_u8()
 }
 
 priv fn h_run(db: str, sql: str) -> str needs { std.sys.Fs } fails { Error } {
@@ -70,28 +52,28 @@ priv fn h_wal_frame(mut w: Vec<u8>, pgno: u32, dbsize: u32, page: [u8], salt1: u
     w.push_bytes(fhv)
     let (n1, n2) = wal_cksum(fhv[0..8], c1, c2, false)
     let (f1, f2) = wal_cksum(page, n1, n2, false)
-    h_put_be32(mut w, start + 16, f1)
-    h_put_be32(mut w, start + 20, f2)
+    w.put_u32_be(start + 16, f1)
+    w.put_u32_be(start + 20, f2)
     w.push_bytes(page)
     (f1, f2)
 }
 
 test "a b-tree page that points at itself fails Corrupt, not hang" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/loop.db", h_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/loop.db", fixture(FIXTURE_BASIC))?
         let p: Pager = Pager.open("/loop.db")?
         let s: Schema = load_schema(mut p)?
         let ti: u64 = match s.table_index("t") { .Some(v) => v, .None => fail Error.NotFound }
         let root: u32 = s.tables[ti].root
         Pager.close(move p)
-        let v: Vec<u8> = h_fixture(FIXTURE_BASIC)
+        let v: Vec<u8> = fixture(FIXTURE_BASIC)
         let base: u64 = (root.to_u64() - 1) * 512
         // interior table page whose only child is itself
         v[base] = PAGE_INTERIOR_TABLE
-        h_put_be16(mut v, base + 3, 1)
-        h_put_be32(mut v, base + 8, root)
-        h_put_be16(mut v, base + 12, 20)
-        h_put_be32(mut v, base + 20, root)
+        v.put_u16_be(base + 3, 1)
+        v.put_u32_be(base + 8, root)
+        v.put_u16_be(base + 12, 20)
+        v.put_u32_be(base + 20, root)
         v[base + 24] = 0
         std.sys.Fs.write("/loop.db", v)?
         let scan: bool = try { let _ = h_run("/loop.db", "SELECT a FROM t")?; false } catch { e => h_is_corrupt(e) }
@@ -103,10 +85,10 @@ test "a b-tree page that points at itself fails Corrupt, not hang" {
 
 test "a leaf cell claiming an 8 KiB payload is refused, not allocated" {
     provide { std.sys.MemFs } {
-        let probe: Vec<u8> = h_fixture(FIXTURE_BASIC)
+        let probe: Vec<u8> = fixture(FIXTURE_BASIC)
         let pv: [u8] = probe.view_of()
         let off: u64 = be16(pv, 512 + 8)?.to_u64()
-        let v: Vec<u8> = h_fixture(FIXTURE_BASIC)
+        let v: Vec<u8> = fixture(FIXTURE_BASIC)
         // a 2-byte varint of 8191 as the payload length: more than every page holds
         v[512 + off] = 0xbf
         v[512 + off + 1] = 0x7f
@@ -117,7 +99,7 @@ test "a leaf cell claiming an 8 KiB payload is refused, not allocated" {
 }
 
 test "a header with fewer than 480 usable bytes is refused" {
-    let v: Vec<u8> = h_fixture(FIXTURE_BASIC)
+    let v: Vec<u8> = fixture(FIXTURE_BASIC)
     v.truncate(512)
     v[20] = 200
     let bad: bool = try { let _ = parse_header(v.view_of())?; false } catch { e => h_is_invalid_header(e) }
@@ -126,12 +108,12 @@ test "a header with fewer than 480 usable bytes is refused" {
 
 test "a trusted size past EOF fails; a stale page count falls back to file size" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/big.db", h_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/big.db", fixture(FIXTURE_BASIC))?
         // a valid WAL header: the old pager sized its frame map from this page count
         let w: Vec<u8> = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 512, 0x1234_5678, 0x0bad_f00d)
         std.sys.Fs.write("/big.db-wal", w)?
-        let raw: Vec<u8> = h_fixture(FIXTURE_BASIC)
-        h_put_be32(mut raw, 28, 0x7fff_ffff)
+        let raw: Vec<u8> = fixture(FIXTURE_BASIC)
+        raw.put_u32_be(28, 0x7fff_ffff)
         std.sys.Fs.write("/big.db", raw)?
         let bad: bool = try {
             let p: Pager = Pager.open("/big.db")?
@@ -151,7 +133,7 @@ test "a trusted size past EOF fails; a stale page count falls back to file size"
 
 test "a WAL whose page size differs from the database is refused" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/m.db", h_fixture(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/m.db", fixture(FIXTURE_WAL_DB))?
         let page: Vec<u8> = h_zero_page(512, 0)
         let w: Vec<u8> = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 512, 7, 9)
         let _ = h_wal_frame(mut w, 1, 2, page.view_of(), 7, 9, be32(w.view_of(), 24)?, be32(w.view_of(), 28)?)
@@ -163,7 +145,7 @@ test "a WAL whose page size differs from the database is refused" {
 
 test "a WAL that grows the database by two pages reads them cleanly" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/g.db", h_fixture(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/g.db", fixture(FIXTURE_WAL_DB))?
         let ps: u64 = 4096
         let salt1: u32 = 0x00c0_ffee
         let salt2: u32 = 0x0000_5eed
@@ -179,7 +161,7 @@ test "a WAL that grows the database by two pages reads them cleanly" {
         // without changing that header would make pages 3 and 4 disappear.
         assert try { let p = Pager.open("/g.db")?; Pager.close(move p); false } catch { e => e is .Truncated }
         // An outdated counter instead defers to the committed size.
-        let main = h_fixture(FIXTURE_WAL_DB)
+        let main = fixture(FIXTURE_WAL_DB)
         main[92] = main[92] ^ 1
         std.sys.Fs.write("/g.db", main)?
         let p: Pager = Pager.open("/g.db")?
@@ -203,7 +185,7 @@ test "a WAL that grows the database by two pages reads them cleanly" {
 
 priv fn h_sql(q: str) -> str fails { Error, std.sys.IoError } {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/s.db", h_fixture(FIXTURE_SQL))?
+        std.sys.Fs.write("/s.db", fixture(FIXTURE_SQL))?
         let got: str = h_run("/s.db", q)?
         got
     }

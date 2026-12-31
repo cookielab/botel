@@ -981,7 +981,7 @@ test "slab_check_remove_known matches uncached and keeps every 16-lane hint on a
     assert (try slab_check_remove_known(bad.view_of(), pg(3), g5, sp, bn, 0, 200, 12, 180u32, [], mut lnk)) is .Err(.Corrupt)
 }
 
-test "fast_delete inline class-count decrement matches slow path across widths, NULLs, and fallbacks" {
+test "fast_delete matches slow path across widths, NULLs, savepoints, and leaf-cache updates" {
     provide { std.sys.MemFs } {
         let fast = w8_open("/fd_del_cls_fast.db", true)?
         defer Database.close(move fast)
@@ -1008,38 +1008,8 @@ test "fast_delete inline class-count decrement matches slow path across widths, 
             w8_exec_args(mut slow, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(id)])?
         }
         assert w8_evidence_eq(fast.session.facts, slow.session.facts)
-        let saw_ready = match fast.session.facts.current {
-            .Active(cs) => {
-                let base = fast.session.facts.committed.view_of()
-                for c in cs.view_of() {
-                    if class_entry_kind(base, c.state) is .Ready { break true }
-                } else { false }
-            }
-            _ => false,
-        }
-        assert saw_ready
-        // Directly verify fd_delete_class_slots accepts a valid 4-field 1-byte-header record
-        // and falls back (-1) on missing tracked .Ready trailing fields, reserved tags,
-        // >8 fields, and non-integer values in a tracked column.
-        if fast.session.catalog is .Some(cat) {
-            let tid = TableId { raw: 0 }
-            let tbl = cat.schema.tables[0]
-            let pri = cat.trees[cat.tables[0].primary.raw]
-            let slots: [u32; 8] = [0u32; 8]
-            let ok_rec: [u8; 5] = [5u8, 0u8, 9u8, 8u8, 0u8]
-            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, ok_rec, mut slots) == 2i32
-            assert (slots[0] & 0xFFFFu32) == 1u32 && (slots[1] & 0xFFFFu32) == 0u32
-            let short_rec: [u8; 3] = [3u8, 0u8, 9u8]
-            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, short_rec, mut slots) == -1i32
-            let res_rec: [u8; 5] = [5u8, 0u8, 10u8, 8u8, 0u8]
-            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, res_rec, mut slots) == -1i32
-            let wide_rec: [u8; 10] = [10u8, 0u8, 8u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, wide_rec, mut slots) == -1i32
-            let text_rec: [u8; 7] = [5u8, 0u8, 17u8, 8u8, 0u8, 104u8, 105u8]
-            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, text_rec, mut slots) == -1i32
-        } else {
-            assert false
-        }
+        // Unindexed tables carry no class histograms on either path.
+        assert fast.session.facts.committed.len() == 0
         // Verify equal-size in-place UPDATE (int32 -> int32) on a live cached leaf retains
         // known_free while clearing LC_HAS_FB.
         let leaf_idx = LC_SLOTS

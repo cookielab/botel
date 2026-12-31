@@ -406,22 +406,9 @@ priv fn bound_col_safe(table: Table, ci: u32) -> bool {
     ci == ROWID_COL || (ci.to_u64() < table.cols.len() && !(table.cols[ci].coll is .Unknown))
 }
 
-priv fn scan_args_safe(
-    s: Schema, env: Scope, q: Query, first: u32, count: u32,
-    mode: ScanMode, depth: u32, mut st: CollectState,
-) -> bool {
-    let base = first.to_u64()
-    let n = count.to_u64()
-    if !expr_args_in_bounds(q.args.len(), base, n) { return false }
-    for k in 0..n {
-        if !scan_conj_safe(s, env, q, q.args[base + k], mode, depth, mut st) { return false }
-    }
-    true
-}
-
 /// Single-pass, budgeted check that an expression `e` cannot raise a runtime
-/// error on its own. Reuses `lit_node_may_fail` and
-/// `expr_op_is_infallible(..., .Coalesce)` (`coalesce`/`ifnull` only evaluates
+/// error on its own. Reuses `expr_op_is_infallible(..., .Coalesce)`
+/// (`coalesce`/`ifnull` only evaluates
 /// its arguments and returns the first non-NULL) and
 /// conservatively rejects all subquery-bearing nodes via `PUSH_SUB_HINTS` and
 /// binary-searched `find_sub_by_target`. Under `.Collect(tg)`, references to
@@ -437,44 +424,32 @@ priv fn scan_conj_safe(
     let node = q.exprs[e.raw]
     if (node.hint & PUSH_SUB_HINTS) != 0 || node.collate is .Some(.Unknown) { return false }
     if find_sub_by_target(q, e) is .Some { return false }
-    let next = depth + 1
     match node.kind {
-        .Lit(v) => !lit_node_may_fail(node.json_lit, v),
-        .Truth(_) | .Rowid => true,
-        .Name(span) => match mode {
+        .Lit(_) | .Truth(_) | .Rowid => return true,
+        .Name(span) => return match mode {
             .Unbound => scan_name_safe(s, env, q, node, span, .None, mut st),
             .Collect(tg) => scan_name_safe(s, env, q, node, span, .Some(tg), mut st),
             .BoundBase(_) => false,
         },
-        .Col(ci) => match mode {
+        .Col(ci) => return match mode {
             .BoundBase(ti) => !node.from_outer && bound_col_safe(s.tables[ti], ci),
             _ => false,
         },
-        .CmpCol(x) => match mode {
+        .CmpCol(x) => return match mode {
             .BoundBase(ti) => !(x.coll is .Unknown) && bound_col_safe(s.tables[ti], x.col),
             _ => false,
         },
-        _ if !expr_op_is_infallible(node.kind, .Coalesce) => false,
-        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) =>
-            scan_conj_safe(s, env, q, x, mode, next, mut st),
-        .IsNull(x) => scan_conj_safe(s, env, q, x.operand, mode, next, mut st),
-        .And(a, b) | .Or(a, b) =>
-            scan_conj_safe(s, env, q, a, mode, next, mut st) &&
-            scan_conj_safe(s, env, q, b, mode, next, mut st),
-        .Bin(x) =>
-            scan_conj_safe(s, env, q, x.lhs, mode, next, mut st) &&
-            scan_conj_safe(s, env, q, x.rhs, mode, next, mut st),
-        .Between(x) =>
-            scan_conj_safe(s, env, q, x.operand, mode, next, mut st) &&
-            scan_conj_safe(s, env, q, x.lo, mode, next, mut st) &&
-            scan_conj_safe(s, env, q, x.hi, mode, next, mut st),
-        .InList(x) =>
-            scan_conj_safe(s, env, q, x.operand, mode, next, mut st) &&
-            scan_args_safe(s, env, q, x.first, x.count, mode, next, mut st),
-        .Call(c) =>
-            scan_args_safe(s, env, q, c.first, c.count, mode, next, mut st),
-        _ => false,
+        _ if !expr_op_is_infallible(node.kind, .Coalesce) => return false,
+        _ => (),
     }
+    let .Some(ch) = expr_std_children(node.kind) else { return false }
+    if !expr_children_in_bounds(ch, q.args.len()) { return false }
+    let next = depth + 1
+    let args = q.args.view_of()
+    for i in 0..expr_children_len(ch) {
+        if !scan_conj_safe(s, env, q, expr_child_at(ch, args, i), mode, next, mut st) { return false }
+    }
+    true
 }
 
 priv fn push_eq_conjunct(q: Query, node: ExprNode, tg: GuardTarget, mut st: CollectState) {
@@ -760,18 +735,6 @@ priv fn col_is_unpinned(tref: TableRef, ci: u32, blocked: [bool]) -> bool {
     ci != ROWID_COL && ci.to_u64() < blocked.len() && !blocked[ci] && fast_col_safe(tref, ci)
 }
 
-priv fn args_have_unpinned_col(
-    q: Query, tref: TableRef, first: u32, count: u32, blocked: [bool], depth: u32, mut budget: u64,
-) -> bool {
-    let base = first.to_u64()
-    let n = count.to_u64()
-    if !expr_args_in_bounds(q.args.len(), base, n) { return false }
-    for k in 0..n {
-        if expr_has_unpinned_col(q, tref, q.args[base + k], blocked, depth, mut budget) { return true }
-    }
-    false
-}
-
 /// True when `e` reduces (through `.Alias` and unary `+`/`-`) to a column,
 /// `rowid`, or literal, or hits a depth/bounds/budget limit. SQLite's
 /// `sqlite3ExprCanBeNull` strips unary `+`/`-` and folds `e IS [NOT] NULL` to
@@ -821,40 +784,28 @@ priv fn expr_has_unpinned_col(
     if (node.hint & PUSH_SUB_HINTS) != 0 || find_sub_by_target(q, e) is .Some { return false }
     let next = depth + 1
     match node.kind {
-        .Col(ci) => !node.from_outer && col_is_unpinned(tref, ci, blocked),
-        .CmpCol(x) => col_is_unpinned(tref, x.col, blocked),
-        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) =>
-            expr_has_unpinned_col(q, tref, x, blocked, next, mut budget),
-        .IsNull(x) =>
-            !is_foldable_null_operand(q, x.operand, next, mut budget) &&
+        .Col(ci) => return !node.from_outer && col_is_unpinned(tref, ci, blocked),
+        .CmpCol(x) => return col_is_unpinned(tref, x.col, blocked),
+        .IsNull(x) => return !is_foldable_null_operand(q, x.operand, next, mut budget) &&
             expr_has_unpinned_col(q, tref, x.operand, blocked, next, mut budget),
-        .And(a, b) | .Or(a, b) =>
-            expr_has_unpinned_col(q, tref, a, blocked, next, mut budget) &&
+        .And(a, b) | .Or(a, b) => return expr_has_unpinned_col(q, tref, a, blocked, next, mut budget) &&
             expr_has_unpinned_col(q, tref, b, blocked, next, mut budget),
-        .Bin(x) => {
-            if (x.op == CMP_IS || x.op == CMP_IS_NOT) && is_null_rhs(q, x.rhs, next, mut budget) {
+        .Bin(x) if x.op == CMP_IS || x.op == CMP_IS_NOT => {
+            if is_null_rhs(q, x.rhs, next, mut budget) {
                 return !is_foldable_null_operand(q, x.lhs, next, mut budget) &&
                     expr_has_unpinned_col(q, tref, x.lhs, blocked, next, mut budget)
             }
-            expr_has_unpinned_col(q, tref, x.lhs, blocked, next, mut budget) ||
-                expr_has_unpinned_col(q, tref, x.rhs, blocked, next, mut budget)
         }
-        .Between(x) =>
-            expr_has_unpinned_col(q, tref, x.operand, blocked, next, mut budget) ||
-            expr_has_unpinned_col(q, tref, x.lo, blocked, next, mut budget) ||
-            expr_has_unpinned_col(q, tref, x.hi, blocked, next, mut budget),
-        .Like(x) =>
-            expr_has_unpinned_col(q, tref, x.operand, blocked, next, mut budget) ||
-            expr_has_unpinned_col(q, tref, x.pattern, blocked, next, mut budget) ||
-            (x.escape is .Some(es) && expr_has_unpinned_col(q, tref, es, blocked, next, mut budget)),
-        .InList(x) => {
-            if x.count == 0 { return false }
-            expr_has_unpinned_col(q, tref, x.operand, blocked, next, mut budget) ||
-                args_have_unpinned_col(q, tref, x.first, x.count, blocked, next, mut budget)
-        }
-        .Call(c) => args_have_unpinned_col(q, tref, c.first, c.count, blocked, next, mut budget),
-        _ => false,
+        .InList(x) if x.count == 0 => return false,
+        _ => (),
     }
+    let .Some(ch) = expr_std_children(node.kind) else { return false }
+    if !expr_children_in_bounds(ch, q.args.len()) { return false }
+    let args = q.args.view_of()
+    for i in 0..expr_children_len(ch) {
+        if expr_has_unpinned_col(q, tref, expr_child_at(ch, args, i), blocked, next, mut budget) { return true }
+    }
+    false
 }
 
 priv fn build_arm_seek_info(
@@ -912,8 +863,7 @@ priv fn classify_proj_safety(
         return .ConstFallible
     }
     match node.kind {
-        .Lit(v) => if lit_node_may_fail(node.json_lit, v) { .ConstFallible } else { .Infallible },
-        .Truth(_) | .Rowid => .Infallible,
+        .Lit(_) | .Truth(_) | .Rowid => .Infallible,
         .Col(ci) if !node.from_outer => {
             if base_tref is .Some(tref) && fast_col_safe(tref, ci) { .Infallible } else { .ConstFallible }
         }

@@ -375,6 +375,7 @@ priv fn trigger_raise(mut p: Pager, cat: Catalog, owner: Table, event: EventFram
                       step: TriggerStep, values: [OwnedVal], hash_key: std.crypto.SipKey) -> TriggerFlow needs { std.sys.Fs } fails { Error } {
     let .Some(spec) = step.action else { fail Error.Corrupt }
     let q = step.arena.clone()
+    q.sql = live_sql(p)
     resolve_operands(mut q, values)?
     if q.sources.len() != 0 {
         let env = Scope { tables: [], retained: 0, statements: 0, params: values, hash_key, pass: .Execute(step.fragments.view_of()) }
@@ -423,7 +424,7 @@ priv fn raise_message(kind: RaiseKind, move raw: OwnedVal) -> TriggerFlow {
 
 priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Table, event: EventFrame,
                 step: TriggerStep, values: [OwnedVal],
-                facts: Evidence, mut budget: CallBudget) -> TriggerCursor needs { std.sys.Fs } fails { Error } {
+                mut facts: Evidence, mut tmp: TreeWork, mut budget: CallBudget) -> TriggerCursor needs { std.sys.Fs } fails { Error } {
     let floor = p.work.spool_top
     let e = exec_scratch()
     e.hash_key = cache.hash_key
@@ -433,7 +434,7 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
         if step.arena.subqueries.len() != 0 {
             let q = step.arena.clone()
             if q.bounds.len() > 0 {
-                apply_limit_plan(mut q, q.bounds[0], values)?
+                apply_limit_plan(mut q, q.bounds[0], values, live_sql(p))?
                 q.bounds = []
             }
             if q.bad_limit is .Some(at) { fail Error.Sql { at } }
@@ -473,7 +474,7 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
             .Virtual(id) => virtual_targets(mut p, cat, id, q, mut rows)?,
             .Table(ti) => {
                 let w = statement_work()
-                let _ = mu_select(mut p, cat, ti, q, facts, mut e, mut w)?
+                let _ = mu_select_for_modify(mut p, cat, ti, q, mut facts, mut e, mut w, mut tmp)?
                 rows = move w.targets
             }
         }
@@ -644,8 +645,8 @@ priv fn leave_trigger(mut p: Pager, mut stack: TriggerStack, mut frame: EventRes
 
 /// Peer order is newest-first. With recursion disabled it is the same
 /// program on the active path which is suppressed, not all nested calls.
-priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, facts: Evidence, mut frame: EventResume,
-                at: FireAt, mut stack: TriggerStack, mut work: StatementWork) -> TriggerStepFlow needs { std.sys.Fs } fails { Error } {
+priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, mut facts: Evidence, mut frame: EventResume,
+                at: FireAt, mut stack: TriggerStack, mut work: StatementWork, mut tmp: TreeWork) -> TriggerStepFlow needs { std.sys.Fs } fails { Error } {
     if frame.event.silent { return .Complete }
     let .Some(objects) = cat.objects else { fail Error.Corrupt }
     let ntrig = objects.triggers.len()
@@ -731,7 +732,7 @@ priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, facts: Eviden
         frame.cursor = .None
         let cursor = match move current {
             .Some(existing) => move existing,
-            .None => open_command(mut p, cat, state.cache, owner, frame.event, step, values.view_of(), facts, mut stack.budget)?,
+            .None => open_command(mut p, cat, state.cache, owner, frame.event, step, values.view_of(), mut facts, mut tmp, mut stack.budget)?,
         }
         let child = command_row(mut p, cat, state.cache, owner, frame.event, step,
             values.view_of(), id, mut cursor, mut stack.budget)?

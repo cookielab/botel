@@ -120,3 +120,377 @@ test "insert select: script predicate scratch isolation and combined row budget"
         assert !db.is_poisoned()
     }
 }
+
+test "insert select: non-ascending and overflow rows skip repeated right-edge opens" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE src(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = db.exec("BEGIN")?
+        for i in 1..101 {
+            let n = i.to_i64()
+            let _ = db.exec_params("INSERT INTO src VALUES(?1, ?2)", [.Int(n), .Int(n * 2)])?
+        }
+        let _ = db.exec("COMMIT")?
+
+        // Seed a multi-page target whose rightmost leaf holds keys >= 10000, and
+        // measure pager.requests for descending, below-max backfill, and duplicate
+        // OR IGNORE batches (each would otherwise reopen tr_right per row).
+        let _ = db.exec("CREATE TABLE dst(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = db.exec("CREATE TABLE ctrl(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = db.exec("BEGIN")?
+        for i in 0..400 {
+            let n = 10000 + i.to_i64()
+            let _ = db.exec_params("INSERT INTO dst VALUES(?1, ?2)", [.Int(n), .Int(n)])?
+            let _ = db.exec_params("INSERT INTO ctrl VALUES(?1, ?2)", [.Int(n), .Int(n)])?
+        }
+        let _ = db.exec("COMMIT")?
+
+        // Compare against 100 single-row INSERTs (which never open tr_right).
+        let _ = db.exec("BEGIN")?
+        let r0 = db.session.pager.requests
+        let _ = db.exec("INSERT INTO dst SELECT id, v FROM src ORDER BY id DESC")?
+        let desc_reqs = db.session.pager.requests - r0
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM dst")? == 500
+
+        let _ = db.exec("BEGIN")?
+        let c0 = db.session.pager.requests
+        for i in 0..100 {
+            let n = 100 - i.to_i64()
+            let _ = db.exec_params("INSERT INTO ctrl VALUES(?1, ?2)", [.Int(n), .Int(n * 2)])?
+        }
+        let ctrl_reqs = db.session.pager.requests - c0
+        let _ = db.exec("COMMIT")?
+        // Reopening tr_right on a 2-level tree adds >= 4 requests per row (~400+).
+        assert desc_reqs <= ctrl_reqs + 16
+
+        // Below-max ascending backfill opens tr_right at most once to learn max >= 10399.
+        let _ = db.exec("BEGIN")?
+        let b0 = db.session.pager.requests
+        let _ = db.exec("INSERT INTO dst SELECT id + 200, v FROM src ORDER BY id ASC")?
+        let back_reqs = db.session.pager.requests - b0
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM dst")? == 600
+        assert back_reqs <= ctrl_reqs + 32
+
+        // Duplicate OR IGNORE after one accepted high row skips tr_right for all 100 dupes.
+        let _ = db.exec("BEGIN")?
+        let d0 = db.session.pager.requests
+        let _ = db.exec("INSERT OR IGNORE INTO dst SELECT 20000, 0 UNION ALL SELECT id, v FROM src")?
+        let dup_reqs = db.session.pager.requests - d0
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM dst")? == 601
+        assert dup_reqs < 300
+
+        // Multi-row overflow (explicit and automatic rowids) skips repeated tr_right opens,
+        // and trailing local ascending rows resume right-edge buffering.
+        let _ = db.exec("CREATE TABLE osrc(id INTEGER PRIMARY KEY)")?
+        let _ = db.exec("INSERT INTO osrc SELECT id FROM src WHERE id <= 20")?
+        let _ = db.exec("CREATE TABLE ov_exp(id INTEGER PRIMARY KEY, body BLOB)")?
+        let _ = db.exec("CREATE TABLE ov_ctrl(id INTEGER PRIMARY KEY, body BLOB)")?
+        let _ = db.exec("BEGIN")?
+        let oe0 = db.session.pager.requests
+        let _ = db.exec("INSERT INTO ov_exp SELECT id, zeroblob(5000) FROM osrc")?
+        let oe_reqs = db.session.pager.requests - oe0
+        let _ = db.exec("COMMIT")?
+        let _ = db.exec("BEGIN")?
+        let oc0 = db.session.pager.requests
+        for i in 1..21 {
+            let n = i.to_i64()
+            let _ = db.exec("INSERT INTO ov_ctrl VALUES($n, zeroblob(5000))")?
+        }
+        let oc_reqs = db.session.pager.requests - oc0
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM ov_exp")? == 20
+        assert oe_reqs <= oc_reqs + 16
+
+        let _ = db.exec("CREATE TABLE ov_auto(id INTEGER PRIMARY KEY, body BLOB)")?
+        let _ = db.exec("CREATE TABLE ov_auto_ctrl(id INTEGER PRIMARY KEY, body BLOB)")?
+        let _ = db.exec("BEGIN")?
+        let oa0 = db.session.pager.requests
+        let _ = db.exec("INSERT INTO ov_auto(body) SELECT zeroblob(5000) FROM osrc")?
+        let oa_reqs = db.session.pager.requests - oa0
+        let _ = db.exec("COMMIT")?
+        let _ = db.exec("BEGIN")?
+        let oac0 = db.session.pager.requests
+        for _ in 0..20 {
+            let _ = db.exec("INSERT INTO ov_auto_ctrl(body) VALUES(zeroblob(5000))")?
+        }
+        let oac_reqs = db.session.pager.requests - oac0
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM ov_auto")? == 20
+        assert oa_reqs <= oac_reqs + 16
+
+        // Trailing local rows after an overflow pause resume right-edge buffering:
+        // 3 overflow rows trigger and hold the pause, then 97 local rows flush in
+        // only a handful of mutation bumps beyond the 3 overflow rows alone.
+        let _ = db.exec("BEGIN")?
+        let mc0 = db.session.pager.mutation.raw
+        let _ = db.exec("INSERT INTO ov_auto_ctrl(body) SELECT zeroblob(5000) FROM osrc WHERE id <= 3")?
+        let m_ov3 = db.session.pager.mutation.raw - mc0
+        let _ = db.exec("COMMIT")?
+        let _ = db.exec("BEGIN")?
+        let m0 = db.session.pager.mutation.raw
+        let _ = db.exec("INSERT INTO ov_auto(body) SELECT CASE WHEN id <= 3 THEN zeroblob(5000) ELSE x'01' END FROM src ORDER BY id ASC")?
+        let m_delta = db.session.pager.mutation.raw - m0
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM ov_auto")? == 120
+        assert m_delta <= m_ov3 + 10
+
+        // Automatic rowids past i64.MAX still pick unused rowids cleanly.
+        let _ = db.exec("CREATE TABLE hi(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = db.exec("INSERT INTO hi VALUES(9223372036854775807, 0)")?
+        let _ = db.exec("INSERT INTO hi(v) SELECT id FROM osrc WHERE id <= 5")?
+        assert connection_int(mut db, "SELECT count(*) FROM hi")? == 6
+
+        let chk = db.query("PRAGMA integrity_check")?
+        assert chk.rows.len() == 1
+        assert text_is(chk.rows[0].vals[0], b"ok")
+    }
+}
+
+test "insert select: record_fits skips encoding overflow and rejected rows into val_buf" {
+    provide { std.sys.MemFs } {
+        // Exact header-varint and empty-record boundaries.
+        assert !record_fits([], 0, [], 0)?
+        assert record_fits([], 0, [], 1)?
+        let nulls126 = Vec.filled(126, OwnedVal.Null)
+        assert record_fits(nulls126.view_of(), 0, [], 127)?
+        assert !record_fits(nulls126.view_of(), 0, [], 126)?
+        let nulls127 = Vec.filled(127, OwnedVal.Null)
+        assert !record_fits(nulls127.view_of(), 0, [], 128)?
+        assert record_fits(nulls127.view_of(), 0, [], 129)?
+
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE ov(id INTEGER PRIMARY KEY, ok INT CHECK(ok = 1), body BLOB)")?
+        let _ = db.exec("INSERT INTO ov VALUES(1, 1, x'01')")?
+        // 16 KiB is well below SS_KEEP_BYTES (1 MiB), so ss_clear_encoded keeps any
+        // capacity allocated into work.val_buf during the statement.
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec("INSERT OR IGNORE INTO ov SELECT 2, 1, x'02' UNION ALL SELECT 3, 0, zeroblob(16000) UNION ALL SELECT 4, 0, zeroblob(16000)")?
+        assert db.session.work.val_buf.bytes.cap() < 4096
+        assert connection_int(mut db, "SELECT count(*) FROM ov")? == 2
+
+        // A rejected local row on an open right edge also avoids growing work.val_buf.
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec("INSERT OR IGNORE INTO ov SELECT 5, 1, x'05' UNION ALL SELECT 6, 0, zeroblob(2000)")?
+        assert db.session.work.val_buf.bytes.cap() < 1024
+        assert connection_int(mut db, "SELECT count(*) FROM ov")? == 3
+
+        // Exact usable - 35 boundary (4096 - 35 = 4061; header = 1 + 1(NullAlias) + 1(Int 1) + 2(blob) = 5).
+        let _ = db.exec("INSERT INTO ov SELECT 7, 1, zeroblob(4056) UNION ALL SELECT 8, 1, zeroblob(4057) UNION ALL SELECT 9, 1, zeroblob(5000)")?
+        assert connection_int(mut db, "SELECT count(*) FROM ov")? == 6
+        assert connection_int(mut db, "SELECT length(body) FROM ov WHERE id = 7")? == 4056
+        assert connection_int(mut db, "SELECT length(body) FROM ov WHERE id = 8")? == 4057
+        assert connection_int(mut db, "SELECT length(body) FROM ov WHERE id = 9")? == 5000
+        // Reset cap check on a rejected row right at usable - 35 + 1 (4062 bytes).
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec("INSERT OR IGNORE INTO ov SELECT 10, 1, x'0a' UNION ALL SELECT 11, 0, zeroblob(4057)")?
+        assert db.session.work.val_buf.bytes.cap() < 1024
+        assert connection_int(mut db, "SELECT count(*) FROM ov")? == 7
+        assert !db.is_poisoned()
+    }
+}
+
+priv fn patterned_bytes(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(((i * 31u64 + seed.to_u64() + (i >> 8)) & 0xffu64).to_u8())
+    }
+    out
+}
+
+test "overflow rowid insert and update stream records without buffering work.val_buf" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE blobs(id INTEGER PRIMARY KEY, tag INT, a BLOB, r REAL, s TEXT, b BLOB, n INT)")?
+        let _ = db.exec("CREATE INDEX idx_blobs_tag ON blobs(tag)")?
+
+        // Sizes stay well below SS_KEEP_BYTES (1 MiB) so ss_clear_encoded retains any
+        // capacity allocated into work.val_buf or insert.record during the statement.
+        // Multi-column row straddling both the local prefix and overflow page boundaries.
+        let a1 = patterned_bytes(12_345, 7u8)
+        let b1 = patterned_bytes(9_876, 53u8)
+        let s1 = "straddle-text-payload-0123456789"
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        db.session.insert.record.bytes = std.bytes.Bytes.new()
+        let _ = db.exec_params(
+            "INSERT INTO blobs VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [.Int(1), .Int(100_000), .Blob(a1.clone()), .Real(3.25), OwnedVal.text(s1), .Blob(b1.clone()), .Null],
+        )?
+        // Only the small secondary index entry (tag, rowid) uses work.val_buf.
+        assert db.session.work.val_buf.bytes.cap() < 256
+        assert db.session.insert.record.bytes.cap() == 0
+
+        let got1 = db.query("SELECT id, tag, a, r, s, b, n FROM blobs WHERE id = 1")?
+        assert got1.rows.len() == 1
+        assert got1.rows[0].vals[0] is .Int(1)
+        assert got1.rows[0].vals[1] is .Int(100_000)
+        assert blob_is(got1.rows[0].vals[2], a1.view_of())
+        let .Real(r1) = got1.rows[0].vals[3] else { fail Error.Corrupt }
+        assert r1 == 3.25
+        assert text_is(got1.rows[0].vals[4], b"straddle-text-payload-0123456789")
+        assert blob_is(got1.rows[0].vals[5], b1.view_of())
+        assert got1.rows[0].vals[6] is .Null
+
+        // Indexed UPDATE exercises mu_edit on both the secondary index and primary rowid tree.
+        let a2 = patterned_bytes(18_000, 13u8)
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec_params("UPDATE blobs SET tag = 200000, a = ?1, b = x'' WHERE id = 1", [.Blob(a2.clone())])?
+        assert db.session.work.val_buf.bytes.cap() < 256
+        let got2 = db.query("SELECT tag, a, b FROM blobs WHERE tag = 200000")?
+        assert got2.rows.len() == 1
+        assert got2.rows[0].vals[0] is .Int(200_000)
+        assert blob_is(got2.rows[0].vals[1], a2.view_of())
+        assert blob_is(got2.rows[0].vals[2], b"")
+
+        // Plain unindexed table: exact usable - 35 boundary (4061), +1 (4062), 64 KiB,
+        // and exact 1-page and 2-page overflow-tail multiples (usable - 4 = 4092).
+        let _ = db.exec("CREATE TABLE plain(id INTEGER PRIMARY KEY, body BLOB)")?
+        // Header for (NullAlias, blob 58..=8185 B) is 1 + 1 + 2 = 4 bytes.
+        let exact_local = patterned_bytes(4057, 1u8)
+        let _ = db.exec_params("INSERT INTO plain VALUES(1, ?1)", [.Blob(exact_local.clone())])?
+
+        let over_one = patterned_bytes(4058, 2u8)
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        db.session.insert.record.bytes = std.bytes.Bytes.new()
+        let _ = db.exec_params("INSERT INTO plain VALUES(2, ?1)", [.Blob(over_one.clone())])?
+        assert db.session.work.val_buf.bytes.cap() == 0
+        assert db.session.insert.record.bytes.cap() == 0
+
+        // Multi-page 64 KiB blob (3-byte serial varint, 5-byte header).
+        let big = patterned_bytes(65_536, 19u8)
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        db.session.insert.record.bytes = std.bytes.Bytes.new()
+        let _ = db.exec_params("INSERT INTO plain VALUES(3, ?1)", [.Blob(big.clone())])?
+        assert db.session.work.val_buf.bytes.cap() == 0
+        assert db.session.insert.record.bytes.cap() == 0
+        let got_big = db.query("SELECT body FROM plain WHERE id = 3")?
+        assert got_big.rows.len() == 1
+        assert blob_is(got_big.rows[0].vals[0], big.view_of())
+
+        // Exact 1-page (4-byte header) and 2-page (5-byte header) overflow tails, zero slack.
+        let min_local = (4096u64 - 12u64) * 32u64 / 255u64 - 23u64
+        let tail1_total = min_local + 4092u64
+        let tail2_total = min_local + 2u64 * 4092u64
+        assert local_payload_size(.Table, tail1_total, 4096u64) == min_local
+        assert local_payload_size(.Table, tail2_total, 4096u64) == min_local
+        let tail1 = patterned_bytes(tail1_total - 4u64, 71u8)
+        let tail2 = patterned_bytes(tail2_total - 5u64, 77u8)
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec_params("INSERT INTO plain VALUES(4, ?1)", [.Blob(tail1.clone())])?
+        assert db.session.work.val_buf.bytes.cap() == 0
+        let _ = db.exec_params("INSERT INTO plain VALUES(5, ?1)", [.Blob(tail2.clone())])?
+        assert db.session.work.val_buf.bytes.cap() == 0
+
+        // UPDATE: local -> overflow, overflow -> overflow (same rowid and moved rowid),
+        // INSERT OR REPLACE, and overflow -> local. (mu_check_row borrows val_buf for
+        // its small rowid locator scratch, so cap stays <= 64 B rather than blob-sized.)
+        let upd1 = patterned_bytes(20_000, 31u8)
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec_params("UPDATE plain SET body = ?1 WHERE id = 1", [.Blob(upd1.clone())])?
+        assert db.session.work.val_buf.bytes.cap() <= 64
+
+        let upd2 = patterned_bytes(48_000, 41u8)
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec_params("UPDATE plain SET body = ?1 WHERE id = 1", [.Blob(upd2.clone())])?
+        assert db.session.work.val_buf.bytes.cap() <= 64
+
+        let upd3 = patterned_bytes(16_384, 61u8)
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec_params("UPDATE plain SET id = 10, body = ?1 WHERE id = 1", [.Blob(upd3.clone())])?
+        assert db.session.work.val_buf.bytes.cap() <= 64
+
+        let rep = patterned_bytes(32_768, 89u8)
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec_params("INSERT OR REPLACE INTO plain VALUES(2, ?1)", [.Blob(rep.clone())])?
+        assert db.session.work.val_buf.bytes.cap() <= 64
+
+        let small = patterned_bytes(12, 5u8)
+        let _ = db.exec_params("UPDATE plain SET body = ?1 WHERE id = 3", [.Blob(small.clone())])?
+
+        let rows = db.query("SELECT id, body FROM plain ORDER BY id")?
+        assert rows.rows.len() == 5
+        assert rows.rows[0].vals[0] is .Int(2)
+        assert blob_is(rows.rows[0].vals[1], rep.view_of())
+        assert rows.rows[1].vals[0] is .Int(3)
+        assert blob_is(rows.rows[1].vals[1], small.view_of())
+        assert rows.rows[2].vals[0] is .Int(4)
+        assert blob_is(rows.rows[2].vals[1], tail1.view_of())
+        assert rows.rows[3].vals[0] is .Int(5)
+        assert blob_is(rows.rows[3].vals[1], tail2.view_of())
+        assert rows.rows[4].vals[0] is .Int(10)
+        assert blob_is(rows.rows[4].vals[1], upd3.view_of())
+
+
+        // Wide row of 60 short TEXT columns (100 B each = 6,000 B body) coalesces into
+        // the 4 KiB scratch buffer instead of issuing one overflow-page patch per column.
+        let tddl = std.bytes.Bytes.with_capacity(1024u64)
+        let tins = std.bytes.Bytes.with_capacity(512u64)
+        let tvals: Vec<OwnedVal> = Vec.with_capacity(60u64)
+        tddl.push_str("CREATE TABLE wide_txt(id INTEGER PRIMARY KEY")
+        tins.push_str("INSERT INTO wide_txt VALUES(1")
+        for c in 0u64..60u64 {
+            let pnum = c + 1u64
+            tddl.push_str(", s${c} TEXT")
+            tins.push_str(", ?${pnum}")
+            tvals.push(.Text(Vec.filled(100u64, (0x41u64 + (c % 26u64)).to_u8())))
+        }
+        tddl.push_str(")")
+        tins.push_str(")")
+        let _ = db.exec(std.bytes.to_str(tddl.view_of())?)?
+        db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = db.exec("BEGIN")?
+        let mut_before = db.session.pager.mutation.raw
+        let _ = db.exec_params(std.bytes.to_str(tins.view_of())?, tvals.view_of())?
+        let mut_delta = db.session.pager.mutation.raw - mut_before
+        let _ = db.exec("COMMIT")?
+        assert db.session.work.val_buf.bytes.cap() == 0
+        // ~41 of the 60 columns land in the 4,092-byte overflow tail; uncoalesced writes
+        // would bump pager.mutation at least once per column (> 40).
+        assert mut_delta < 32
+        let tgot = db.query("SELECT s0, s25, s59 FROM wide_txt WHERE id = 1")?
+        assert tgot.rows.len() == 1
+        assert text_is(tgot.rows[0].vals[0], Vec.filled(100u64, 0x41u8).view_of())
+        assert text_is(tgot.rows[0].vals[1], Vec.filled(100u64, 0x5au8).view_of())
+        assert text_is(tgot.rows[0].vals[2], Vec.filled(100u64, (0x41u64 + (59u64 % 26u64)).to_u8()).view_of())
+
+        assert integrity_ok(mut db)?
+        assert !db.is_poisoned()
+
+        // 512-byte pages with 62 columns (> 32 heap serial-code slice): header (64 B)
+        // exceeds min_local (39 B) and spills into the first overflow page, followed by
+        // 60 coalesced 1-byte ints and a 931-byte blob filling 2 * 508 overflow bytes.
+        let small_db = Database.open_memory_rw()?
+        defer Database.close(move small_db)
+        let _ = small_db.exec("PRAGMA page_size = 512")?
+        let ddl = std.bytes.Bytes.with_capacity(1024u64)
+        let ins = std.bytes.Bytes.with_capacity(512u64)
+        ddl.push_str("CREATE TABLE wide(id INTEGER PRIMARY KEY")
+        ins.push_str("INSERT INTO wide VALUES(1")
+        for c in 0u64..60u64 {
+            let v = c + 10u64
+            ddl.push_str(", c${c} INT")
+            ins.push_str(", ${v}")
+        }
+        ddl.push_str(", body BLOB)")
+        ins.push_str(", ?1)")
+        let _ = small_db.exec(std.bytes.to_str(ddl.view_of())?)?
+        assert local_payload_size(.Table, 1055u64, 512u64) == 39u64
+        let wide_blob = patterned_bytes(931, 99u8)
+        small_db.session.work.val_buf.bytes = std.bytes.Bytes.new()
+        let _ = small_db.exec_params(std.bytes.to_str(ins.view_of())?, [.Blob(wide_blob.clone())])?
+        assert small_db.session.work.val_buf.bytes.cap() == 0
+        let wgot = small_db.query("SELECT c0, c29, c59, body FROM wide WHERE id = 1")?
+        assert wgot.rows.len() == 1
+        assert wgot.rows[0].vals[0] is .Int(10)
+        assert wgot.rows[0].vals[1] is .Int(39)
+        assert wgot.rows[0].vals[2] is .Int(69)
+        assert blob_is(wgot.rows[0].vals[3], wide_blob.view_of())
+        assert integrity_ok(mut small_db)?
+        assert !small_db.is_poisoned()
+    }
+}

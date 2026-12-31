@@ -9,13 +9,13 @@ priv fn computed(bytes: [u8], text: bool, mut tmp: std.bytes.Bytes) -> Val fails
 priv fn computed_json(bytes: [u8], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     let at: u64 = tmp.len()
     push_bounded(mut tmp, bytes)?
-    Val.JsonText { off: at.to_u32(), len: bytes.len.to_u32() }
+    Val.AggJsonText { off: at.to_u32(), len: bytes.len.to_u32() }
 }
 
 priv fn storage_name(v: Val) -> str {
     match v {
         .Null => "null", .Int => "integer", .Real => "real",
-        .Text | .LitText | .AggText | .JsonText => "text",
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText => "text",
         .Blob | .LitBlob | .AggBlob => "blob",
     }
 }
@@ -855,9 +855,9 @@ priv fn arg_text_range(x: Val, rendered: std.bytes.Bytes, start: u64, end: u64, 
     let skip = start.to_u32()
     let len = (end - start).to_u32()
     match x {
-        .Text { off, .. } | .Blob { off, .. } => .Text { off: off + skip, len },
-        .LitText { off, .. } | .LitBlob { off, .. } => .LitText { off: off + skip, len },
-        .AggText { off, .. } | .AggBlob { off, .. } | .JsonText { off, .. } => .AggText { off: off + skip, len },
+        .Text { off, .. } | .JsonText { off, .. } | .Blob { off, .. } => .Text { off: off + skip, len },
+        .LitText { off, .. } | .LitJsonText { off, .. } | .LitBlob { off, .. } => .LitText { off: off + skip, len },
+        .AggText { off, .. } | .AggJsonText { off, .. } | .AggBlob { off, .. } => .AggText { off: off + skip, len },
         .Int(_) | .Real(_) => computed(rendered.view_range(start, end), true, mut tmp)?,
         .Null => .Null,
     }

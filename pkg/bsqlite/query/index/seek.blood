@@ -256,7 +256,7 @@ priv fn seek_page_comp_int2(page: [u8], meta: u64, eq0: i64, lo_v: i64, hi_v: i6
         let SeekCell { start, hlen, rem, st } = cell
         let t0 = st
         if t0 < 1 || t0 > 9 || t0 == 7 { return pack_res(lo, hi, 4) }
-        let w0 = int_w(t0)
+        let w0 = serial_width_1b(t0)
         if w0 > rem { return pack_res(lo, hi, 4) }
         let v0 = page_int_inline(page, start + hlen, t0, w0)
         if v0 != eq0 {
@@ -277,7 +277,7 @@ priv fn seek_page_comp_int2(page: [u8], meta: u64, eq0: i64, lo_v: i64, hi_v: i6
         } else {
             let t1 = page[start + 2]
             if t1 < 1 || t1 > 9 || t1 == 7 { return pack_res(lo, hi, 4) }
-            let w1 = int_w(t1)
+            let w1 = serial_width_1b(t1)
             if w1 > rem - w0 || (hlen == 3 && w0 + w1 != rem) { return pack_res(lo, hi, 4) }
             let v1 = page_int_inline(page, start + hlen + w0, t1, w1)
             let r1: Ordering = if has_lo && (v1 < lo_v || (v1 == lo_v && !lo_inc)) { .Less }
@@ -307,8 +307,8 @@ priv fn valid_rowid_arity1_cell(page: [u8], h: PageLayout, at: u64) -> bool {
     let t0 = page[start + 1]
     let t1 = page[start + 2]
     if t1 < 1 || t1 > 9 || t1 == 7 { return false }
-    let w1 = int_w(t1)
-    if t0 >= 1 && t0 <= 9 && t0 != 7 { return 3 + int_w(t0) + w1 == total }
+    let w1 = serial_width_1b(t1)
+    if t0 >= 1 && t0 <= 9 && t0 != 7 { return 3 + serial_width_1b(t0) + w1 == total }
     if t0 >= 13 && (t0 & 1) == 1 && t0 < 0x80 { return 3 + ((t0 - 13) >> 1).to_u64() + w1 == total }
     if t0 == 0 { return 3 + w1 == total }
     false
@@ -340,8 +340,8 @@ priv fn peek_next_int_gt(page: [u8], h: PageLayout, at: u64, ei: i64, pflags: u8
         let t0 = page[start + 1]
         let t1 = page[start + 2]
         if t0 < 1 || t0 > 9 || t0 == 7 || t1 < 1 || t1 > 9 || t1 == 7 { return false }
-        let w0 = int_w(t0)
-        if 3 + w0 + int_w(t1) != total { return false }
+        let w0 = serial_width_1b(t0)
+        if 3 + w0 + serial_width_1b(t1) != total { return false }
         let v0 = page_int_inline(page, start + 3, t0, w0)
         return v0 != ei && ((v0 > ei) != desc)
     }
@@ -350,7 +350,7 @@ priv fn peek_next_int_gt(page: [u8], h: PageLayout, at: u64, ei: i64, pflags: u8
     if hlen > total { return false }
     let t0 = page[start + 1]
     if t0 < 1 || t0 > 9 || t0 == 7 { return false }
-    let w0 = int_w(t0)
+    let w0 = serial_width_1b(t0)
     if w0 > total - hlen || (hlen == 2 && w0 != total - 2) { return false }
     let v0 = page_int_inline(page, start + hlen, t0, w0)
     v0 != ei && ((v0 > ei) != desc)
@@ -368,7 +368,7 @@ priv fn peek_next_text_bin_gt(page: [u8], h: PageLayout, at: u64, target: [u8], 
         if t1 < 1 || t1 > 9 || t1 == 7 { return false }
         if st >= 13 && (st & 1) == 1 && st < 0x80 {
             let w0 = ((st - 13) >> 1).to_u64()
-            if 3 + w0 + int_w(t1) != total { return false }
+            if 3 + w0 + serial_width_1b(t1) != total { return false }
             let raw = cmp_page_bin_short(page, start + 3, w0, target, t0, t_tail)
             return if desc { raw is .Less } else { raw is .Greater }
         }

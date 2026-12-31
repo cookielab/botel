@@ -5,35 +5,19 @@ namespace bsqlite
 /// `row.aggs`) references only table columns present in `cols[0..count]`.
 priv fn expr_only_cols(q: Query, e: ExprId, cols: [u32; 8], count: u64, depth: u32) -> bool {
     if depth >= 64 { return false }
-    match q.exprs[e.raw].kind {
-        .Lit(_) | .Truth(_) | .Agg(_) => true,
-        .Win(_) => false,
-        .Col(ci) => key_col_index(cols, count, ci) >= 0,
-        .CmpCol(x) => key_col_index(cols, count, x.col) >= 0,
-        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => expr_only_cols(q, x, cols, count, depth + 1),
-        .IsNull(x) => expr_only_cols(q, x.operand, cols, count, depth + 1),
-        .Bin(x) => expr_only_cols(q, x.lhs, cols, count, depth + 1) && expr_only_cols(q, x.rhs, cols, count, depth + 1),
-        .And(a, b) | .Or(a, b) => expr_only_cols(q, a, cols, count, depth + 1) && expr_only_cols(q, b, cols, count, depth + 1),
-        .Between(x) => expr_only_cols(q, x.operand, cols, count, depth + 1) && expr_only_cols(q, x.lo, cols, count, depth + 1) && expr_only_cols(q, x.hi, cols, count, depth + 1),
-        .Like(x) => {
-            if !expr_only_cols(q, x.operand, cols, count, depth + 1) || !expr_only_cols(q, x.pattern, cols, count, depth + 1) { return false }
-            if x.escape is .Some(esc) { expr_only_cols(q, esc, cols, count, depth + 1) } else { true }
-        }
-        .InList(x) => {
-            if !expr_only_cols(q, x.operand, cols, count, depth + 1) { return false }
-            for k in 0..x.count.to_u64() {
-                if !expr_only_cols(q, q.args[x.first.to_u64() + k], cols, count, depth + 1) { return false }
-            }
-            true
-        }
-        .Call(x) => {
-            for k in 0..x.count.to_u64() {
-                if !expr_only_cols(q, q.args[x.first.to_u64() + k], cols, count, depth + 1) { return false }
-            }
-            true
-        }
-        .Rowid | .Star | .Name(_) | .Extension(_) | .SetTest(_) => false,
+    let kind = q.exprs[e.raw].kind
+    match kind {
+        .Lit(_) | .Truth(_) | .Agg(_) => return true,
+        .Col(ci) => return key_col_index(cols, count, ci) >= 0,
+        .CmpCol(x) => return key_col_index(cols, count, x.col) >= 0,
+        _ => (),
     }
+    let .Some(ch) = expr_std_children(kind) else { return false }
+    let args = q.args.view_of()
+    for i in 0..expr_children_len(ch) {
+        if !expr_only_cols(q, expr_child_at(ch, args, i), cols, count, depth + 1) { return false }
+    }
+    true
 }
 
 /// Enable skipping representative-row samples when every projected, `HAVING`, and
@@ -116,18 +100,117 @@ priv fn emit_single_text_key(q: Query, row: RowView, mut buckets: Buckets) -> Op
     .None
 }
 
+@derive(Copy)
+priv enum ScalarAggKind {
+    CountStar,
+    CountExpr(ExprId),
+    NumExpr(ExprId),
+}
+
+/// Classifies a plain (non-`DISTINCT`, unfiltered, no-separator) `COUNT`, `SUM`,
+/// `AVG`, or `TOTAL` aggregate that folds directly into `AggState` without `aux`.
 @inline
-priv fn emit_agg_fast(q: Query, row: RowView, spec: AggArg, raw_row: bool,
-                      mut tmp: std.bytes.Bytes, mut state: AggState,
-                      mut aux: AggAux, mut retained: u64) -> bool fails { Error } {
-    let .Some(ae) = spec.arg else {
-        if spec.func is .Count {
-            state.count += 1
-            return true
-        }
-        return false
+priv fn scalar_agg_kind(spec: AggArg) -> Option<ScalarAggKind> {
+    if spec.distinct || spec.filter is .Some || spec.separator is .Some { return .None }
+    match spec.arg {
+        .None => if spec.func is .Count { .Some(.CountStar) } else { .None },
+        .Some(ae) => match spec.func {
+            .Count => .Some(.CountExpr(ae)),
+            .Sum | .Avg | .Total => .Some(.NumExpr(ae)),
+            .Min | .Max | .Concat | .JsonArray => .None,
+        },
     }
-    if !(spec.func is .Count | .Sum | .Avg | .Total) { return false }
+}
+
+/// Folds one non-NULL numeric aggregate value (`SUM`, `AVG`, `TOTAL`) into
+/// `state`, staying exact in `i64` until overflow or coercion via `add_number`.
+@inline(always)
+priv fn fold_num_agg(mut state: AggState, v: Val, buf: Buf) {
+    state.count += 1
+    if !(v is .Int(iv) && exact_term(mut state, iv)) {
+        add_number(mut state, v, buf)
+    }
+}
+
+@derive(Copy)
+priv enum JoinAggTerm {
+    CountStar,
+    CountCol(u32),
+    NumCol(u32),
+}
+
+/// Pre-validated ungrouped scalar aggregates (`COUNT`, `SUM`, `AVG`, `TOTAL`)
+/// over direct `tuple.values` columns. The first matched row still runs through
+/// `emit_join_row` so `emit_group` owns group creation, `key_only`, and
+/// `save_sample` when `q.needs_sample` is set.
+@derive(Copy)
+priv struct JoinScalarAgg {
+    priv len: u8,
+    priv needs_inner: bool,
+    priv terms: [JoinAggTerm; 4],
+}
+
+priv fn plan_join_scalar_agg(q: Query, t: TableRef, tuple: Tuple, inner_start: u64, inner_width: u64) -> Option<JoinScalarAgg> {
+    let n: u64 = q.agg_args.len()
+    if !q.has_agg || q.group_by.len() != 0 || q.defer_key_err || n == 0 || n > 4 { return .None }
+    if !(q.filter is .None || tuple.skip_filter) { return .None }
+    if !(t.rowid_alias is .None) { return .None }
+    let terms: [JoinAggTerm; 4] = [.CountStar; 4]
+    let needs_inner: bool = false
+    let inner_end: u64 = inner_start + inner_width
+    for i in 0..n {
+        let .Some(kind) = scalar_agg_kind(q.agg_args[i]) else { return .None }
+        let (ae, is_count) = match kind {
+            .CountStar => { terms[i] = .CountStar; continue }
+            .CountExpr(e) => (e, true),
+            .NumExpr(e) => (e, false),
+        }
+        let .Col(ci) = q.exprs[gs_target(q, ae).raw].kind else { return .None }
+        let cu: u64 = ci.to_u64()
+        if ci == ROWID_COL || is_rowid_col(t, ci) || cu >= t.cols.len || cu >= tuple.values.len() { return .None }
+        if t.cols[ci].is_json_tvf_val { return .None }
+        if cu >= inner_start && cu < inner_end { needs_inner = true }
+        terms[i] = if is_count { .CountCol(ci) } else { .NumCol(ci) }
+    }
+    .Some(JoinScalarAgg { len: n.to_u8(), needs_inner, terms })
+}
+
+@inline
+priv fn join_scalar_agg_ready(acc: Acc, agg: JoinScalarAgg) -> bool {
+    acc.buckets.key_only != KEY_ONLY_UNKNOWN &&
+        acc.buckets.groups.len() > 0 &&
+        !acc.buckets.groups[0].missing &&
+        acc.buckets.groups[0].aggs.len() >= agg.len.to_u64()
+}
+
+/// Folds one matched join row into the already-initialized `groups[0].aggs`.
+@inline(always)
+priv fn fold_join_scalar_agg(q: Query, agg: JoinScalarAgg, tuple: Tuple, mut acc: Acc) {
+    acc.seen += 1
+    for i in 0..agg.len.to_u64() {
+        match agg.terms[i] {
+            .CountStar => { acc.buckets.groups[0].aggs[i].count += 1 }
+            .CountCol(ci) => {
+                if !(tuple.values[ci] is .Null) { acc.buckets.groups[0].aggs[i].count += 1 }
+            }
+            .NumCol(ci) => {
+                let v: Val = tuple.values[ci]
+                if v is .Null { continue }
+                let buf: Buf = Buf { row: tuple.bytes.view_of(), lits: q.lits.view_of(), agg: b"" }
+                fold_num_agg(mut acc.buckets.groups[0].aggs[i], v, buf)
+            }
+        }
+    }
+}
+
+@inline
+priv fn emit_agg_fast(q: Query, row: RowView, kind: ScalarAggKind, raw_row: bool,
+                      mut tmp: std.bytes.Bytes, mut state: AggState) fails { Error } {
+    let (ae, is_count) = match kind {
+        .CountStar => { state.count += 1; return }
+        .CountExpr(e) => (e, true),
+        .NumExpr(e) => (e, false),
+    }
     let target: ExprId = gs_target(q, ae)
     if raw_row && q.exprs[target.raw].kind is .Col(ci) && !is_rowid_col(row.table, ci) && ci.to_u64() < row.table.cols.len {
         let col: ColSpec = row.table.cols[ci]
@@ -135,34 +218,25 @@ priv fn emit_agg_fast(q: Query, row: RowView, spec: AggArg, raw_row: bool,
             let slot: u64 = col.slot.to_u64()
             let serial: u64 = row.types[slot]
             let off: u64 = row.offsets[slot]
-            if serial == 0 && off <= row.payload.len { return true }
+            if serial == 0 && off <= row.payload.len { return }
             if serial_is_int(serial) {
                 let w: u64 = int_width(serial.to_u8())
                 if off <= row.payload.len && w <= row.payload.len - off {
-                    if spec.func is .Count {
+                    if is_count || exact_term(mut state, page_int(row.payload, off, serial.to_u8())) {
                         state.count += 1
-                        return true
-                    }
-                    if exact_term(mut state, page_int(row.payload, off, serial.to_u8())) {
-                        state.count += 1
-                        return true
+                        return
                     }
                 }
             }
         }
     }
     let v: Val = eval_leaf(q, row, target, mut tmp)?
-    if v is .Null { return true }
-    if spec.func is .Count {
+    if v is .Null { return }
+    if is_count {
         state.count += 1
-        return true
+        return
     }
-    if v is .Int(iv) && exact_term(mut state, iv) {
-        state.count += 1
-        return true
-    }
-    let _ = add_agg(spec, v, .Null, row.buf(q, tmp), .Binary, mut state, mut aux, mut retained)?
-    true
+    fold_num_agg(mut state, v, row.buf(q, tmp))
 }
 
 priv fn emit_group_aggs(q: Query, row: RowView, gi: u64, grouped: bool, raw_row: bool,
@@ -171,13 +245,13 @@ priv fn emit_group_aggs(q: Query, row: RowView, gi: u64, grouped: bool, raw_row:
     let base: u64 = gi * n_aggs
     for i in 0..n_aggs {
         let spec: AggArg = q.agg_args[i]
-        if spec.filter is .None && spec.separator is .None && !spec.distinct {
-            let handled: bool = if grouped {
-                emit_agg_fast(q, row, spec, raw_row, mut tmp, mut buckets.aggs[base + i], mut buckets.aux, mut buckets.retained)?
+        if scalar_agg_kind(spec) is .Some(kind) {
+            if grouped {
+                emit_agg_fast(q, row, kind, raw_row, mut tmp, mut buckets.aggs[base + i])?
             } else {
-                emit_agg_fast(q, row, spec, raw_row, mut tmp, mut buckets.groups[0].aggs[i], mut buckets.aux, mut buckets.retained)?
+                emit_agg_fast(q, row, kind, raw_row, mut tmp, mut buckets.groups[0].aggs[i])?
             }
-            if handled { continue }
+            continue
         }
         if spec.filter is .Some(e) && !(predicate(q, row, e, mut tmp)? is .True) { continue }
         let sep: Val = if spec.separator is .Some(e) { eval_expr(q, row, e, mut tmp)? } else { Val.Null }

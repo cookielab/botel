@@ -822,51 +822,34 @@ test "ABI drain_rows probe reports DRAIN_STALE for Flat and Stored after implici
     }
 }
 
-priv fn bas_push_u16(mut b: Vec<u8>, v: u32) {
-    b.push((v & 0xffu32).to_u8())
-    b.push(((v >> 8) & 0xffu32).to_u8())
-}
-
-priv fn bas_push_u32(mut b: Vec<u8>, v: u32) {
-    b.push((v & 0xffu32).to_u8())
-    b.push(((v >> 8) & 0xffu32).to_u8())
-    b.push(((v >> 16) & 0xffu32).to_u8())
-    b.push(((v >> 24) & 0xffu32).to_u8())
-}
-
-priv fn bas_push_u64(mut b: Vec<u8>, v: u64) {
-    bas_push_u32(mut b, (v & 0xffff_ffffu64).to_u32())
-    bas_push_u32(mut b, ((v >> 32) & 0xffff_ffffu64).to_u32())
-}
-
 priv fn bas_rec_i64(mut b: Vec<u8>, idx: u32, v: i64) {
-    bas_push_u16(mut b, idx)
+    b.push_u16_le(idx.to_u16())
     b.push(ABI_INTEGER.to_u8())
     b.push(0u8)
-    bas_push_u32(mut b, 8u32)
-    bas_push_u64(mut b, v.to_u64())
+    b.push_u32_le(8u32)
+    b.push_u64_le(v.to_u64())
 }
 
 priv fn bas_rec_f64(mut b: Vec<u8>, idx: u32, bits: u64) {
-    bas_push_u16(mut b, idx)
+    b.push_u16_le(idx.to_u16())
     b.push(ABI_FLOAT.to_u8())
     b.push(0u8)
-    bas_push_u32(mut b, 8u32)
-    bas_push_u64(mut b, bits)
+    b.push_u32_le(8u32)
+    b.push_u64_le(bits)
 }
 
 priv fn bas_rec_null(mut b: Vec<u8>, idx: u32) {
-    bas_push_u16(mut b, idx)
+    b.push_u16_le(idx.to_u16())
     b.push(ABI_NULL.to_u8())
     b.push(0u8)
-    bas_push_u32(mut b, 0u32)
+    b.push_u32_le(0u32)
 }
 
 priv fn bas_rec_bytes(mut b: Vec<u8>, idx: u32, tag: u32, data: [u8]) {
-    bas_push_u16(mut b, idx)
+    b.push_u16_le(idx.to_u16())
     b.push(tag.to_u8())
     b.push(0u8)
-    bas_push_u32(mut b, data.len.to_u32())
+    b.push_u32_le(data.len.to_u32())
     b.push_bytes(data)
 }
 

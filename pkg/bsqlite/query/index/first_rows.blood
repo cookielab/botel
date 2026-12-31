@@ -27,7 +27,7 @@ priv fn order_walk(s: Schema, q: Query, t: TableRef, index: Option<IndexPlan>) -
         let exact = q.filter is .None
         if q.filter is .Some(fe) {
             let strip = ExprStripSet {}
-            if narrow_layout(q, t, ix.layout, fe, false, mut strip) is .Some(access) {
+            if narrow_layout(q, t, ix.layout.keys.view_of(), ix.layout.expressions.view_of(), fe, false, mut strip) is .Some(access) {
                 plan.access = access
                 exact = expr_all_stripped(q, fe, strip)
             }

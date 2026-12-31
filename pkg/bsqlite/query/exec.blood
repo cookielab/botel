@@ -573,7 +573,11 @@ priv fn bound_seek(b: RowidBound) -> Option<i64> {
 }
 
 /// The one rowid `rowid = v` can select, or `.None` when no row can match.
-priv fn rowid_seek(v: OwnedVal) -> Option<i64> { bound_seek(owned_bound(v)) }
+@inline
+priv fn rowid_seek(v: OwnedVal) -> Option<i64> {
+    if v is .Int(i) { return .Some(i) }
+    bound_seek(owned_bound(v))
+}
 
 /// The rowid or its alias, compared under INTEGER affinity.
 priv fn is_rowid_expr(q: Query, t: TableRef, e: ExprId) -> bool {
@@ -785,11 +789,67 @@ priv fn plan_index_keys(s: Schema, q: Query, ix: IndexPlan) -> Option<[IndexKey]
     }
 }
 
-/// Returns `(limit_plus_offset, reverse)` when `keys` starting at
-/// `plan_ord_start(access)` orders `q`'s `ORDER BY` terms within `base_cap`
-/// and every projection is infallible.
+/// Target of an unfiltered, ungrouped single `max()` eligible for a one-entry seek.
+@derive(Copy)
+priv enum MaxTarget {
+    Rowid,
+    Col(u32, Collation),
+}
+
+/// Returns the rowid or stored column targeted by an unfiltered, ungrouped
+/// single `max()` query with no bare-column outputs, or `.None` otherwise.
+priv fn single_max_target(q: Query, t: TableRef) -> Option<MaxTarget> {
+    if !q.has_agg || q.agg_args.len() != 1 || q.group_by.len() != 0 { return .None }
+    // Reject HAVING as SQLite does: tied maxima can differ in storage class
+    // (for example `typeof(m)` on 1 vs 1.0) and change result cardinality.
+    if q.filter is .Some || q.having is .Some || q.defer_filter is .Some { return .None }
+    if q.defer_key_err || q.bad_limit is .Some || q.has_per_row_sub { return .None }
+    if has_win_syntax(q) || q.has_ordered_agg || q.needs_sample || q.stream { return .None }
+    if q.row_order is .Some || q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 {
+        return .None
+    }
+    if t.root == 0 || (t.without_rowid && t.root < 2) { return .None }
+    let spec = q.agg_args[0]
+    if !(spec.func is .Max) || spec.filter is .Some || spec.separator is .Some { return .None }
+    let .Some(arg) = spec.arg else { return .None }
+    let coll = expr_coll(q, arg)
+    if coll is .Unknown || q.exprs[arg.raw].from_outer { return .None }
+    let node = q.exprs[gs_target(q, arg).raw]
+    if node.from_outer { return .None }
+    // `needs_sample` ignores zero-slot rowid refs, so verify every post-group
+    // expression references only aggregates and constants.
+    let no_cols: [u32; 8] = [0; 8]
+    for c in q.cols { if !expr_only_cols(q, c.expr, no_cols, 0, 0) { return .None } }
+    for o in q.order { if !expr_only_cols(q, o.expr, no_cols, 0, 0) { return .None } }
+    if has_clock_defaults(q, t) { return .None }
+    if !t.without_rowid &&
+        (node.kind is .Rowid || (node.kind is .Col(rc) && is_rowid_col(t, rc))) {
+        return .Some(.Rowid)
+    }
+    let .Col(ci) = node.kind else { return .None }
+    if ci.to_u64() >= t.cols.len() || !fast_col_safe(t, ci) { return .None }
+    let col = t.cols[ci]
+    if col.slot < 0 || col.generated_virtual { return .None }
+    .Some(.Col(ci, coll))
+}
+
+/// Returns `(cap, reverse)` when `keys` starting at `plan_ord_start(access)`
+/// orders `q`'s `ORDER BY` terms within `base_cap` with infallible projections,
+/// or `(1, !keys[0].desc)` for an eligible unfiltered single `max(col)` scan.
 priv fn match_keys_order_limit(q: Query, t: TableRef, keys: [IndexKey], access: IndexAccess, base_cap: u64) -> Option<(u64, bool)> {
-    if q.row_order is .Some || q.group_by.len() != 0 || q.distinct || q.has_agg || has_win(q) || q.stream { return .None }
+    if q.has_agg {
+        if !(access is .All) || base_cap == 0 || keys.len() == 0 || q.limit == .Some(0) {
+            return .None
+        }
+        let .Some(.Col(ci, coll)) = single_max_target(q, t) else { return .None }
+        let k0 = keys[0]
+        if k0.coll is .Unknown || k0.column != ci || k0.coll != coll { return .None }
+        // ASC puts NULL first and the maximum last; DESC flips the entire order.
+        return .Some((1, !k0.desc))
+    }
+    if q.row_order is .Some || q.group_by.len() != 0 || q.distinct || has_win(q) || q.stream {
+        return .None
+    }
     if q.having is .Some || q.bad_limit is .Some || q.defer_key_err || q.defer_filter is .Some { return .None }
     if q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return .None }
     if q.order.len() == 0 { return .None }
@@ -832,15 +892,16 @@ priv fn match_keys_order_limit(q: Query, t: TableRef, keys: [IndexKey], access: 
     .Some((cap, rev))
 }
 
-/// Returns `(limit_plus_offset, reverse)` when `ix` enforces the full `WHERE`
-/// predicate and orders matching entries by `q`'s `ORDER BY` terms (matching
-/// collation, direction parity, native NULL placement, and stored or rowid
-/// columns, plus the implicit ascending rowid tail on rowid secondary indexes)
-/// within `base_cap`, with only infallible projections so skipped rows cannot
-/// hide evaluation errors.
+/// Returns `(cap, reverse)` when `ix` enforces the full `WHERE` predicate and
+/// either orders matching entries by `q`'s `ORDER BY` terms (matching collation,
+/// direction parity, native NULL placement, and stored or rowid columns, plus
+/// the implicit ascending rowid tail on rowid secondary indexes) within
+/// `base_cap` with only infallible projections, or satisfies an eligible
+/// unfiltered single `max(col)` on a full-column index with `(1, !keys[0].desc)`.
 priv fn trim_index_order(s: Schema, q: Query, t: TableRef, ix: IndexPlan, base_cap: u64) -> Option<(u64, bool)> {
     if !ix.all_stripped || has_second_phase(ix) { return .None }
     let .Some(keys) = plan_index_keys(s, q, ix) else { return .None }
+    if q.has_agg && keys.len() != ix.arity { return .None }
     match_keys_order_limit(q, t, keys, ix.access, base_cap)
 }
 
@@ -940,8 +1001,10 @@ priv enum ProbeFallback { ProbeIndex, StreamIndex }
 
 /// Probe rowid bounds and any chosen secondary index without fetching table
 /// rows. Returns `.Fallback(range)` when no index applies, a `.StreamIndex`
-/// caller should stream `index` directly, or an unforced, untrimmed probe
-/// reaches `probe_budget`. Every sorted secondary-index probe rejects duplicate
+/// caller should stream `index` directly, an unforced, untrimmed probe reaches
+/// `probe_budget`, or an unforced trimmed `max()` aggregate probe fails with
+/// `Error.Unsupported` (before fetching any table rows). Every sorted
+/// secondary-index probe rejects duplicate
 /// rowids within a single key probe with `Error.Corrupt` so a corrupt index
 /// cannot emit a row twice; user-supplied rowid lists and merged disjunctive
 /// key probes are deduplicated instead.
@@ -1002,10 +1065,18 @@ priv fn probe_physical_index(
         let is_enough = any_entries(q, ix) is .Some(most) && most <= cap
         if any_entries(q, ix) is .Some(most) { cap = std.num.min(cap, most) }
         let ids: Vec<i64> = []
-        if rev_scan {
-            index_rowids_rev(mut p, ix, q.lits.view_of(), cap, mut ids)?
-        } else {
-            index_rowids(mut p, ix, q.lits.view_of(), cap, mut ids)?
+        let probed = try {
+            if rev_scan {
+                index_rowids_rev(mut p, ix, q.lits.view_of(), cap, mut ids)?
+            } else {
+                index_rowids(mut p, ix, q.lits.view_of(), cap, mut ids)?
+            }
+        }
+        if probed is .Err(e) {
+            // Fall back before fetching rows if an unforced `max()` index entry
+            // exceeds `MAX_BUFFERED_RECORD` or carries an unsupported serial type.
+            if !forced && trimmed && q.has_agg && e is .Unsupported { return .Fallback(range) }
+            fail e
         }
         if trimmed || is_enough || ids.len() < cap {
             // Preserve the old table walk's order once past the disk budget,
@@ -1028,8 +1099,9 @@ priv fn probe_physical_index(
 /// Run the rowid-bound, point-seek, and optional index-probe prefix of a
 /// physical table scan, honoring `INDEXED BY`. Returns `.ListDone` for
 /// user-supplied `IN`/`OR` rowid lists, and `.Fallback(range)` only when no
-/// index applies or an unforced, untrimmed probe reaches `probe_budget` with
-/// `acc` and `out` untouched.
+/// index applies, an unforced, untrimmed probe reaches `probe_budget`, or an
+/// unforced trimmed `max()` aggregate probe fails with `Error.Unsupported`,
+/// always before fetching any table rows and with `acc` and `out` untouched.
 priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
     if index is .Some(ix) {
         let slots = covering_slots(s, t, q, ix)

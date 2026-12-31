@@ -10,8 +10,8 @@ priv fn descending_chain(n: u64) -> Vec<u8> {
     for i in 0..n {
         let at = (n - i) * 1024
         let next = if i + 1 < n { (2 * (n - i) - 1).to_u32() } else { 0u32 }
-        put_be32(mut img, at, next)
-        put_be32(mut img, at + 4, i.to_u32())
+        img.put_u32_be(at, next)
+        img.put_u32_be(at + 4, i.to_u32())
     }
     img
 }
@@ -46,7 +46,7 @@ test "overflow reader: seeking beyond the link budget follows the remaining real
 test "overflow reader: hidden text still checks the last link past the jump budget" {
     provide { std.sys.MemFs } {
         let img = descending_chain(529)
-        put_be32(mut img, 1024, 4)
+        img.put_u32_be(1024, 4)
         std.sys.Fs.write("/db", img)?
         let p = Pager.open("/db")?
         defer Pager.close(move p)
@@ -70,7 +70,7 @@ test "overflow reader: a committed WAL page wins inside a retained main-file ban
         std.sys.Fs.write("/db", img)?
         let wal = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 512, 7, 9)
         let (a, b) = wal_cksum(wal.view_of()[0..24], 0, 0, false)
-        put_be32(mut img, 18 * 512 + 4, 123456)
+        img.put_u32_be(18 * 512 + 4, 123456)
         let _ = h_wal_frame(mut wal, 19, 25, img.view_of()[(18 * 512)..(19 * 512)], 7, 9, a, b)
         std.sys.Fs.write("/db-wal", wal)?
         let p = Pager.open("/db")?

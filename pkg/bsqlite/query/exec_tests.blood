@@ -617,3 +617,512 @@ test "fast_topk packed int leaf scan matches generic scan across edge cases" {
         ], "generic")?
     }
 }
+
+priv fn max_seek_measure(
+    mut db: Database, sql: str,
+) -> (OwnedVal, Plan, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let before = db.session.pager.requests
+    let rs = db.query(sql)?
+    let used = db.session.pager.requests - before
+    assert rs.rows.len() == 1
+    assert rs.rows[0].vals.len() == 1
+    (rs.rows[0].vals[0].clone(), rs.outcome.plan, used)
+}
+
+priv fn assert_max_fast_parity(
+    mut db: Database, sql: str,
+) -> (OwnedVal, Plan, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let (v1, p1, r1) = max_seek_measure(mut db, sql)?
+    let _ = db.exec("PRAGMA bsqlite_fast_paths = 0")?
+    let (v0, p0, _) = max_seek_measure(mut db, sql)?
+    let _ = db.exec("PRAGMA bsqlite_fast_paths = 1")?
+    assert jc_val_eq(v1, v0)
+    if v1 is .Real(a) {
+        let .Real(b) = v0 else { fail .Corrupt }
+        assert a.to_bits() == b.to_bits()
+    }
+    if p1 is .IndexScan { assert p0 is .IndexScan }
+    if p1 is .RowidSeek { assert p0 is .RowidSeek }
+    if p1 is .PrimaryIndex { assert p0 is .PrimaryIndex }
+    (v1, p1, r1)
+}
+
+priv fn assert_max_matches_scan(
+    mut db: Database, sql: str, scan_sql: str,
+) -> (Plan, u64, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let (seek_val, plan, seek_reqs) = assert_max_fast_parity(mut db, sql)?
+    let (scan_val, _, scan_reqs) = max_seek_measure(mut db, scan_sql)?
+    assert jc_val_eq(seek_val, scan_val)
+    (plan, seek_reqs, scan_reqs)
+}
+
+test "max() seeks rightmost rowid and indexed entries with bounded page requests" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/exec_max_seek.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "PRAGMA page_size = 512;
+             CREATE TABLE t(id INTEGER PRIMARY KEY, ka INT, kd INT, u INT UNIQUE, pad TEXT);
+             CREATE INDEX ix_comp ON t(ka, pad);
+             CREATE INDEX ix_ka ON t(ka ASC);
+             CREATE INDEX ix_kd ON t(kd DESC);
+             CREATE INDEX ix_part ON t(pad) WHERE id > 500;"
+        )?
+        // Empty table returns a single NULL row.
+        for sql in [
+            "SELECT max(id) FROM t", "SELECT max(rowid) FROM t", "SELECT max(oid) FROM t",
+            "SELECT max(_rowid_) FROM t", "SELECT max(ka) FROM t", "SELECT max(kd) FROM t",
+        ] {
+            let (v, _, _) = assert_max_fast_parity(mut db, sql)?
+            assert v is .Null
+        }
+        // All-NULL indexed columns return NULL on both ASC and DESC indexes.
+        let _ = db.exec(
+            "INSERT INTO t VALUES(-9223372036854775808, NULL, NULL, NULL, 'zzzz-low-id'),
+                                 (-5, NULL, NULL, NULL, 'aaaa-padding-0000000000000000');"
+        )?
+        assert assert_max_fast_parity(mut db, "SELECT max(id) FROM t")?.0.as_i64() == .Some(-5)
+        assert assert_max_fast_parity(mut db, "SELECT max(ka) FROM t")?.0 is .Null
+        assert assert_max_fast_parity(mut db, "SELECT max(kd) FROM t")?.0 is .Null
+
+        // Populate a multi-page table and indexes with mixed NULLs and i64.MAX.
+        let ins = "INSERT INTO t VALUES"
+        for i in 1i64..=500i64 {
+            let sep = if i > 1 { "," } else { "" }
+            let ka = if i % 17 == 0 { "NULL" } else { "${(i * 37) % 1000}" }
+            let kd = if i % 13 == 0 { "NULL" } else { "${(i * 53) % 1000}" }
+            ins.push("$sep($i, $ka, $kd, ${1000 - i}, 'aaaa-padding-0000000000000000')")
+        }
+        let _ = db.exec(ins)?
+        let _ = db.exec(
+            "INSERT INTO t VALUES(9223372036854775807, NULL, NULL, 2000, 'bbbb-high-id');"
+        )?
+
+        for sql in [
+            "SELECT max(id) FROM t", "SELECT max(rowid) FROM t",
+            "SELECT max(oid) FROM t", "SELECT max(_rowid_) FROM t",
+        ] {
+            let (plan, seek_reqs, scan_reqs) = assert_max_matches_scan(
+                mut db, sql, "SELECT max(+id) FROM t",
+            )?
+            assert plan is .RowidSeek(9223372036854775807)
+            assert seek_reqs < 16
+            assert seek_reqs * 5 < scan_reqs
+        }
+        for (sql, scan_sql) in [
+            ("SELECT max(ka) FROM t", "SELECT max(ka) FROM t NOT INDEXED"),
+            ("SELECT max(kd) FROM t", "SELECT max(kd) FROM t NOT INDEXED"),
+            ("SELECT max(u) FROM t", "SELECT max(u) FROM t NOT INDEXED"),
+            ("SELECT max(DISTINCT ka) FROM t", "SELECT max(DISTINCT ka) FROM t NOT INDEXED"),
+            ("SELECT DISTINCT max(ka) FROM t", "SELECT DISTINCT max(ka) FROM t NOT INDEXED"),
+            ("SELECT max(ka) + 1 FROM t", "SELECT max(ka) + 1 FROM t NOT INDEXED"),
+            ("SELECT max(ka) FROM t INDEXED BY ix_comp", "SELECT max(ka) FROM t NOT INDEXED"),
+            ("SELECT max(kd) FROM t INDEXED BY ix_kd", "SELECT max(kd) FROM t NOT INDEXED"),
+        ] {
+            let (plan, seek_reqs, scan_reqs) = assert_max_matches_scan(mut db, sql, scan_sql)?
+            assert plan is .IndexScan
+            assert seek_reqs < 16
+            assert seek_reqs * 5 < scan_reqs
+        }
+        // Narrower matching index (ix_ka) beats wider earlier index (ix_comp).
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let q_ka = parse_read("SELECT max(ka) FROM t", [], .None)?
+        let t_ref = exec_table_ref(cat.schema, "t")?
+        bind_query(mut q_ka, t_ref)?
+        let .Some(picked_ka) = choose_index(cat.schema, q_ka, t_ref)? else { fail Error.Corrupt }
+        assert picked_ka.arity == 1
+
+        // Prepared parameterized max() re-selects the index dynamically after binding.
+        let .Some(max_ka) = max_seek_measure(mut db, "SELECT max(ka) FROM t")?.0.as_i64()
+            else { fail Error.Corrupt }
+        for (sql, want1, want2) in [
+            ("SELECT max(ka) + ?1 FROM t", "${max_ka + 1};", "${max_ka + 10};"),
+            ("SELECT max(ka) AS m FROM t ORDER BY m + ?1", "$max_ka;", "$max_ka;"),
+            ("SELECT max(ka) FROM t ORDER BY ?1", "$max_ka;", "$max_ka;"),
+        ] {
+            let st = db.prepare(sql)?
+            let r_st = try {
+                let .Bound(ps) = st.plan.body else { fail Error.Corrupt }
+                assert ps[0].index is .Dynamic
+                let r0 = db.session.pager.requests
+                assert run_bound_ints(mut st, mut db, [.Int(1)])? == want1
+                assert db.session.pager.requests - r0 < 16
+                assert run_bound_ints(mut st, mut db, [.Int(10)])? == want2
+            }
+            test_close_statement(move st, mut db)
+            r_st?
+        }
+
+        // Partial index and non-leading composite index must not satisfy max(pad).
+        let (pad_plan, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(pad) FROM t", "SELECT max(pad) FROM t NOT INDEXED",
+        )?
+        assert !(pad_plan is .IndexScan)
+        // NOT INDEXED and non-matching INDEXED BY stay off the single-entry shortcut.
+        let (ni_plan, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(ka) FROM t NOT INDEXED", "SELECT max(+ka) FROM t",
+        )?
+        assert !(ni_plan is .IndexScan)
+        let (fi_plan, fi_reqs, _) = assert_max_matches_scan(
+            mut db, "SELECT max(ka) FROM t INDEXED BY ix_kd",
+            "SELECT max(ka) FROM t NOT INDEXED",
+        )?
+        assert fi_plan is .IndexScan
+        assert fi_reqs >= 16
+
+        // Clauses that must keep exact semantics (LIMIT/OFFSET/HAVING/WHERE/GROUP/FILTER/OVER).
+        assert db.query("SELECT max(id) FROM t LIMIT 0")?.rows.len() == 0
+        assert db.query("SELECT max(ka) FROM t LIMIT 0")?.rows.len() == 0
+        assert db.query("SELECT max(id) FROM t LIMIT 1 OFFSET 1")?.rows.len() == 0
+        assert db.query("SELECT max(ka) FROM t LIMIT 1 OFFSET 1")?.rows.len() == 0
+        assert db.query("SELECT max(ka) AS m FROM t HAVING m > 99999")?.rows.len() == 0
+        let (hv_plan, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(ka) AS m FROM t HAVING m > 0",
+            "SELECT max(ka) AS m FROM t NOT INDEXED HAVING m > 0",
+        )?
+        assert !(hv_plan is .IndexScan)
+        let _ = assert_max_matches_scan(
+            mut db, "SELECT max(ka) FROM t WHERE id < 10",
+            "SELECT max(ka) FROM t NOT INDEXED WHERE id < 10",
+        )?
+        let _ = assert_max_matches_scan(
+            mut db, "SELECT max(ka) FILTER (WHERE id < 10) FROM t",
+            "SELECT max(ka) FILTER (WHERE id < 10) FROM t NOT INDEXED",
+        )?
+        let _ = assert_max_matches_scan(
+            mut db, "SELECT max(rowid) FROM sqlite_schema",
+            "SELECT max(+rowid) FROM sqlite_schema",
+        )?
+        for sql in [
+            "SELECT max(ka), min(ka) FROM t", "SELECT max(ka), id FROM t",
+            "SELECT max(ka), pad FROM t", "SELECT max(ka) OVER () FROM t LIMIT 1",
+            "SELECT max(ka) FROM t GROUP BY id % 2",
+        ] {
+            let rs = db.query(sql)?
+            assert !(rs.outcome.plan is .IndexScan)
+        }
+        let scalar = db.query("SELECT max(ka, kd) FROM t WHERE id = 1")?
+        assert scalar.rows[0].vals[0].as_i64() == .Some(53)
+
+        // In-transaction DELETE, UPDATE, SAVEPOINT, and ROLLBACK stay immediately visible.
+        let _ = db.exec("BEGIN; DELETE FROM t WHERE id = 9223372036854775807;")?
+        assert max_seek_measure(mut db, "SELECT max(id) FROM t")?.0.as_i64() == .Some(500)
+        let _ = db.exec("SAVEPOINT sp; UPDATE t SET ka = 5000, kd = 6000 WHERE id = 1;")?
+        assert max_seek_measure(mut db, "SELECT max(ka) FROM t")?.0.as_i64() == .Some(5000)
+        assert max_seek_measure(mut db, "SELECT max(kd) FROM t")?.0.as_i64() == .Some(6000)
+        let _ = db.exec("DELETE FROM t WHERE id > 100;")?
+        assert max_seek_measure(mut db, "SELECT max(id) FROM t")?.0.as_i64() == .Some(100)
+        let _ = db.exec("ROLLBACK TO sp;")?
+        assert max_seek_measure(mut db, "SELECT max(id) FROM t")?.0.as_i64() == .Some(500)
+        let _ = assert_max_matches_scan(
+            mut db, "SELECT max(ka) FROM t", "SELECT max(ka) FROM t NOT INDEXED",
+        )?
+        let _ = assert_max_matches_scan(
+            mut db, "SELECT max(kd) FROM t", "SELECT max(kd) FROM t NOT INDEXED",
+        )?
+        let _ = db.exec("ROLLBACK;")?
+        assert max_seek_measure(mut db, "SELECT max(id) FROM t")?.0.as_i64() == .Some(std.i64.MAX)
+    }
+}
+
+test "max() seek respects collation, ties, shadowed rowid, IPK DESC, and WITHOUT ROWID" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/exec_max_seek_edges.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "PRAGMA page_size = 512;
+             CREATE TABLE tc(s TEXT, sc TEXT COLLATE NOCASE, sr TEXT COLLATE RTRIM);
+             CREATE INDEX ix_s_nc ON tc(s COLLATE NOCASE);
+             CREATE INDEX ix_sc ON tc(sc);
+             CREATE INDEX ix_sr ON tc(sr);
+             INSERT INTO tc VALUES('b', 'b', 'b'), ('A', 'A', 'a'), ('Z', 'Z', 'a   '),
+                                  ('a', 'a', 'c');
+             CREATE VIEW vc AS SELECT s FROM tc;
+             CREATE TABLE tnc(k TEXT COLLATE NOCASE);
+             CREATE INDEX ix_nc_a ON tnc(k ASC);
+             CREATE INDEX ix_nc_d ON tnc(k DESC);
+             INSERT INTO tnc VALUES('a'), ('A');
+             CREATE TABLE trt(k TEXT COLLATE RTRIM);
+             CREATE INDEX ix_rt_a ON trt(k ASC);
+             CREATE INDEX ix_rt_d ON trt(k DESC);
+             INSERT INTO trt VALUES('a'), ('a   ');
+             CREATE TABLE tz(k INT);
+             CREATE INDEX ix_tz_d ON tz(k DESC);
+             INSERT INTO tz VALUES(0), (-0.0);
+             CREATE TABLE tcls(k);
+             CREATE INDEX ix_cls_a ON tcls(k ASC);
+             CREATE INDEX ix_cls_d ON tcls(k DESC);
+             INSERT INTO tcls VALUES(NULL), (1), (1.0), ('a'), (X'01');
+             CREATE TABLE tnum(k);
+             CREATE INDEX ix_num_a ON tnum(k ASC);
+             CREATE INDEX ix_num_d ON tnum(k DESC);
+             INSERT INTO tnum VALUES(1), (1.0);
+             CREATE TABLE treal(r REAL);
+             CREATE INDEX ix_real ON treal(r);
+             INSERT INTO treal VALUES(-0.0), (5);
+             CREATE TABLE tsh(rowid INT, v INT);
+             INSERT INTO tsh VALUES(100, 1), (-5, 2);
+             CREATE TABLE ipkd(id INTEGER PRIMARY KEY DESC, v INT);
+             INSERT INTO ipkd VALUES(1, 10), (5, 50), (-3, 30);
+             CREATE TABLE wr(a INT PRIMARY KEY, b INT, pad TEXT) WITHOUT ROWID;
+             CREATE INDEX ix_wrb ON wr(b DESC);
+             CREATE TABLE wrd(a INT PRIMARY KEY DESC, b INT, pad TEXT) WITHOUT ROWID;
+             CREATE INDEX ix_wrdb ON wrd(b ASC);"
+        )?
+        // Collation matching: mismatching indexes must be skipped.
+        let (p_bin, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(s) FROM tc", "SELECT max(s) FROM tc NOT INDEXED",
+        )?
+        assert !(p_bin is .IndexScan)
+        let (p_nc, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(s COLLATE NOCASE) FROM tc",
+            "SELECT max(s COLLATE NOCASE) FROM tc NOT INDEXED",
+        )?
+        assert p_nc is .IndexScan
+        let (p_sc, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(sc) FROM tc", "SELECT max(sc) FROM tc NOT INDEXED",
+        )?
+        assert p_sc is .IndexScan
+        let (p_scb, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(sc COLLATE BINARY) FROM tc",
+            "SELECT max(sc COLLATE BINARY) FROM tc NOT INDEXED",
+        )?
+        assert !(p_scb is .IndexScan)
+        let (p_sr, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(sr) FROM tc", "SELECT max(sr) FROM tc NOT INDEXED",
+        )?
+        assert p_sr is .IndexScan
+        let (p_srb, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(sr COLLATE BINARY) FROM tc",
+            "SELECT max(sr COLLATE BINARY) FROM tc NOT INDEXED",
+        )?
+        assert !(p_srb is .IndexScan)
+        let _ = assert_max_fast_parity(mut db, "SELECT max(s) FROM vc")?
+        let _ = assert_max_fast_parity(
+            mut db, "WITH c AS (SELECT s FROM tc) SELECT max(s) FROM c",
+        )?
+
+        // Tied maxima must match identically (value and typeof) across fast_paths = 0 and 1.
+        for (tbl, ix) in [
+            ("tnum", "ix_num_a"), ("tnum", "ix_num_d"),
+            ("tnc", "ix_nc_a"), ("tnc", "ix_nc_d"),
+            ("trt", "ix_rt_a"), ("trt", "ix_rt_d"),
+            ("tz", "ix_tz_d"),
+        ] {
+            let (_, pv, _) = assert_max_fast_parity(
+                mut db, "SELECT max(k) FROM $tbl INDEXED BY $ix",
+            )?
+            assert pv is .IndexScan
+            let (_, pt, _) = assert_max_fast_parity(
+                mut db, "SELECT typeof(max(k)) FROM $tbl INDEXED BY $ix",
+            )?
+            assert pt is .IndexScan
+        }
+        let _ = assert_max_fast_parity(mut db, "SELECT max(k) FROM tnum")?
+        let _ = assert_max_fast_parity(mut db, "SELECT typeof(max(k)) FROM tnum")?
+        let _ = assert_max_fast_parity(mut db, "SELECT max(k) FROM tz")?
+        let _ = assert_max_fast_parity(mut db, "SELECT typeof(max(k)) FROM tz")?
+
+        // Mixed storage classes, numeric ties (matching SQLite index order), REAL affinity.
+        let _ = assert_max_matches_scan(
+            mut db, "SELECT max(k) FROM tcls INDEXED BY ix_cls_a",
+            "SELECT max(k) FROM tcls NOT INDEXED",
+        )?
+        let _ = assert_max_matches_scan(
+            mut db, "SELECT max(k) FROM tcls INDEXED BY ix_cls_d",
+            "SELECT max(k) FROM tcls NOT INDEXED",
+        )?
+        let na = max_seek_measure(mut db, "SELECT max(k) FROM tnum INDEXED BY ix_num_a")?.0
+        assert na.as_f64() == .Some(1.0)
+        let nd = max_seek_measure(mut db, "SELECT max(k) FROM tnum INDEXED BY ix_num_d")?.0
+        assert nd.as_i64() == .Some(1)
+        // HAVING disables the shortcut, matching SQLite on tied-maximum typeof().
+        let hv_tie = assert_max_fast_parity(
+            mut db,
+            "SELECT max(k) AS m FROM tnum INDEXED BY ix_num_a HAVING typeof(m) = 'integer'",
+        )?.0
+        assert hv_tie.as_i64() == .Some(1)
+        assert assert_max_fast_parity(mut db, "SELECT max(r) FROM treal")?.0.as_f64() == .Some(5.0)
+
+        // Shadowed rowid reads the declared column, while oid still seeks the b-tree rowid.
+        let (sh_val, sh_plan, _) = assert_max_fast_parity(mut db, "SELECT max(rowid) FROM tsh")?
+        assert sh_val.as_i64() == .Some(100)
+        assert !(sh_plan is .RowidSeek)
+        let (oid_val, oid_plan, _) = assert_max_fast_parity(mut db, "SELECT max(oid) FROM tsh")?
+        assert oid_val.as_i64() == .Some(2)
+        assert oid_plan is .RowidSeek(2)
+
+        // Expression indexes and unknown (custom) collations are never picked or trimmed.
+        let .Some(ecat) = db.session.catalog else { fail Error.Corrupt }
+        let syn = ecat.schema.clone()
+        let defs: Vec<CachedDef> = []
+        let raw_expr = DbIndex {
+            name: "ix_expr", table: "tsh", root: 99, unique: false,
+            layout: IndexLayout { arity: 0, keys: [] },
+            sql: "CREATE INDEX ix_expr ON tsh(v + 1)",
+        }
+        let expr_lay = index_layout(syn, raw_expr, 4, mut defs).0
+        assert expr_lay.arity == 1
+        assert expr_lay.keys.len() == 0
+        syn.indexes.push(DbIndex {
+            name: "ix_expr", table: "tsh", root: 99, unique: false,
+            layout: expr_lay, sql: "CREATE INDEX ix_expr ON tsh(v + 1)",
+        })
+        syn.indexes.push(DbIndex {
+            name: "ix_unk", table: "tsh", root: 100, unique: false,
+            layout: IndexLayout {
+                arity: 1, keys: [IndexKey { column: 1, coll: .Unknown, desc: false }],
+            },
+            sql: "CREATE INDEX ix_unk ON tsh(v COLLATE CUSTOM)",
+        })
+        assert exec_trim(syn, "SELECT max(v) FROM tsh")? is .None
+        assert exec_trim(syn, "SELECT max(v) FROM tsh INDEXED BY ix_expr")? is .None
+        assert exec_trim(syn, "SELECT max(v) FROM tsh INDEXED BY ix_unk")? is .None
+
+        // INTEGER PRIMARY KEY DESC uses its descending autoindex, not rowid.
+        let (ipk_plan, _, _) = assert_max_matches_scan(
+            mut db, "SELECT max(id) FROM ipkd", "SELECT max(id) FROM ipkd NOT INDEXED",
+        )?
+        assert ipk_plan is .IndexScan
+
+        for sql in [
+            "SELECT max(a) FROM wr", "SELECT max(b) FROM wr",
+            "SELECT max(a) FROM wrd", "SELECT max(b) FROM wrd",
+        ] { assert assert_max_fast_parity(mut db, sql)?.0 is .Null }
+        let _ = db.exec(
+            "INSERT INTO wr VALUES(0, NULL, 'p'); INSERT INTO wrd VALUES(0, NULL, 'p');"
+        )?
+        assert assert_max_fast_parity(mut db, "SELECT max(b) FROM wr")?.0 is .Null
+        assert assert_max_fast_parity(mut db, "SELECT max(b) FROM wrd")?.0 is .Null
+        let ins_wr = "INSERT INTO wr VALUES"
+        let ins_wrd = "INSERT INTO wrd VALUES"
+        for i in 1i64..=300i64 {
+            let sep = if i > 1 { "," } else { "" }
+            ins_wr.push("$sep($i, ${i * 2}, 'padding-payload-for-without-rowid-tree')")
+            ins_wrd.push("$sep($i, ${i * 3}, 'padding-payload-for-without-rowid-tree')")
+        }
+        let _ = db.exec(ins_wr)?
+        let _ = db.exec(ins_wrd)?
+        for (sql, scan_sql) in [
+            ("SELECT max(a) FROM wr", "SELECT max(a) FROM wr NOT INDEXED"),
+            ("SELECT max(a) FROM wrd", "SELECT max(a) FROM wrd NOT INDEXED"),
+        ] {
+            let (plan, seek_reqs, scan_reqs) = assert_max_matches_scan(mut db, sql, scan_sql)?
+            assert plan is .PrimaryIndex
+            assert seek_reqs < 16
+            assert seek_reqs * 5 < scan_reqs
+        }
+        for (sql, scan_sql) in [
+            ("SELECT max(b) FROM wr", "SELECT max(b) FROM wr NOT INDEXED"),
+            ("SELECT max(b) FROM wrd", "SELECT max(b) FROM wrd NOT INDEXED"),
+        ] {
+            let (plan, seek_reqs, scan_reqs) = assert_max_matches_scan(mut db, sql, scan_sql)?
+            assert plan is .IndexScan
+            assert seek_reqs < 16
+            assert seek_reqs * 5 < scan_reqs
+        }
+    }
+}
+
+priv fn patch_index_leaf_last_key_serial(mut img: Vec<u8>, root: u64, page_size: u64, serial: u8) needs { std.test.Asserts } fails { Error } {
+    let off = (root - 1) * page_size
+    let cp = {
+        let page = img.view_of()[off..off + page_size]
+        let h = page_layout(page, 0)?
+        assert h.kind == PAGE_LEAF_INDEX
+        assert h.count == 2
+        h.cell(page, h.count - 1)?
+    }
+    // Rightmost cell encodes (k=1, key=2): payload len 4, header len 3, serials [9, 1], body [2].
+    assert img[off + cp] == 4u8
+    assert img[off + cp + 1] == 3u8
+    assert img[off + cp + 2] == 9u8
+    img[off + cp + 2] = serial
+}
+
+test "unforced max() falls back on Unsupported index entry and propagates Corrupt" {
+    provide { std.sys.MemFs } {
+        // Fresh empty database: max(rowid) on sqlite_schema yields one NULL row.
+        let empty = Database.open_writer("/exec_max_empty.db", "")?
+        defer Database.close(move empty)
+        assert assert_max_fast_parity(mut empty, "SELECT max(rowid) FROM sqlite_schema")?.0 is .Null
+
+        let page_size = 512u64
+        let base_img = {
+            let db = Database.open_writer("/exec_max_fb.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec(
+                "PRAGMA page_size = 512;
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, k INT);
+                 CREATE INDEX ix_t ON t(k);
+                 INSERT INTO t VALUES(1, 0), (2, 1);
+                 CREATE TABLE wr(a INT PRIMARY KEY, k INT) WITHOUT ROWID;
+                 CREATE INDEX ix_wr ON wr(k);
+                 INSERT INTO wr VALUES(1, 0), (2, 1);"
+            )?
+            db.export_bytes()?
+        }
+        let ix_t_root = read_index_root("/exec_max_fb.db", "ix_t")?.to_u64()
+        let ix_wr_root = read_index_root("/exec_max_fb.db", "ix_wr")?.to_u64()
+
+        // Reserved serial types 10 and 11 trigger Error.Unsupported in the
+        // secondary-index seek; unforced max() falls back, INDEXED BY propagates.
+        let unsup_img = base_img.clone()
+        patch_index_leaf_last_key_serial(mut unsup_img, ix_t_root, page_size, 10u8)?
+        patch_index_leaf_last_key_serial(mut unsup_img, ix_wr_root, page_size, 11u8)?
+        std.sys.Fs.write("/exec_max_unsup.db", unsup_img)?
+        let udb = Database.open("/exec_max_unsup.db")?
+        defer Database.close(move udb)
+        for fp in ["1", "0"] {
+            let _ = udb.exec("PRAGMA bsqlite_fast_paths = $fp")?
+            let (vt, pt, _) = max_seek_measure(mut udb, "SELECT max(k) FROM t")?
+            assert vt is .Int(1)
+            assert pt is .TableScan
+            assert (try udb.query("SELECT max(k) FROM t INDEXED BY ix_t")) is .Err(.Unsupported)
+
+            let (vw, pw, _) = max_seek_measure(mut udb, "SELECT max(k) FROM wr")?
+            assert vw is .Int(1)
+            assert pw is .PrimaryIndex
+            assert (try udb.query("SELECT max(k) FROM wr INDEXED BY ix_wr")) is .Err(.Unsupported)
+        }
+
+        // Corrupt secondary-index pages still propagate Error.Corrupt on unforced max().
+        let bad_img = base_img
+        bad_img[(ix_t_root - 1) * page_size] = 0xffu8
+        bad_img[(ix_wr_root - 1) * page_size] = 0xffu8
+        std.sys.Fs.write("/exec_max_bad.db", bad_img)?
+        let bdb = Database.open("/exec_max_bad.db")?
+        defer Database.close(move bdb)
+        for fp in ["1", "0"] {
+            let _ = bdb.exec("PRAGMA bsqlite_fast_paths = $fp")?
+            assert (try bdb.query("SELECT max(k) FROM t")) is .Err(.Corrupt)
+            assert (try bdb.query("SELECT max(k) FROM wr")) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "point_cells_fast rejects REAL serial types and 1-byte headers without touching cells" {
+    let flds = [PointField.Rowid; 8]
+    flds[1] = .Stored { slot: 0, affinity: .Real }
+    let p1 = FastPoint { slot: 0, root: 2, table: 0, budget: 1024, count: 2, need: 1, fields: flds }
+    let cells: Vec<OwnedVal> = []
+    assert !point_cells_fast(p1, b"\x02\x07\x00\x00\x00\x00\x00\x00\x00\x00", 9, mut cells)?
+    assert cells.len() == 0
+    assert !point_cells_fast(p1, b"\x01", 9, mut cells)?
+    assert cells.len() == 0
+
+    let flds8 = [PointField.Rowid; 8]
+    flds8[1] = .Stored { slot: 7, affinity: .Real }
+    let p8 = FastPoint { slot: 0, root: 2, table: 0, budget: 1024, count: 2, need: 8, fields: flds8 }
+    assert !point_cells_fast(p8, b"\x09\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00", 9, mut cells)?
+    assert cells.len() == 0
+
+    let flds_i = [PointField.Rowid; 8]
+    flds_i[1] = .Stored { slot: 0, affinity: .Integer }
+    let pi = FastPoint { slot: 0, root: 2, table: 0, budget: 1024, count: 2, need: 1, fields: flds_i }
+    // Body byte 0x07 is not a serial type, so it must decode as Int(7).
+    assert point_cells_fast(pi, b"\x02\x01\x07", 9, mut cells)?
+    assert cells.len() == 2
+    assert cells[0] is .Int(9)
+    assert cells[1] is .Int(7)
+}

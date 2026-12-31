@@ -35,7 +35,11 @@ priv struct Walk {
 priv enum ChangeKind { Add, Remove, Replace }
 @derive(Copy)
 priv enum Change {
-    Add(Key, [u8]), Remove(Key), Replace(Key, [u8]),
+    Add(Key, [u8]),
+    AddOverflow(view WriteRow),
+    Remove(Key),
+    Replace(Key, [u8]),
+    ReplaceOverflow(view WriteRow),
 }
 priv struct Encoded {
     priv bytes: std.bytes.Bytes, priv offsets: Vec<u32>, priv ops: Vec<Op>,
@@ -182,10 +186,6 @@ priv fn put_varint(mut out: std.bytes.Bytes, v: u64) {
     out.push_bytes(buf[0..n])
 }
 
-priv fn push_be32(mut out: std.bytes.Bytes, v: u32) {
-    out.push_u32_be(v)
-}
-
 /// The narrowest serial type for an integer, with the constants 8 and 9 for 0 and 1.
 @inline(always) @overflow(wrap)
 priv fn serial_int(i: i64) -> u64 {
@@ -273,8 +273,7 @@ priv fn serial_header_len(serials: u64) -> u64 {
 }
 
 @inline
-priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], serials: u64, body: u64, mut out: std.bytes.Bytes) {
-    let h = serial_header_len(serials)
+priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], h: u64, body: u64, mut out: std.bytes.Bytes) {
     out.reserve(h + body)
     put_varint(mut out, h)
     for i in 0..codes.len { put_varint(mut out, codes[i]) }
@@ -290,27 +289,55 @@ priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], 
     }
 }
 
+/// Fill `codes` with each slot's canonical serial type; return `(serial_bytes, body_bytes)`.
+@inline
+priv fn record_codes(vals: [OwnedVal], id: i64, slots: [Field], mut codes: [u64]) -> (u64, u64) fails { Error } {
+    let (serials, body) = (0u64, 0u64)
+    for i in 0..codes.len {
+        let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
+        codes[i] = c; serials += varint_len(c); body += serial_len(c)?
+    }
+    (serials, body)
+}
+
+/// Return the canonical record header length when `header + body <= limit`.
+@inline(always)
+priv fn record_header_within(serials: u64, body: u64, limit: u64) -> Option<u64> {
+    if serials >= limit || body >= limit - serials || serials > std.u64.MAX - 9 { return .None }
+    let h = serial_header_len(serials)
+    if h > limit || body > limit - h { return .None }
+    .Some(h)
+}
+
+@inline
+priv fn emit_record_within(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64],
+                           serials: u64, body: u64, limit: u64, mut out: std.bytes.Bytes) -> bool {
+    let .Some(h) = record_header_within(serials, body, limit) else { return false }
+    tr_emit_record(vals, id, slots, codes, h, body, mut out)
+    true
+}
+
+/// Encode one canonical record into `out` (cleared first) when its total length is at most
+/// `limit`; otherwise return `false` without reserving `out`. Empty slots write every value.
+@inline
+priv fn put_record_within(vals: [OwnedVal], id: i64, slots: [Field], limit: u64,
+                          mut out: std.bytes.Bytes) -> bool fails { Error } {
+    out.clear()
+    let n = if slots.len == 0 { vals.len } else { slots.len }
+    if n <= 32 {
+        let codes = [0u64; 32]
+        let (serials, body) = record_codes(vals, id, slots, mut codes[0..n])?
+        return emit_record_within(vals, id, slots, codes[0..n], serials, body, limit, mut out)
+    }
+    let codes: Vec<u64> = Vec.filled(n, 0u64)
+    let (serials, body) = record_codes(vals, id, slots, mut codes.view_of_mut())?
+    emit_record_within(vals, id, slots, codes.view_of(), serials, body, limit, mut out)
+}
+
 /// Encode one canonical record into out (cleared first). Empty slots write every value
 /// in order.
 priv fn put_record(vals: [OwnedVal], id: i64, slots: [Field], mut out: std.bytes.Bytes) fails { Error } {
-    out.clear()
-    let n = if slots.len == 0 { vals.len } else { slots.len }
-    let (serials, body) = (0u64, 0u64)
-    if n <= 32 {
-        let codes = [0u64; 32]
-        for i in 0..n {
-            let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
-            codes[i] = c; serials += varint_len(c); body += serial_len(c)?
-        }
-        tr_emit_record(vals, id, slots, codes[0..n], serials, body, mut out)
-        return
-    }
-    let codes: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n {
-        let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
-        codes.push(c); serials += varint_len(c); body += serial_len(c)?
-    }
-    tr_emit_record(vals, id, slots, codes.view_of(), serials, body, mut out)
+    if !put_record_within(vals, id, slots, std.u64.MAX, mut out)? { fail Error.ResourceLimit }
 }
 
 /// put_record of an index entry (key, rowid) whose key is an integer or NULL.

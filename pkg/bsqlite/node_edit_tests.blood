@@ -84,13 +84,7 @@ priv fn ne_ptrs(page: std.bytes.Bytes, h: u64, width: u64) -> Vec<u64> fails { E
 
 priv fn ne_ptrs_are(page: std.bytes.Bytes, h: u64, want: [u64]) -> bool fails { Error } {
     let got = ne_ptrs(page, h, 8)?
-    ne_same(got.view_of(), want)
-}
-
-priv fn ne_same(a: [u64], b: [u64]) -> bool {
-    if a.len != b.len { return false }
-    for i in 0..a.len { if a[i] != b[i] { return false } }
-    true
+    std.slice.eq(got.view_of(), want)
 }
 
 priv fn ne_four() -> std.bytes.Bytes fails { Error } {
@@ -245,7 +239,7 @@ test "node edit branch cells carry their child link in and out" {
     let free = ne_node(page, 2, g, spec)?.free_bytes
     let key = tt_key(15, 15, 20)?
     let cell = std.bytes.Bytes.new()
-    push_be32(mut cell, 12)
+    cell.push_u32_be(12)
     cell_body(.IndexLeaf, .None, key.view_of(), .None, 512, mut body)?
     cell.push_bytes(body.view_of())
     assert ne_edit(mut page, 2, g, spec, .Insert(2), cell.view_of())?
@@ -483,4 +477,482 @@ test "node edit free_plan_ok validates bounds, link targets including coalesced 
     assert (try slab_remove(mut buf, 0, 0, 512, 8, 1, 0, ne_test_fp(2, 200, 0, 20))) is .Err(.Corrupt)
     assert (try slab_remove(mut buf, 0, 0, 512, 8, 1, 0, ne_test_fp(1, 500, 0, 16))) is .Err(.Corrupt)
     assert buf.view_of().eq(snap.view_of())
+}
+
+
+test "node edit split settles interior parent in place and keeps sibling leaf cache warm" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad TEXT)")?
+        let _ = db.exec("BEGIN")?
+        let ins = db.prepare("INSERT INTO t(id, v, pad) VALUES (?1, ?2, 'padding-payload-0123456789abcdef')")?
+        let r1: Result<(), Error> = try {
+            for i in 1..61i64 {
+                ins.bind(1, .Int(i * 100))?
+                ins.bind(2, .Int(i))?
+                assert fd_step(mut ins, mut db)? == .Done
+            }
+            // Prime LeafCache on a distant high leaf and on the leftmost leaf (slot 0).
+            ins.bind(1, .Int(5950))?
+            ins.bind(2, .Int(5950))?
+            assert fd_step(mut ins, mut db)? == .Done
+            let high_depth = db.session.tree.path.len()
+            assert high_depth == 2
+            let root_pg = db.session.tree.path[0].page
+            let high_leaf = db.session.tree.path[1].page
+
+            ins.bind(1, .Int(50))?
+            ins.bind(2, .Int(50))?
+            assert fd_step(mut ins, mut db)? == .Done
+            assert db.session.tree.path[0].child == 0
+            let low_leaf = db.session.tree.path[1].page
+            assert (low_leaf.raw & LC_MASK) != (high_leaf.raw & LC_MASK)
+            assert header(db.session.pager).freelist_trunk == 0
+
+            let gen0 = db.session.tree.lc_gen
+            assert gen0 != 0
+            assert db.session.tree.rt_gen == gen0
+            assert db.session.tree.rt_root == root_pg.raw
+
+            // Capture slot 0's cell body offset on root; an in-place gap insert keeps it stationary at slot 1.
+            let rt0 = fetch(mut db.session.pager, root_pg, .Current, .Seek)?
+            let rn0 = tr_head(page_view(db.session.pager, rt0)?, root_pg, db.session.pager.pool.geometry, tt_table(root_pg.raw))?
+            assert rn0.count >= 3
+            let old_cell0_off = be16(page_view(db.session.pager, rt0)?, rn0.first.to_u64())?
+
+            let pages_before = page_count(db.session.pager)
+            let split_at = 0i64
+            let k = 1i64
+            while k < 40 {
+                ins.bind(1, .Int(k))?
+                ins.bind(2, .Int(k))?
+                assert fd_step(mut ins, mut db)? == .Done
+                if page_count(db.session.pager) > pages_before {
+                    split_at = k
+                    break
+                }
+                k += 1
+            }
+            assert split_at > 0
+            assert page_count(db.session.pager) == pages_before + 1
+            let new_leaf = PageId { raw: (pages_before + 1).to_u32() }
+
+            // Untouched sibling leaf stays cached at gen0; split leaves are dropped, while root's
+            // LeafCache slot and flat root-branch cache are refreshed in place at gen0.
+            assert db.session.tree.lc_gen == gen0
+            assert db.session.tree.lc_mutation == db.session.pager.mutation
+            assert db.session.tree.rt_gen == gen0
+            let he = db.session.tree.lc_entries[(high_leaf.raw & LC_MASK).to_u64()]
+            assert he.page == high_leaf.raw
+            assert he.gen == gen0
+            let le = db.session.tree.lc_entries[(low_leaf.raw & LC_MASK).to_u64()]
+            assert le.page != low_leaf.raw || le.gen != gen0
+            let ne = db.session.tree.lc_entries[(new_leaf.raw & LC_MASK).to_u64()]
+            assert ne.page != new_leaf.raw || ne.gen != gen0
+            let re = db.session.tree.lc_entries[(root_pg.raw & LC_MASK).to_u64()]
+            assert re.page == root_pg.raw
+            assert re.gen == gen0
+
+            // Root gained one divider in place and shifted old cell 0's pointer without moving its body.
+            let rt1 = fetch(mut db.session.pager, root_pg, .Current, .Seek)?
+            let rb1 = page_view(db.session.pager, rt1)?
+            let rn1 = tr_head(rb1, root_pg, db.session.pager.pool.geometry, tt_table(root_pg.raw))?
+            assert rn1.count == rn0.count + 1
+            let slot1_off = be16(rb1, rn1.first.to_u64() + 2)?
+            assert slot1_off == old_cell0_off
+            assert be32(rb1, slot1_off.to_u64())? == new_leaf.raw
+            let slot0_off = be16(rb1, rn1.first.to_u64())?
+            assert be32(rb1, slot0_off.to_u64())? == low_leaf.raw
+            assert re.content == rt1.content.raw
+            assert_root_cache_matches(db.session.pager, root_pg, rt1, rn1, db.session.tree)
+
+            // Also split the rightmost leaf (slot == count) and verify rt_right updates in place.
+            let pages_mid = page_count(db.session.pager)
+            let right_split = false
+            let rk = 5951i64
+            while rk < 5999 {
+                ins.bind(1, .Int(rk))?
+                ins.bind(2, .Int(rk))?
+                assert fd_step(mut ins, mut db)? == .Done
+                if page_count(db.session.pager) > pages_mid {
+                    right_split = true
+                    break
+                }
+                rk += 1
+            }
+            assert right_split
+            assert db.session.tree.path[0].child == rn1.count
+            let rt2 = fetch(mut db.session.pager, root_pg, .Current, .Seek)?
+            let rn2 = tr_head(page_view(db.session.pager, rt2)?, root_pg, db.session.pager.pool.geometry, tt_table(root_pg.raw))?
+            assert rn2.count == rn1.count + 1
+            assert db.session.tree.rt_gen == gen0
+            assert_root_cache_matches(db.session.pager, root_pg, rt2, rn2, db.session.tree)
+
+            // Populate the freelist, then verify a split consuming a free page does not keep lc_mutation synced.
+            let _ = db.exec("DELETE FROM t WHERE id >= 2000 AND id <= 5000")?
+            assert header(db.session.pager).freelist_trunk != 0
+            let free_before = header(db.session.pager).freelist_pages
+            assert free_before > 0
+            // Re-prime LeafCache on a non-splitting insert.
+            ins.bind(1, .Int(5850))?
+            ins.bind(2, .Int(5850))?
+            assert fd_step(mut ins, mut db)? == .Done
+            assert db.session.tree.lc_mutation == db.session.pager.mutation
+            let reused = false
+            let m = 51i64
+            while m < 99 {
+                ins.bind(1, .Int(m))?
+                ins.bind(2, .Int(m))?
+                assert fd_step(mut ins, mut db)? == .Done
+                if header(db.session.pager).freelist_pages < free_before {
+                    reused = true
+                    break
+                }
+                m += 1
+            }
+            assert reused
+            assert db.session.tree.lc_mutation != db.session.pager.mutation
+        }
+        checked_finish(move ins, mut db)?
+        if r1 is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert integrity_ok(mut db)?
+    }
+}
+
+priv fn leftmost_tree_depth(mut p: Pager, spec: TreeSpec, root: PageId) -> u32 needs { std.sys.Fs } fails { Error } {
+    let cur = root
+    let depth = 1u32
+    loop {
+        let n = tr_node(mut p, spec, .Current, cur)?
+        if !bl_branch(n.kind) { return depth }
+        cur = tr_child(mut p, .Current, cur, n, 0)?
+        depth += 1
+        if depth.to_u64() > MAX_BTREE_DEPTH { fail Error.Corrupt }
+    }
+}
+
+test "node edit split promotes secondary index and 3-level table dividers cleanly" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, pad TEXT); CREATE INDEX ix ON t(k, pad)")?
+        let t_root = pg(connection_int(mut db, "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='t'")?.to_u32())
+        let ix_root = pg(connection_int(mut db, "SELECT rootpage FROM sqlite_schema WHERE type='index' AND name='ix'")?.to_u32())
+        let _ = db.exec("BEGIN")?
+        let ins = db.prepare("INSERT INTO t(id, k, pad) VALUES (?1, ?2, 'idx-pad-0123456789abcdef')")?
+        let n = 900i64
+        let ri: Result<(), Error> = try {
+            // 197 and 313 are coprime to 900, scattering inserts across interior and right-edge slots.
+            for i in 0..n {
+                let id = ((i * 197 + 41) % n) + 1
+                let kv = ((i * 313 + 7) % n)
+                ins.bind(1, .Int(id))?
+                ins.bind(2, .Int(kv))?
+                assert fd_step(mut ins, mut db)? == .Done
+            }
+        }
+        checked_finish(move ins, mut db)?
+        if ri is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert leftmost_tree_depth(mut db.session.pager, tt_table(t_root.raw), t_root)? >= 3
+        assert leftmost_tree_depth(mut db.session.pager, tt_index(ix_root.raw), ix_root)? >= 3
+        assert connection_int(mut db, "SELECT COUNT(*) FROM t")? == n
+        assert connection_int(mut db, "SELECT SUM(id) FROM t")? == n * (n + 1) / 2
+        assert connection_int(mut db, "SELECT COUNT(*) FROM t WHERE k >= 100 AND k < 250")? == 150
+        assert integrity_ok(mut db)?
+
+        // An index leaf split in the middle first fills its neighbors and writes the parent anew, so unlike in Blood
+        // the cells of the parent can move.
+        let _ = db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY, k INT, pad TEXT); CREATE INDEX six ON s(k, pad)")?
+        let six_root = pg(connection_int(mut db, "SELECT rootpage FROM sqlite_schema WHERE type='index' AND name='six'")?.to_u32())
+        let six_spec = tt_index(six_root.raw)
+        let _ = db.exec("BEGIN")?
+        let sins = db.prepare("INSERT INTO s(id, k, pad) VALUES (?1, ?2, 'idx-pad-0123456789abcdef')")?
+        let rs: Result<(), Error> = try {
+            for i in 1..45i64 {
+                sins.bind(1, .Int(i * 100))?
+                sins.bind(2, .Int(i * 100))?
+                assert fd_step(mut sins, mut db)? == .Done
+            }
+            assert leftmost_tree_depth(mut db.session.pager, six_spec, six_root)? == 2
+            let it0 = fetch(mut db.session.pager, six_root, .Current, .Seek)?
+            let ib0 = page_view(db.session.pager, it0)?
+            let in0 = tr_head(ib0, six_root, db.session.pager.pool.geometry, six_spec)?
+            assert in0.kind is .IndexBranch
+            assert in0.count >= 2
+            let old_ix_off = be16(ib0, in0.first.to_u64())?
+            let old_ix_left = be32(ib0, old_ix_off.to_u64())?
+            let grew = false
+            let m = 1i64
+            while m < 40 {
+                sins.bind(1, .Int(10_000 + m))?
+                sins.bind(2, .Int(m))?
+                assert fd_step(mut sins, mut db)? == .Done
+                let it = fetch(mut db.session.pager, six_root, .Current, .Seek)?
+                let in_cur = tr_head(page_view(db.session.pager, it)?, six_root, db.session.pager.pool.geometry, six_spec)?
+                if in_cur.count > in0.count {
+                    assert in_cur.count == in0.count + 1
+                    let ib = page_view(db.session.pager, it)?
+                    let s0_off = be16(ib, in_cur.first.to_u64())?
+                    let s1_off = be16(ib, in_cur.first.to_u64() + 2)?
+                    assert be32(ib, s0_off.to_u64())? == old_ix_left
+                    assert be32(ib, s1_off.to_u64())? != old_ix_left
+                    grew = true
+                    break
+                }
+                m += 1
+            }
+            assert grew
+        }
+        checked_finish(move sins, mut db)?
+        if rs is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert integrity_ok(mut db)?
+    }
+}
+
+test "node edit insert_parent_divider_if_fits guards fragmented interior parent and gap bounds" {
+    // Exact node_gap_fits_unfragmented boundaries (first=12, count=2 -> end=16, end+2=18).
+    let n_fit = Node { kind: .TableBranch, first: 12, count: 2, content: 26, right: .Some(pg(9)), free_bytes: 0 }
+    assert node_gap_fits_unfragmented(n_fit, 8)
+    assert !node_gap_fits_unfragmented(n_fit, 9)
+    let n_pad = Node { kind: .TableBranch, first: 12, count: 2, content: 22, right: .Some(pg(9)), free_bytes: 0 }
+    assert node_gap_fits_unfragmented(n_pad, 1)
+    let n_tight = Node { kind: .TableBranch, first: 12, count: 2, content: 21, right: .Some(pg(9)), free_bytes: 0 }
+    assert !node_gap_fits_unfragmented(n_tight, 1)
+    let n_small = Node { kind: .TableBranch, first: 12, count: 0, content: 3, right: .Some(pg(9)), free_bytes: 0 }
+    assert !node_gap_fits_unfragmented(n_small, 4)
+
+    // Both encode_split_divider and bl_divider share split_divider's span and cut checks.
+    let bad = neighborhood_new()
+    bad.bytes.push_bytes(b"abcd")
+    bad.cells.push(LocalCell { begin: 0, end: 2, left: .None, rowid: .Some(1) })
+    bad.cells.push(LocalCell { begin: 3, end: 2, left: .None, rowid: .Some(2) })
+    bad.cuts.push(1)
+    bad.cuts.push(2)
+    let div_out = std.bytes.Bytes.new()
+    let dst_nb = neighborhood_new()
+    assert (try encode_split_divider(bad, .IndexLeaf, pg(3), mut div_out)) is .Err(.Corrupt)
+    assert (try bl_divider(bad, 0, .IndexLeaf, pg(3), mut dst_nb)) is .Err(.Corrupt)
+    bad.cells[1] = LocalCell { begin: 1, end: 5, left: .None, rowid: .Some(2) }
+    assert (try encode_split_divider(bad, .IndexLeaf, pg(3), mut div_out)) is .Err(.Corrupt)
+    assert (try bl_divider(bad, 0, .IndexLeaf, pg(3), mut dst_nb)) is .Err(.Corrupt)
+    bad.cuts[0] = 3
+    assert (try bl_divider(bad, 0, .TableLeaf, pg(3), mut dst_nb)) is .Err(.Corrupt)
+    assert (try encode_split_divider(bad, .TableLeaf, pg(3), mut div_out)) is .Err(.Corrupt)
+    assert (try split_divider(bad, std.u64.MAX, .TableLeaf)) is .Err(.Corrupt)
+
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT)")?
+        let _ = db.exec("BEGIN")?
+        let ins = db.prepare("INSERT INTO t(id, pad) VALUES (?1, 'padding-payload-0123456789abcdef')")?
+        let ri: Result<(), Error> = try {
+            for i in 1..60i64 {
+                ins.bind(1, .Int(i * 10))?
+                assert fd_step(mut ins, mut db)? == .Done
+            }
+        }
+        checked_finish(move ins, mut db)?
+        if ri is .Err(e) { fail e }
+
+        let root = pg(2)
+        let spec = tt_table(2)
+        let g = db.session.pager.pool.geometry
+        let t0 = fetch(mut db.session.pager, root, .Current, .Seek)?
+        let n0 = tr_head(page_view(db.session.pager, t0)?, root, g, spec)?
+        assert n0.kind is .TableBranch
+        assert n0.count >= 3
+        let c0 = tr_child(mut db.session.pager, .Current, root, n0, 0)?
+        let out = encoded_new()
+        let div = std.bytes.Bytes.new()
+        div.push_u32_be(c0.raw)
+        put_varint(mut div, 5u64)
+
+        // Mismatched left pointer on an unfragmented interior slot fails Corrupt.
+        let t_chk = fetch(mut db.session.pager, root, .Current, .Seek)?
+        assert (try insert_parent_divider_if_fits(mut db.session.pager, spec, root, t_chk, n0, 0, pg(c0.raw + 1), pg(99), div.view_of(), mut out)) is .Err(.Corrupt)
+
+        // Remove slot 1 (not at content start) to create a nonzero freeblock head on root.
+        let t_rm = fetch(mut db.session.pager, root, .Current, .Seek)?
+        assert plan_node(page_view(db.session.pager, t_rm)?, root, g, spec, n0, .Remove(1), [], mut out)?
+        let w = writable(mut db.session.pager, permit_page(db.session.pager, root, .Existing)?)?
+        patch_page(mut db.session.pager, move w, .Program(out.ops.view_of(), out.bytes.view_of()))?
+
+        let t_frag = fetch(mut db.session.pager, root, .Current, .Seek)?
+        let b_frag = page_view(db.session.pager, t_frag)?
+        assert be16(b_frag, 1)? != 0
+        let n_frag = tr_head(b_frag, root, g, spec)?
+        let mut_before = db.session.pager.mutation
+        // Interior slot must decline in-place patching when a freeblock exists.
+        assert insert_parent_divider_if_fits(mut db.session.pager, spec, root, t_frag, n_frag, 0, c0, pg(99), div.view_of(), mut out)? is .None
+        assert db.session.pager.mutation == mut_before
+
+        // Right-edge slot (slot == count) may still patch because low + 8 never moves.
+        let .Some(old_right) = n_frag.right else { fail Error.Corrupt }
+        div.clear()
+        div.push_u32_be(old_right.raw)
+        put_varint(mut div, 9999u64)
+        let t_frag2 = fetch(mut db.session.pager, root, .Current, .Seek)?
+        assert insert_parent_divider_if_fits(mut db.session.pager, spec, root, t_frag2, n_frag, n_frag.count, old_right, pg(99), div.view_of(), mut out)? is .Some
+        let t_after = fetch(mut db.session.pager, root, .Current, .Seek)?
+        let n_after = tr_head(page_view(db.session.pager, t_after)?, root, g, spec)?
+        assert n_after.count == n_frag.count + 1
+        assert n_after.right == .Some(pg(99))
+        let _ = db.exec("ROLLBACK")?
+    }
+}
+
+priv fn assert_root_cache_matches(p: Pager, root: PageId, t: Ticket, n: Node, got: TreeWork) {
+    let want = tree_work()
+    tr_rt_fill(p, root, t.slot.raw, p.pool.geometry, n, got.lc_gen, mut want)
+    assert want.rt_gen == got.lc_gen
+    assert got.rt_gen == want.rt_gen
+    assert got.rt_root == want.rt_root
+    assert got.rt_slot == want.rt_slot
+    assert got.rt_inc == want.rt_inc
+    assert got.rt_content == want.rt_content
+    assert got.rt_right == want.rt_right
+    assert got.rt_keys.len() == want.rt_keys.len()
+    assert got.rt_kids.len() == want.rt_kids.len()
+    for i in 0..want.rt_keys.len() {
+        assert got.rt_keys[i] == want.rt_keys[i]
+        assert got.rt_kids[i] == want.rt_kids[i]
+    }
+}
+
+priv fn fake_ticket(page: u32, slot: u32, inc: u64, content: u64) -> Ticket {
+    Ticket {
+        slot: FrameId { raw: slot },
+        tag: Tag { page: pg(page), version: .Main(Epoch { raw: 1 }) },
+        incarnation: Epoch { raw: inc },
+        content: Epoch { raw: content },
+    }
+}
+
+test "root_cache_splice_split updates all positions and leaves cache intact on rejection" {
+    let g = Geometry { size: 4096, usable: 4096 }
+    let root = pg(2)
+    let w = tree_work()
+    w.lc_gen = 7
+    w.rt_gen = 7
+    w.rt_root = 2
+    w.rt_slot = 1
+    w.rt_inc = 10
+    w.rt_content = 20
+    w.rt_keys = [100i64, 200]
+    w.rt_kids = [3u32, 4]
+    w.rt_right = 5
+    let t0 = fake_ticket(2, 1, 10, 20)
+    let t1 = fake_ticket(2, 6, 11, 21)
+
+    // Every rejected splice leaves keys, kids, right, and stamps untouched.
+    let lock_pg = lock_page(g).to_u32()
+    assert !root_cache_splice_split(mut w, g, pg(9), t0, t1, 0, 50, pg(3), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, fake_ticket(3, 1, 10, 20), t1, 0, 50, pg(3), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, t0, fake_ticket(3, 6, 11, 21), 0, 50, pg(3), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, fake_ticket(2, 1, 99, 20), t1, 0, 50, pg(3), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, fake_ticket(2, 1, 10, 99), t1, 0, 50, pg(3), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 3, 250, pg(5), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 0, 50, pg(9), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 2, 250, pg(4), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 0, 100, pg(3), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 1, 100, pg(4), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 1, 200, pg(4), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 2, 200, pg(5), pg(6))
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 0, 50, pg(3), pg(1))
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 0, 50, pg(3), root)
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 0, 50, pg(3), pg(lock_pg))
+    w.rt_gen = 6
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 0, 50, pg(3), pg(6))
+    w.rt_gen = 7
+    w.rt_kids.push(99)
+    assert !root_cache_splice_split(mut w, g, root, t0, t1, 0, 50, pg(3), pg(6))
+    w.rt_kids.truncate(2)
+    assert w.rt_keys.len() == 2
+    assert w.rt_kids.len() == 2
+    assert w.rt_right == 5
+    assert w.rt_content == 20
+    assert w.rt_slot == 1
+
+    // Empty cache and RT_MAX_KEYS-full cache are both rejected.
+    let empty = tree_work()
+    empty.lc_gen = 7; empty.rt_gen = 7; empty.rt_root = 2; empty.rt_inc = 10; empty.rt_content = 20; empty.rt_right = 5
+    assert !root_cache_splice_split(mut empty, g, root, t0, t1, 0, 50, pg(5), pg(6))
+    let full = tree_work()
+    full.lc_gen = 7; full.rt_gen = 7; full.rt_root = 2; full.rt_inc = 10; full.rt_content = 20
+    for i in 0..RT_MAX_KEYS.to_u64() {
+        full.rt_keys.push((i * 10 + 10).to_i64())
+        full.rt_kids.push((i + 10).to_u32())
+    }
+    full.rt_right = 900
+    assert !root_cache_splice_split(mut full, g, root, t0, t1, 0, 5, pg(10), pg(901))
+    assert full.rt_keys.len() == RT_MAX_KEYS.to_u64()
+
+    // Slot 0, middle slot, and right-edge slot (c == n).
+    assert root_cache_splice_split(mut w, g, root, t0, t1, 0, 50, pg(3), pg(6))
+    assert w.rt_keys.view_of() == [50i64, 100, 200]
+    assert w.rt_kids.view_of() == [3u32, 6, 4]
+    assert w.rt_right == 5
+    assert w.rt_slot == 6
+    assert w.rt_inc == 11
+    assert w.rt_content == 21
+    let t2 = fake_ticket(2, 6, 11, 22)
+    assert root_cache_splice_split(mut w, g, root, t1, t2, 2, 150, pg(4), pg(7))
+    assert w.rt_keys.view_of() == [50i64, 100, 150, 200]
+    assert w.rt_kids.view_of() == [3u32, 6, 4, 7]
+    assert w.rt_right == 5
+    let t3 = fake_ticket(2, 8, 12, 23)
+    assert root_cache_splice_split(mut w, g, root, t2, t3, 4, 250, pg(5), pg(8))
+    assert w.rt_keys.view_of() == [50i64, 100, 150, 200, 250]
+    assert w.rt_kids.view_of() == [3u32, 6, 4, 7, 5]
+    assert w.rt_right == 8
+    assert w.rt_slot == 8
+    assert w.rt_inc == 12
+    assert w.rt_content == 23
+
+    // 300-key skewed arrays exercise multi-step left and right exponential gallops in tr_rt_search.
+    let skew_r: Vec<i64> = []
+    let skew_l: Vec<i64> = []
+    skew_l.push(-500i64)
+    for i in 0..299u64 {
+        skew_r.push((i * 2).to_i64())
+        skew_l.push(1_000_000i64 + (i * 2).to_i64())
+    }
+    skew_r.push(1_000_000i64)
+    for i in 0..300u64 {
+        let kr = skew_r[i]
+        assert tr_rt_search(skew_r.view_of(), kr) == i.to_u32()
+        assert tr_rt_search(skew_r.view_of(), kr - 1) == i.to_u32()
+        assert tr_rt_search(skew_r.view_of(), kr + 1) == (i + 1).to_u32()
+        let kl = skew_l[i]
+        assert tr_rt_search(skew_l.view_of(), kl) == i.to_u32()
+        assert tr_rt_search(skew_l.view_of(), kl - 1) == i.to_u32()
+        assert tr_rt_search(skew_l.view_of(), kl + 1) == (i + 1).to_u32()
+    }
+}
+
+test "tr_table_head preserves header span, fragment, and page-size boundaries" {
+    let spec = tt_table(2)
+    let buf = std.bytes.Bytes.new()
+    buf.resize(MAX_PAGE_SIZE + 16, 0)
+    // start == 0 means content == 65536: accepted at usable == 65536, rejected above or below.
+    buf.set(0, PAGE_LEAF_TABLE)
+    let ok64 = tr_table_head(buf.view_of(), pg(2), Geometry { size: MAX_PAGE_SIZE, usable: MAX_PAGE_SIZE }, spec)?
+    assert ok64.content.to_u64() == MAX_PAGE_SIZE
+    assert (try tr_table_head(buf.view_of(), pg(2), Geometry { size: 4096, usable: 4096 }, spec)) is .Err(.Corrupt)
+    assert (try tr_table_head(buf.view_of(), pg(2), Geometry { size: MAX_PAGE_SIZE + 16, usable: MAX_PAGE_SIZE + 16 }, spec)) is .Err(.Corrupt)
+    // Fragmented-byte limit 60 accepted, 61 rejected; interior header needs 12 bytes before content.
+    buf.put_u16_be(5, 512)
+    buf.set(7, 60)
+    assert (try tr_table_head(buf.view_of(), pg(2), Geometry { size: 512, usable: 512 }, spec)).is_ok()
+    buf.set(7, 61)
+    assert (try tr_table_head(buf.view_of(), pg(2), Geometry { size: 512, usable: 512 }, spec)) is .Err(.Corrupt)
+    buf.set(7, 0)
+    buf.set(0, PAGE_INTERIOR_TABLE)
+    buf.put_u16_be(5, 10)
+    assert (try tr_table_head(buf.view_of(), pg(2), Geometry { size: 512, usable: 10 }, spec)) is .Err(.Corrupt)
 }

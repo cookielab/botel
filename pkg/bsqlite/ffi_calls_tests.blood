@@ -73,13 +73,13 @@ priv fn w9_col_type(st: u64, col: u32) -> u32 fails { Error } {
 }
 
 priv fn w9_mix(h: u64, x: i64) -> u64 {
-    (h ^ x.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+    (h ^ x.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
 }
 
 priv fn w9_scan_digest(st: u64, lo: i64, hi: i64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
     assert abi_bind_int64(st, 1, lo) == ABI_OK
     assert abi_bind_int64(st, 2, hi) == ABI_OK
-    let h = 0xcbf2_9ce4_8422_2325u64
+    let h = std.hash.FNV_BASIS
     let n = 0u64
     loop {
         let rc = call_child(st, .Step)
@@ -421,7 +421,7 @@ priv fn w9_run_parity(fast: bool) -> u64 needs { std.sys.Fs } fails { Error } {
     assert api_exec(db, b"UPDATE h8 SET c2 = x'0102' WHERE id = 100;") == ABI_OK
 
     assert api_exec(db, b"BEGIN;") == ABI_OK
-    let acc = 0xcbf2_9ce4_8422_2325u64
+    let acc = std.hash.FNV_BASIS
     let q1 = api_prepare(db, b"SELECT id, c2 FROM h8 WHERE id BETWEEN ?1 AND ?2")?
     let (n1, h1) = w9_scan_digest(q1, 1, 180)?
     assert n1 == 180
@@ -676,5 +676,200 @@ test "step_child_with_db sets GATE_BUSY concurrently and all paths clear GATE_BU
         assert call_child(done_st, .Finish) == ABI_OK
         assert call_child(ins, .Finish) == ABI_OK
         assert close_handle(db) == ABI_OK
+    }
+}
+
+priv layer WalAcLockFailFs: std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if !(how is .RangeUnlock) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, "lock")
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "live WAL autocommit point fast path handles hit, miss, sibling, refresh, and overflow" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-ac-point")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad BLOB); INSERT INTO t VALUES(1, 10, X'AA'), (2, 20, zeroblob(6000));")?
+        assert db.session.pager.lease.guard is .Live
+        assert !db.shm.is_empty_linear()
+        assert !db.session.pager.read_lock_held
+
+        // .Single hit and finish_single_ac, plus sibling reader bailout.
+        let s1 = db.prepare("SELECT v FROM t WHERE id = ?1")?
+        defer test_close_statement(move s1, mut db)
+        let s2 = db.prepare("SELECT v, id FROM t WHERE id = ?1")?
+        defer test_close_statement(move s2, mut db)
+        let s_once = db.prepare("SELECT ?1")?
+        defer test_close_statement(move s_once, mut db)
+        assert s1.plan.body is .Single
+        assert s2.plan.body is .Point
+        assert s_once.plan.body is .Single
+
+        // Route through try_step_owned_fast to pin both dispatcher branches.
+        db.session.pager.real_clock = true
+        s1.bind(1u32, .Int(1))?
+        assert try_step_owned_fast(mut db, mut s1) is .Row
+        assert s1.state is .SingleRow
+        assert s1.column(0u32)? is .Int(10)
+        assert db.session.pager.read_lock_held
+        assert db.session.active_readers == 1u32
+        assert !db.session.pager.stepped
+        assert db.session.pager.real_clock
+
+        // Active sibling causes try_step_wal_ac_point to return .Slow and keeps s1's lock.
+        s2.bind(1u32, .Int(1))?
+        assert try_step_wal_ac_point(mut db, mut s2) is .Slow
+        assert db.session.pager.read_lock_held
+        assert s2.step(mut db)? is .Row
+        assert s2.step(mut db)? is .Done
+        assert db.session.pager.read_lock_held
+        s2.reset(mut db)?
+
+        // Second step retires s1 through try_step_owned_fast -> finish_single_ac.
+        assert try_step_owned_fast(mut db, mut s1) is .Done
+        assert s1.state is .Done
+        assert !db.session.pager.read_lock_held
+        assert db.session.active_readers == 0u32
+        s1.reset(mut db)?
+
+        // .Single miss returns .Done immediately and drops the read lock.
+        s1.bind(1u32, .Int(999))?
+        assert try_step_wal_ac_point(mut db, mut s1) is .Done
+        assert s1.state is .Done
+        assert !db.session.pager.read_lock_held
+        assert db.session.active_readers == 0u32
+        s1.reset(mut db)?
+
+        // .Single .Once (.BoundRow) hit and finish.
+        s_once.bind(1u32, .Int(42))?
+        assert try_step_wal_ac_point(mut db, mut s_once) is .Row
+        assert s_once.state is .BoundRow
+        assert s_once.column(0u32)? is .Int(42)
+        assert finish_single_ac(mut db, mut s_once)
+        assert !db.session.pager.read_lock_held
+
+        // .Point multi-column hit (.Pull) and miss (row 1 is local, row 2 overflows).
+        s2.bind(1u32, .Int(1))?
+        assert try_step_owned_fast(mut db, mut s2) is .Row
+        assert s2.state is .Pull
+        assert s2.column(0u32)? is .Int(10)
+        assert s2.column(1u32)? is .Int(1)
+        assert try_step_owned_fast(mut db, mut s2) is .Done
+        assert !db.session.pager.read_lock_held
+        s2.reset(mut db)?
+        s2.bind(1u32, .Int(999))?
+        assert try_step_wal_ac_point(mut db, mut s2) is .Done
+        assert !db.session.pager.read_lock_held
+
+        // Overflow row promotes in place under the same pin and resets cleanly.
+        let s_pad = db.prepare("SELECT pad FROM t WHERE id = ?1")?
+        defer test_close_statement(move s_pad, mut db)
+        assert s_pad.plan.body is .Single
+        s_pad.bind(1u32, .Int(2))?
+        assert try_step_wal_ac_point(mut db, mut s_pad) is .Row
+        assert s_pad.state is .Pull
+        assert db.session.pager.read_lock_held
+        let .Blob(b) = s_pad.column(0u32)? else { fail Error.Corrupt }
+        assert b.len() == 6000u64
+        assert s_pad.step(mut db)? is .Done
+        assert !db.session.pager.read_lock_held
+        s_pad.reset(mut db)?
+        s_pad.bind(1u32, .Int(1))?
+        assert s_pad.step(mut db)? is .Row
+        assert s_pad.step(mut db)? is .Done
+        assert !db.session.pager.read_lock_held
+
+        // Concurrent writer commit + schema change triggers refresh and .Slow rebind.
+        {
+            let w = Database.open_writer(path, dir)?
+            defer Database.close(move w)
+            let _ = w.exec("UPDATE t SET v = 111 WHERE id = 1; CREATE INDEX ix_v ON t(v);")?
+        }
+        s1.bind(1u32, .Int(1))?
+        assert try_step_wal_ac_point(mut db, mut s1) is .Slow
+        assert !db.session.pager.read_lock_held
+        assert !db.session.pager.stepped
+        assert db.session.pager.real_clock
+        assert s1.step(mut db)? is .Row
+        assert s1.column(0u32)? is .Int(111)
+        assert s1.step(mut db)? is .Done
+        assert !db.session.pager.read_lock_held
+    }
+}
+
+test "live WAL autocommit point fast path handles lock and unlock failures" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-ac-err")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. Lock failure in refresh_pager_in marks statement .Failed and restores flags.
+        {
+            let db = Database.open_writer("$dir/d1", dir)?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT UNIQUE); INSERT INTO t VALUES(1, 10);")?
+            let st = db.prepare("SELECT v FROM t WHERE id = ?1")?
+            defer close_poisoned_statement(move st, mut db)
+            st.bind(1u32, .Int(1))?
+            db.session.pager.real_clock = true
+            db.session.pager.err_ext = EXT_CONSTRAINT_UNIQUE
+            let got = provide { WalAcLockFailFs } { try_step_wal_ac_point(mut db, mut st) }
+            assert got is .Failed(.Io)
+            assert st.state is .Failed(.Io)
+            assert st.failed_ext == 0i32
+            assert db.session.pager.err_ext == 0i32
+            assert !db.session.pager.read_lock_held
+            assert !db.session.pager.stepped
+            assert db.session.pager.real_clock
+        }
+
+        // 2. Unlock failure on finish_single_ac (2nd step) poisons, clears flags/errors, marks .Spent.
+        {
+            let db = Database.open_writer("$dir/d2", dir)?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT UNIQUE); INSERT INTO t VALUES(1, 10);")?
+            let st = db.prepare("SELECT v FROM t WHERE id = ?1")?
+            defer close_poisoned_statement(move st, mut db)
+            st.bind(1u32, .Int(1))?
+            assert st.step(mut db)? is .Row
+            db.session.pager.err_ext = EXT_CONSTRAINT_UNIQUE
+            db.session.pager.lock_exclusive_mode = true
+            let res = provide { UnlockFailFs } { try st.step(mut db) }
+            assert res is .Err(.Io)
+            assert db.session.pager.phase is .Poisoned
+            assert !db.session.pager.lock_exclusive_mode
+            assert st.state is .Spent
+            assert db.session.pager.err_primary == 0i32
+            assert db.session.pager.err_ext == 0i32
+        }
+
+        // 3. Unlock failure on .Single miss (.Done) poisons and marks .Spent.
+        {
+            let db = Database.open_writer("$dir/d3", dir)?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);")?
+            let st = db.prepare("SELECT v FROM t WHERE id = ?1")?
+            defer close_poisoned_statement(move st, mut db)
+            st.bind(1u32, .Int(999))?
+            db.session.pager.err_ext = EXT_CONSTRAINT_UNIQUE
+            db.session.pager.lock_exclusive_mode = true
+            let res = provide { UnlockFailFs } { try st.step(mut db) }
+            assert res is .Err(.Io)
+            assert db.session.pager.phase is .Poisoned
+            assert !db.session.pager.lock_exclusive_mode
+            assert st.state is .Spent
+            assert db.session.pager.err_primary == 0i32
+            assert db.session.pager.err_ext == 0i32
+        }
     }
 }

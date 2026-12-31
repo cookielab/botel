@@ -231,7 +231,7 @@ priv fn fd_walk_arith1(mut s: Session, primary: TreeSpec, range: RowRange, ncols
                         let b = page[p2 + k].to_u64()
                         if b >= 0x80 { break false }
                         if b == 10 || b == 11 { fail Error.Unsupported }
-                        let w = fd_small_serial_len(b)
+                        let w = serial_width_1b(b.to_u8())
                         if w > total - body { fail Error.Corrupt }
                         if col == field { f_ty = b; f_off = body }
                         body += w
@@ -407,86 +407,6 @@ priv fn fd_walk(mut s: Session, fast: FastUpdateScan, q: Query, range: RowRange,
     .Some((n, .None))
 }
 
-/// Extract packed `(class_idx << 16) | bucket_slot` entries for all active `.Ready`
-/// integer class histograms of `table` from a 1-byte-header local record (<= 8 fields)
-/// without decoding into `Rec` or `WriteRow`. Returns `0..=8` on success, or `-1` to fall
-/// back to `checked_record` + `fd_class_row` + `mu_account` (including on `.Same`/
-/// `.Delta`/`.Unavailable`, `.Collecting`, non-integer retirement, missing trailing
-/// columns on tracked `.Ready` fields,
-/// multi-byte varints, >8 fields, >8 tracked classes, or any corrupt/reserved tag).
-@inline(always) @overflow(wrap)
-priv fn fd_delete_class_slots(facts: Evidence, t: Table, primary: TreeSpec, table: TableId,
-                         id: i64, record: [u8], mut slots: [u32; 8]) -> i32 {
-    if CLASS_BUCKETS < 2u64 || CLASS_BUCKETS > 65536u64 || (CLASS_BUCKETS & (CLASS_BUCKETS - 1u64)) != 0u64 { return -1i32 }
-    let .Active(active) = facts.current else { return -1i32 }
-    if record.len == 0u64 || record.len >= MAX_PAGE_SIZE { return -1i32 }
-    let hdr_len = record[0u64].to_u64()
-    if hdr_len < 1u64 || hdr_len > 9u64 || hdr_len > record.len { return -1i32 }
-    let nfields = hdr_len - 1u64
-    // Pack `(body_off << 16) | (width << 8) | serial_type` per field in one 32-byte array.
-    let fmeta: [u32; 8] = [0u32; 8]
-    let body = hdr_len
-    for k in 1u64..hdr_len {
-        let b = record[k]
-        if b >= 0x80u8 || b == 10u8 || b == 11u8 { return -1i32 }
-        let w = serial_width_1b(b)
-        if w > record.len - body { return -1i32 }
-        fmeta[k - 1u64] = (body.to_u32() << 16u32) | (w.to_u32() << 8u32) | b.to_u32()
-        body += w
-    }
-    if body != record.len { return -1i32 }
-    let mask = CLASS_BUCKETS - 1u64
-    let committed = facts.committed.view_of()
-    let classes = active.view_of()
-    let ncols = t.cols.len()
-    let pslots = primary.slots.view_of()
-    let n = 0u64
-    for ci in 0u64..classes.len() {
-        let cls = classes[ci]
-        if cls.table != table { continue }
-        match class_entry_kind(committed, cls.state) {
-            .Unavailable => continue,
-            .Ready => if ci >= 65536 { return -1i32 },
-            .Collecting => return -1i32,
-        }
-        let col = cls.column.raw
-        if col.to_u64() >= ncols { return -1i32 }
-        let bucket = if t.rowid_alias == .Some(col) {
-            id.to_u64() & mask
-        } else {
-            let field = if col.to_u64() < pslots.len && pslots[col] is .Column(cc) && cc.raw == col {
-                col
-            } else {
-                let .Some(ff) = fd_field(primary, col) else { return -1i32 }
-                ff
-            }
-            if field.to_u64() >= nfields { return -1i32 }
-            let meta = fmeta[field].to_u64()
-            let ty = meta & 0xffu64
-            if ty == 0u64 { continue }
-            if ty == 8u64 {
-                0u64
-            } else if ty == 9u64 {
-                1u64
-            } else if ty == 1u64 {
-                record[meta >> 16u64].to_i8().to_i64().to_u64() & mask
-            } else if ty >= 2u64 && ty <= 6u64 {
-                // `CLASS_BUCKETS == 1 << 14`: the trailing 2 big-endian bytes of any
-                // 2..8-byte two's-complement integer hold its exact signed low 14 bits.
-                let fo = meta >> 16u64
-                let fw = (meta >> 8u64) & 0xffu64
-                std.bytes.load_u16_be(record, fo + fw - 2u64).to_u64() & mask
-            } else {
-                return -1i32
-            }
-        }
-        if n >= 8u64 { return -1i32 }
-        slots[n] = (ci.to_u32() << 16u32) | bucket.to_u32()
-        n += 1u64
-    }
-    n.to_i32()
-}
-
 /// Fast DELETE of one rowid. One descent lands on the leaf slot; a local cell
 /// drops in place where tr_delete_quiet allows, any other leaf rebalances as
 /// change_cell does. An overflow chain needs ordinary DML.
@@ -494,9 +414,9 @@ priv fn fast_delete(mut s: Session, fast: FastDelete, values: [OwnedVal]) -> boo
     if !fd_ready(mut s, fast.table, .Allow) { return false }
     s.rules.schema_used = true
     let .Some(cat) = s.catalog else { return false }
+    // Tables with no secondary tree carry no class histograms (tracks_table_classes);
+    // fd_finish still promotes .Unavailable to .Active([]) after an in-tx DROP INDEX.
     if cat.tables[fast.table.raw].secondaries.len() != 0 { return false }
-    let none: [FastSet; 0] = []
-    let tracked = fd_tracked(s.facts, fast.table, none, true)
     let .Some(key) = fd_integer(fast.key, values) else { return false }
     let before = s.pager.mutation
     errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
@@ -524,8 +444,6 @@ priv fn fast_delete(mut s: Session, fast: FastDelete, values: [OwnedVal]) -> boo
     let fb_had_hints = false
     let fb_seed: [u16; 16] = [0u16; 16]
     let fb_seeded = false
-    let del_slots: [u32; 8] = [0u32; 8]
-    let del_nslots: i32 = -1i32
     {
         let page = slot_bytes(s.pager.pool, ticket.slot)
         if fb_had_known {
@@ -540,17 +458,6 @@ priv fn fast_delete(mut s: Session, fast: FastDelete, values: [OwnedVal]) -> boo
         } else {
             fp = slab_check_remove_uncached(page, leaf, g, primary, n, slot, hit.begin.to_u64(), stored,
                                             mut new_free, mut fb_seed, mut fb_seeded)?
-        }
-        if tracked {
-            let t = cat.schema.tables[fast.table.raw]
-            let off = hit.off.to_u64()
-            if off > page.len || hit.total > page.len - off { fail Error.Corrupt }
-            let record = page[off..off + hit.total]
-            del_nslots = fd_delete_class_slots(s.facts, t, primary, fast.table, id, record, mut del_slots)
-            if del_nslots < 0i32 {
-                checked_record(record, hit.total, mut s.exec.decode.left)?
-                if !fd_class_row(s.facts, t, primary, fast.table, id, record, s.exec.decode.left, mut s.insert.row)? { return false }
-            }
         }
     }
     s.insert.mark = .None
@@ -573,10 +480,6 @@ priv fn fast_delete(mut s: Session, fast: FastDelete, values: [OwnedVal]) -> boo
             tr_drop_group(mut s.pager, primary, leaf, slot, mut s.tree)?
             balance(mut s.pager, primary, hit.depth, .None, mut s.tree)?
         }
-    }
-    if tracked {
-        if del_nslots >= 0i32 { mu_unaccount_slots(mut s.facts, del_slots, del_nslots.to_u64()) }
-        else { mu_account(mut s.facts, fast.table, s.insert.row, false) }
     }
     fd_finish(mut s, cat.epoch, before, 1)
     true
@@ -927,7 +830,7 @@ priv fn fd_slots_fit(slots: [Field], ncols: u64, codes: [u64], rowid_code: u64,
         }
         let w = if c < 0x80u64 && c != 10u64 && c != 11u64 {
             serials += 1u64
-            fast_serial_len(c.to_u8())
+            serial_width_1b(c.to_u8())
         } else {
             serials += varint_len(c)
             let .Ok(sw) = try serial_len(c) else { return false }
@@ -1064,7 +967,7 @@ priv fn fd_encode_slots(slots: [Field], ncols: u64, args: [FastArg], codes: [u64
         if c < 0x80u64 && c != 10u64 && c != 11u64 {
             if i < 63 { buf[1 + i] = c.to_u8() }
             serials += 1u64
-            let w = fast_serial_len(c.to_u8())
+            let w = serial_width_1b(c.to_u8())
             if w > max_local - body { return false }
             body += w
         } else {

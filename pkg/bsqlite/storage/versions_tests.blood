@@ -35,13 +35,15 @@ priv fn vt_head(mut p: Pager, n: u32) -> VersionId needs { std.sys.Fs } fails { 
 priv fn vt_spilled(mut p: Pager, v: VersionId) -> Option<BodyId> needs { std.sys.Fs } fails { Error } {
     match get_version(mut p.work, v)?.body {
         .Spilled(b) => .Some(b)
-        .Resident(_) => .None
+        .Resident | .ResidentSpare(_) => .None
     }
 }
 
-/// Fill all four frames with clean, nonadjacent committed pages.
+/// Evict every resident frame (spilling private versions) and fill the four
+/// frames with clean, nonadjacent committed pages.
 priv fn vt_flush(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    for n in [14u32, 17, 20, 23, 26] { let _ = fetch(mut p, pg(n), .Committed, .Seek)? }
+    for i in 0..p.pool.frames.len() { evict(mut p, std.arena.Ordinal.of(i))? }
+    for n in [14u32, 17, 20, 23] { let _ = fetch(mut p, pg(n), .Committed, .Seek)? }
 }
 
 /// Consume a seal that must be empty; a real batch is aborted and reported.
@@ -74,7 +76,7 @@ test "versions cold records round-trip prior, next, spilled bodies and free spar
         for i in 0..700 {
             let n = VersionNode {
                 page: pg((i + 2).to_u32()), owner: LevelId { raw: (i % 7).to_u32() },
-                prior: if i == 0 { .None } else { .Some(ids[i - 1]) }, next: .None, body: .Resident(.None),
+                prior: if i == 0 { .None } else { .Some(ids[i - 1]) }, next: .None, body: .Resident,
             }
             ids.push(add_version(mut w, mut store, n)?)
         }
@@ -91,11 +93,11 @@ test "versions cold records round-trip prior, next, spilled bodies and free spar
         assert store.recycled == .Some(ids[200])
         assert try { let _ = get_version(mut w, ids[200])?; false } catch { e => e is .Corrupt }
         let reborn = add_version(mut w, mut store, VersionNode {
-            page: pg(9), owner: LevelId { raw: 0 }, prior: .None, next: .None, body: .Resident(.None),
+            page: pg(9), owner: LevelId { raw: 0 }, prior: .None, next: .None, body: .Resident,
         })?
         assert reborn == ids[200] && store.recycled is .None
-        let .Resident(spare) = get_version(mut w, reborn)?.body else { fail Error.Corrupt }
-        assert spare == .Some(BodyId { raw: 0x7fff_ffff_ffff_fffe })
+        let .ResidentSpare(spare) = get_version(mut w, reborn)?.body else { fail Error.Corrupt }
+        assert spare == BodyId { raw: 0x7fff_ffff_ffff_fffe }
         assert try { let _ = get_version(mut w, VersionId { raw: 3 })?; false } catch { e => e is .Corrupt }
         assert w.io.tile_writes > 0 && w.io.tile_reads > 0
         vs_drop_tiles(mut w, mut store)?
@@ -351,7 +353,7 @@ test "P04 marks: latest name wins, 64 named marks cost no version, the 65th and 
 }
 
 priv fn vt_header_only(mut p: Pager, batch: Sealed) -> bool needs { std.sys.Fs } fails { Error } {
-    if !(p.phase is .Sealed) || batch.changed != 1 || batch.from != p.snap.head { return false }
+    if !(p.phase is .Sealed) || batch.changed != 1 || batch.from != p.snap.head.extent { return false }
     let to = batch.to
     if to.header.user_version != 9 || to.header.change_counter != p.snap.head.header.change_counter + 1 { return false }
     let scan = dirty_scan(p, batch)?
@@ -688,5 +690,271 @@ test "a header-only change on a virtual database materializes page 1 and publish
         let q = acquire("/new", .Exclusive, "/")?
         defer Pager.close(move q)
         assert header(q).user_version == 7 && page_count(q) == 1
+    }
+}
+
+test "flat heads single-key fast path stays exact across update, delete, reset and promotion" {
+    provide { std.sys.MemFs } {
+        let w = workspace_new(.Memory)
+        defer close_workspace(move w)
+        let d = empty_directory(.Heads)
+
+        // Removing from an empty directory is a no-op and keeps it empty.
+        set_entry(mut w, mut d, pg(7), .None)?
+        assert d.count == 0
+        assert w.heads.ordered.len() == 0
+        let empty_it = scan_dir(d)
+        assert next_entry_raw(mut w, d, mut empty_it)? is .None
+
+        // 0 -> 1 populates ordered eagerly; update keeps it; raw scan yields once.
+        set_entry(mut w, mut d, pg(7), .Some(.Head(VersionId { raw: 11 })))?
+        assert d.count == 1
+        assert w.heads.ordered.len() == 1
+        assert w.heads.ordered[0] == pg(7)
+        order_dir(mut w, d)?
+        assert w.heads.ordered.len() == 1
+        set_entry(mut w, mut d, pg(7), .Some(.Head(VersionId { raw: 12 })))?
+        assert d.count == 1
+        assert w.heads.ordered.len() == 1
+        let it1 = scan_dir(d)
+        let .Some((k1, .Head(v1))) = next_entry_raw(mut w, d, mut it1)? else { fail Error.Corrupt }
+        assert k1 == pg(7)
+        assert v1.raw == 12
+        assert next_entry_raw(mut w, d, mut it1)? is .None
+
+        // O(1) drop_dir clears the sole home slot and keeps the slot allocation.
+        let kept_len = w.heads.slots.len()
+        assert kept_len == WS_FIRST_SLOTS
+        drop_dir(mut w, mut d)?
+        assert d.count == 0
+        assert w.heads.ordered.len() == 0
+        assert w.heads.slots.len() == kept_len
+        for slot in w.heads.slots { assert slot.key is .None }
+
+        // drop_dir at count == 0 leaves slots clean and retained.
+        drop_dir(mut w, mut d)?
+        assert d.count == 0
+        assert w.heads.slots.len() == kept_len
+
+        // 0 -> 1 -> 2 -> 1 with colliding keys (7 and 23 mod 16): delete clears
+        // ordered, raw scan still finds the survivor, and order_dir + drop_dir
+        // clear the backward-shifted home slot.
+        set_entry(mut w, mut d, pg(7), .Some(.Head(VersionId { raw: 21 })))?
+        set_entry(mut w, mut d, pg(23), .Some(.Head(VersionId { raw: 22 })))?
+        assert d.count == 2
+        assert w.heads.ordered.len() == 0
+        set_entry(mut w, mut d, pg(7), .None)?
+        assert d.count == 1
+        assert w.heads.ordered.len() == 0
+        let it2 = scan_dir(d)
+        let .Some((k2, .Head(v2))) = next_entry_raw(mut w, d, mut it2)? else { fail Error.Corrupt }
+        assert k2 == pg(23)
+        assert v2.raw == 22
+        assert next_entry_raw(mut w, d, mut it2)? is .None
+        order_dir(mut w, d)?
+        assert w.heads.ordered.len() == 1
+        assert w.heads.ordered[0] == pg(23)
+        drop_dir(mut w, mut d)?
+        assert d.count == 0
+        assert w.heads.ordered.len() == 0
+        for slot in w.heads.slots { assert slot.key is .None }
+
+        // flat_keys == 0 promotes the very first insert directly to .Tiled.
+        w.limits = WorkLimits { flat_keys: 0, hot_versions: 8, claim_blocks: 4, meta_tiles: 4 }
+        set_entry(mut w, mut d, pg(5), .Some(.Head(VersionId { raw: 33 })))?
+        assert d.mode is .Tiled
+        assert d.count == 1
+        assert w.heads.slots.len() == 0
+        assert w.heads.ordered.len() == 0
+        let .Some(.Head(v3)) = lookup_entry(mut w, d, pg(5))? else { fail Error.Corrupt }
+        assert v3.raw == 33
+        drop_dir(mut w, mut d)?
+        assert d.mode is .Flat
+        assert d.count == 0
+    }
+}
+
+test "fork_frame_mode StealChanged copies below capacity outside WAL and on private volumes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/rb", test_bytes(FIXTURE_BASIC))?
+        let p = test_pager("/rb", 4)?
+        defer Pager.close(move p)
+        let old = fetch(mut p, pg(2), .Current, .Seek)?
+        p.phase = .Editing
+        p.edits.live = .Some(p.snap.head)
+        p.proof = .Closed(p.lease.id, p.snap.id)
+        let (copy, stolen) = fork_frame_mode(mut p, old, VersionId { raw: 1 }, .StealChanged)?
+        assert !stolen
+        assert copy.slot != old.slot
+        assert !stale_ticket(p, old)
+
+        let mem = Database.open_memory_rw()?
+        defer Database.close(move mem)
+        let _ = mem.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = mem.exec("INSERT INTO t VALUES(1, 10)")?
+        begin(mut mem.session.pager, .Auto)?
+        let mold = fetch(mut mem.session.pager, pg(2), .Current, .Seek)?
+        let (mcopy, mstolen) = fork_frame_mode(mut mem.session.pager, mold, VersionId { raw: 1 }, .StealChanged)?
+        assert !mstolen
+        assert mcopy.slot != mold.slot
+        assert !stale_ticket(mem.session.pager, mold)
+        abort(mut mem.session.pager)?
+    }
+}
+
+test "Body and VersionNode stay compact and RELEASE retags a ResidentSpare child" {
+    assert std.mem.size_of<Body>() <= 16
+    assert std.mem.size_of<VersionNode>() <= 64
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-rspare")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.write("$dir/db", numbered_pages(30)?)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        vt_put(mut p, 2, 8, b"2222")?
+        let v1 = vt_head(mut p, 2)?
+        let mark = push_mark(mut p, .Named("sp"))?
+        vt_put(mut p, 2, 8, b"5555")?
+        let v2 = vt_head(mut p, 2)?
+        vt_flush(mut p)?
+        let .Some(b2) = vt_spilled(mut p, v2)? else { fail Error.Corrupt }
+        // Fault the spilled child back in so its body is ResidentSpare(b2).
+        let _ = fetch(mut p, pg(2), .Current, .Seek)?
+        let .ResidentSpare(got_child) = get_version(mut p.work, v2)?.body else { fail Error.Corrupt }
+        assert got_child == b2
+        let reads_before = p.work.io.body_reads
+        assert release_to(mut p, mark)? is .Continue
+        let .ResidentSpare(got_parent) = get_version(mut p.work, v1)?.body else { fail Error.Corrupt }
+        assert got_parent == b2
+        assert resident(p.pool, private_tag(pg(2), v1)) is .Some
+        assert resident(p.pool, private_tag(pg(2), v2)) is .None
+        assert vt_has(mut p, 2, .Current, b"5555")?
+        assert p.work.io.body_reads == reads_before
+        abort(mut p)?
+    }
+}
+
+test "ForkMode stamps proven_changed only on fresh single-level existing non-page-1 versions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-forkmode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let db_path = "$dir/w.db"
+        let db = Database.open_writer(db_path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = db.exec("INSERT INTO t VALUES(1, 10)")?
+
+        // Copy does not steal below capacity and leaves proven_changed false;
+        // StealChanged sets both flags and skips eager edit_memo_note while a
+        // later fetch still finds the private frame.
+        let t0 = fetch(mut db.session.pager, pg(2), .Current, .Seek)?
+        begin(mut db.session.pager, .Auto)?
+        let w_clean = writable_known_mode(mut db.session.pager, permit_page(db.session.pager, pg(2), .Existing)?, t0, .Copy)?
+        let v_clean = w_clean.version
+        let WriteTicket { frame: _, version: _ } = move w_clean
+        let n_clean = get_version(mut db.session.pager.work, v_clean)?
+        assert !n_clean.stolen_base
+        assert !n_clean.proven_changed
+        abort(mut db.session.pager)?
+
+        let t1 = fetch(mut db.session.pager, pg(2), .Current, .Seek)?
+        let orig_b0 = page_view(db.session.pager, t1)?[0]
+        assert orig_b0 != 0xff
+        begin(mut db.session.pager, .Auto)?
+        let w_chg = writable_known_mode(mut db.session.pager, permit_page(db.session.pager, pg(2), .Existing)?, t1, .StealChanged)?
+        let v_chg = w_chg.version
+        patch_page(mut db.session.pager, move w_chg, .Fill(0, 1, 0xff))?
+        let n_chg = get_version(mut db.session.pager.work, v_chg)?
+        assert n_chg.stolen_base
+        assert n_chg.proven_changed
+        assert db.session.pager.memo.edit_gen == 0
+        let refetched = fetch(mut db.session.pager, pg(2), .Current, .Seek)?
+        assert refetched.tag.version == .Private(v_chg)
+        assert page_view(db.session.pager, refetched)?[0] == 0xff
+        // A second edit on the same version clears proven_changed.
+        let w_again = writable_known_mode(mut db.session.pager, permit_page(db.session.pager, pg(2), .Existing)?, refetched, .CopyChanged)?
+        let WriteTicket { frame: _, version: _ } = move w_again
+        assert !get_version(mut db.session.pager.work, v_chg)?.proven_changed
+        abort(mut db.session.pager)?
+        assert resident(db.session.pager.pool, private_tag(pg(2), v_chg)) is .None
+        let after_abort = fetch(mut db.session.pager, pg(2), .Current, .Seek)?
+        assert !(after_abort.tag.version is .Private)
+        assert page_view(db.session.pager, after_abort)?[0] == orig_b0
+
+        // Abort right after StealChanged with no intervening fetch (so the committed
+        // memo generation survives); the next fetch must still reload the committed page.
+        let memo_before = db.session.pager.memo.gen
+        assert db.session.pager.memo.key.base != 0
+        begin(mut db.session.pager, .Auto)?
+        let w_direct = writable_known_mode(mut db.session.pager, permit_page(db.session.pager, pg(2), .Existing)?, after_abort, .StealChanged)?
+        let v_direct = w_direct.version
+        patch_page(mut db.session.pager, move w_direct, .Fill(0, 1, 0xff))?
+        assert db.session.pager.memo.gen == memo_before
+        abort(mut db.session.pager)?
+        assert resident(db.session.pager.pool, private_tag(pg(2), v_direct)) is .None
+        let reloaded = fetch(mut db.session.pager, pg(2), .Current, .Seek)?
+        assert !(reloaded.tag.version is .Private)
+        assert page_view(db.session.pager, reloaded)?[0] == orig_b0
+
+        // Nested savepoint on the committed-tip fast path must not stamp proven_changed.
+        begin(mut db.session.pager, .Explicit)?
+        let _ = push_mark(mut db.session.pager, .Named("tip_inner"))?
+        assert db.session.pager.edits.heads.count == 0
+        assert committed_tip_version(db.session.pager, reloaded.tag.version, 2)
+        let w_sp_tip = writable_known_mode(mut db.session.pager, permit_page(db.session.pager, pg(2), .Existing)?, reloaded, .StealChanged)?
+        let v_sp_tip = w_sp_tip.version
+        let WriteTicket { frame: _, version: _ } = move w_sp_tip
+        let n_sp_tip = get_version(mut db.session.pager.work, v_sp_tip)?
+        assert n_sp_tip.stolen_base
+        assert !n_sp_tip.proven_changed
+        assert db.session.pager.memo.edit_gen == 0
+        abort(mut db.session.pager)?
+
+        // Page 1, non-Existing causes, and nested savepoints never stamp proven_changed.
+        let p1 = fetch(mut db.session.pager, pg(1), .Current, .Seek)?
+        begin(mut db.session.pager, .Explicit)?
+        let w_p1 = writable_known_mode(mut db.session.pager, permit_page(db.session.pager, pg(1), .Existing)?, p1, .CopyChanged)?
+        let v_p1 = w_p1.version
+        let WriteTicket { frame: _, version: _ } = move w_p1
+        assert !get_version(mut db.session.pager.work, v_p1)?.proven_changed
+        let next_pg = pg((page_count(db.session.pager) + 1).to_u32())
+        let w_ext = writable_mode(mut db.session.pager, permit_page(db.session.pager, next_pg, .Extend)?, .CopyChanged)?
+        let v_ext = w_ext.version
+        let WriteTicket { frame: _, version: _ } = move w_ext
+        assert !get_version(mut db.session.pager.work, v_ext)?.proven_changed
+        let _ = push_mark(mut db.session.pager, .Named("inner"))?
+        let w_sp = writable_mode(mut db.session.pager, permit_page(db.session.pager, pg(2), .Existing)?, .CopyChanged)?
+        let v_sp = w_sp.version
+        let WriteTicket { frame: _, version: _ } = move w_sp
+        assert !get_version(mut db.session.pager.work, v_sp)?.proven_changed
+        abort(mut db.session.pager)?
+
+        // writable_mode at level 0 on a fresh existing non-page-1 page sets proven_changed.
+        begin(mut db.session.pager, .Explicit)?
+        let w_l0 = writable_mode(mut db.session.pager, permit_page(db.session.pager, pg(2), .Existing)?, .CopyChanged)?
+        let v_l0 = w_l0.version
+        let WriteTicket { frame: _, version: _ } = move w_l0
+        assert get_version(mut db.session.pager.work, v_l0)?.proven_changed
+        abort(mut db.session.pager)?
+
+        // Page 1 as the committed WAL tip also takes writable_known_mode's fast path
+        // without stamping proven_changed.
+        let _ = db.exec("PRAGMA user_version = 1")?
+        let p1_tip = fetch(mut db.session.pager, pg(1), .Current, .Seek)?
+        begin(mut db.session.pager, .Auto)?
+        assert db.session.pager.edits.heads.count == 0
+        assert committed_tip_version(db.session.pager, p1_tip.tag.version, 1)
+        let w_p1_tip = writable_known_mode(mut db.session.pager, permit_page(db.session.pager, pg(1), .Existing)?, p1_tip, .StealChanged)?
+        let v_p1_tip = w_p1_tip.version
+        let WriteTicket { frame: _, version: _ } = move w_p1_tip
+        let n_p1_tip = get_version(mut db.session.pager.work, v_p1_tip)?
+        assert n_p1_tip.stolen_base
+        assert !n_p1_tip.proven_changed
+        assert db.session.pager.memo.edit_gen == 0
+        abort(mut db.session.pager)?
     }
 }

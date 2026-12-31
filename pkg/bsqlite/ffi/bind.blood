@@ -346,7 +346,7 @@ priv fn try_eager_done_reader(mut db: Database, mut st: Statement, saved_gate: u
         return false
     }
     if !p.fast_paths || p.phase is .Poisoned { return false }
-    if db.active_readers != 1u32 || db.active_writer != 0u64 || db.active_serial != st.serial || st.active_kind != .Reader {
+    if db.session.active_readers != 1u32 || db.session.active_writer != 0u64 || db.active_serial != st.serial || st.active_kind != .Reader {
         return false
     }
     if st.plan.writes || st.plan.body is .Command | .Select || !(st.state is .Pull) || st.rb_len != 0u32 {
@@ -382,7 +382,7 @@ priv fn reenter_reader_child(handle: u64) -> i32 {
         stmts[0].stmt.eager_done &&
         stmts[0].stmt.state is .Done && !stmts[0].stmt.plan.writes &&
         !(stmts[0].stmt.plan.body is .Command | .Select) && stmts[0].stmt.clock is .None &&
-        stmts[0].stmt.active_kind == .None && dbs[0].db.active_writer == 0u64 &&
+        stmts[0].stmt.active_kind == .None && dbs[0].db.session.active_writer == 0u64 &&
         dbs[0].db.session.frame_owner != stmts[0].stmt.serial &&
         !(dbs[0].db.session.pager.phase is .Poisoned) {
         enter_activity(mut dbs[0].db, mut stmts[0].stmt, .Reader)
@@ -410,8 +410,7 @@ priv fn bas_step_batch_rb_ac(mut c: AbiConnection, mut child: AbiPrepared, w: u6
     if in_transaction(p) || p.tx_write_lock || !rollback_deferred_lease_check(p) ||
         !(p.phase is .Snapshot) || !(p.snap.base is .Main) || p.files.main is .None ||
         (writer_access(p.lease.access) && p.proof is .Needed) ||
-        p.live_sql is .Some || p.real_now_ns is .Some || c.db.active_serial != 0u64 ||
-        c.db.active_readers != 0u32 || c.db.active_writer != 0u64 ||
+        p.live_sql is .Some || p.real_now_ns is .Some || session_has_active(c.db.session) ||
         child.stmt.plan.writes || child.stmt.plan.uses_clock || child.stmt.cells.len() != 0u64 {
         return step_child_body(mut c, mut child)
     }
@@ -466,6 +465,90 @@ priv fn bas_step_batch_rb_ac(mut c: AbiConnection, mut child: AbiPrepared, w: u6
     } else { (ABI_DONE, .FastSlow) }
 }
 
+@inline(always)
+priv fn bas_step_batch_on_conn(mut conn: AbiConnection, mut child: AbiPrepared, w: u64, eff_max: u64,
+                               eager_done: bool, mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                               mut out_flags: u32, mut out_rows: u32,
+                               mut out_bytes: u32, mut out_status: i32) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let saved_gate = conn.gate_val
+    db_gate_set(conn, saved_gate | GATE_BUSY)
+    let packed_direct = false
+    let need_bytes_direct = false
+    let p0 = conn.db.session.pager
+    let pt_common = w > 0u64 && w <= 8u64 && eff_max >= 1u64 &&
+        p0.fast_paths && leased_owner(child.stmt, conn.db) &&
+        child.stmt.state is .Ready && (child.stmt.plan.body is .Point | .Single)
+    let is_private = p0.lease.scope is .PrivateVolume
+    let pt_pinned = pt_common && (is_private ||
+        (in_transaction(p0) && !p0.tx_write_lock && (p0.lease.guard is .Live || pinned_rollback_read(p0))) ||
+        exclusive_wal(p0))
+    let (status, mode): (i32, StepGateMode) = if pt_pinned {
+        let over_cap = !is_private && page_count(conn.db.session.pager) > conn.db.session.pager.pool.ceiling.to_u64()
+        let db_bytes = 0u32
+        let pres = if over_cap && child.stmt.res_skip != 0u8 {
+            child.stmt.res_skip -= 1u8
+            try_step_point_pack_fs(mut conn.db, mut child.stmt, w, mut tags, mut vals, mut bytes,
+                                   mut db_bytes, mut need_bytes_direct)
+        } else {
+            let r = try_step_resident_point_pack(mut conn.db, mut child.stmt, w, mut tags, mut vals, mut bytes,
+                                                 mut db_bytes, mut need_bytes_direct)
+            if r is .NeedFs && !need_bytes_direct {
+                if over_cap {
+                    let m = if child.stmt.res_miss < 8u8 { child.stmt.res_miss + 1u8 } else { 8u8 }
+                    child.stmt.res_miss = m
+                    if m >= 8u8 { child.stmt.res_skip = 127u8 }
+                    else if m >= 4u8 { child.stmt.res_skip = 15u8 }
+                }
+                try_step_point_pack_fs(mut conn.db, mut child.stmt, w, mut tags, mut vals, mut bytes,
+                                       mut db_bytes, mut need_bytes_direct)
+            } else {
+                if over_cap && !(r is .NeedFs) { child.stmt.res_miss = 0u8 }
+                r
+            }
+        }
+        match pres {
+            .Row => {
+                clear_pager_err(mut conn.db.session.pager)
+                if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+                if !(conn.last is .Good) { clear_db_diag_cold(mut conn) }
+                out_rows = 1u32
+                out_bytes = db_bytes
+                out_status = DRAIN_ROWS_STEP_NEXT
+                packed_direct = true
+                (ABI_ROW, .FastSlow)
+            }
+            .Done => {
+                clear_pager_err(mut conn.db.session.pager)
+                if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+                if !(conn.last is .Good) { clear_db_diag_cold(mut conn) }
+                (ABI_DONE, .FastSlow)
+            }
+            .NeedFs => step_child_body(mut conn, mut child),
+        }
+    } else if pt_common {
+        bas_step_batch_rb_ac(mut conn, mut child, w, mut tags, mut vals, mut bytes,
+                             mut out_rows, mut out_bytes, mut out_status,
+                             mut packed_direct, mut need_bytes_direct)
+    } else {
+        step_child_body(mut conn, mut child)
+    }
+    if status == ABI_ROW && !packed_direct && w > 0u64 && eff_max >= 1u64 {
+        bas_pack_current_row(mut conn.db, mut child.stmt, w, eff_max, mut tags, mut vals, mut bytes,
+                             mut out_rows, mut out_bytes, mut out_status)
+        if out_rows == 0u32 && need_bytes_direct { out_status = DRAIN_NEED_BYTES }
+    }
+    bas_finish_gate(mut conn, mut child, saved_gate, mode, false)
+    if eager_done && status == ABI_ROW && out_rows > 0u32 &&
+        try_eager_done_reader(mut conn.db, mut child.stmt, conn.gate_val, packed_direct, out_status) {
+        if conn.db.session.active_readers == 0 && (conn.gate_val & GATE_STEP_SLOW) == 0u64 {
+            let _ = db_gate_write(mut conn, (conn.gate_val & GATE_STEP_MASK) | GATE_STEP_SLOW, false)
+        }
+        out_status = DRAIN_ROWS_CLEAN_DONE
+    }
+    out_flags = take_bas_step_out_flags(mut child.stmt, status, conn.gate_val)
+    status
+}
+
 @inline
 priv fn bas_step_batch_with_db(mut child: AbiPrepared, w: u64, eff_max: u64, eager_done: bool,
                           mut tags: [u8], mut vals: [u64], mut bytes: [u8],
@@ -475,82 +558,9 @@ priv fn bas_step_batch_with_db(mut child: AbiPrepared, w: u64, eff_max: u64, eag
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (owner, dbs) = std.hot.box_open(move dt)
-    let saved_gate = dbs[0].gate_val
-    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
-    let packed_direct = false
-    let need_bytes_direct = false
-    let p0 = dbs[0].db.session.pager
-    let pt_common = w > 0u64 && w <= 8u64 && eff_max >= 1u64 &&
-        p0.fast_paths && leased_owner(child.stmt, dbs[0].db) &&
-        child.stmt.state is .Ready && (child.stmt.plan.body is .Point | .Single)
-    let is_private = p0.lease.scope is .PrivateVolume
-    let pt_pinned = pt_common && (is_private ||
-        (in_transaction(p0) && !p0.tx_write_lock && (p0.lease.guard is .Live || pinned_rollback_read(p0))) ||
-        exclusive_wal(p0))
-    let (status, mode): (i32, StepGateMode) = if pt_pinned {
-        let over_cap = !is_private && page_count(dbs[0].db.session.pager) > dbs[0].db.session.pager.pool.ceiling.to_u64()
-        let db_bytes = 0u32
-        let pres = if over_cap && child.stmt.res_skip != 0u8 {
-            child.stmt.res_skip -= 1u8
-            try_step_point_pack_fs(mut dbs[0].db, mut child.stmt, w, mut tags, mut vals, mut bytes,
-                                   mut db_bytes, mut need_bytes_direct)
-        } else {
-            let r = try_step_resident_point_pack(mut dbs[0].db, mut child.stmt, w, mut tags, mut vals, mut bytes,
-                                                 mut db_bytes, mut need_bytes_direct)
-            if r is .NeedFs && !need_bytes_direct {
-                if over_cap {
-                    let m = if child.stmt.res_miss < 8u8 { child.stmt.res_miss + 1u8 } else { 8u8 }
-                    child.stmt.res_miss = m
-                    if m >= 8u8 { child.stmt.res_skip = 127u8 }
-                    else if m >= 4u8 { child.stmt.res_skip = 15u8 }
-                }
-                try_step_point_pack_fs(mut dbs[0].db, mut child.stmt, w, mut tags, mut vals, mut bytes,
-                                       mut db_bytes, mut need_bytes_direct)
-            } else {
-                if over_cap && !(r is .NeedFs) { child.stmt.res_miss = 0u8 }
-                r
-            }
-        }
-        match pres {
-            .Row => {
-                clear_pager_err(mut dbs[0].db.session.pager)
-                if !(child.last is .Good) { clear_child_diag_cold(mut child) }
-                if !(dbs[0].last is .Good) { clear_db_diag_cold(mut dbs[0]) }
-                out_rows = 1u32
-                out_bytes = db_bytes
-                out_status = DRAIN_ROWS_STEP_NEXT
-                packed_direct = true
-                (ABI_ROW, .FastSlow)
-            }
-            .Done => {
-                clear_pager_err(mut dbs[0].db.session.pager)
-                if !(child.last is .Good) { clear_child_diag_cold(mut child) }
-                if !(dbs[0].last is .Good) { clear_db_diag_cold(mut dbs[0]) }
-                (ABI_DONE, .FastSlow)
-            }
-            .NeedFs => step_child_body(mut dbs[0], mut child),
-        }
-    } else if pt_common {
-        bas_step_batch_rb_ac(mut dbs[0], mut child, w, mut tags, mut vals, mut bytes,
-                             mut out_rows, mut out_bytes, mut out_status,
-                             mut packed_direct, mut need_bytes_direct)
-    } else {
-        step_child_body(mut dbs[0], mut child)
-    }
-    if status == ABI_ROW && !packed_direct && w > 0u64 && eff_max >= 1u64 {
-        bas_pack_current_row(mut dbs[0].db, mut child.stmt, w, eff_max, mut tags, mut vals, mut bytes,
-                             mut out_rows, mut out_bytes, mut out_status)
-        if out_rows == 0u32 && need_bytes_direct { out_status = DRAIN_NEED_BYTES }
-    }
-    bas_finish_gate(mut dbs[0], mut child, saved_gate, mode, false)
-    if eager_done && status == ABI_ROW && out_rows > 0u32 &&
-        try_eager_done_reader(mut dbs[0].db, mut child.stmt, dbs[0].gate_val, packed_direct, out_status) {
-        if dbs[0].db.session.active_readers == 0 && (dbs[0].gate_val & GATE_STEP_SLOW) == 0u64 {
-            let _ = db_gate_write(mut dbs[0], (dbs[0].gate_val & GATE_STEP_MASK) | GATE_STEP_SLOW, false)
-        }
-        out_status = DRAIN_ROWS_CLEAN_DONE
-    }
-    out_flags = take_bas_step_out_flags(mut child.stmt, status, dbs[0].gate_val)
+    let status = bas_step_batch_on_conn(mut dbs[0], mut child, w, eff_max, eager_done,
+                                        mut tags, mut vals, mut bytes,
+                                        mut out_flags, mut out_rows, mut out_bytes, mut out_status)
     std.hot.box_restore(move owner, move dbs)
     status
 }
@@ -682,17 +692,21 @@ pub fn c_bs_bind_blob(stmt: u64, index: u32, value: [u8]) -> i32 {
     abi_bind(stmt, index, .Blob(value))
 }
 
+@inline(always)
+priv fn clear_bindings_prepared(mut child: AbiPrepared) -> i32 {
+    if (try child.stmt.clear_bindings()) is .Err(e) {
+        return set_simple_err(mut child.last, mut child.meta, e)
+    }
+    if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+    ABI_OK
+}
+
 pub fn c_bs_clear_bindings(stmt: u64) -> i32 {
     let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (token, stmts) = std.hot.box_open(move ticket)
-    let rc = if (try stmts[0].stmt.clear_bindings()) is .Err(e) {
-        set_simple_err(mut stmts[0].last, mut stmts[0].meta, e)
-    } else {
-        if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
-        ABI_OK
-    }
+    let rc = clear_bindings_prepared(mut stmts[0])
     std.hot.box_restore(move token, move stmts)
     rc
 }
@@ -835,7 +849,7 @@ priv fn with_idle_db(db: u64, op: IdleDbOp, mut out: i64) -> i32 {
         .BusyTimeout(ms) => Database.set_busy_timeout(mut c.data[0].db, std.time.millis(clamp_busy_timeout(ms))),
         .LastInsertRowid => { out = Database.last_insert_rowid(c.data[0].db) }
     }
-    if !(c.data[0].last is .Good) { clear_diag(mut c.data[0].last, mut c.data[0].meta) }
+    if !(c.data[0].last is .Good) { clear_db_diag_cold(mut c.data[0]) }
     ABI_OK
 }
 

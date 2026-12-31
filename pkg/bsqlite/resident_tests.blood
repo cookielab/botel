@@ -1010,7 +1010,7 @@ test "native Statement shares bind, resident read, inline reset, fast DML, and o
             pk.reset(mut db)?
             assert pk.state is .Ready
             assert pk.single is .Null
-            assert db.active_readers == 0u32
+            assert db.session.active_readers == 0u32
             assert db.session.pager.err_ext == 0i32
 
             // Second step finishes resident and clears stale pager error.
@@ -1103,7 +1103,7 @@ test "native Statement shares rollback-lock finish and clears stale error on poi
         st.bind(1u32, .Int(1))?
         assert st.step(mut db)? is .Row
         assert st.state is .SingleRow
-        assert db.active_readers == 1u32
+        assert db.session.active_readers == 1u32
 
         // Fail a sibling autocommit insert with a UNIQUE violation while `st` holds the shared lock.
         {
@@ -1121,10 +1121,10 @@ test "native Statement shares rollback-lock finish and clears stale error on poi
         assert !in_transaction(db.session.pager)
         assert pinned_rollback_read(db.session.pager)
         assert db.session.pager.read_lock_held
-        assert db.active_readers == 1u32
+        assert db.session.active_readers == 1u32
         assert db.active_serial == st.serial
 
-        // Unlock failure inside finish_single_rollback_ac poisons the pager and must clear stale err_ext.
+        // Unlock failure inside finish_single_ac poisons the pager and must clear stale err_ext.
         let res = provide { UnlockFailFs } { try st.step(mut db) }
         assert res is .Err(.Io)
         assert db.session.pager.phase is .Poisoned

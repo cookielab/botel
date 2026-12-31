@@ -1090,44 +1090,11 @@ priv fn fts_eval_constraints(
 
 priv fn fts_neutralize_expr(mut q: Query, e: ExprId, depth: u32) {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return }
-    let node = q.exprs[e.raw]
-    match node.kind {
-        .Neg(a) | .Not(a) | .Alias(a) | .Positive(a) => fts_neutralize_expr(mut q, a, depth + 1),
-        .Bin(bn) => {
-            fts_neutralize_expr(mut q, bn.lhs, depth + 1)
-            fts_neutralize_expr(mut q, bn.rhs, depth + 1)
+    if expr_std_children(q.exprs[e.raw].kind) is .Some(ch) {
+        for i in 0..expr_children_len(ch) {
+            let c = expr_child_at(ch, q.args.view_of(), i)
+            fts_neutralize_expr(mut q, c, depth + 1)
         }
-        .And(a, b) | .Or(a, b) => {
-            fts_neutralize_expr(mut q, a, depth + 1)
-            fts_neutralize_expr(mut q, b, depth + 1)
-        }
-        .IsNull(ba) => fts_neutralize_expr(mut q, ba.operand, depth + 1),
-        .Between(bt) => {
-            fts_neutralize_expr(mut q, bt.operand, depth + 1)
-            fts_neutralize_expr(mut q, bt.lo, depth + 1)
-            fts_neutralize_expr(mut q, bt.hi, depth + 1)
-        }
-        .Like(lk) => {
-            fts_neutralize_expr(mut q, lk.operand, depth + 1)
-            fts_neutralize_expr(mut q, lk.pattern, depth + 1)
-            if lk.escape is .Some(es) { fts_neutralize_expr(mut q, es, depth + 1) }
-        }
-        .InList(il) => {
-            fts_neutralize_expr(mut q, il.operand, depth + 1)
-            let k: u64 = 0
-            while k < il.count.to_u64() {
-                fts_neutralize_expr(mut q, q.args[il.first.to_u64() + k], depth + 1)
-                k += 1
-            }
-        }
-        .Call(c) => {
-            let k: u64 = 0
-            while k < c.count.to_u64() {
-                fts_neutralize_expr(mut q, q.args[c.first.to_u64() + k], depth + 1)
-                k += 1
-            }
-        }
-        _ => (),
     }
     q.exprs[e.raw].kind = .Truth(true)
     q.exprs[e.raw].qualifier = .None
@@ -1388,7 +1355,7 @@ priv fn fts_intern_val(
 ) -> u64 fails { Error } {
     match v {
         .Null => fail Error.Sql { at: 0 },
-        .LitText { off, len } | .LitBlob { off, len } => {
+        .LitText { off, len } | .LitJsonText { off, len } | .LitBlob { off, len } => {
             if allow_lit_cache {
                 for entry in lit_cache {
                     if entry.0 == off && entry.1 == len { return entry.2 }
@@ -1397,7 +1364,7 @@ priv fn fts_intern_val(
             }
             fts_intern_query_bytes(val_bytes(v, buf), .None, mut queries, mut lit_cache, mut retained, limit)?
         }
-        .Text | .Blob | .AggText | .JsonText | .AggBlob => {
+        .Text | .JsonText | .Blob | .AggText | .AggJsonText | .AggBlob => {
             fts_intern_query_bytes(val_bytes(v, buf), .None, mut queries, mut lit_cache, mut retained, limit)?
         }
         .Int | .Real => {

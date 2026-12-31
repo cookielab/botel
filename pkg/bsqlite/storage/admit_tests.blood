@@ -352,25 +352,29 @@ test "admit matches read projection for interleaved indexes and distinct collati
 test "admit captures a split INTEGER and a split serial header without retaining the BLOB" {
     provide { std.sys.MemFs } {
         for which in 0..2 {
-            let b = std.bytes.Bytes.from_vec(numbered_pages(3)?)
+            let b = std.bytes.Bytes.from_vec(numbered_pages(4)?)
             let n = if which == 0 { 2u32 } else { 40u32 }
             let x = if which == 0 { 0x1122334455667788i64 } else { 49i64 }
             if which == 0 {
                 // The first four bytes of k are local; the last four
                 // start at offset 4 of the overflow page.
-                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x01\x01\xb1\x00\x01\xb1", 0, 10)
+                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x02\x01\x89\x00\x01\xb1\x01\x89", 0, 12)
+                b.copy_from_slice(393, b"&\x02\x06\x17\x11\x0f\x01;indexixx\x04CREATE INDEX ix ON x(k)", 0, 40)
                 b.copy_from_slice(433, b"M\x01\x07\x17\x0f\x0f\x01\x81\x09tablexx\x02CREATE TABLE x(id INTEGER PRIMARY KEY,b BLOB,k INTEGER,z BLOB)\x0d\x00\x00\x00\x01\x01\xcf\x00\x01\xcf", 0, 89)
                 b.copy_from_slice(975, b"\x84&\x01\x06\x00L\x06\x87|", 0, 9)
                 b.copy_from_slice(1016, b"\x11\x223D\x00\x00\x00\x03\x00\x00\x00\x00Ufw\x88", 0, 16)
             } else {
                 // The last serial is itself on overflow. Its INTEGER
                 // follows all 502 bytes of the unprojected first value.
-                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x01\x01C\x00\x01C", 0, 10)
+                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x02\x01\x1b\x00\x01C\x01\x1b", 0, 12)
+                b.copy_from_slice(283, b"&\x02\x06\x17\x11\x0f\x01;indexixt\x04CREATE INDEX ix ON t(k)", 0, 40)
                 b.copy_from_slice(323, b"\x81:\x01\x07\x17\x0f\x0f\x01\x82ctablett\x02CREATE TABLE t(v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17,v18,v19,v20,v21,v22,v23,v24,v25,v26,v27,v28,v29,v30,v31,v32,v33,v34,v35,v36,v37,v38,v39,k INT)\x0d\x00\x00\x00\x01\x01\xd2\x00\x01\xd2", 0, 199)
                 b.copy_from_slice(978, b"\x84\x22\x01+\x87x", 0, 6)
                 b.copy_from_slice(1023, b"\x03\x00\x00\x00\x00\x00\x00\x00\x01", 0, 9)
                 b.copy_from_slice(1534, b"1", 0, 1)
             }
+            // Empty leaf index page 4 so the table carries a secondary tree and tracks k.
+            b.copy_from_slice(1536, b"\x0a\x00\x00\x00\x00\x02\x00\x00", 0, 8)
             std.sys.Fs.write("/pieces", std.bytes.Bytes.into_vec(move b))?
             let p = test_pager("/pieces", 4)?
             defer Pager.close(move p)
@@ -379,7 +383,7 @@ test "admit captures a split INTEGER and a split serial header without retaining
             let col = ColumnId { raw: n }
             assert class_bound(facts, TableId { raw: 0 }, col, x) == .Some(1)
             assert class_bound(facts, TableId { raw: 0 }, col, 0) == .Some(0)
-            assert admission_counts(p)?.3 == 3
+            assert admission_counts(p)?.3 == 4
         }
     }
 }
@@ -518,7 +522,7 @@ test "admit decodes every integer width and sign on the small-record path and ke
 
 test "packed table runs recheck each key and serial, count distinct values and stop at a shape change" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT,v TEXT); INSERT INTO t VALUES(20000,300,'aaaaaa'),(20002,301,'bbbbbb'),(20003,300,'cccccc'),(20004,302,'dddddd'),(20005,-5,'eeeee')"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT,v TEXT); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(20000,300,'aaaaaa'),(20002,301,'bbbbbb'),(20003,300,'cccccc'),(20004,302,'dddddd'),(20005,-5,'eeeee')"
         assert write_test_script(sql)? == ""
         assert write_test_script("SELECT count(*),sum(k) FROM t")? == "5\t1198\n"
         let p = test_pager("/db", 4)?
@@ -548,7 +552,7 @@ test "packed table runs recheck each key and serial, count distinct values and s
 
 test "record_classes and preserve_classes reject reader catalogs and mismatched rules" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT NOT NULL,v TEXT); CREATE TABLE s(id INT PRIMARY KEY,n INT) STRICT; INSERT INTO t VALUES(1,10,'a'); INSERT INTO s VALUES(2,20)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT NOT NULL,v TEXT); CREATE INDEX ix_t ON t(k); CREATE TABLE s(id INT PRIMARY KEY,n INT) STRICT; CREATE INDEX ix_s ON s(n); INSERT INTO t VALUES(1,10,'a'); INSERT INTO s VALUES(2,20)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         defer Pager.close(move p)
@@ -592,7 +596,7 @@ priv fn cached_multi_proof(page: [u8], body: u64, size: u64, o0: u64, o1: u64) -
 
 test "packed table runs cache alternating shapes across two integer plans and rowid widths" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,0,1,70000),(2,10,300,70000),(127,-5,-129,70000),(128,70000,-70000,70000),(129,NULL,1000000000,70000),(16383,0,1,70000),(16384,10,300,70000),(16385,70000,-70000,70000),(20000,NULL,1000000000,70000),(20001,-5,-129,70000)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix ON t(a); INSERT INTO t VALUES(1,0,1,70000),(2,10,300,70000),(127,-5,-129,70000),(128,70000,-70000,70000),(129,NULL,1000000000,70000),(16383,0,1,70000),(16384,10,300,70000),(16385,70000,-70000,70000),(20000,NULL,1000000000,70000),(20001,-5,-129,70000)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -637,7 +641,7 @@ test "packed table runs cache alternating shapes across two integer plans and ro
 
 test "packed table runs bail atomically before double-counting plan 0 on plan 1 transition" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,300,7,4),(5,20,300,5),(6,20,7,6),(100,4242,'txt',1),(101,4243,1.5,2),(102,4242,7,3)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix ON t(a); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,300,7,4),(5,20,300,5),(6,20,7,6),(100,4242,'txt',1),(101,4243,1.5,2),(102,4242,7,3)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -652,7 +656,7 @@ test "packed table runs bail atomically before double-counting plan 0 on plan 1 
         Pager.close(move p)
     }
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4243,7,5)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix ON t(a); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4243,7,5)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -667,7 +671,7 @@ test "packed table runs bail atomically before double-counting plan 0 on plan 1 
         Pager.close(move p)
     }
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4244,'txt',4)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix ON t(a); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4244,'txt',4)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -680,7 +684,7 @@ test "packed table runs bail atomically before double-counting plan 0 on plan 1 
         Pager.close(move p)
     }
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4244,'txt',5),(6,4244,7,6)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix ON t(a); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4244,'txt',5),(6,4244,7,6)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -794,6 +798,72 @@ test "packed table runs accept zero tracked integer plans with alternating text 
     }
 }
 
+test "packed_rows_plain decodes 1/2/3-byte rowids and stops cleanly on boundaries" {
+    // Four contiguous 8-byte-payload cells descending from end0=96, header [2, 25] (6B text):
+    // idx 0: off=86..96 (prefix 2, rowid 127 = 0x7f)
+    // idx 1: off=75..86 (prefix 3, rowid 128 = 0x81 0x00)
+    // idx 2: off=63..75 (prefix 4, rowid 16384 = 0x81 0x80 0x00)
+    // idx 3: off=51..63 (prefix 4, rowid 16385 = 0x81 0x80 0x01, uncached header [2, 24])
+    let b = std.bytes.Bytes.zeroed(104)
+    b.put_u16_be(0, 86u16)
+    b.put_u16_be(2, 75u16)
+    b.put_u16_be(4, 63u16)
+    b.put_u16_be(6, 51u16)
+    let cells: [(u64, [u8; 6], u64); 4] = [
+        (86, [8u8, 0x7fu8, 2u8, 25u8, 0u8, 0u8], 4),
+        (75, [8u8, 0x81u8, 0x00u8, 2u8, 25u8, 0u8], 5),
+        (63, [8u8, 0x81u8, 0x80u8, 0x00u8, 2u8, 25u8], 6),
+        (51, [8u8, 0x81u8, 0x80u8, 0x01u8, 2u8, 24u8], 6),
+    ]
+    for (off, hdr, len) in cells {
+        for i in 0..len { b.set(off + i, hdr[i]) }
+    }
+    let r = cached_multi_proof(b.view_of(), 88, 8, 0, 0)
+
+    // Advances across 1/2/3-byte rowids reusing the cached shape; stops before uncached idx 3.
+    let ok = packed_rows_plain(b.view_range(0, 96), 16, 0, 4, 0, 96, 80, 126i64, r)
+    assert ok.idx == 3
+    assert ok.end == 63
+    assert ok.rem == 47
+    assert ok.last == 16384
+
+    // rem0 floor (21 bytes fits idx 0 (10) + idx 1 (11), stops before idx 2 (12)).
+    let capped = packed_rows_plain(b.view_range(0, 96), 16, 0, 4, 0, 96, 21, 0i64, r)
+    assert capped.idx == 2
+    assert capped.end == 75
+    assert capped.rem == 0
+    assert capped.last == 128
+
+    // Non-monotonic rowid stops before idx 0.
+    let dup = packed_rows_plain(b.view_range(0, 96), 16, 0, 4, 0, 96, 80, 127i64, r)
+    assert dup.idx == 0
+    assert dup.end == 96
+    assert dup.rem == 80
+
+    // Inactive packed_rows_multi delegates while honoring u < page.len().
+    let e0: [u16; 0] = []
+    let e1: [u16; 0] = []
+    let short_u = packed_rows_multi(b.view_of(), 16, 95, 0, 4, 0, 96, 80, 0i64,
+        false, 0, mut e0, false, 0, mut e1, r)
+    assert short_u.idx == 0
+    let ok_u = packed_rows_multi(b.view_of(), 16, 96, 0, 4, 0, 96, 80, 0i64,
+        false, 0, mut e0, false, 0, mut e1, r)
+    assert ok_u.idx == 3
+    assert ok_u.last == 16384
+
+    // Bad continuation bit on 3-byte rowid (idx 2 middle byte lacks 0x80) stops at idx 2.
+    b.set(65, 0x00u8)
+    let bad3 = packed_rows_plain(b.view_range(0, 96), 16, 0, 4, 0, 96, 80, 0i64, r)
+    assert bad3.idx == 2
+    assert bad3.last == 128
+
+    // Bad continuation bit on 2-byte rowid (idx 1 trailing byte sets 0x80) stops at idx 1.
+    b.set(77, 0x80u8)
+    let bad2 = packed_rows_plain(b.view_range(0, 96), 16, 0, 4, 0, 96, 80, 0i64, r)
+    assert bad2.idx == 1
+    assert bad2.last == 127
+}
+
 test "packed table runs isolate NOT NULL corruption on alternating zero-width integer serial" {
     provide { std.sys.MemFs } {
         let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT NOT NULL, v INT); INSERT INTO t VALUES(1,10,1,70000),(2,300,0,70000),(3,10,1,70000),(4,300,0,70000),(5,10,1,70000)"
@@ -818,7 +888,7 @@ test "packed table runs isolate NOT NULL corruption on alternating zero-width in
 
 test "packed table runs restore cached plan offsets when short shape changes after a packed run" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,111,70000),(2,300,222,70000),(3,12,113,70000),(2097152,11,112,70000)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix ON t(a); INSERT INTO t VALUES(1,10,111,70000),(2,300,222,70000),(3,12,113,70000),(2097152,11,112,70000)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -917,6 +987,10 @@ test "signed ClassDelta records add/sub, cancels at capacity, guards bounds, and
     assert work_ready_bound(base_v, mat_v, TableId { raw: 0 }, ColumnId { raw: 1 }, 10) == .Some(1)
     assert work_ready_bound(base_v, mat_v, TableId { raw: 0 }, ColumnId { raw: 2 }, 20) == .Some(0)
     assert work_ready_bound(base_v, mat_v, TableId { raw: 0 }, ColumnId { raw: 2 }, 30) == .Some(1)
+    // Adding to an owned bucket already at 65535 retires the histogram.
+    assert mat[0].state is .Owned(.Ready(_))
+    class_entry_apply(ev.committed.view_of(), mut mat[0].state, 16_383, .Add)
+    assert mat[0].state is .Owned(.Unavailable)
     apply_class_deltas(mut ev.committed, d)
     ev.current = .Same
     assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 1 }, 10i64) == .Some(1u64)
@@ -926,7 +1000,7 @@ test "signed ClassDelta records add/sub, cancels at capacity, guards bounds, and
 
     // preserve_classes applies signed .Delta directly when carrying histograms across DDL.
     provide { std.sys.MemFs } {
-        assert write_test_script("CREATE TABLE p(id INTEGER PRIMARY KEY, a INT, b INT); INSERT INTO p VALUES(1, 10, 20), (2, 10, 20)")? == ""
+        assert write_test_script("CREATE TABLE p(id INTEGER PRIMARY KEY, a INT, b INT); CREATE INDEX ix_p ON p(a); INSERT INTO p VALUES(1, 10, 20), (2, 10, 20)")? == ""
         let p = test_pager("/db", 4)?
         defer Pager.close(move p)
         let pf = empty_evidence()
@@ -959,15 +1033,16 @@ test "copy-on-write class histograms keep siblings inherited across DDL and over
         defer Database.close(move db)
         let _ = db.exec("BEGIN")?
         for i in 0..40 {
-            let _ = db.exec("CREATE TABLE t_${i}(id INTEGER PRIMARY KEY, a INT, b INT)")?
+            let _ = db.exec("CREATE TABLE t_${i}(id INTEGER PRIMARY KEY, a INT, b INT); CREATE INDEX ix_t_${i} ON t_${i}(b)")?
             if i >= 2 { let _ = db.exec("INSERT INTO t_${i} VALUES(1, 1, 2)")? }
         }
         let (b_idx, c_idx) = (std.perf.heap_bytes(), std.perf.buffer_copies())
         let _ = db.exec("CREATE INDEX ix_0 ON t_0(a)")?
-        // 40 tables = 80 histograms (2.5 MiB each for primary_sink + copy); stays far below.
+        // 40 indexed tables = 80 histograms (2.5 MiB each for primary_sink + copy);
+        // s.catalog.clone() copies the 40 extra index entries, while histograms stay uncopied.
         assert std.perf.heap_bytes() - b_idx < 1_000_000
-        assert std.perf.buffer_copies() - c_idx < 200
-        let _ = db.exec("CREATE TABLE t_40(id INTEGER PRIMARY KEY, a INT, b INT); COMMIT")?
+        assert std.perf.buffer_copies() - c_idx < 350
+        let _ = db.exec("CREATE TABLE t_40(id INTEGER PRIMARY KEY, a INT, b INT); CREATE INDEX ix_t_40 ON t_40(b); COMMIT")?
         assert db.session.facts.committed.len() == 82
         let (t0, t1, ca, cb) = (
             TableId { raw: 0 }, TableId { raw: 1 }, ColumnId { raw: 1 }, ColumnId { raw: 2 },
@@ -1045,7 +1120,7 @@ test "empty and all-NULL integer columns stay ClassCounts.Zero until first integ
             defer Database.close(move setup)
             let _ = setup.exec("BEGIN")?
             for i in 0..40 {
-                let _ = setup.exec("CREATE TABLE e_${i}(id INTEGER PRIMARY KEY, a INT, b INT)")?
+                let _ = setup.exec("CREATE TABLE e_${i}(id INTEGER PRIMARY KEY, a INT, b INT); CREATE INDEX ix_e_${i} ON e_${i}(a)")?
             }
             let _ = setup.exec("INSERT INTO e_1 VALUES(1,NULL,NULL),(2,NULL,NULL),(3,NULL,NULL)")?
             let _ = setup.exec("INSERT INTO e_2 VALUES(1,10,NULL),(2,10,NULL),(3,11,99),(4,10,99)")?
@@ -1087,4 +1162,171 @@ test "empty and all-NULL integer columns stay ClassCounts.Zero until first integ
         assert db.session.facts.committed[1].state is .Unavailable
         assert class_bound(db.session.facts, t0, cb, 0) is .None
     }
+}
+
+test "unindexed tables skip class histograms and CREATE INDEX avoids rescanning populated rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/unidx.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, b INT); CREATE TABLE e(id INTEGER PRIMARY KEY, a INT); CREATE TABLE s(id INTEGER PRIMARY KEY, a INT); CREATE INDEX ix_s ON s(a)")?
+        let _ = db.exec("INSERT INTO u VALUES(1, 10, 20), (2, 10, 30); INSERT INTO s VALUES(1, 7)")?
+        let (tu, te, ts) = (TableId { raw: 0 }, TableId { raw: 1 }, TableId { raw: 2 })
+        let ca = ColumnId { raw: 1 }
+        // Only indexed table s is tracked (1 column); u and e have zero histogram entries.
+        assert db.session.facts.committed.len() == 1
+        assert class_bound(db.session.facts, tu, ca, 10) is .None
+        assert class_bound(db.session.facts, te, ca, 0) is .None
+        assert class_bound(db.session.facts, ts, ca, 7) == .Some(1)
+
+        // Prepared fast DELETE on unindexed u leaves sibling s's histogram intact.
+        let _ = db.exec("BEGIN")?
+        let del = db.prepare("DELETE FROM u WHERE id = ?1")?
+        let del_res: Result<(), Error> = try {
+            del.bind(1, .Int(1))?
+            assert del.step(mut db)? is .Done
+        }
+        let fin = try checked_finish(move del, mut db)
+        if del_res is .Err(err) { fail err }
+        if fin is .Err(err) { fail err }
+        let _ = db.exec("COMMIT")?
+        assert db.session.facts.committed.len() == 1
+        assert class_bound(db.session.facts, ts, ca, 7) == .Some(1)
+
+        // First CREATE INDEX on an empty table seeds .Zero and tracks later inserts.
+        let _ = db.exec("CREATE INDEX ix_e ON e(a)")?
+        assert class_bound(db.session.facts, te, ca, 42) == .Some(0)
+        let _ = db.exec("INSERT INTO e VALUES(1, 42)")?
+        assert class_bound(db.session.facts, te, ca, 42) == .Some(1)
+
+        // Populate u across multiple leaves, then verify preserve_classes reads only u's root
+        // page and marks u .Unavailable instead of rescanning its rows.
+        let _ = db.exec("BEGIN")?
+        for i in 10..400 {
+            let _ = db.exec("INSERT INTO u VALUES(${i}, ${i}, ${i})")?
+        }
+        let _ = db.exec("COMMIT")?
+        let .Some(before_cat) = db.session.catalog.clone() else { fail Error.Corrupt }
+        let p_only = before_cat.clone()
+        p_only.schema.tables = [before_cat.schema.tables[0].clone()]
+        p_only.tables = [before_cat.tables[0].clone()]
+        let p_after = p_only.clone()
+        p_after.tables[0].secondaries.push(before_cat.tables[2].secondaries[0])
+        let ev_u = Evidence { coverage: [], committed: [], current: .Same }
+        let r0 = db.session.pager.requests
+        let kept_u = preserve_classes(mut db.session.pager, p_only, p_after, mut ev_u)?
+        assert db.session.pager.requests - r0 == 1
+        ev_u.current = move kept_u
+        commit_class_work(mut ev_u)
+        assert ev_u.committed.len() == 2
+        assert ev_u.committed[0].state is .Unavailable
+        assert ev_u.committed[1].state is .Unavailable
+
+        // Dropping a table's last secondary in preserve_classes drops its entries while
+        // keeping an indexed sibling .Inherited.
+        let drop_cat = before_cat.clone()
+        drop_cat.tables[1].secondaries.clear()
+        let ev_d = Evidence {
+            coverage: [],
+            committed: [
+                Classes { table: te, column: ca, state: .Zero },
+                Classes { table: ts, column: ca, state: .Zero },
+            ],
+            current: .Same,
+        }
+        let kept_d = preserve_classes(mut db.session.pager, before_cat, drop_cat, mut ev_d)?
+        let .Active(ws) = kept_d else { fail Error.Corrupt }
+        assert ws.len() == 1
+        assert ws[0].table == ts
+        assert ws[0].state is .Inherited(1)
+
+        // First CREATE INDEX on populated u leaves u .Unavailable while preserving e and s.
+        let _ = db.exec("CREATE INDEX ix_u ON u(a)")?
+        assert class_bound(db.session.facts, tu, ca, 10) is .None
+        assert class_bound(db.session.facts, te, ca, 42) == .Some(1)
+        assert class_bound(db.session.facts, ts, ca, 7) == .Some(1)
+
+        // DROP INDEX + DELETE inside a rolled-back tx restores committed counts;
+        // inside a committed tx it never resurrects stale counts.
+        let _ = db.exec("BEGIN; DROP INDEX ix_e")?
+        assert db.session.facts.current is .Unavailable
+        let _ = db.exec_params("DELETE FROM e WHERE id = ?1", [.Int(1)])?
+        let _ = db.exec("ROLLBACK")?
+        assert class_bound(db.session.facts, te, ca, 42) == .Some(1)
+        let _ = db.exec("BEGIN; DROP INDEX ix_e")?
+        let _ = db.exec_params("DELETE FROM e WHERE id = ?1", [.Int(1)])?
+        let _ = db.exec("COMMIT")?
+        assert db.session.facts.committed.len() == 0
+    }
+    // Reopening a populated unindexed table through admit_writer records zero histograms.
+    provide { std.sys.MemFs } {
+        assert write_test_script("CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, b INT); INSERT INTO u VALUES(1, 10, 20)")? == ""
+        let p = test_pager("/db", 4)?
+        defer Pager.close(move p)
+        let facts = empty_evidence()
+        let _ = admit_writer(mut p, mut facts)?
+        assert facts.committed.len() == 0
+        assert class_bound(facts, TableId { raw: 0 }, ColumnId { raw: 1 }, 10) is .None
+    }
+}
+
+test "trigger DML certifies first index on populated table once instead of scanning per firing" {
+    provide { std.sys.MemFs } {
+        {
+            let setup = Database.open_writer("/trig_idx.db", "")?
+            defer Database.close(move setup)
+            let _ = setup.exec("CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT, n INT); CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE src(id INTEGER PRIMARY KEY)")?
+            let _ = setup.exec("CREATE TRIGGER tr_miss AFTER INSERT ON src BEGIN DELETE FROM c WHERE pid = -1; END")?
+            let _ = setup.exec("CREATE TRIGGER tr_upd AFTER DELETE ON p BEGIN UPDATE c SET n = n + 1 WHERE pid = OLD.id; END")?
+            let _ = setup.exec("BEGIN")?
+            for i in 1..401 {
+                if i <= 200 {
+                    let _ = setup.exec("INSERT INTO c VALUES(${i}, ${i}, 0)")?
+                } else {
+                    let _ = setup.exec("INSERT INTO c VALUES(${i}, NULL, 0)")?
+                }
+            }
+            for i in 1..51 {
+                let _ = setup.exec("INSERT INTO p VALUES(${i})")?
+            }
+            let _ = setup.exec("COMMIT")?
+        }
+
+        let db = Database.open_writer("/trig_idx.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("BEGIN; CREATE INDEX ic ON c(pid)")?
+        // First firing certifies ic once (as .Pending); 50 subsequent misses and 50 hits seek.
+        let _ = db.exec("INSERT INTO src VALUES(0)")?
+        assert db.session.facts.coverage.len() == 1
+        assert db.session.facts.coverage[0] is .Pending(_, _)
+        let r_miss0 = db.session.pager.requests
+        let _ = db.exec("INSERT INTO src SELECT id FROM p")?
+        let r_miss = db.session.pager.requests - r_miss0
+        assert r_miss < 2000
+        let r_upd0 = db.session.pager.requests
+        let _ = db.exec("DELETE FROM p")?
+        let r_upd = db.session.pager.requests - r_upd0
+        assert r_upd < 3000
+        let _ = db.exec("COMMIT")?
+        assert db.session.facts.coverage[0] is .Exact(_, _)
+        assert connection_int(mut db, "SELECT sum(n) FROM c")? == 50
+        assert connection_int(mut db, "SELECT count(*) FROM c")? == 400
+        let r_post0 = db.session.pager.requests
+        let _ = db.exec("INSERT INTO src VALUES(999)")?
+        assert db.session.pager.requests - r_post0 < 100
+
+        // Uncommitted trigger-acquired .Pending coverage is dropped on ROLLBACK.
+        db.session.facts.coverage[0] = .Unknown
+        let _ = db.exec("BEGIN; INSERT INTO src VALUES(1000)")?
+        assert db.session.facts.coverage[0] is .Pending(_, _)
+        let _ = db.exec("ROLLBACK")?
+        assert db.session.facts.coverage[0] is .Unknown
+    }
+}
+
+/// Carry class histograms through a pure metadata edit (CREATE TABLE/INDEX).
+/// Delegates to `preserve_classes_with_key` with the all-zero `SipKey`.
+priv fn preserve_classes(
+    mut p: Pager, before: Catalog, after: Catalog, mut facts: Evidence,
+) -> ClassWork needs { std.sys.Fs } fails { Error } {
+    preserve_classes_with_key(mut p, before, after, mut facts, default_hash_key())?
 }

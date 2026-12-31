@@ -682,7 +682,7 @@ priv fn literal_text_len(v: Val) -> u64 {
         .Real(_) => 32,
         .Text { len, .. } | .LitText { len, .. } | .Blob { len, .. } |
         .LitBlob { len, .. } | .AggText { len, .. } | .AggBlob { len, .. } |
-        .JsonText { len, .. } => len.to_u64(),
+        .JsonText { len, .. } | .LitJsonText { len, .. } | .AggJsonText { len, .. } => len.to_u64(),
     }
 }
 
@@ -693,7 +693,7 @@ priv fn safe_concat_len(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .None }
     let node = q.exprs[e.raw]
     match node.kind {
-        .Lit(v) => if lit_node_may_fail(node.json_lit, v) { .None } else { .Some(literal_text_len(v)) },
+        .Lit(v) => .Some(literal_text_len(v)),
         .Truth(_) => .Some(1),
         .Alias(x) | .Positive(x) => safe_concat_len(q, x, cols, depth + 1, param_fails, mut budget),
         .Neg(x) => if expr_tmp_ok(q, x, cols, depth + 1, param_fails, .Bound, mut budget) { .Some(32) } else { .None },
@@ -729,56 +729,32 @@ priv fn expr_tmp_ok(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fail
     let node = q.exprs[e.raw]
     if expr_col_may_fail(q, node.kind, cols) is .Some(v) { return !v }
     match node.kind {
-        .Lit(v) => !lit_node_may_fail(node.json_lit, v),
-        .Truth(_) | .Rowid => true,
-        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) =>
-            expr_tmp_ok(q, x, cols, depth + 1, param_fails, scope, mut budget),
-        .IsNull(x) => expr_tmp_ok(q, x.operand, cols, depth + 1, param_fails, scope, mut budget),
-        .And(x, y) | .Or(x, y) =>
-            expr_tmp_ok(q, x, cols, depth + 1, param_fails, scope, mut budget) &&
-            expr_tmp_ok(q, y, cols, depth + 1, param_fails, scope, mut budget),
+        .Lit(_) | .Truth(_) | .Rowid => return true,
+        .Extension(_) => return !param_fails,
         .Bin(x) if x.op == OP_CONCAT =>
-            safe_concat_len(q, e, cols, depth, param_fails, mut budget) is .Some,
-        .Bin(x) => !bin_op_may_fail(x.op) &&
-            expr_tmp_ok(q, x.lhs, cols, depth + 1, param_fails, scope, mut budget) &&
-            expr_tmp_ok(q, x.rhs, cols, depth + 1, param_fails, scope, mut budget),
-        .Between(x) =>
-            expr_tmp_ok(q, x.operand, cols, depth + 1, param_fails, scope, mut budget) &&
-            expr_tmp_ok(q, x.lo, cols, depth + 1, param_fails, scope, mut budget) &&
-            expr_tmp_ok(q, x.hi, cols, depth + 1, param_fails, scope, mut budget),
-        .InList(x) => {
-            let base: u64 = x.first.to_u64()
-            let count: u64 = x.count.to_u64()
-            if count > q.args.len() || base > q.args.len() - count { return false }
-            if !expr_tmp_ok(q, x.operand, cols, depth + 1, param_fails, scope, mut budget) { return false }
-            for k in 0..count {
-                if !expr_tmp_ok(q, q.args[base + k], cols, depth + 1, param_fails, scope, mut budget) { return false }
-            }
-            true
-        }
-        .Call(x) if (scope is .Clause) && (x.func is .SearchedCase | .SimpleCase | .If) => {
-            let base: u64 = x.first.to_u64()
-            let count: u64 = x.count.to_u64()
-            if count > q.args.len() || base > q.args.len() - count { return false }
-            for k in 0..count {
-                if !expr_tmp_ok(q, q.args[base + k], cols, depth + 1, param_fails, scope, mut budget) { return false }
-            }
-            true
-        }
+            return safe_concat_len(q, e, cols, depth, param_fails, mut budget) is .Some,
+        .Call(x) if (scope is .Clause) && (x.func is .SearchedCase | .SimpleCase | .If) => (),
         .SetTest(st) if (scope is .Clause) && st.id.to_u64() < q.sets.len() &&
             (st.kind is .RowListBetween | .RowSubBetween) => {
             let set: Membership = q.sets[st.id]
             let base: u64 = set.probe_first.to_u64()
             let count: u64 = row_test_args(set, st.kind)
-            if count > q.args.len() || base > q.args.len() - count { return false }
+            if !expr_args_in_bounds(q.args.len(), base, count) { return false }
             for k in 0..count {
                 if !expr_tmp_ok(q, q.args[base + k], cols, depth + 1, param_fails, scope, mut budget) { return false }
             }
-            true
+            return true
         }
-        .Extension(_) => !param_fails,
-        _ => false,
+        _ if !expr_op_is_infallible(node.kind, .Absent) => return false,
+        _ => (),
     }
+    let .Some(ch) = expr_std_children(node.kind) else { return false }
+    if !expr_children_in_bounds(ch, q.args.len()) { return false }
+    let args = q.args.view_of()
+    for i in 0..expr_children_len(ch) {
+        if !expr_tmp_ok(q, expr_child_at(ch, args, i), cols, depth + 1, param_fails, scope, mut budget) { return false }
+    }
+    true
 }
 
 priv fn clause_tmp_budget_ok(q: Query, roots: [ExprId], cols: [ColSpec], param_fails: bool) -> bool {
@@ -794,52 +770,28 @@ priv fn mark_expr_reach(q: Query, e: ExprId, depth: u32, mut seen: Vec<bool>) ->
     let idx: u64 = e.raw.to_u64()
     if seen[idx] { return true }
     seen[idx] = true
-    match q.exprs[idx].kind {
-        .Lit(_) | .Truth(_) | .Rowid | .CmpCol(_) | .Col(_) | .Name(_) | .Star |
-        .Extension(_) | .Agg(_) | .Win(_) => true,
-        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => mark_expr_reach(q, x, depth + 1, mut seen),
-        .IsNull(x) => mark_expr_reach(q, x.operand, depth + 1, mut seen),
-        .And(a, b) | .Or(a, b) => mark_expr_reach(q, a, depth + 1, mut seen) && mark_expr_reach(q, b, depth + 1, mut seen),
-        .Bin(x) => mark_expr_reach(q, x.lhs, depth + 1, mut seen) && mark_expr_reach(q, x.rhs, depth + 1, mut seen),
-        .Between(x) => mark_expr_reach(q, x.operand, depth + 1, mut seen) &&
-            mark_expr_reach(q, x.lo, depth + 1, mut seen) && mark_expr_reach(q, x.hi, depth + 1, mut seen),
-        .Like(x) => mark_expr_reach(q, x.operand, depth + 1, mut seen) &&
-            mark_expr_reach(q, x.pattern, depth + 1, mut seen) &&
-            match x.escape { .Some(es) => mark_expr_reach(q, es, depth + 1, mut seen), .None => true },
-        .InList(x) => {
-            let base: u64 = x.first.to_u64()
-            let count: u64 = x.count.to_u64()
-            if count > q.args.len() || base > q.args.len() - count { return false }
-            if !mark_expr_reach(q, x.operand, depth + 1, mut seen) { return false }
-            for k in 0..count {
-                if !mark_expr_reach(q, q.args[base + k], depth + 1, mut seen) { return false }
-            }
-            true
+    let kind = q.exprs[idx].kind
+    if kind is .SetTest(st) {
+        if st.id.to_u64() >= q.sets.len() { return false }
+        let set: Membership = q.sets[st.id]
+        if st.kind is .In | .SelfIn | .Exists | .Scalar | .RowScalar {
+            if !mark_expr_reach(q, st.probe, depth + 1, mut seen) { return false }
         }
-        .Call(x) => {
-            let base: u64 = x.first.to_u64()
-            let count: u64 = x.count.to_u64()
-            if count > q.args.len() || base > q.args.len() - count { return false }
-            for k in 0..count {
-                if !mark_expr_reach(q, q.args[base + k], depth + 1, mut seen) { return false }
-            }
-            true
+        let base: u64 = set.probe_first.to_u64()
+        let count: u64 = row_test_args(set, st.kind)
+        if !expr_args_in_bounds(q.args.len(), base, count) { return false }
+        for k in 0..count {
+            if !mark_expr_reach(q, q.args[base + k], depth + 1, mut seen) { return false }
         }
-        .SetTest(st) => {
-            if st.id.to_u64() >= q.sets.len() { return false }
-            let set: Membership = q.sets[st.id]
-            if st.kind is .In | .SelfIn | .Exists | .Scalar | .RowScalar {
-                if !mark_expr_reach(q, st.probe, depth + 1, mut seen) { return false }
-            }
-            let base: u64 = set.probe_first.to_u64()
-            let count: u64 = row_test_args(set, st.kind)
-            if count > q.args.len() || base > q.args.len() - count { return false }
-            for k in 0..count {
-                if !mark_expr_reach(q, q.args[base + k], depth + 1, mut seen) { return false }
-            }
-            true
-        }
+        return true
     }
+    let .Some(ch) = expr_std_children(kind) else { return true }
+    if !expr_children_in_bounds(ch, q.args.len()) { return false }
+    let args = q.args.view_of()
+    for i in 0..expr_children_len(ch) {
+        if !mark_expr_reach(q, expr_child_at(ch, args, i), depth + 1, mut seen) { return false }
+    }
+    true
 }
 
 priv fn mark_opt_reach(q: Query, opt: Option<ExprId>, mut seen: Vec<bool>) -> bool {

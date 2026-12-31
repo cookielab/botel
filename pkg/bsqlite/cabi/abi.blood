@@ -67,16 +67,48 @@ pub const ABI_PIPE: i32 = -1006
 @export("bsqlite_abi_version")
 pub fn c_bs_abi_version() -> u32 { bsqlite.c_bs_abi_version() }
 
+priv fn seed_opened_db(mut db: u64) -> i32 needs { std.sys.Fs, std.sys.Random } {
+    let raw: Vec<u8> = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(b) => move b,
+        .Err(_) => {
+            let _ = bsqlite.c_bs_close(db)
+            db = 0u64
+            return ABI_IO
+        }
+    }
+    defer {
+        let n: u64 = raw.len()
+        if n > 0u64 { std.mem.volatile_zero(mut raw[0u64..n]) }
+    }
+    let rc: i32 = if raw.len() == 32u64 { bsqlite.c_bs_set_random_seed(db, raw.view_of()) } else { ABI_IO }
+    if rc != ABI_OK {
+        let _ = bsqlite.c_bs_close(db)
+        db = 0u64
+        return rc
+    }
+    ABI_OK
+}
+
 @export("bsqlite_open")
 pub fn c_bs_open(path: [u8], flags: u32, mut db: u64) -> i32 {
     if std.os.target() is .Wasm { provide { std.sys.MemFs } { bsqlite.c_bs_open(path, flags, mut db) } }
-    else { provide { std.sys.SystemFs } { bsqlite.c_bs_open(path, flags, mut db) } }
+    else {
+        provide { std.sys.SystemFs, std.sys.Random.Live } {
+            let rc: i32 = bsqlite.c_bs_open(path, flags, mut db)
+            if rc == ABI_OK { seed_opened_db(mut db) } else { rc }
+        }
+    }
 }
 
 @export("bsqlite_open_image")
 pub fn c_bs_open_image(image: [u8], flags: u32, mut db: u64) -> i32 {
     if std.os.target() is .Wasm { provide { std.sys.MemFs } { bsqlite.c_bs_open_image(image, flags, mut db) } }
-    else { provide { std.sys.SystemFs } { bsqlite.c_bs_open_image(image, flags, mut db) } }
+    else {
+        provide { std.sys.SystemFs, std.sys.Random.Live } {
+            let rc: i32 = bsqlite.c_bs_open_image(image, flags, mut db)
+            if rc == ABI_OK { seed_opened_db(mut db) } else { rc }
+        }
+    }
 }
 
 @export("bsqlite_close")
@@ -205,7 +237,19 @@ pub fn c_bs_last_insert_rowid(db: u64, mut rowid: i64) -> i32 { bsqlite.c_bs_las
 @export("bsqlite_open_v2")
 pub fn c_bs_open_v2(path: [u8], flags: u32, mut db: u64, mut err_out: [u8], mut err_len: u64) -> i32 {
     if std.os.target() is .Wasm { provide { std.sys.MemFs } { bsqlite.c_bs_open_v2(path, flags, mut db, mut err_out, mut err_len) } }
-    else { provide { std.sys.SystemFs } { bsqlite.c_bs_open_v2(path, flags, mut db, mut err_out, mut err_len) } }
+    else {
+        provide { std.sys.SystemFs, std.sys.Random.Live } {
+            let rc: i32 = bsqlite.c_bs_open_v2(path, flags, mut db, mut err_out, mut err_len)
+            if rc != ABI_OK { return rc }
+            let src: i32 = seed_opened_db(mut db)
+            if src != ABI_OK {
+                let msg: [u8] = if src == ABI_LIMIT { b"query exceeds resource limit" } else { b"failed to read random seed" }
+                err_len = msg.len
+                if err_out.len > 0u64 { let _ = std.slice.copy_bytes(mut err_out, msg) }
+            }
+            src
+        }
+    }
 }
 
 @export("bsqlite_set_clock_ns")
@@ -213,6 +257,9 @@ pub fn c_bs_set_clock_ns(db: u64, wall_ns: i64, zone_offset_s: i32) -> i32 { bsq
 
 @export("bsqlite_set_real_clock")
 pub fn c_bs_set_real_clock(db: u64, enabled: u32) -> i32 { bsqlite.c_bs_set_real_clock(db, enabled) }
+
+@export("bsqlite_set_random_seed")
+pub fn c_bs_set_random_seed(db: u64, seed: [u8]) -> i32 { bsqlite.c_bs_set_random_seed(db, seed) }
 
 @export("bsqlite_prepare_next")
 pub fn c_bs_prepare_next(db: u64, sql: [u8], mut stmt: u64, mut tail: u64, mut is_empty: u32) -> i32 {

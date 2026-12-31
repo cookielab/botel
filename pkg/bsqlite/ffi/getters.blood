@@ -42,20 +42,25 @@ priv fn abi_bind_int64(handle: u64, index: u32, value: i64) -> i32 {
     rc
 }
 
+@inline(always)
+priv fn bind_prepared(mut child: AbiPrepared, index: u32, binding: Binding) -> i32 {
+    if index == 0 || index > child.stmt.parameter_count() {
+        return set_range_diag(mut child.last, mut child.meta)
+    }
+    if (try set_binding(mut child.stmt, index, binding)) is .Err(e) {
+        return set_simple_err(mut child.last, mut child.meta, e)
+    }
+    if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+    ABI_OK
+}
+
 @inline
 priv fn abi_bind(handle: u64, index: u32, binding: Binding) -> i32 {
     let ticket = match std.hot.try_box_ticket(handle, CHILD_KEY) {
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (token, stmts) = std.hot.box_open(move ticket)
-    let rc = if index == 0 || index > stmts[0].stmt.parameter_count() {
-        set_range_diag(mut stmts[0].last, mut stmts[0].meta)
-    } else if (try set_binding(mut stmts[0].stmt, index, binding)) is .Err(e) {
-        set_simple_err(mut stmts[0].last, mut stmts[0].meta, e)
-    } else {
-        if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
-        ABI_OK
-    }
+    let rc = bind_prepared(mut stmts[0], index, binding)
     std.hot.box_restore(move token, move stmts)
     rc
 }
@@ -67,7 +72,7 @@ priv fn abi_count(handle: u64, params: bool, mut count: u32) -> i32 {
     }
     let (token, stmts) = std.hot.box_open(move ticket)
     count = if params { stmts[0].stmt.parameter_count() } else { stmts[0].stmt.column_count() }
-    if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+    if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
     std.hot.box_restore(move token, move stmts)
     ABI_OK
 }
@@ -96,7 +101,7 @@ priv fn abi_integer_slow(value: OwnedVal) -> i64 {
 // first loses the sign of e.g. "-0" or "-0e" (a partial exponent).
 priv fn abi_double_prefix(b: [u8]) -> f64 {
     let (start, end, _) = numeric_bounds(b)
-    if start == end { return 0.0 }
+    if start == end { return parse_inf_text(b, start) ?? 0.0 }
     let from: u64 = if b[start] == '+' { start + 1 } else { start }
     parse_f64_opt(std.text.from_utf8_slice(b[from..end]) ?? "") ?? 0.0
 }
@@ -118,6 +123,14 @@ priv fn abi_bytes(value: OwnedVal, mut out: [u8]) -> u64 {
     abi_copy(bytes.view_of(), mut out)
 }
 
+@cold
+priv fn set_child_err_cold(mut child: AbiPrepared, err: Option<Error>) -> i32 {
+    match err {
+        .None => set_range_diag(mut child.last, mut child.meta),
+        .Some(e) => set_simple_err(mut child.last, mut child.meta, e),
+    }
+}
+
 priv fn abi_column_bytes(handle: u64, column: u32, name: bool, mut out: [u8], mut needed: u64) -> i32 {
     needed = 0
     let ticket = match std.hot.try_box_ticket(handle, CHILD_KEY) {
@@ -125,7 +138,7 @@ priv fn abi_column_bytes(handle: u64, column: u32, name: bool, mut out: [u8], mu
     }
     let (token, stmts) = std.hot.box_open(move ticket)
     let rc = if column >= stmts[0].stmt.column_count() {
-        set_range_diag(mut stmts[0].last, mut stmts[0].meta)
+        set_child_err_cold(mut stmts[0], .None)
     } else {
         match (try {
             if name { abi_copy(stmts[0].stmt.column_name(column)?, mut out) }
@@ -133,10 +146,10 @@ priv fn abi_column_bytes(handle: u64, column: u32, name: bool, mut out: [u8], mu
         }) {
             .Ok(n) => {
                 needed = n
-                if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+                if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
                 ABI_OK
             }
-            .Err(e) => set_simple_err(mut stmts[0].last, mut stmts[0].meta, e),
+            .Err(e) => set_child_err_cold(mut stmts[0], .Some(e)),
         }
     }
     std.hot.box_restore(move token, move stmts)

@@ -859,7 +859,7 @@ test "equality pushdown does not hoist past fallible filter in multi-source TVF 
     }
 }
 
-test "shared expression fallibility helpers fail closed on unknown ops and JSON-subtype text literals" {
+test "shared expression fallibility helpers fail closed on unknown ops and allow JSON-subtype text literals" {
     assert !bin_op_may_fail(OP_ADD)
     assert !bin_op_may_fail(OP_MOD)
     assert !bin_op_may_fail(OP_OR)
@@ -871,30 +871,29 @@ test "shared expression fallibility helpers fail closed on unknown ops and JSON-
     assert bin_op_may_fail(255u8)
 
     let txt = Val.LitText { off: 0, len: 0 }
-    assert !lit_node_may_fail(.None, txt)
-    assert !lit_node_may_fail(.FnPlain, txt)
-    assert lit_node_may_fail(.Tvf, txt)
-    assert lit_node_may_fail(.Fn, txt)
-    assert !lit_node_may_fail(.Tvf, Val.Int(1))
-
     let q = parse_select("SELECT 1")?
     let id0 = ExprId { raw: 0 }
     let tvf_lit = ExprId { raw: q.exprs.len().to_u32() }
     q.exprs.push(ExprNode { kind: .Lit(txt), json_lit: .Tvf })
+    let fn_lit = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Lit(txt), json_lit: .Fn })
     let plain_lit = ExprId { raw: q.exprs.len().to_u32() }
     q.exprs.push(ExprNode { kind: .Lit(txt), json_lit: .FnPlain })
     let unk_bin = ExprId { raw: q.exprs.len().to_u32() }
     q.exprs.push(ExprNode { kind: .Bin(ExprBin { op: 255u8, lhs: id0, rhs: id0 }) })
-    assert expr_may_fail(q, tvf_lit, [], 0)
+    assert !expr_may_fail(q, tvf_lit, [], 0)
+    assert !expr_may_fail(q, fn_lit, [], 0)
     assert !expr_may_fail(q, plain_lit, [], 0)
     assert expr_may_fail(q, unk_bin, [], 0)
     assert guard_expr_may_fail(q, unk_bin, [], 0)
 
     let bud: u64 = 1024
-    assert !expr_tmp_ok(q, tvf_lit, [], 0, false, .Bound, mut bud)
+    assert expr_tmp_ok(q, tvf_lit, [], 0, false, .Bound, mut bud)
+    assert expr_tmp_ok(q, fn_lit, [], 0, false, .Bound, mut bud)
     assert expr_tmp_ok(q, plain_lit, [], 0, false, .Bound, mut bud)
     assert !expr_tmp_ok(q, unk_bin, [], 0, false, .Bound, mut bud)
-    assert safe_concat_len(q, tvf_lit, [], 0, false, mut bud) is .None
+    assert safe_concat_len(q, tvf_lit, [], 0, false, mut bud) is .Some(0)
+    assert safe_concat_len(q, fn_lit, [], 0, false, mut bud) is .Some(0)
     assert safe_concat_len(q, plain_lit, [], 0, false, mut bud) is .Some(0)
     assert safe_concat_len(q, unk_bin, [], 0, false, mut bud) is .None
 
@@ -906,13 +905,14 @@ test "shared expression fallibility helpers fail closed on unknown ops and JSON-
             let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
             let tref = table_ref_of(cat.schema.tables[0])
             let srcs: Vec<u64> = []
-            assert !collect_sources(q, tref, 1, tvf_lit, mut srcs)
+            assert collect_sources(q, tref, 1, tvf_lit, mut srcs)
+            assert collect_sources(q, tref, 1, fn_lit, mut srcs)
             assert collect_sources(q, tref, 1, plain_lit, mut srcs)
             assert !collect_sources(q, tref, 1, unk_bin, mut srcs)
         }
-        // WHERE BETWEEN's OP_CONCAT-only fallback must not bypass lit_node_may_fail.
-        assert (try db.query("SELECT (SELECT value FROM json_each('[{}]')) AS j FROM t WHERE x BETWEEN 'z' AND j")) is .Err(.Unsupported)
-        assert (try db.query("SELECT (SELECT value FROM json_each('[{}]')) AS j FROM t WHERE x BETWEEN 'a' AND (j || '')")) is .Err(.Unsupported)
+        // Zero-copy LitJsonText bounds do not write to tmp, so WHERE BETWEEN succeeds.
+        assert query_first_col_texts(mut db, "SELECT (SELECT value FROM json_each('[{}]')) AS j FROM t WHERE x BETWEEN 'z' AND j")? == ["{}"]
+        assert query_first_col_texts(mut db, "SELECT (SELECT value FROM json_each('[{}]')) AS j FROM t WHERE x BETWEEN 'a' AND (j || '')")? == ["{}"]
     }
 }
 
@@ -937,19 +937,18 @@ test "shared column metadata fallibility helpers honor rowid aliases and exclude
     let plain_cols: Vec<ColSpec> = [make_fallibility_col(0, false, false, false, .None)]
     let qo = t5_bound_query("SELECT k FROM t ORDER BY k", TableRef { cols: plain_cols.view_of(), rowid_alias: .None, root: 2u32 })?
 
-    // (col, want_meta_fail, want_guard_fail)
-    let cases: Vec<(ColSpec, bool, bool)> = [
-        (make_fallibility_col(0, false, false, false, .None), false, false),
-        (make_fallibility_col(0, false, false, false, dflt_expr("strftime('%s', 'now')")), false, false),
-        (make_fallibility_col(0, true, false, false, dflt_expr("CAST(5 AS INT)")), false, false),
-        (make_fallibility_col(-1, true, false, false, .Unsupported), false, false),
-        (make_fallibility_col(0, false, false, true, .None), false, true),
-        (make_fallibility_col(-1, false, true, false, .None), true, true),
-        (make_fallibility_col(-1, false, false, false, .None), true, true),
-        (make_fallibility_col(0, false, false, false, .Unsupported), true, true),
-        (make_fallibility_col(0, false, false, false, dflt_expr("CAST(5 AS TEXT)")), true, true),
+    let cases: Vec<(ColSpec, bool)> = [
+        (make_fallibility_col(0, false, false, false, .None), false),
+        (make_fallibility_col(0, false, false, false, dflt_expr("strftime('%s', 'now')")), false),
+        (make_fallibility_col(0, true, false, false, dflt_expr("CAST(5 AS INT)")), false),
+        (make_fallibility_col(-1, true, false, false, .Unsupported), false),
+        (make_fallibility_col(0, false, false, true, .None), false),
+        (make_fallibility_col(-1, false, true, false, .None), true),
+        (make_fallibility_col(-1, false, false, false, .None), true),
+        (make_fallibility_col(0, false, false, false, .Unsupported), true),
+        (make_fallibility_col(0, false, false, false, dflt_expr("CAST(5 AS TEXT)")), true),
     ]
-    for (c, want_fail, want_guard) in move cases {
+    for (c, want_fail) in move cases {
         assert col_spec_may_fail(c) == want_fail
         let cols: Vec<ColSpec> = [move c]
         let cv = cols.view_of()
@@ -962,8 +961,8 @@ test "shared column metadata fallibility helpers honor rowid aliases and exclude
         assert expr_may_fail(q, name_e, cv, 0) == want_fail
         assert expr_may_fail(q, star_e, cv, 0) == want_fail
         assert between_bound_may_fail(q, col_e, cv, 0) == want_fail
-        assert guard_expr_may_fail(q, col_e, cv, 0) == want_guard
-        assert guard_expr_may_fail(q, cmp_e, cv, 0) == want_guard
+        assert guard_expr_may_fail(q, col_e, cv, 0) == want_fail
+        assert guard_expr_may_fail(q, cmp_e, cv, 0) == want_fail
         let bud: u64 = 1024
         assert expr_tmp_ok(q, col_e, cv, 0, false, .Bound, mut bud) == !want_fail
         let srcs: Vec<u64> = []
@@ -1049,5 +1048,113 @@ test "shared column metadata fallibility helpers honor rowid aliases and exclude
         arr.push("]")
         let rc = db.query("SELECT count(*) FROM json_each('$arr') j JOIN jt ON jt.id = j.value")?
         assert integer_cell(rc.rows[0].vals[0])? == 4096
+    }
+}
+
+test "JSON-subtype Val borrows row and literal buffers without appending to tmp" {
+    assert std.mem.size_of<Val>() == 16u64
+    let q = parse_select("SELECT 1")?
+    let jlit = push_lit_bytes(mut q.lits, b"{\"a\":1,\"b\": [2]}")?
+    let .LitText { off: loff, len: llen } = jlit else { fail Error.Corrupt }
+    let tvf_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Lit(jlit), json_lit: .Tvf })
+    let fn_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Lit(jlit), json_lit: .Fn })
+    let outer_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Lit(jlit), json_lit: .Tvf, from_outer: true })
+    let alias_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Alias(outer_e), hint: EXPR_HINT_SCALAR_SUB })
+
+    let cols: Vec<ColSpec> = [
+        make_fallibility_col(0, false, false, true, .None),
+        make_fallibility_col(1, false, false, false, .None),
+        make_fallibility_col(2, false, false, false, .None),
+    ]
+    let tref = TableRef { cols: cols.view_of(), rowid_alias: .None, root: 0u32 }
+    let payload = b"xx{\"a\":1,\"b\": [2]}"
+    let vals: Vec<Val> = [Val.Text { off: 2u32, len: 16u32 }, Val.Null, Val.Null]
+    let row = RowView {
+        table: tref, payload, types: [], offsets: [], rowid: 1,
+        values: vals.view_of(), aggs: [],
+    }
+    let tmp = std.bytes.Bytes.new()
+
+    // read_col, eval_leaf, eval_expr, and EXPR_HINT_SCALAR_SUB .Alias borrow without touching tmp.
+    let rv = read_col(q, row, 0u32, mut tmp)?
+    assert rv is .JsonText { off: 2u32, len: 16u32 }
+    let .LitJsonText { off: e1o, len: e1l } = eval_leaf(q, row, tvf_e, mut tmp)? else { fail Error.Corrupt }
+    assert e1o == loff
+    assert e1l == llen
+    let .LitJsonText { off: e2o, len: e2l } = eval_expr(q, row, fn_e, mut tmp)? else { fail Error.Corrupt }
+    assert e2o == loff
+    assert e2l == llen
+    assert tmp.len() == 0
+
+    let win_row = RowView {
+        table: tref, payload, types: [], offsets: [], rowid: 1,
+        values: vals.view_of(), aggs: [], wins: .Some([]),
+    }
+    assert read_col(q, win_row, 0u32, mut tmp)? is .Text { off: 2u32, len: 16u32 }
+    assert eval_expr(q, win_row, outer_e, mut tmp)? is .LitText { .. }
+    assert eval_expr(q, win_row, alias_e, mut tmp)? is .LitJsonText { .. }
+    assert tmp.len() == 0
+
+    // Classification, val_bytes, truth, owned_of, arg_text_range, and win_rebase_val across all 3 buffers.
+    let lv = Val.LitJsonText { off: loff, len: llen }
+    let av = computed_json(b"{\"a\":1,\"b\": [2]}", mut tmp)?
+    assert av is .AggJsonText { off: 0u32, len: 16u32 }
+    let tmp_after = tmp.len()
+    let buf = row.buf(q, tmp)
+    for v in [rv, lv, av] {
+        assert is_json_text(v)
+        assert is_text(v)
+        assert class_rank(v) == 2
+        assert storage_name(v) == "text"
+        assert truth(v, buf) is .False
+        assert std.bytes.eq(val_bytes(v, buf), b"{\"a\":1,\"b\": [2]}")
+        assert owned_of(v, buf) is .Text
+    }
+    assert !is_json_text(Val.Text { off: 2u32, len: 16u32 })
+    assert !is_json_text(jlit)
+    assert !is_json_text(Val.AggText { off: 0u32, len: 16u32 })
+
+    let empty_r = std.bytes.Bytes.new()
+    assert arg_text_range(rv, empty_r, 1, 4, mut tmp)? is .Text { off: 3u32, len: 3u32 }
+    let .LitText { off: ato, len: atl } = arg_text_range(lv, empty_r, 1, 4, mut tmp)? else { fail Error.Corrupt }
+    assert ato == loff + 1u32
+    assert atl == 3u32
+    assert arg_text_range(av, empty_r, 1, 4, mut tmp)? is .AggText { off: 1u32, len: 3u32 }
+    assert tmp.len() == tmp_after
+
+    let wbytes = std.bytes.Bytes.new()
+    let retained: u64 = 0
+    let wbuf = row.buf(q, tmp)
+    let .LitText { off: wro, len: wrl } = win_rebase_val(lv, wbuf, 0, mut wbytes, mut retained)? else { fail Error.Corrupt }
+    assert wro == loff
+    assert wrl == llen
+    assert wbytes.len() == 0
+    assert win_rebase_val(rv, wbuf, 0, mut wbytes, mut retained)? is .Text { off: 0u32, len: 16u32 }
+    assert win_rebase_val(av, wbuf, 0, mut wbytes, mut retained)? is .Text { off: 16u32, len: 16u32 }
+
+    // j_fast_emit_raw: compact slices stay zero-copy; non-compact slices emit AggJsonText.
+    assert j_fast_emit_raw(rv, 1, 4, true, .Json, row, q, mut tmp)? is .Some(.JsonText { off: 3u32, len: 3u32 })
+    assert j_fast_emit_raw(lv, 1, 4, true, .Json, row, q, mut tmp)? is .Some(.LitJsonText { len: 3u32, .. })
+    assert j_fast_emit_raw(av, 1, 4, true, .Json, row, q, mut tmp)? is .Some(.AggJsonText { off: 1u32, len: 3u32 })
+    assert j_fast_emit_raw(rv, 1, 4, true, .Plain, row, q, mut tmp)? is .Some(.Text { off: 3u32, len: 3u32 })
+    assert j_fast_emit_raw(lv, 1, 4, true, .Plain, row, q, mut tmp)? is .Some(.LitText { len: 3u32, .. })
+    assert tmp.len() == tmp_after
+    let cr = j_fast_emit_raw(rv, 0, 16, false, .Json, row, q, mut tmp)?
+    assert cr is .Some(.AggJsonText { len: 15u32, .. })
+    let cl = j_fast_emit_raw(lv, 0, 16, false, .Json, row, q, mut tmp)?
+    assert cl is .Some(.AggJsonText { len: 15u32, .. })
+
+    // End-to-end SQL: subtype preservation vs stripping and multi-path json_extract on row and literal JSON.
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let r1 = query_first_col_texts(mut db, "SELECT json_array(value) || '|' || json_quote(value) || '|' || json_array(substr(value, 1)) || '|' || json_array(trim(value)) || '|' || json_extract(value, '$.a', '$.b') FROM json_each('[{\"a\":1,\"b\":[2]}]')")?
+        assert r1 == ["[{\"a\":1,\"b\":[2]}]|{\"a\":1,\"b\":[2]}|[\"{\\\"a\\\":1,\\\"b\\\":[2]}\"]|[\"{\\\"a\\\":1,\\\"b\\\":[2]}\"]|[1,[2]]"]
+        let r2 = query_first_col_texts(mut db, "SELECT json_array((SELECT value FROM json_each('[{\"a\":1,\"b\":[2]}]'))) || '|' || json_extract((SELECT value FROM json_each('[{\"a\":1,\"b\":[2]}]')), '$.a', '$.b')")?
+        assert r2 == ["[{\"a\":1,\"b\":[2]}]|[1,[2]]"]
     }
 }

@@ -47,7 +47,7 @@ test "a partial checkpoint cannot retire a log that contradicts the effective pa
         db.truncate(8192 + 512)
         std.sys.Fs.write("/db-wal", wal)?
         for n in [2u32, 4] {
-            put_be32(mut db, 28, n)
+            db.put_u32_be(28, n)
             std.sys.Fs.write("/db", db)?
             assert try { let _ = write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")?; false } catch { e => e is .Truncated }
             assert std.sys.Fs.stat("/db-wal")?.len == wal.len()

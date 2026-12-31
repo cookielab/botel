@@ -15,7 +15,7 @@ blood build bsqlitecli.main -o /tmp/bsqlite
 
 ## Library API
 
-Dependency: `Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }`. `Database` owns one validated snapshot and catalog with typed `?`/`?NNN` binding (1–32,766; values are bound, never interpolated):
+Dependency: `Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }`. `Database` owns one validated snapshot and catalog with typed `?`/`?NNN` binding (1–32,766; values are bound, never interpolated):
 
 ```blood
 let db: bsqlite.Database = bsqlite.Database.open("/path/to/app.db")?
@@ -34,6 +34,17 @@ db.set_clock_wall_ns(std.sys.Clock.wall().ns)
 - [`sql.sqlite`](../sql/sqlite/README.md), `execute_script_stdio` and the command-line tool set the clock for you, in UTC. A script keeps the time it started.
 - `execute_script` and `execute_script_in` always use the stopped clock.
 - From C, `bsqlite_set_real_clock(db, 1)` turns on the current time, in UTC. `bsqlite_set_clock_ns` sets a fixed time and time-zone offset. Use that one in Wasm, where the clock otherwise stays stopped.
+
+**Seed the connection before calling `random()` or `randomblob()`.** A freshly opened `Database` starts unseeded, and `random()` / `randomblob()` fail with `Error.UnseededRandom` until you supply a 32-byte seed for its per-connection ChaCha20 stream (`std.crypto.chacha20_block`, wiped on close):
+
+```blood
+db.seed_random()?              // draws 32 bytes from std.sys.Random
+db.set_random_seed(seed_32)?   // or pass an explicit [u8; 32] (e.g. tests or Wasm)
+```
+
+- [`sql.sqlite`](../sql/sqlite/README.md), `execute_script_stdio` and the command-line tool seed each connection from `std.sys.Random` for you.
+- `execute_script` and `execute_script_in` stay unseeded and fail with `Error.UnseededRandom` on `random()` / `randomblob()`.
+- From C, native `bsqlite_open`, `bsqlite_open_image` and `bsqlite_open_v2` seed each connection from `std.sys.Random.Live` automatically. On freestanding `wasm32`, those calls stay import-free and leave the connection unseeded until the host calls `bsqlite_set_random_seed(db, seed, 32)`.
 
 `Database.open` stays a reader. Writers use `open_rw(path)` or `open_writer(path, scratch)`; existing files must pass writer admission. `exec` discards output, returns the final `Outcome`, stops at first error, and does not roll back at end of input (close does). `write_tsv_params` writes bound queries. After a failed publish, close and reopen; never assume the commit is absent. Typed SQL: [pkg/sql](../sql/README.md), [pkg/sql/sqlite](../sql/sqlite/README.md); script helpers: `execute_script`, `execute_script_in`, `execute_script_stdio`.
 

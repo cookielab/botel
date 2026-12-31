@@ -188,12 +188,15 @@ priv fn serial_len(t: u64) -> u64 fails { Error } {
 }
 
 /// Whether a serial type carries an integer (including the 0/1 constants).
+@inline
 priv fn serial_is_int(t: u64) -> bool { t >= SERIAL_INT8 && t <= 9 && t != 7 }
 
 /// Whether a serial type carries text.
+@inline
 priv fn serial_is_text(t: u64) -> bool { t >= 13 && t % 2 == 1 }
 
 /// Whether a serial type carries a blob.
+@inline
 priv fn serial_is_blob(t: u64) -> bool { t >= SERIAL_BLOB && t % 2 == 0 }
 
 /// Body width of one single-byte SQLite serial type: the low nibble per serial
@@ -248,6 +251,52 @@ fn SerialCursor.field(mut c: SerialCursor, hdr: [u8]) -> (u64, u64) fails { Erro
 @inline
 fn SerialCursor.finish(c: SerialCursor) fails { Error } {
     if c.at == c.len && c.body != c.total { fail Error.Corrupt }
+}
+
+/// Parsed prefix of up to 8 single-byte serial types from a 1-byte-header
+/// SQLite record (`total <= 65535`). The next header byte sits at `1 + fcount`.
+@derive(Copy)
+priv struct ShortHdr8 {
+    priv hdr_len: u8 = 0,
+    priv fcount: u8 = 0,
+    priv boff: u16 = 0,
+    priv stypes: [u8; 8] = [0u8; 8],
+    priv offs: [u16; 8] = [0u16; 8],
+}
+
+/// Parse up to `need` (`<= 8`) 1-byte serial types and `u16` body offsets of a
+/// 1-byte-header record at `page[base..base+total]` (`1 <= total <= 65535`).
+/// Rejects `need > 8`, out-of-range slices, zero/multi-byte header lengths,
+/// `hdr_len > total`, multi-byte or reserved (`10`, `11`) serial types,
+/// overflowing field widths, and mismatched `total` when the full header is read.
+/// On `false`, `out.stypes` and `out.offs` may be partially overwritten while
+/// `out.hdr_len`, `out.fcount`, and `out.boff` remain unchanged. On `true`,
+/// lanes `fcount..8` keep their prior values, so callers reading or packing
+/// all 8 lanes must pass a fresh `ShortHdr8 {}`.
+@inline(always) @overflow(wrap)
+priv fn parse_short_hdr8(page: [u8], base: u64, total: u64, need: u64, mut out: ShortHdr8) -> bool {
+    if need > 8 || total == 0 || total > 65535 || base >= page.len || total > page.len - base { return false }
+    let hb: u8 = page[base]
+    if hb == 0u8 || hb >= 0x80u8 { return false }
+    let hlen: u64 = hb.to_u64()
+    if hlen > total { return false }
+    let boff: u64 = hlen
+    let count: u64 = 0
+    while 1 + count < hlen && count < need {
+        let st: u8 = page[base + 1 + count]
+        if st >= 0x80u8 || st == 10u8 || st == 11u8 { return false }
+        let w: u64 = serial_width_1b(st)
+        if w > total - boff { return false }
+        out.stypes[count] = st
+        out.offs[count] = boff.to_u16()
+        boff += w
+        count += 1
+    }
+    if 1 + count == hlen && boff != total { return false }
+    out.hdr_len = hb
+    out.fcount = count.to_u8()
+    out.boff = boff.to_u16()
+    true
 }
 
 /// An overflow prefix need contain only the header. Validate offsets against the
@@ -328,11 +377,11 @@ priv fn record_scan(payload: [u8], need: u64, mut types: Vec<u64>, mut offs: Vec
 @inline(always)
 priv fn decode_local_val_1b(payload: [u8], s: u8, off: u64, w: u64, affinity: Affinity) -> Val {
     let v: Val = if s == 0u8 { Val.Null }
+    else if s <= 6u8 { Val.Int(decode_int(payload, off, w)) }
     else if s == 7u8 {
-        let f: f64 = std.f64.from_bits(decode_int(payload, off, 8u64).to_u64())
+        let f: f64 = std.f64.from_bits(std.bytes.load_u64_be(payload, off))
         if std.f64.is_nan(f) { Val.Null } else { Val.Real(f) }
     }
-    else if s <= 6u8 { Val.Int(decode_int(payload, off, w)) }
     else if s == 8u8 { Val.Int(0) }
     else if s == 9u8 { Val.Int(1) }
     else if s % 2 == 0u8 { Val.Blob { off: off.to_u32(), len: w.to_u32() } }
@@ -348,7 +397,7 @@ priv fn decode_local_val_1b(payload: [u8], s: u8, off: u64, w: u64, affinity: Af
 /// inspected; a missing trailing field, a multi-byte header/serial varint, a
 /// reserved serial, or a failed length check returns `.None` so SerialCursor
 /// runs and yields the exact value or error.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn decode_local_col_fast(payload: [u8], column: u64, affinity: Affinity) -> Option<Val> {
     let plen = payload.len
     if plen == 0u64 { return .None }
@@ -358,30 +407,26 @@ priv fn decode_local_col_fast(payload: [u8], column: u64, affinity: Affinity) ->
     if hlen > plen || column >= hlen - 1u64 { return .None }
     let at = 1u64
     let boff = hlen
-    let i = 0u64
-    while i < column {
+    // hlen <= 127 and each 1-byte serial width <= 57, so boff + w <= 7309 (cannot wrap).
+    // Split s <= 9 from 12..=127 so each arm folds serial_width_1b's branch.
+    while at <= column {
         let s = payload[at]
-        if s >= 0x80u8 || s == 10u8 || s == 11u8 { return .None }
-        let w = serial_width_1b(s)
-        if w > plen - boff { return .None }
-        boff += w
+        if s <= 9u8 { boff += serial_width_1b(s) }
+        else if s >= 12u8 && s < 0x80u8 { boff += serial_width_1b(s) }
+        else { return .None }
         at += 1u64
-        i += 1u64
     }
     let s = payload[at]
-    if s >= 0x80u8 || s == 10u8 || s == 11u8 { return .None }
-    let w = serial_width_1b(s)
-    if w > plen - boff { return .None }
+    let w = if s <= 9u8 { serial_width_1b(s) }
+        else if s >= 12u8 && s < 0x80u8 { serial_width_1b(s) }
+        else { return .None }
+    if boff + w > plen { return .None }
     if at + 1u64 == hlen && boff + w != plen { return .None }
     .Some(decode_local_val_1b(payload, s, boff, w, affinity))
 }
 
-/// Decode one physical field with no offset vectors. Missing trailing fields
-/// use the schema default; an explicit NULL stays NULL. Text/blob spans refer
-/// to payload (literal defaults refer to the query's literal buffer).
-@inline
-pub fn bsqlite.internal.decode_local_col(payload: [u8], column: u64, affinity: Affinity, fallback: Val) -> Val fails { Error } {
-    if decode_local_col_fast(payload, column, affinity) is .Some(v) { return v }
+@cold
+priv fn decode_local_col_slow(payload: [u8], column: u64, affinity: Affinity, fallback: Val) -> Val fails { Error } {
     let c = SerialCursor.open(payload, payload.len)?
     let hdr = payload[0..c.len]
     let i = 0u64
@@ -394,6 +439,15 @@ pub fn bsqlite.internal.decode_local_col(payload: [u8], column: u64, affinity: A
     }
     c.finish()?
     real_affinity(value, affinity)
+}
+
+/// Decode one physical field with no offset vectors. Missing trailing fields
+/// use the schema default; an explicit NULL stays NULL. Text/blob spans refer
+/// to payload (literal defaults refer to the query's literal buffer).
+@inline
+pub fn bsqlite.internal.decode_local_col(payload: [u8], column: u64, affinity: Affinity, fallback: Val) -> Val fails { Error } {
+    if decode_local_col_fast(payload, column, affinity) is .Some(v) { return v }
+    decode_local_col_slow(payload, column, affinity, fallback)?
 }
 
 @inline

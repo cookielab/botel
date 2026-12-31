@@ -805,7 +805,7 @@ priv fn fd_encode_trig_rec(trig: FastTrigInsert, owner: Table, at: Table, arules
         tys[i] = ty
         let w = if ty < 0x80u64 {
             serials += 1u64
-            fast_serial_len(ty.to_u8())
+            serial_width_1b(ty.to_u8())
         } else {
             serials += varint_len(ty)
             serial_len(ty)?
@@ -828,7 +828,7 @@ priv fn fd_encode_trig_rec(trig: FastTrigInsert, owner: Table, at: Table, arules
         } else if kd == 2 {
             fd_put_with(cells[rfs[i]], ty, values, lits, mut out)
         } else {
-            let w = if ty < 0x80u64 { fast_serial_len(ty.to_u8()) } else { serial_len(ty)? }
+            let w = if ty < 0x80u64 { serial_width_1b(ty.to_u8()) } else { serial_len(ty)? }
             if w != 0 {
                 let off = rec.offs[rfs[i]]
                 if off > record.len() || w > record.len() - off { fail Error.Corrupt }

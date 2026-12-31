@@ -81,7 +81,7 @@ priv fn error_of(conn: Conn, e: bsqlite.Error) -> sql.Error {
         // How a reader refuses to write.
         .Transaction => if conn.is_reader { .Usage } else { .Transaction },
         // The second one is a query that needs more memory than one may use, which is 128 MiB.
-        .Usage | .ResourceLimit => .Usage,
+        .Usage | .ResourceLimit | .UnseededRandom => .Usage,
         .Io | .BrokenPipe | .Full => .Connection,
         .Mismatch => .Decode,
         .Truncated | .Corrupt | .InvalidHeader | .IntegerOverflow => .Internal,

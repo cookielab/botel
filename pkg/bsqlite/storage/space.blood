@@ -253,27 +253,68 @@ priv fn freelist_pages(mut p: Pager) -> Vec<u32> needs { std.sys.Fs } fails { Er
 /// Overflow bytes one page carries: the usable size less its BE32 next link.
 priv fn overflow_capacity(g: Geometry) -> u64 { g.usable - 4 }
 
-/// Write bytes as a fresh chain of exactly ceil(len / (U - 4)) pages with a final zero link.
-priv fn write_chain(mut p: Pager, spec: TreeSpec, bytes: [u8]) -> Chain needs { std.sys.Fs } fails { Error } {
+/// Linear incremental writer for a fresh overflow chain of a known byte length.
+/// Must be consumed by `chain_finish` or `chain_abort` (which poisons the pager).
+priv linear struct ChainSink {
+    priv first: PageId,
+    priv cur: PageId,
+    priv cap: u64,
+    priv used: u64,
+    priv total: u64,
+    priv written: u64,
+}
+
+priv fn chain_open(mut p: Pager, spec: TreeSpec, total: u64) -> ChainSink needs { std.sys.Fs } fails { Error } {
     errdefer { p.phase = .Poisoned }
-    let g = p.pool.geometry
-    let cap = overflow_capacity(g)
-    if bytes.len == 0 || bytes.len > 2_147_483_647 { fail Error.Corrupt }
-    let count = (bytes.len + cap - 1) / cap
+    if total == 0 || total > 2_147_483_647 { fail Error.Corrupt }
+    let cap = overflow_capacity(p.pool.geometry)
     let first = sp_grant(mut p, .Overflow(spec.id))?
-    let cur = first
-    for i in 0..count {
-        let from = i * cap
-        let take = std.num.min(cap, bytes.len - from)
-        sp_write(mut p, cur, .Existing, .Replace(4, bytes[from..from + take]))?
-        if i + 1 < count {
+    ChainSink { first, cur: first, cap, used: 0, total, written: 0 }
+}
+
+priv fn chain_push(mut p: Pager, spec: TreeSpec, mut sink: ChainSink, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    if data.len == 0 { return }
+    if data.len > sink.total - sink.written { fail Error.Corrupt }
+    let off = 0u64
+    while off < data.len {
+        if sink.used == sink.cap {
             let next = sp_grant(mut p, .Overflow(spec.id))?
             let link = sp_be32(next.raw)
-            sp_write(mut p, cur, .Existing, .Replace(0, link[0..4]))?
-            cur = next
+            sp_write(mut p, sink.cur, .Existing, .Replace(0, link[0..4]))?
+            sink.cur = next
+            sink.used = 0
         }
+        let take = std.num.min(sink.cap - sink.used, data.len - off)
+        sp_write(mut p, sink.cur, .Existing, .Replace((4 + sink.used).to_u32(), data[off..off + take]))?
+        sink.used += take
+        sink.written += take
+        off += take
     }
-    Chain { first, bytes: bytes.len }
+}
+
+priv fn chain_abort(mut p: Pager, move sink: ChainSink) {
+    let ChainSink { first: _, cur: _, cap: _, used: _, total: _, written: _ } = move sink
+    p.phase = .Poisoned
+}
+
+priv fn chain_finish(mut p: Pager, move sink: ChainSink) -> Chain fails { Error } {
+    let ChainSink { first, cur: _, cap: _, used: _, total, written } = move sink
+    if written != total {
+        p.phase = .Poisoned
+        fail Error.Corrupt
+    }
+    Chain { first, bytes: total }
+}
+
+/// Write bytes as a fresh chain of exactly ceil(len / (U - 4)) pages with a final zero link.
+priv fn write_chain(mut p: Pager, spec: TreeSpec, bytes: [u8]) -> Chain needs { std.sys.Fs } fails { Error } {
+    let sink = chain_open(mut p, spec, bytes.len)?
+    let pushed = try chain_push(mut p, spec, mut sink, bytes)
+    if pushed is .Err(e) {
+        chain_abort(mut p, move sink)
+        fail e
+    }
+    chain_finish(mut p, move sink)?
 }
 
 /// Allocate one page whose only edge is staged by this operation (a chain link).

@@ -483,3 +483,23 @@ test "decode_local_col fast path matches SerialCursor across all 1-byte serials,
     assert decode_local_col(unread2.view_of(), 1u64, .Integer, Val.Null)? is .Int(v2v) && v2v == 1
     assert decode_local_col_fast(unread2.view_of(), 1u64, .Integer) is .Some
 }
+
+test "decode_int decodes exact signed values at slice tail and with 8-byte headroom" {
+    let cases: [(u64, i64); 18] = [
+        (1, -128), (1, -1), (1, 127),
+        (2, -32768), (2, -1), (2, 32767),
+        (3, -8388608), (3, -1), (3, 8388607),
+        (4, -2147483648), (4, -1), (4, 2147483647),
+        (6, -140737488355328), (6, -1), (6, 140737488355327),
+        (8, std.i64.MIN), (8, -1), (8, std.i64.MAX),
+    ]
+    for (w, want) in cases {
+        let buf: Vec<u8> = [0xaau8]
+        dlc_push_be(mut buf, want.to_u64(), w)
+        // Exact tail: off=1, len=1+w (exercises fixed-width tail arms for w < 8).
+        assert decode_int(buf.view_of(), 1, w) == want
+        // Padded with 8 trailing bytes (exercises load_u64_be + arithmetic shift).
+        for _ in 0..8 { buf.push(0x55u8) }
+        assert decode_int(buf.view_of(), 1, w) == want
+    }
+}

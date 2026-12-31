@@ -88,6 +88,10 @@ priv fn emit_range_row_general(fast: FastRange, payload: [u8], rowid: i64, dst: 
     DRAIN_ROW_OK
 }
 
+/// Keeps its own `u64`-lane header loop instead of `parse_short_hdr8` / `ShortHdr8`:
+/// packing `types` and `offs` into two registers avoids per-row `ShortHdr8` array
+/// writes/reads (switching to `ShortHdr8` measured +2.42% to +7.70% `instructions:u`
+/// across 2- and 4-column 2M-row `bsqlite_drain_rows` scans).
 @inline @overflow(wrap)
 priv fn emit_range_row_fast(fast: FastRange, page: [u8], u: u64, body: u64, total: u64, rowid: i64, dst: u64,
                        mut f: LocalFields, mut tags: [u8], mut vals: [u64],
@@ -112,7 +116,7 @@ priv fn emit_range_row_fast(fast: FastRange, page: [u8], u: u64, body: u64, tota
                 let s = page[body + at]
                 if s >= 0x80 { all_short = false; break }
                 if s == 10 || s == 11 { return DRAIN_ROW_BAIL }
-                let fw = fast_serial_len(s)
+                let fw = serial_width_1b(s)
                 if fw > total - boff { return DRAIN_ROW_BAIL }
                 let sh = fcount << 3
                 offs |= boff << sh

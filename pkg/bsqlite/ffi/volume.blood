@@ -31,12 +31,6 @@ priv fn export_volume(mut db: Database, mut out: [u8]) -> u64 needs { std.sys.Fs
     if !(db.session.pager.lease.scope is .PrivateVolume) { fail Error.Usage }
     db_idle(db)?
     if in_transaction(db.session.pager) { fail Error.Transaction }
-    flush_memory(mut db.session.pager)?
-    if db.session.pager.snap.base is .Main {
-        let total = extent_pages(db.session.pager.snap.head) * db.session.pager.pool.geometry.size
-        if db.session.pager.memory.bytes.len() != total {
-            db.session.pager.memory.bytes.resize(total, 0)
-        }
-    }
+    sync_memory_image(mut db.session.pager)?
     abi_copy(db.session.pager.memory.bytes.view_of(), mut out)
 }

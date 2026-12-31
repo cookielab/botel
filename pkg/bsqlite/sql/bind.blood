@@ -705,44 +705,6 @@ priv fn bind_check_tvf_arg(q: Query, e: ExprId, max_col: u64, depth: u32) -> boo
         }
         .Win(_) => fail Error.Sql { at: 0 },
         .Agg(_) => fail Error.Unsupported,
-        .Alias(a) | .Neg(a) | .Not(a) | .Positive(a) => bind_check_tvf_arg(q, a, max_col, depth + 1)?,
-        .Bin(bn) => {
-            let l = bind_check_tvf_arg(q, bn.lhs, max_col, depth + 1)?
-            let r = bind_check_tvf_arg(q, bn.rhs, max_col, depth + 1)?
-            l || r
-        }
-        .And(a, b) | .Or(a, b) => {
-            let l = bind_check_tvf_arg(q, a, max_col, depth + 1)?
-            let r = bind_check_tvf_arg(q, b, max_col, depth + 1)?
-            l || r
-        }
-        .IsNull(ba) => bind_check_tvf_arg(q, ba.operand, max_col, depth + 1)?,
-        .Between(bt) => {
-            let a = bind_check_tvf_arg(q, bt.operand, max_col, depth + 1)?
-            let b = bind_check_tvf_arg(q, bt.lo, max_col, depth + 1)?
-            let c = bind_check_tvf_arg(q, bt.hi, max_col, depth + 1)?
-            a || b || c
-        }
-        .Like(lk) => {
-            let hit = bind_check_tvf_arg(q, lk.operand, max_col, depth + 1)?
-            if bind_check_tvf_arg(q, lk.pattern, max_col, depth + 1)? { hit = true }
-            if lk.escape is .Some(es) && bind_check_tvf_arg(q, es, max_col, depth + 1)? { hit = true }
-            hit
-        }
-        .InList(il) => {
-            let hit = bind_check_tvf_arg(q, il.operand, max_col, depth + 1)?
-            for k in 0..il.count.to_u64() {
-                if bind_check_tvf_arg(q, q.args[il.first.to_u64() + k], max_col, depth + 1)? { hit = true }
-            }
-            hit
-        }
-        .Call(c) => {
-            let hit = false
-            for k in 0..c.count.to_u64() {
-                if bind_check_tvf_arg(q, q.args[c.first.to_u64() + k], max_col, depth + 1)? { hit = true }
-            }
-            hit
-        }
         .SetTest(x) => {
             let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
                 if x.id == std.u32.MAX { return bind_check_tvf_arg(q, x.probe, max_col, depth + 1)? }
@@ -754,7 +716,15 @@ priv fn bind_check_tvf_arg(q: Query, e: ExprId, max_col: u64, depth: u32) -> boo
             }
             hit
         }
-        _ => false,
+        _ => {
+            let .Some(ch) = expr_std_children(q.exprs[e.raw].kind) else { return false }
+            let args = q.args.view_of()
+            let hit = false
+            for i in 0..expr_children_len(ch) {
+                if bind_check_tvf_arg(q, expr_child_at(ch, args, i), max_col, depth + 1)? { hit = true }
+            }
+            hit
+        }
     }
 }
 
@@ -938,42 +908,8 @@ priv fn expr_scope_ref(q: Query, e: ExprId, depth: u32) -> ScopeRef fails { Erro
     }
     let child: ScopeRef = match node.kind {
         .Col | .Rowid | .CmpCol => .Local,
-        .Alias(x) | .Neg(x) | .Not(x) | .Positive(x) => expr_scope_ref(q, x, next)?,
-        .IsNull(x) => expr_scope_ref(q, x.operand, next)?,
-        .And(a, b) | .Or(a, b) => {
-            merge_scope_ref(expr_scope_ref(q, a, next)?, expr_scope_ref(q, b, next)?)
-        }
-        .Bin(x) => {
-            merge_scope_ref(expr_scope_ref(q, x.lhs, next)?, expr_scope_ref(q, x.rhs, next)?)
-        }
-        .Between(x) => {
-            let s = merge_scope_ref(
-                expr_scope_ref(q, x.operand, next)?, expr_scope_ref(q, x.lo, next)?,
-            )
-            merge_scope_ref(s, expr_scope_ref(q, x.hi, next)?)
-        }
-        .Like(x) => {
-            let s = merge_scope_ref(
-                expr_scope_ref(q, x.operand, next)?, expr_scope_ref(q, x.pattern, next)?,
-            )
-            if x.escape is .Some(es) { merge_scope_ref(s, expr_scope_ref(q, es, next)?) } else { s }
-        }
-        .InList(x) => {
-            // SQLite folds empty `IN ()` to 0 without attributing operand refs to an aggregate.
-            if x.count == 0 { return acc }
-            let s = expr_scope_ref(q, x.operand, next)?
-            for k in 0..x.count.to_u64() {
-                s = merge_scope_ref(s, expr_scope_ref(q, q.args[x.first.to_u64() + k], next)?)
-            }
-            s
-        }
-        .Call(c) => {
-            let s = ScopeRef.Empty
-            for k in 0..c.count.to_u64() {
-                s = merge_scope_ref(s, expr_scope_ref(q, q.args[c.first.to_u64() + k], next)?)
-            }
-            s
-        }
+        // SQLite folds empty `IN ()` to 0 without attributing operand refs to an aggregate.
+        .InList(x) if x.count == 0 => return acc,
         .SetTest(x) => {
             if x.kind is .RowListIn(_, 0) { return acc }
             let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
@@ -993,7 +929,16 @@ priv fn expr_scope_ref(q: Query, e: ExprId, depth: u32) -> ScopeRef fails { Erro
             }
             s
         }
-        .Lit | .Truth | .Star | .Extension | .Name | .Agg | .Win => .Empty,
+        _ => {
+            let s = ScopeRef.Empty
+            if expr_std_children(node.kind) is .Some(ch) {
+                let args = q.args.view_of()
+                for i in 0..expr_children_len(ch) {
+                    s = merge_scope_ref(s, expr_scope_ref(q, expr_child_at(ch, args, i), next)?)
+                }
+            }
+            s
+        }
     }
     merge_scope_ref(acc, child)
 }
@@ -1416,51 +1361,24 @@ priv fn direct_length_args(q: Query, t: TableRef, mut need_full: Vec<bool>) -> O
         if spec.separator is .Some(e) { len_arg[e.raw] = false }
         if spec.filter is .Some(e) { len_arg[e.raw] = false }
     }
+    let args = q.args.view_of()
     for node in q.exprs {
         match node.kind {
             // In-range .Extension is a leaf parameter slot (matching expression_facts); reject out-of-range IDs.
             .Extension(id) => if id.to_u64() >= q.operands.len() { return .None },
-            .Alias(a) | .Neg(a) | .Not(a) | .Positive(a) => len_arg[a.raw] = false,
-            .Bin(b) => {
-                len_arg[b.lhs.raw] = false
-                len_arg[b.rhs.raw] = false
-            }
-            .And(a, b) | .Or(a, b) => {
-                len_arg[a.raw] = false
-                len_arg[b.raw] = false
-            }
-            .IsNull(b) => len_arg[b.operand.raw] = false,
-            .InList(x) => {
-                len_arg[x.operand.raw] = false
-                let base = x.first.to_u64()
-                for k in 0..x.count.to_u64() { len_arg[q.args[base + k].raw] = false }
-            }
             .SetTest(x) => {
                 let .Some((base, count, visit_probe)) = set_test_children(q, x) else { return .None }
                 if visit_probe { len_arg[x.probe.raw] = false }
                 for k in 0..count { len_arg[q.args[base + k].raw] = false }
             }
-            .Between(x) => {
-                len_arg[x.operand.raw] = false
-                len_arg[x.lo.raw] = false
-                len_arg[x.hi.raw] = false
-            }
-            .Like(x) => {
-                len_arg[x.operand.raw] = false
-                len_arg[x.pattern.raw] = false
-                if x.escape is .Some(e) { len_arg[e.raw] = false }
-            }
-            .Call(c) => {
-                if !(c.func is .Length && c.count == 1) {
-                    let base = c.first.to_u64()
-                    for k in 0..c.count.to_u64() { len_arg[q.args[base + k].raw] = false }
-                }
-            }
+            .Call(c) if c.func is .Length && c.count == 1 => (),
             .CmpCol(cc) => {
                 let end = tree_slot(t, cc.col)
                 if end > 0 && end <= q.need_cmp { need_full[end - 1] = true }
             }
-            .Lit(_) | .Col(_) | .Rowid | .Star | .Truth(_) | .Agg(_) | .Win(_) | .Name(_) => (),
+            _ => if expr_std_children(node.kind) is .Some(ch) {
+                for i in 0..expr_children_len(ch) { len_arg[expr_child_at(ch, args, i).raw] = false }
+            },
         }
     }
     .Some(len_arg)

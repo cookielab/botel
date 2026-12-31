@@ -741,3 +741,133 @@ test "is_lock_page matches the pending-byte page across page-size boundaries" {
     assert !is_lock_page(g0, 1)
     assert !is_lock_page(g0, MAX_DB_PAGES)
 }
+
+test "seek_resident_span handles dense, sparse/wide, overflow, limit, dirty, poisoned, and truncated branch" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE d(id INTEGER PRIMARY KEY, v INT);")?
+        let _ = db.exec("CREATE TABLE sw(id INTEGER PRIMARY KEY, v INT, pad BLOB);")?
+        let _ = db.exec("CREATE TABLE ov(id INTEGER PRIMARY KEY, pad BLOB);")?
+        let _ = db.exec("BEGIN;")?
+        let ins_d = db.prepare("INSERT INTO d VALUES (?1, ?2)")?
+        let d_ok: Result<(), Error> = try {
+            for i in 1..=500i64 {
+                ins_d.bind(1, .Int(i))?
+                ins_d.bind(2, .Int(i * 3))?
+                assert ins_d.step(mut db)? == .Done
+                ins_d.reset(mut db)?
+            }
+        }
+        checked_finish(move ins_d, mut db)?
+        if d_ok is .Err(e) { fail e }
+        let ins_sw = db.prepare("INSERT INTO sw VALUES (?1, ?2, zeroblob(200))")?
+        let sw_ok: Result<(), Error> = try {
+            for i in 1..=40i64 {
+                ins_sw.bind(1, .Int(i * 2))?
+                ins_sw.bind(2, .Int(i))?
+                assert ins_sw.step(mut db)? == .Done
+                ins_sw.reset(mut db)?
+            }
+        }
+        checked_finish(move ins_sw, mut db)?
+        if sw_ok is .Err(e) { fail e }
+        let _ = db.exec("INSERT INTO ov VALUES (7, zeroblob(6000)); COMMIT;")?
+
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(di) = cat.schema.table_index("d") else { fail Error.Corrupt }
+        let .Some(swi) = cat.schema.table_index("sw") else { fail Error.Corrupt }
+        let .Some(ovi) = cat.schema.table_index("ov") else { fail Error.Corrupt }
+        let d_root = cat.trees[cat.tables[di].primary.raw].root.raw
+        let sw_root = cat.trees[cat.tables[swi].primary.raw].root.raw
+        let ov_root = cat.trees[cat.tables[ovi].primary.raw].root.raw
+
+        // Dense leaf memo hit (1 request) and out-of-range miss.
+        let slot = 0u32
+        let s_d10 = seek_resident_span(mut db.session.pager, d_root, 10, mut slot)
+        assert memo_span_is_local(s_d10)
+        let r_d = db.session.pager.requests
+        let s_d11 = seek_resident_span(mut db.session.pager, d_root, 11, mut slot)
+        assert memo_span_is_local(s_d11)
+        assert db.session.pager.requests - r_d == 1
+        let got_d11 = memo_span_bytes(db.session.pager.pool, slot, s_d11).to_vec()
+        assert decode_local_col(got_d11.view_of(), 1, .Integer, .Null)? is .Int(33)
+        let .Local(exp_d11) = seek_local_rowid(mut db.session.pager, d_root, 11)? else { fail Error.Corrupt }
+        assert mu_bytes(got_d11.view_of(), exp_d11)
+        assert seek_resident_span(mut db.session.pager, d_root, 9999, mut slot) == MEMO_MISSING
+
+        // Sparse + wide (> 127 B) multi-level table: leaf_memo hit takes 1 request via MEMO_SLOW_LEAF.
+        let sw_tk = fetch(mut db.session.pager, pg(sw_root), .Current, .Seek)?
+        assert seek_layout(mut db.session.pager.pool, sw_tk)?.header.kind == PAGE_INTERIOR_TABLE
+        let s_sw2 = seek_resident_span(mut db.session.pager, sw_root, 2, mut slot)
+        assert memo_span_is_local(s_sw2)
+        let r_sw = db.session.pager.requests
+        let s_sw4 = seek_resident_span(mut db.session.pager, sw_root, 4, mut slot)
+        assert memo_span_is_local(s_sw4)
+        assert db.session.pager.requests - r_sw == 1
+        assert decode_local_col(memo_span_bytes(db.session.pager.pool, slot, s_sw4), 1, .Integer, .Null)? is .Int(2)
+        let r_gap = db.session.pager.requests
+        assert seek_resident_span(mut db.session.pager, sw_root, 3, mut slot) == MEMO_MISSING
+        assert db.session.pager.requests - r_gap == 1
+
+        // Overflow row: MEMO_OVERFLOW, .Overflow on seek_local_rowid, .Row for rowid, .NeedFs + seek_undo for pad.
+        assert seek_resident_span(mut db.session.pager, ov_root, 7, mut slot) == MEMO_OVERFLOW
+        assert seek_local_rowid(mut db.session.pager, ov_root, 7)? is .Overflow(_)
+        let st_id = db.prepare("SELECT id FROM ov WHERE id = ?1")?
+        let id_ok: Result<(), Error> = try {
+            st_id.bind(1, .Int(7))?
+            assert try_step_resident(mut db, mut st_id) is .Row
+            assert test_integer(st_id, 0)? == 7
+        }
+        checked_finish(move st_id, mut db)?
+        if id_ok is .Err(e) { fail e }
+        assert memo_span_is_local(seek_resident_span(mut db.session.pager, d_root, 10, mut slot))
+        let st_pad = db.prepare("SELECT pad FROM ov WHERE id = ?1")?
+        let pad_ok: Result<(), Error> = try {
+            st_pad.bind(1, .Int(7))?
+            let req_before = db.session.pager.requests
+            let leaf_before = db.session.pager.memo.leaf.root
+            assert leaf_before == d_root
+            assert try_step_resident(mut db, mut st_pad) is .NeedFs
+            assert db.session.pager.requests == req_before
+            assert db.session.pager.memo.leaf.root == leaf_before
+        }
+        checked_finish(move st_pad, mut db)?
+        if pad_ok is .Err(e) { fail e }
+
+        // Request-counter saturation surfaces MEMO_LIMIT and Error.ResourceLimit.
+        let saved_req = db.session.pager.requests
+        db.session.pager.requests = std.u64.MAX
+        assert seek_resident_span(mut db.session.pager, d_root, 10, mut slot) == MEMO_LIMIT
+        assert (try seek_local_rowid(mut db.session.pager, d_root, 10)) is .Err(.ResourceLimit)
+        db.session.pager.requests = saved_req
+
+        // Dirty transaction and poisoned pager both return MEMO_MISS.
+        let _ = db.exec("BEGIN; INSERT INTO d VALUES (900, 1);")?
+        assert seek_resident_span(mut db.session.pager, d_root, 10, mut slot) == MEMO_MISS
+        let _ = db.exec("ROLLBACK;")?
+        db.session.pager.phase = .Poisoned
+        assert seek_resident_span(mut db.session.pager, d_root, 10, mut slot) == MEMO_MISS
+
+        // Memoized interior page with a truncated separator varint preserves Error.Truncated.
+        let raw = numbered_pages(8)?
+        let ihdr = b"\x05\x00\x00\x00\x03\x01\xf0\x00\x00\x00\x00\x03\x01\xf0\x01\xf5\x01\xfa"
+        for i in 0..ihdr.len { raw[512 + i] = ihdr[i] }
+        let icells = b"\x00\x00\x00\x03\x0a\x00\x00\x00\x03\x14\x00\x00\x00\x03\x1e"
+        for i in 0..icells.len { raw[512 + 496 + i] = icells[i] }
+        std.sys.Fs.write("/trunc_branch", raw)?
+        let tp = test_pager("/trunc_branch", 4)?
+        defer Pager.close(move tp)
+        let t2 = fetch(mut tp, pg(2), .Current, .Seek)?
+        let _ = seek_layout(mut tp.pool, t2)?
+        let tgen = memo_gen(mut tp)
+        assert tgen != 0
+        memo_note(mut tp, tgen, t2)
+        let ts = t2.slot.raw.to_u64()
+        std.bytes.Bytes.set(mut tp.pool.slabs[ts], 14, 0x01u8)
+        std.bytes.Bytes.set(mut tp.pool.slabs[ts], 15, 0xfbu8)
+        std.bytes.Bytes.set(mut tp.pool.slabs[ts], 511, 0x80u8)
+        assert seek_resident_span(mut tp, 2, 20, mut slot) == MEMO_BRANCH_ERR
+        assert (try seek_local_rowid(mut tp, 2, 20)) is .Err(.Truncated)
+    }
+}

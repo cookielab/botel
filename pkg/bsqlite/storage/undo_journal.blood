@@ -35,8 +35,8 @@ priv const UJ_COUNT_EOF: u32 = 0xffff_ffff
 
 /// The physical page count the sealed batch started from; a virtual genesis
 /// owns no pages at all.
-priv fn uj_old_pages(from: Head) -> u32 {
-    match from.extent {
+priv fn uj_old_pages(from: Extent) -> u32 {
+    match from {
         .Virtual => 0
         .Stored(n) => n
     }
@@ -498,7 +498,7 @@ priv fn uj_retire_journal(mut p: Pager, expect: Option<Recovery>, nonce: Option<
         }
         .None => {
             if s.size != size || s.sector != UJ_SECTOR_BYTES { fail Error.Busy }
-            if s.original != uj_old_pages(p.snap.head) { fail Error.Busy }
+            if s.original != uj_old_pages(p.snap.head.extent) { fail Error.Busy }
             if s.count == UJ_COUNT_EOF { fail Error.Busy }
             let stride = s.size + 8
             let head_size = uj_head_size(s)
@@ -983,6 +983,7 @@ priv fn uj_record_pass(mut p: Pager, batch: Sealed, journal: FileRef, pass: UjPa
 
 /// Write, drain, verify (under Extra) and arm the undo journal for batch.
 priv fn arm_undo(mut p: Pager, batch: Sealed, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
+    check_batch(p, batch)?
     let g = p.pool.geometry
     let size = g.size
     let sector = UJ_SECTOR_BYTES

@@ -268,21 +268,37 @@ priv fn bl_kind(mut p: Pager, id: PageId) -> NodeKind needs { std.sys.Fs } fails
     bl_kind_of(p, t, id)?
 }
 
-/// Append the divider that joins part t to part t + 1, with left link page:
-/// the promoted cell itself, or a fresh rowid fence after a table leaf group.
-priv fn bl_divider(src: Neighborhood, t: u64, kind: NodeKind, page: PageId, mut dst: Neighborhood) fails { Error } {
-    if t + 1 >= src.cuts.len() { fail Error.Corrupt }
+@derive(Copy)
+priv enum SplitDivider {
+    Promoted(u64, u64, Option<i64>),
+    Fence([u8; 9], u64, i64),
+}
+
+/// Select and validate the divider joining part `t` to part `t + 1` in `src`:
+/// the promoted cell body for promoting kinds, or an encoded rowid fence for a
+/// table leaf. Shared by both `bl_divider` and `encode_split_divider`.
+priv fn split_divider(src: Neighborhood, t: u64, kind: NodeKind) -> SplitDivider fails { Error } {
+    if src.cuts.len() < 2 || t >= src.cuts.len() - 1 { fail Error.Corrupt }
     let cut = src.cuts[t].to_u64()
     if bl_promotes(kind) {
         if cut >= src.cells.len() { fail Error.Corrupt }
         let c = src.cells[cut]
-        nb_push(mut dst, src.bytes.view_range(c.begin.to_u64(), c.end.to_u64()), .Some(page), c.rowid)?
-        return
+        let (cb, ce) = (c.begin.to_u64(), c.end.to_u64())
+        if cb > ce || ce > src.bytes.len() { fail Error.Corrupt }
+        return .Promoted(cb, ce, c.rowid)
     }
-    if cut == 0 { fail Error.Corrupt }
+    if cut == 0 || cut > src.cells.len() { fail Error.Corrupt }
     let .Some(r) = src.cells[cut - 1].rowid else { fail Error.Corrupt }
     let (fence, len) = encode_varint(r.to_u64())
-    nb_push(mut dst, fence[0..len], .Some(page), .Some(r))?
+    .Fence(fence, len, r)
+}
+
+/// Append the divider that joins part t to part t + 1, with left link page.
+priv fn bl_divider(src: Neighborhood, t: u64, kind: NodeKind, page: PageId, mut dst: Neighborhood) fails { Error } {
+    match split_divider(src, t, kind)? {
+        .Promoted(cb, ce, rowid) => nb_push(mut dst, src.bytes.view_range(cb, ce), .Some(page), rowid)?,
+        .Fence(fence, len, r) => nb_push(mut dst, fence[0..len], .Some(page), .Some(r))?,
+    }
 }
 
 /// A strictly ascending table append never changes a left sibling or
@@ -304,16 +320,9 @@ priv fn bl_grow_right(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i64, mu
     let n = tr_head(bytes, parent.page, p.pool.geometry, spec)?
     if !(n.kind is .TableBranch) || n.right != .Some(edge.page) || parent.child != n.count { fail Error.Corrupt }
     tmp.divider.clear()
-    push_be32(mut tmp.divider, edge.page.raw)
+    tmp.divider.push_u32_be(edge.page.raw)
     put_varint(mut tmp.divider, fence.to_u64())
-    // Append the divider and redirect the right child in one patch.
-    if plan_node(bytes, parent.page, p.pool.geometry, spec, n, .Insert(n.count), tmp.divider.view_of(), mut tmp.out)? {
-        let src = tmp.out.bytes.len().to_u32()
-        push_be32(mut tmp.out.bytes, page.raw)
-        tmp.out.ops.push(Op.Copy((page_header_off(parent.page.raw) + 8).to_u32(), src, 4))
-        let permit = permit_page(p, parent.page, .Existing)?
-        let w = writable(mut p, move permit)?
-        patch_page(mut p, move w, .Program(tmp.out.ops.view_of(), tmp.out.bytes.view_of()))?
+    if insert_parent_divider_if_fits(mut p, spec, parent.page, ticket, n, n.count, edge.page, page, tmp.divider.view_of(), mut tmp.out)? is .Some {
         return
     }
     nb_clear(mut tmp.group)
@@ -374,8 +383,10 @@ priv fn bl_pass(mut p: Pager, spec: TreeSpec, level: u64, mut tmp: TreeWork) nee
             continue
         }
         if used > cap && tmp.pending_replace is .None {
-            if bl_split_overflow(mut p, spec, d, kind, mut tmp)? is .Some(parent) {
-                kind = parent; d -= 1; continue
+            match bl_split_overflow(mut p, spec, d, kind, mut tmp)? {
+                .Settled => return,
+                .Propagate(parent) => { kind = parent; d -= 1; continue }
+                .Unsplit => (),
             }
         }
         match bl_neighbors(mut p, spec, d, kind, mut tmp)? {
@@ -422,12 +433,64 @@ priv fn bl_right_append(mut p: Pager, spec: TreeSpec, path: [Step], d: u64, tail
     true
 }
 
+@derive(Copy)
+priv enum SplitOutcome { Unsplit, Settled, Propagate(NodeKind) }
+
+/// Insert a pre-encoded branch divider `(left, key)` at `slot` and redirect the
+/// following child pointer (formerly `left`) to `right` in one patch. For
+/// `slot < n.count`, only runs when `plan_node` will take its unfragmented gap
+/// insert so existing cell `slot`'s body remains stationary at its old offset.
+/// Returns the patched parent frame's refreshed ticket, or `.None` when it does not fit.
+priv fn insert_parent_divider_if_fits(mut p: Pager, spec: TreeSpec, parent: PageId, ticket: Ticket, n: Node,
+                                      slot: u32, left: PageId, right: PageId, divider: [u8],
+                                      mut out: Encoded) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
+    if !bl_branch(n.kind) || slot > n.count { fail Error.Corrupt }
+    let g = p.pool.geometry
+    let low = page_header_off(parent.raw)
+    let link_off = {
+        let bytes = page_view(p, ticket)?
+        let off = if slot == n.count {
+            if n.right != .Some(left) { fail Error.Corrupt }
+            low + 8
+        } else {
+            if be16(bytes, low + 1)? != 0 || !node_gap_fits_unfragmented(n, divider.len) { return .None }
+            let old_off = be16(bytes, n.first.to_u64() + 2 * slot.to_u64())?.to_u64()
+            if old_off < n.content.to_u64() || g.usable < 4 || old_off > g.usable - 4 { fail Error.Corrupt }
+            if be32(bytes, old_off)? != left.raw { fail Error.Corrupt }
+            old_off
+        }
+        if !plan_node(bytes, parent, g, spec, n, .Insert(slot), divider, mut out)? { return .None }
+        off
+    }
+    let src = out.bytes.len().to_u32()
+    out.bytes.push_u32_be(right.raw)
+    out.ops.push(Op.Copy(link_off.to_u32(), src, 4))
+    let permit = permit_page(p, parent, .Existing)?
+    let w = writable(mut p, move permit)?
+    let ws = w.frame.slot.raw
+    patch_page(mut p, move w, .Program(out.ops.view_of(), out.bytes.view_of()))?
+    .Some(tr_slot_ticket(p.pool, ws)?)
+}
+
+/// Encode the single branch cell `(left, key)` separating a 2-way split in `src`,
+/// returning the separator rowid when known (table-leaf fence or promoted table-branch key).
+priv fn encode_split_divider(src: Neighborhood, kind: NodeKind, left: PageId, mut out: std.bytes.Bytes) -> Option<i64> fails { Error } {
+    let div = split_divider(src, 0, kind)?
+    out.clear()
+    out.push_u32_be(left.raw)
+    match div {
+        .Promoted(cb, ce, rowid) => { out.push_bytes(src.bytes.view_range(cb, ce)); rowid }
+        .Fence(fence, len, r) => { out.push_bytes(fence[0..len]); .Some(r) }
+    }
+}
+
 /// Pure overflow with no pending divider: split tmp.group directly into two
-/// pages without gathering siblings, or return .None for bl_neighbors.
-priv fn bl_split_overflow(mut p: Pager, spec: TreeSpec, d: u64, kind: NodeKind, mut tmp: TreeWork) -> Option<NodeKind> needs { std.sys.Fs } fails { Error } {
+/// pages without gathering siblings, settling the parent in place when the
+/// single divider fits without moving existing cell bodies.
+priv fn bl_split_overflow(mut p: Pager, spec: TreeSpec, d: u64, kind: NodeKind, mut tmp: TreeWork) -> SplitOutcome needs { std.sys.Fs } fails { Error } {
     let (parent, c) = (tmp.path[d - 1].page, tmp.path[d - 1].child)
     let pn = tr_node(mut p, spec, .Current, parent)?
-    if c > pn.count || (pn.count == 0 && d - 1 != 0) { fail Error.Corrupt }
+    if pn.kind != bl_parent_kind(kind) || c > pn.count || (pn.count == 0 && d - 1 != 0) { fail Error.Corrupt }
     // Decide the leaf cases before computing cuts that neither uses.
     let count = tmp.group.cells.len()
     let index_leaf = kind is .IndexLeaf
@@ -441,22 +504,43 @@ priv fn bl_split_overflow(mut p: Pager, spec: TreeSpec, d: u64, kind: NodeKind, 
     } else if index_leaf && pn.count > 0 {
         // Redistribute nonsequential inserts across adjacent leaves before
         // allocating. A lone split strands half a page in each older range.
-        return .None
+        return .Unsplit
     } else {
         partition(mut tmp.group, kind, p.pool.geometry.usable.to_u32(), .Child)?
-        if tmp.group.cuts.len() != 2 { return .None }
+        if tmp.group.cuts.len() != 2 { return .Unsplit }
     }
     let p0 = tr_child(mut p, .Current, parent, pn, c)?
+    // With a stored extent and empty freelist, allocate_page only writes p1
+    // (updating page_count in the live header), so a settled split mutates
+    // strictly {p0, p1, parent} and can keep every other LeafCache slot warm.
+    let keep_lc = p.fast_paths && leaf_cache_synced(p, tmp) &&
+        p.edits.live is .Some(lv) && !(lv.extent is .Virtual) && header(p).freelist_trunk == 0
     let grant = allocate_page(mut p, .Node(spec.id))?
     let p1 = detached_page(grant)
     attach_page(mut p, move grant, parent, c + 1)?
     bl_write(mut p, p0, kind, .Child, tmp.group, 0, mut tmp.out)?
     bl_write(mut p, p1, kind, .Child, tmp.group, 1, mut tmp.out)?
+    let div_key = encode_split_divider(tmp.group, kind, p0, mut tmp.divider)?
+    let pt = fetch(mut p, parent, .Current, .Seek)?
+    let pn_now = tr_head(page_view(p, pt)?, parent, p.pool.geometry, spec)?
+    if insert_parent_divider_if_fits(mut p, spec, parent, pt, pn_now, c, p0, p1, tmp.divider.view_of(), mut tmp.out)? is .Some(new_pt) {
+        if keep_lc {
+            let m = p.mutation
+            if (pn_now.kind is .TableBranch) && div_key is .Some(k) {
+                let _ = root_cache_splice_split(mut tmp, p.pool.geometry, parent, pt, new_pt, c, k, p0, p1)
+            }
+            tr_lc_drop(mut tmp, p0, m)
+            tr_lc_drop(mut tmp, p1, m)
+            // Keeps rt_gen live only when the splice stamped rt_content == new_pt.content.
+            tr_lc_update(mut tmp, parent, new_pt, false, 0, m)
+        }
+        return .Settled
+    }
     tmp.gather.pages.clear(); tmp.gather.pages.push(p0); tmp.gather.pages.push(p1)
     let next = bl_take(mut tmp.next)
     bl_splice_parent(mut p, parent, pn, c, c, kind, .None, tmp.divider, tmp.group, tmp.gather.pages.view_of(), mut next)?
     tmp.next = std.mem.replace(mut tmp.group, move next)
-    .Some(pn.kind)
+    .Propagate(pn.kind)
 }
 
 /// Load path[d] into group, substituting the pending divider at its slot.

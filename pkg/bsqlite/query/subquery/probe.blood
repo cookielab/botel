@@ -47,6 +47,7 @@ priv fn run_subquery_with_outer(
     depth: u64,
 ) -> Relation needs { std.sys.Fs } fails { Error } {
     let child = parse_subquery(sub, mut env)?
+    eval_scoped_bounds(mut child, sub.values.view_of(), mut env)?
     let (co, ce, cb) = charge_clone_outer_pair(
         mut env.retained, env.outer, env.outer_extra.view_of(), depth,
     )?

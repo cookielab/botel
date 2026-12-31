@@ -146,12 +146,24 @@ priv fn fts_begin_dml(mut p: Pager, cat: Catalog, state: RuleState, prog: Progra
     if f.prior.bytes != 0 { fts_spill(mut p, cat, mut f, mut facts, mut tmp)? }
 }
 
+@inline(always)
 priv fn fts_finish_statement(mut f: FtsPending, accept: bool) {
     f.batch = .Off
     f.deletes = false
     // A compile failure can cancel a statement before fts_begin_dml.
+    if f.mark is .None { return }
+    if accept { fts_accept_mark(mut f) } else { fts_rollback_mark(mut f) }
+}
+
+@inline(never)
+priv fn fts_accept_mark(mut f: FtsPending) {
+    f.mark = .None
+    f.saved = .None
+}
+
+@cold
+priv fn fts_rollback_mark(mut f: FtsPending) {
     let .Some(m) = std.mem.replace(mut f.mark, .None) else { return }
-    if accept { f.saved = .None; return }
     if m.bytes == 0 { f.prior = FtsBatch {}; return }
     if std.mem.replace(mut f.saved, .None) is .Some(old) { f.prior = old.take() }
     f.prior.avg = move m.avg
@@ -170,8 +182,14 @@ priv fn fts_finish_statement(mut f: FtsPending, accept: bool) {
 
 /// Materialize before a read, schema change or control boundary. A failed
 /// flush rolls back only its own pages and leaves the batch retryable.
+@inline(always)
 priv fn fts_flush(mut s: Session) needs { std.sys.Fs } fails { Error } {
     if s.work.fts.prior.bytes == 0 { return }
+    fts_flush_slow(mut s)?
+}
+
+@cold
+priv fn fts_flush_slow(mut s: Session) needs { std.sys.Fs } fails { Error } {
     let boundary = WriteBoundary.Nested(mark_session(mut s, .Statement)?)
     let result = try {
         let .Some(cat) = s.catalog else { fail Error.Corrupt }

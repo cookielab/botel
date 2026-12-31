@@ -128,7 +128,7 @@ priv fn LocalFields.read_miss(mut f: LocalFields, payload: [u8], need: u64) fail
             while k < lim {
                 let sb = payload[1 + k]
                 if sb >= 0x80 || sb == 10 || sb == 11 { ok = false; break }
-                let w = fast_serial_len(sb)
+                let w = serial_width_1b(sb)
                 if w > n - body { ok = false; break }
                 f.offs[k] = body; f.types[k] = sb.to_u64()
                 if k < 7 { po |= body << (k << 3) }
@@ -141,7 +141,7 @@ priv fn LocalFields.read_miss(mut f: LocalFields, payload: [u8], need: u64) fail
                     while tk < h - 1 {
                         let sb = payload[1 + tk]
                         if sb >= 0x80 || sb == 10 || sb == 11 { tok = false; break }
-                        let w = fast_serial_len(sb)
+                        let w = serial_width_1b(sb)
                         if w > n - tbody { tok = false; break }
                         po |= tbody << (tk << 3)
                         tbody += w; tk += 1

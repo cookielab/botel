@@ -127,7 +127,7 @@ priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: 
                                 while k < n_pri {
                                     let sb = pbytes[pbody + 1 + k]
                                     if sb >= 0x80 || sb == 10 || sb == 11 { hdr_ok = false; break }
-                                    let wk = fast_serial_len(sb)
+                                    let wk = serial_width_1b(sb)
                                     if wk > ptot - acc { hdr_ok = false; break }
                                     if k == f { col_ty = sb.to_u64(); col_off = acc; col_w = wk }
                                     acc += wk; k += 1
@@ -576,7 +576,7 @@ priv fn mu_account(mut facts: Evidence, table: TableId, row: WriteRow, adding: b
     }
 }
 
-// Both encoders finish before the first borrowed slice reaches change_cell.
+// For non-rowid trees, both encoders finish before the first borrowed slice reaches change_cell.
 // Only an equal *primary* key may be replaced in place; a changed secondary
 // is removed and reinserted even when its collation considers it equal.
 @derive(Copy)
@@ -637,22 +637,48 @@ priv fn mu_check_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, facts
     .Apply
 }
 
+@derive(Copy, Eq)
+priv enum RowidWrite { Add, Replace }
+
+/// Insert or replace a rowid-table row, streaming overflowing records directly
+/// into the overflow chain instead of buffering them in `work.val_buf`.
+priv fn write_rowid_cell(mut p: Pager, spec: TreeSpec, row: WriteRow, op: RowidWrite,
+                         hint: Option<view ChangeHint>, mut work: StatementWork,
+                         mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let fits = put_record_within(row.vals.view_of(), row.id, spec.slots.view_of(),
+                                 p.pool.geometry.usable - 35, mut work.val_buf.bytes)?
+    let change: Change = match (op, fits) {
+        (.Add, true) => .Add(.Rowid(row.id), work.val_buf.bytes.view_of()),
+        (.Add, false) => .AddOverflow(row),
+        (.Replace, true) => .Replace(.Rowid(row.id), work.val_buf.bytes.view_of()),
+        (.Replace, false) => .ReplaceOverflow(row),
+    }
+    match hint {
+        .Some(h) => change_cell_at(mut p, spec, change, h, mut tmp)?,
+        .None => change_cell(mut p, spec, change, mut tmp)?,
+    }
+}
+
 priv fn mu_add_tree(mut p: Pager, t: Table, spec: TreeSpec, row: WriteRow,
                mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if spec.kind is .Rowids {
+        write_rowid_cell(mut p, spec, row, .Add, .None, mut work, mut tmp)?
+        return
+    }
     put_tree_record(t, spec, row, mut work.val_buf.bytes)?
     let after = work.val_buf.bytes.view_of()
-    let terms = spec.order.len().to_u32()
-    let key: Key = if spec.kind is .Rowids { .Rowid(row.id) } else { .Record(after, terms) }
-    change_cell(mut p, spec, .Add(key, after), mut tmp)?
+    change_cell(mut p, spec, .Add(.Record(after, spec.order.len().to_u32()), after), mut tmp)?
 }
 
 priv fn mu_add_tree_at(mut p: Pager, t: Table, spec: TreeSpec, row: WriteRow, h: ChangeHint,
                   val_ready: bool, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if spec.kind is .Rowids {
+        write_rowid_cell(mut p, spec, row, .Add, .Some(h), mut work, mut tmp)?
+        return
+    }
     if !val_ready { put_tree_record(t, spec, row, mut work.val_buf.bytes)? }
     let after = work.val_buf.bytes.view_of()
-    let terms = spec.order.len().to_u32()
-    let key: Key = if spec.kind is .Rowids { .Rowid(row.id) } else { .Record(after, terms) }
-    change_cell_at(mut p, spec, .Add(key, after), h, mut tmp)?
+    change_cell_at(mut p, spec, .Add(.Record(after, spec.order.len().to_u32()), after), h, mut tmp)?
 }
 
 priv fn mu_write_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, mut facts: Evidence,
@@ -685,23 +711,27 @@ priv fn mu_write_update_primary_hinted(mut p: Pager, cat: Catalog, table: TableI
                                   old: WriteRow, next: WriteRow, h: ChangeHint,
                                   mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     let pspec = cat.trees[cat.tables[table.raw].primary.raw]
-    let terms = pspec.order.len().to_u32()
-    if !(pspec.kind is .Rowids) {
-        encode_record_into(old, pspec.slots.view_of(), mut work.key_buf)?
+    if pspec.kind is .Rowids {
+        if old.id == next.id {
+            write_rowid_cell(mut p, pspec, next, .Replace, .Some(h), mut work, mut tmp)?
+        } else {
+            change_cell(mut p, pspec, .Remove(.Rowid(old.id)), mut tmp)?
+            write_rowid_cell(mut p, pspec, next, .Add, .None, mut work, mut tmp)?
+        }
+        mu_account(mut facts, table, old, false)
+        mu_account(mut facts, table, next, true)
+        return
     }
+    let terms = pspec.order.len().to_u32()
+    encode_record_into(old, pspec.slots.view_of(), mut work.key_buf)?
     encode_record_into(next, pspec.slots.view_of(), mut work.val_buf)?
     let before = work.key_buf.bytes.view_of()
     let after = work.val_buf.bytes.view_of()
-    let same = if pspec.kind is .Rowids { old.id == next.id }
-        else { compare_record(pspec, before, after, terms, mut tmp.decode)? is .Equal }
-    if same {
-        let key: Key = if pspec.kind is .Rowids { .Rowid(old.id) } else { .Record(before, terms) }
-        change_cell_at(mut p, pspec, .Replace(key, after), h, mut tmp)?
+    if compare_record(pspec, before, after, terms, mut tmp.decode)? is .Equal {
+        change_cell_at(mut p, pspec, .Replace(.Record(before, terms), after), h, mut tmp)?
     } else {
-        let old_key: Key = if pspec.kind is .Rowids { .Rowid(old.id) } else { .Record(before, terms) }
-        let new_key: Key = if pspec.kind is .Rowids { .Rowid(next.id) } else { .Record(after, terms) }
-        change_cell(mut p, pspec, .Remove(old_key), mut tmp)?
-        change_cell(mut p, pspec, .Add(new_key, after), mut tmp)?
+        change_cell(mut p, pspec, .Remove(.Record(before, terms)), mut tmp)?
+        change_cell(mut p, pspec, .Add(.Record(after, terms), after), mut tmp)?
     }
     mu_account(mut facts, table, old, false)
     mu_account(mut facts, table, next, true)
@@ -709,10 +739,19 @@ priv fn mu_write_update_primary_hinted(mut p: Pager, cat: Catalog, table: TableI
 
 priv fn mu_edit(mut p: Pager, t: Table, spec: TreeSpec, old: Option<view WriteRow>, next: Option<view WriteRow>,
            active: TreeActive, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if spec.kind is .Rowids {
+        if old is .Some(a) && next is .Some(b) && a.id == b.id {
+            write_rowid_cell(mut p, spec, b, .Replace, .None, mut work, mut tmp)?
+            return
+        }
+        if old is .Some(a) { change_cell(mut p, spec, .Remove(.Rowid(a.id)), mut tmp)? }
+        if next is .Some(b) { write_rowid_cell(mut p, spec, b, .Add, .None, mut work, mut tmp)? }
+        return
+    }
     let secondary = spec.kind is .Secondary
     let old_active = old is .Some && (!secondary || active.old)
     let next_active = next is .Some && (!secondary || active.next)
-    if !(spec.kind is .Rowids) && old_active {
+    if old_active {
         if old is .Some(a) { put_tree_record(t, spec, a, mut work.key_buf.bytes)? }
     }
     if next_active {
@@ -725,32 +764,19 @@ priv fn mu_edit(mut p: Pager, t: Table, spec: TreeSpec, old: Option<view WriteRo
         if secondary {
             if mu_bytes(before, after) { return }
         } else {
-            if old is .Some(a) && next is .Some(b) {
-                let same = if spec.kind is .Rowids { a.id == b.id }
-                    else { compare_record(spec, before, after, terms, mut tmp.decode)? is .Equal }
-                if same {
-                    let key: Key = if spec.kind is .Rowids { .Rowid(a.id) } else { .Record(before, terms) }
-                    change_cell(mut p, spec, .Replace(key, after), mut tmp)?
-                    return
-                }
+            if compare_record(spec, before, after, terms, mut tmp.decode)? is .Equal {
+                change_cell(mut p, spec, .Replace(.Record(before, terms), after), mut tmp)?
+                return
             }
         }
     }
     if old_active {
-        if old is .Some(a) {
-            // One descent proves the old entry (exact or certified compact REAL) and removes it.
-            if secondary { remove_certified(mut p, t, spec, before, mut tmp)? }
-            else {
-                let key: Key = if spec.kind is .Rowids { .Rowid(a.id) } else { .Record(before, terms) }
-                change_cell(mut p, spec, .Remove(key), mut tmp)?
-            }
-        }
+        // One descent proves the old entry (exact or certified compact REAL) and removes it.
+        if secondary { remove_certified(mut p, t, spec, before, mut tmp)? }
+        else { change_cell(mut p, spec, .Remove(.Record(before, terms)), mut tmp)? }
     }
     if next_active {
-        if next is .Some(b) {
-            let key: Key = if spec.kind is .Rowids { .Rowid(b.id) } else { .Record(after, terms) }
-            change_cell(mut p, spec, .Add(key, after), mut tmp)?
-        }
+        change_cell(mut p, spec, .Add(.Record(after, terms), after), mut tmp)?
     }
 }
 

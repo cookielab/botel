@@ -3,8 +3,6 @@ namespace bsqlite
 // Targeted tests for FastRange resident resume, in-tx fast DML
 // and resident PK dispatch, step_on_owner split, reset inlining, and FFI bounds.
 
-priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
-
 @derive(Copy)
 priv struct BufferSnapshot {
     priv kind: DrainBufKind,
@@ -43,7 +41,7 @@ priv fn w8_scan_digest(
 ) -> (u64, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
     assert abi_bind_int64(st, 1, lo) == ABI_OK
     assert abi_bind_int64(st, 2, hi) == ABI_OK
-    let h = 0xcbf2_9ce4_8422_2325u64
+    let h = std.hash.FNV_BASIS
     let n = 0u64
     loop {
         let rc = call_child(st, .Step)
@@ -112,7 +110,7 @@ priv fn w8_run_range_shapes(fast: bool) -> u64 needs { std.sys.Fs, std.test.Asse
     }
     assert call_child(pk, .Finish) == ABI_OK
 
-    let acc = 0xcbf2_9ce4_8422_2325u64
+    let acc = std.hash.FNV_BASIS
     let s2 = api_prepare(db, b"SELECT id, c FROM t WHERE id BETWEEN ?1 AND ?2")?
     let s2_cases: [(i64, i64, u64); 6] = [
         (500, 600, 0), (42, 42, 1), (10, 109, 100),
@@ -245,7 +243,7 @@ priv fn w8_run_concurrent(fast: bool) -> u64 needs { std.sys.Fs, std.test.Assert
     let s2 = api_prepare(db, b"SELECT id, v FROM t WHERE id BETWEEN 10 AND 30")?
     let upd = api_prepare(db, b"UPDATE t SET v = v + 5 WHERE id = ?1")?
     let del = api_prepare(db, b"DELETE FROM t WHERE id = ?1")?
-    let h = 0xcbf2_9ce4_8422_2325u64
+    let h = std.hash.FNV_BASIS
     let done1 = false
     let done2 = false
     let step_i = 0u64
@@ -493,7 +491,7 @@ priv fn w8_digest_sql(
 ) -> (u64, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
     let st = api_prepare(db, sql)?
     if bind_k is .Some(k) { bind_value(st, 1, .Int(k)) }
-    let (n, h) = drain_hash_rows(st, ncols, 0u64, FNV_OFFSET)?
+    let (n, h) = drain_hash_rows(st, ncols, 0u64, std.hash.FNV_BASIS)?
     assert call_child(st, .Finish) == ABI_OK
     (n, h)
 }
@@ -613,7 +611,7 @@ test "IndexInt2 resident resume, multi-leaf, shapes, LIMIT, and NULL/REAL/overfl
         let (slow_k5_n, slow_k5_h) = w8_digest_sql(sdb, b"SELECT id, v FROM t WHERE k = ?1", .Some(5), 2)?
         assert provide { FixedClockLayer } { bind_and_step_child(rq, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, bs_k5.view_of(), mut bs_out) } == ABI_ROW
         assert api_int(rq, 0)? == 324 && api_int(rq, 1)? == 0
-        let (k5_n, k5_h) = drain_hash_rows(rq, 2, 1u64, w8_hash_row(rq, 2, FNV_OFFSET)?)?
+        let (k5_n, k5_h) = drain_hash_rows(rq, 2, 1u64, w8_hash_row(rq, 2, std.hash.FNV_BASIS)?)?
         assert k5_n == 10u64 && k5_n == slow_k5_n && k5_h == slow_k5_h
         assert call_child(rq, .Reset) == ABI_OK
         assert call_child(rq, .Finish) == ABI_OK
@@ -712,7 +710,7 @@ test "IndexInt2 mid-batch DML, sibling lookup, reset, and mixed drain match fast
             assert api_exec(db, b"BEGIN;") == ABI_OK
             let st = api_prepare(db, b"SELECT id, v FROM u WHERE k = ?1")?
             assert abi_bind_int64(st, 1, 3) == ABI_OK
-            let h = step_expected_ids(st, 1, 3, FNV_OFFSET)?
+            let h = step_expected_ids(st, 1, 3, std.hash.FNV_BASIS)?
             if fast {
                 let rb = range_buffer_snapshot(st)?
                 assert rb.kind is .IndexInt2 && rb.len > 0 && rb.len.to_u64() <= RANGE_BUF_CAP && rb.has_keys
@@ -731,7 +729,7 @@ test "IndexInt2 mid-batch DML, sibling lookup, reset, and mixed drain match fast
             assert api_exec(db, b"BEGIN;") == ABI_OK
             let st0 = api_prepare(db, b"SELECT id, v FROM u WHERE k = ?1")?
             assert abi_bind_int64(st0, 1, 3) == ABI_OK
-            let h0 = step_expected_ids(st0, 1, 3, FNV_OFFSET)?
+            let h0 = step_expected_ids(st0, 1, 3, std.hash.FNV_BASIS)?
             if fast {
                 let rb = range_buffer_snapshot(st0)?
                 assert rb.kind is .IndexInt2 && rb.len > 0 && rb.len.to_u64() <= RANGE_BUF_CAP && rb.pos == 0
@@ -749,7 +747,7 @@ test "IndexInt2 mid-batch DML, sibling lookup, reset, and mixed drain match fast
             assert api_exec(db, b"BEGIN;") == ABI_OK
             let stb = api_prepare(db, b"SELECT id, v FROM u WHERE k = ?1")?
             assert abi_bind_int64(stb, 1, 3) == ABI_OK
-            let hb = step_expected_ids(stb, 1, 3, FNV_OFFSET)?
+            let hb = step_expected_ids(stb, 1, 3, std.hash.FNV_BASIS)?
             if fast {
                 let rb = range_buffer_snapshot(stb)?
                 assert rb.kind is .IndexInt2 && rb.len > 0 && rb.len.to_u64() <= RANGE_BUF_CAP && rb.has_keys
@@ -777,7 +775,7 @@ test "IndexInt2 mid-batch DML, sibling lookup, reset, and mixed drain match fast
             }
             assert call_child(stc, .Reset) == ABI_OK
             assert abi_bind_int64(stc, 1, 5) == ABI_OK
-            let (rowsc, hc) = drain_hash_rows(stc, 2, 0u64, FNV_OFFSET)?
+            let (rowsc, hc) = drain_hash_rows(stc, 2, 0u64, std.hash.FNV_BASIS)?
             assert rowsc == 10u64
             assert call_child(stc, .Finish) == ABI_OK
             assert api_exec(db, b"ROLLBACK;") == ABI_OK
@@ -787,7 +785,7 @@ test "IndexInt2 mid-batch DML, sibling lookup, reset, and mixed drain match fast
             assert api_exec(db, b"BEGIN;") == ABI_OK
             let drain_st = api_prepare(db, b"SELECT id, v FROM u WHERE k = ?1")?
             assert abi_bind_int64(drain_st, 1, 3) == ABI_OK
-            let hd = 0xcbf2_9ce4_8422_2325u64
+            let hd = std.hash.FNV_BASIS
             let rowsd = 0u64
             assert provide { FixedClockLayer } { step_child_live(drain_st) } == ABI_ROW
             hd = w8_hash_row(drain_st, 2, hd)?
@@ -957,7 +955,7 @@ test "IndexInt2 mid-batch DML, sibling lookup, reset, and mixed drain match fast
                 assert range_buffer_snapshot(xst)?.vals_len == 129u64
                 assert call_child(xst, .Reset) == ABI_OK
                 assert range_buffer_snapshot(xst)?.vals_len == 129u64
-                let h5 = 0xcbf2_9ce4_8422_2325u64
+                let h5 = std.hash.FNV_BASIS
                 let n5 = 0u64
                 loop {
                     let rc = call_child(xst, .Step)
@@ -1092,7 +1090,7 @@ test "IndexInt2 4096-byte refill, composite binds, REAL affinity, and TEXT bail 
 
         // TEXT projection bails out of IndexInt2 resume and matches fast_paths=0.
         let pq = api_prepare(fdb, b"SELECT id, pad FROM t WHERE k = 3")?
-        let hpad0 = step_expected_ids(pq, 1, 3, FNV_OFFSET)?
+        let hpad0 = step_expected_ids(pq, 1, 3, std.hash.FNV_BASIS)?
         assert !w8_try_resume(fdb, pq)
         let (npad, hpad) = drain_hash_rows(pq, 2, 2u64, hpad0)?
         assert npad == 300u64
@@ -1105,7 +1103,7 @@ test "IndexInt2 4096-byte refill, composite binds, REAL affinity, and TEXT bail 
         assert abi_bind_int64(cq_f, 1, 3) == ABI_OK
         assert abi_bind_int64(cq_f, 2, 10) == ABI_OK
         assert abi_bind_int64(cq_f, 3, 200) == ABI_OK
-        let hc_f = 0xcbf2_9ce4_8422_2325u64
+        let hc_f = std.hash.FNV_BASIS
         let nc_f = 0u64
         assert call_child(cq_f, .Step) == ABI_ROW
         hc_f = w8_hash_row(cq_f, 2, hc_f)?
@@ -1122,7 +1120,7 @@ test "IndexInt2 4096-byte refill, composite binds, REAL affinity, and TEXT bail 
         assert abi_bind_int64(cq_s, 1, 3) == ABI_OK
         assert abi_bind_int64(cq_s, 2, 10) == ABI_OK
         assert abi_bind_int64(cq_s, 3, 200) == ABI_OK
-        let (nc_s, hc_s) = drain_hash_rows(cq_s, 2, 0u64, FNV_OFFSET)?
+        let (nc_s, hc_s) = drain_hash_rows(cq_s, 2, 0u64, std.hash.FNV_BASIS)?
         assert nc_s == 191u64 && nc_s == nc_f && hc_s == hc_f
         assert call_child(cq_s, .Finish) == ABI_OK
 
@@ -1141,7 +1139,7 @@ test "IndexInt2 4096-byte refill, composite binds, REAL affinity, and TEXT bail 
         assert api_exec(ro, b"PRAGMA bsqlite_fast_paths=1; BEGIN;") == ABI_OK
         assert api_exec(ro, b"SELECT SUM(v) FROM t;") == ABI_OK
         let rq_ro = api_prepare(ro, b"SELECT id, v FROM t WHERE k = 3")?
-        let hr = 0xcbf2_9ce4_8422_2325u64
+        let hr = std.hash.FNV_BASIS
         let nr = 0u64
         assert call_child(rq_ro, .Step) == ABI_ROW
         assert api_int(rq_ro, 0)? == 1 && api_int(rq_ro, 1)? == 10
@@ -1170,7 +1168,7 @@ priv fn w8_rs_read_once(st: u64) -> (i32, u32, i64) needs { std.sys.Fs, std.test
         v = if k == ABI_FLOAT {
             w8_col_f64(st, 0)?.to_bits().to_i64()
         } else if k == ABI_TEXT || k == ABI_BLOB {
-            w8_col_text_hash(st, 0, 0xcbf2_9ce4_8422_2325u64)?.to_i64()
+            w8_col_text_hash(st, 0, std.hash.FNV_BASIS)?.to_i64()
         } else if k == ABI_NULL {
             0i64
         } else {

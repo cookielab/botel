@@ -199,7 +199,7 @@ priv fn fts_write_struct(mut p: Pager, sh: FtsShadows, st: FtsStruct, mut tmp: T
     let total_segs: u64 = 0
     for lvl in st.levels { total_segs += lvl.segs.len() }
     let out = std.bytes.Bytes.new()
-    push_be32(mut out, st.cookie)
+    out.push_u32_be(st.cookie)
     if st.is_v2 || st.origin_cntr > 0 {
         let v2: [u8; 4] = [0xffu8, 0u8, 0u8, 1u8]
         out.push_bytes(v2)

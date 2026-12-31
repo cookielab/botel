@@ -152,7 +152,7 @@ test "wal shm map: another package can read a borrowed map but cannot project ei
         std.sys.Fs.make_dir_all("$ws/caller")?
         for part in ["std", "pkg/bsqlite", "pkg/verify"] { wr_copy_sources("$repo/$part", "$ws/$part")? }
         std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"std\", \"pkg/bsqlite\", \"pkg/verify\", \"caller\"] }\n")?
-        std.sys.write_text("$ws/caller/package.blood", "Package { name: \"caller\", caps: [.Clock, .Fs, .Stdio], deps: [Dep { name: \"bsqlite\", caps: [.Clock, .Fs, .Stdio] }] }\n")?
+        std.sys.write_text("$ws/caller/package.blood", "Package { name: \"caller\", caps: [.Clock, .Fs, .Random, .Stdio], deps: [Dep { name: \"bsqlite\", caps: [.Clock, .Fs, .Random, .Stdio] }] }\n")?
         // Claiming bsqlite's namespace must not grant the other package access.
         std.sys.write_text("$ws/caller/main.blood", """
 namespace bsqlite
@@ -183,9 +183,9 @@ pub fn wal_borrow_map_variant(map: ShmMap) -> std.SharedRwHandle {
             cmd.args.append_cloned(commands[i])
             let envp: Vec<str> = []
             for (key, value) in std.sys.Env.vars() {
-                if key != "BLOOD_STD_STORE" && key != "BLOOD_DAEMON" && key != "BLOOD_CALLS" && key != "BLOOD_DB" { envp.push("$key=$value") }
+                if key != "BLOOD_STD_STORE" && key != "BLOOD_CALLS" && key != "BLOOD_DB" { envp.push("$key=$value") }
             }
-            envp.append_cloned(["BLOOD_STD_STORE=0", "BLOOD_DAEMON=0", "BLOOD_CALLS=0"])
+            envp.append_cloned(["BLOOD_STD_STORE=0", "BLOOD_CALLS=0"])
             cmd.env = .Some(envp)
             std.sys.in_dir(mut cmd, ws)
             let out = std.sys.Process.run_status(cmd)?

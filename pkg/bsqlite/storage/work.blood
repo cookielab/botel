@@ -203,6 +203,7 @@ priv fn set_entry(mut w: Workspace, mut d: Directory, key: PageId, value: Option
 
 /// Flat directories gather keys once after a key-set change. A tiled
 /// directory is already ordered and has no resident key list.
+@inline
 priv fn order_dir(mut w: Workspace, d: Directory) fails { Error } {
     if d.mode is .Tiled { return }
     if d.kind is .Heads { ws_order_gather(mut w.heads, d.count)? }
@@ -223,46 +224,51 @@ priv fn scan_dir(d: Directory) -> DirScan {
 /// Yields the next key in strictly increasing order, repeatably, advancing the
 /// caller's cursor in place.
 priv fn next_entry(mut w: Workspace, d: Directory, mut scan: DirScan) -> Option<(PageId, Entry)> needs { std.sys.Fs } fails { Error } {
-    let start = scan
-    match start {
-        .Flat(pos) => {
-            let step: (Option<(PageId, Entry)>, u32) = ws_next_flat(mut w, d, pos)?
-            scan = .Flat(step.1)
-            step.0
-        }
-        .Tiled(radix) => {
-            let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
-            scan = .Tiled(step.1)
-            step.0
-        }
+    // Branch on .Flat directly so flat scans do not copy the RadixScan payload.
+    if scan is .Flat(pos) {
+        let step: (Option<(PageId, Entry)>, u32) = ws_next_flat(mut w, d, pos)?
+        scan = .Flat(step.1)
+        return step.0
     }
+    let .Tiled(radix) = scan else { fail Error.Corrupt }
+    let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
+    scan = .Tiled(step.1)
+    step.0
 }
 
 /// Yields the next entry in arbitrary order (no gather/sort on flat directories),
 /// advancing the caller's cursor in place.
 priv fn next_entry_raw(mut w: Workspace, d: Directory, mut scan: DirScan) -> Option<(PageId, Entry)> needs { std.sys.Fs } fails { Error } {
-    let start = scan
-    match start {
-        .Flat(pos) => {
-            let slots = if d.kind is .Heads { w.heads.slots.view_of() } else { w.source.slots.view_of() }
-            let i = pos.to_u64()
-            while i < slots.len {
-                let s = slots[i]
-                i += 1
-                if s.key is .Some(k) {
-                    scan = .Flat(i.to_u32())
+    if scan is .Flat(pos) {
+        if d.count == 0 { return .None }
+        let slots = if d.kind is .Heads { w.heads.slots.view_of() } else { w.source.slots.view_of() }
+        if d.count == 1 && pos == 0 && slots.len != 0 {
+            let ordered = if d.kind is .Heads { w.heads.ordered.view_of() } else { w.source.ordered.view_of() }
+            if ordered.len == 1 {
+                let k = ordered[0]
+                let s = slots[ws_flat_home(k) & (slots.len - 1)]
+                if s.key is .Some(sk) && sk.raw == k.raw {
+                    scan = .Flat(slots.len.to_u32())
                     return .Some((k, ws_decode(d.kind, s.code)?))
                 }
             }
-            scan = .Flat(i.to_u32())
-            .None
         }
-        .Tiled(radix) => {
-            let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
-            scan = .Tiled(step.1)
-            step.0
+        let i = pos.to_u64()
+        while i < slots.len {
+            let s = slots[i]
+            i += 1
+            if s.key is .Some(k) {
+                scan = .Flat(i.to_u32())
+                return .Some((k, ws_decode(d.kind, s.code)?))
+            }
         }
+        scan = .Flat(i.to_u32())
+        return .None
     }
+    let .Tiled(radix) = scan else { fail Error.Corrupt }
+    let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
+    scan = .Tiled(step.1)
+    step.0
 }
 
 /// Drops a whole directory: every tile bottom-up, then both backings, and the
@@ -272,7 +278,7 @@ priv fn drop_dir(mut w: Workspace, mut d: Directory) needs { std.sys.Fs } fails 
     match mode {
         .Flat => {
             // Each commit drops its heads: they keep their slots for the next.
-            if d.kind is .Heads { ws_flat_reset(mut w.heads) } else { ws_flat_clear(mut w, d.kind) }
+            if d.kind is .Heads { ws_flat_reset(mut w.heads, d.count) } else { ws_flat_clear(mut w, d.kind) }
         }
         .Tiled(root) => {
             ws_radix_free(mut w, root)?
@@ -371,15 +377,20 @@ priv fn spill_body(mut w: Workspace, spare: Option<BodyId>, id: PageId, page: [u
 /// spill file's (or memory buffer's) bytes back. Truncation only reclaims
 /// space; a failure leaves stale records no locator can reach, so it never
 /// fails the commit or rollback that tears the transaction down.
+@inline(always)
 priv fn reset_bodies(mut w: Workspace) needs { std.sys.Fs } {
-    if w.body_high != 0 {
-        if w.scratch.len() != 0 {
-            w.scratch[ws_role(.Bodies)] = std.bytes.Bytes.new()
-        } else if w.bodies is .Some(file) {
-            let _ = fd_io(file.write, |fd: std.os.Fd| -> Result<(), std.sys.IoError> {
-                try std.sys.Fs.truncate(fd, 0)
-            })
-        }
+    if w.body_high == 0 { return }
+    reset_bodies_slow(mut w)
+}
+
+@cold
+priv fn reset_bodies_slow(mut w: Workspace) needs { std.sys.Fs } {
+    if w.scratch.len() != 0 {
+        w.scratch[ws_role(.Bodies)] = std.bytes.Bytes.new()
+    } else if w.bodies is .Some(file) {
+        let _ = fd_io(file.write, |fd: std.os.Fd| -> Result<(), std.sys.IoError> {
+            try std.sys.Fs.truncate(fd, 0)
+        })
     }
     w.body_high = 0
 }
@@ -884,17 +895,37 @@ priv const WS_KEPT_SLOTS: u64 = 256
 /// Empty a dropped heads table in place: a commit's few keys keep their
 /// slots for the next transaction, while a table grown past WS_KEPT_SLOTS is
 /// released.
-priv fn ws_flat_reset(mut t: FlatTable) {
-    if t.slots.len() > WS_KEPT_SLOTS {
+priv fn ws_flat_reset(mut t: FlatTable, count: u64) {
+    let n = t.slots.len()
+    if n > WS_KEPT_SLOTS {
         t = FlatTable { slots: [], ordered: [] }
         return
+    }
+    if count == 0 {
+        t.ordered.clear()
+        return
+    }
+    if count == 1 && t.ordered.len() == 1 && n != 0 {
+        let k = t.ordered[0]
+        let i = ws_flat_home(k) & (n - 1)
+        if t.slots[i].key is .Some(sk) && sk.raw == k.raw {
+            t.slots[i] = FlatSlot { key: .None, code: 0 }
+            t.ordered.clear()
+            return
+        }
     }
     for slot in mut t.slots { slot = FlatSlot { key: .None, code: 0 } }
     t.ordered.clear()
 }
 
+@inline(always)
 priv fn ws_order_gather(mut t: FlatTable, count: u64) fails { Error } {
     if t.ordered.len() == count { return }
+    order_gather_slow(mut t, count)?
+}
+
+@inline(never)
+priv fn order_gather_slow(mut t: FlatTable, count: u64) fails { Error } {
     t.ordered.clear()
     for slot in t.slots {
         if slot.key is .Some(k) { t.ordered.push(k) }
@@ -907,6 +938,19 @@ priv fn ws_order_gather(mut t: FlatTable, count: u64) fails { Error } {
 priv enum FlatChange { Applied, Promote }
 
 priv fn ws_flat_change(mut t: FlatTable, mut d: Directory, key: PageId, code: u64, limit: u64) -> FlatChange fails { Error } {
+    // Invariant: d.count == 0 implies every retained slot in t.slots is .None.
+    if d.count == 0 {
+        if code == 0 { return .Applied }
+        if limit == 0 { return .Promote }
+        if t.slots.len() < 2 { ws_flat_grow(mut t)? }
+        let i = ws_flat_home(key) & (t.slots.len() - 1)
+        if t.slots[i].key is .Some { fail Error.Corrupt }
+        t.slots[i] = FlatSlot { key: .Some(key), code }
+        d.count = 1
+        t.ordered.clear()
+        t.ordered.push(key)
+        return .Applied
+    }
     if ws_flat_index(t.slots, key) is .Some(i) {
         if code != 0 {
             t.slots[i].code = code

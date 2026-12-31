@@ -595,6 +595,34 @@ priv fn clustered_order_plan(s: Schema, q: Query, t: TableRef) -> Option<IndexPl
 }
 
 priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    // Seek the rightmost rowid directly for an unfiltered, ungrouped `max(rowid)`
+    // (or rowid alias). Ungated on `p.fast_paths` and ahead of `try_fast_agg` so
+    // both modes share one plan without scanning the table.
+    if q.has_agg && index is .None && ids.len() == 0 && t.root != 0 && !t.without_rowid &&
+        single_max_target(q, t) is .Some(.Rowid) && !(q.sources[0].hint is .Force) {
+        let acc = accumulator_with_key(q, mode.header, env.hash_key)
+        let spec = if t.root == 1 {
+            schema_tree()
+        } else {
+            TreeSpec {
+                id: TreeId { raw: 0 }, root: PageId { raw: t.root },
+                kind: .Rowids(TableId { raw: 0 }), slots: [], order: [],
+                unique: .None, partial: .None,
+            }
+        }
+        let plan: Plan = match tr_max_rowid(mut p, spec)? {
+            .Some(rid) => {
+                let row = RowView {
+                    table: t, payload: b"", types: [], offsets: [], values: [],
+                    aggs: [], rowid: rid, sql: live_sql(p),
+                }
+                emit(mut p, q, row, no_tail(), mut acc, mut out)?
+                .RowidSeek(rid)
+            }
+            .None => .RowidRange(RowRange { lo: 1, hi: 0 }),
+        }
+        return finish(p.progress, q, t, plan, mode, move acc, mut rel, mut out)?
+    }
     if p.fast_paths && q.has_agg && read_extreme(mut p, mut q, t, s, mut env, mode, mut rel, mut out)? is .Some(done) { return done }
     // A plain numeric ORDER BY with a bounded LIMIT compares unboxed keys and
     // materializes only the winners; any shape it cannot prove falls through.
@@ -629,7 +657,20 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
             reported
         }
     } else if t.without_rowid && index is .Some(ix) {
-        scan_secondary(mut p, q, t, s, ix, mut acc, mut out)?
+        let res = try { scan_secondary(mut p, q, t, s, ix, mut acc, mut out)? }
+        match res {
+            .Ok(done) => done,
+            .Err(e) => {
+                let forced = q.sources.len() > 0 && q.sources[0].hint is .Force
+                if !forced && q.has_agg && ix.access is .All && !(ix.tail is .Clustered) &&
+                    acc.seen == 0 && e is .Unsupported {
+                    scan_primary(mut p, q, t, mut acc, mut out)?
+                    Plan.PrimaryIndex
+                } else {
+                    fail e
+                }
+            }
+        }
     } else if t.without_rowid {
         let trimmed_primary = false
         if clustered_order_plan(s, q, t) is .Some(cplan) {
@@ -708,6 +749,8 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
     env.statements += 1
     if mode.depth == 0 && !(env.pass is .Describe) { stamp_sql_clock(mut p) }
     q.sql = live_sql(p)
+    env.sql = q.sql
+    eval_scoped_bounds(mut q, [], mut env)?
     q.lexical_probe = env.lexical_probe is .Active
     let start: u64 = env.tables.len()
     let first_cte = env.bindings.len()
@@ -749,10 +792,10 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
         TableRef { cols: [], rowid_alias: .None, root: 0 }
     } else if q.arms.len() == 0 && q.sources.len() == 1 && q.sources[0].sql.len == 0 && q.sources[0].tvf_kind is .None &&
         (q.sources[0].in_main || lookup_cte(env, q.sources[0].name) is .None) &&
-        (name_eq(q.sources[0].name, "sqlite_schema") || name_eq(q.sources[0].name, "sqlite_master") || s.table_index(q.sources[0].name) is .Some) {
+        (is_schema_table(q.sources[0].name) || s.table_index(q.sources[0].name) is .Some) {
         q.sources[0].is_main_table = true
         let name: str = q.sources[0].name
-        if name_eq(name, "sqlite_schema") || name_eq(name, "sqlite_master") {
+        if is_schema_table(name) {
             cols = schema_columns()
             TableRef { cols: cols.view_of(), rowid_alias: .None, root: 1 }
         } else {

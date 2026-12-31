@@ -37,12 +37,15 @@ priv struct SeqTxCache {
     priv entries: Vec<SeqEntry> = [],
 }
 
+@cold
+priv fn seq_cache_drop_entries(mut cache: SeqTxCache) { cache.entries.clear() }
+
 @inline
 priv fn seq_cache_clear(mut cache: SeqTxCache) {
     cache.root = 0
     cache.complete = false
     cache.ticket = .None
-    if cache.entries.len() != 0 { cache.entries.clear() }
+    if cache.entries.len() != 0 { seq_cache_drop_entries(mut cache) }
 }
 
 @inline

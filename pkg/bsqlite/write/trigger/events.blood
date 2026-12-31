@@ -432,7 +432,7 @@ priv fn drive_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: 
         }
         if frame.stage == .Before || frame.stage == .After {
             let at: FireAt = if dest is .View { .Instead } else if frame.stage == .Before { .Before } else { .After }
-            let result = run_triggers(mut p, cat, state, facts, mut frame, at, mut stack, mut work)?
+            let result = run_triggers(mut p, cat, state, mut facts, mut frame, at, mut stack, mut work, mut tmp)?
             match move result {
                 .Submit(child, policy) => {
                     stack.frames.push(move frame)

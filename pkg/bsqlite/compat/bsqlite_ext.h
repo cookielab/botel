@@ -43,6 +43,7 @@ extern "C" {
 extern int32_t bsqlite_open_v2(const uint8_t *path_ptr, size_t path_len, uint32_t flags, uint64_t *db, uint8_t *err_out_ptr, size_t err_out_len, uint64_t *err_len);
 extern int32_t bsqlite_set_clock_ns(uint64_t db, int64_t wall_ns, int32_t zone_offset_s);
 extern int32_t bsqlite_set_real_clock(uint64_t db, uint32_t enabled);
+extern int32_t bsqlite_set_random_seed(uint64_t db, const uint8_t *seed_ptr, size_t seed_len);
 extern int32_t bsqlite_prepare_next(uint64_t db, const uint8_t *sql_ptr, size_t sql_len, uint64_t *stmt, uint64_t *tail, uint32_t *is_empty);
 extern int32_t bsqlite_column_fetch(uint64_t stmt, uint32_t column, uint32_t as_text, uint32_t *kind, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t bsqlite_column_decltype(uint64_t stmt, uint32_t column, uint8_t *out_ptr, size_t out_len, uint64_t *needed);

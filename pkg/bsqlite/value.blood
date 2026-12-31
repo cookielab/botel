@@ -47,8 +47,10 @@ priv fn affinity_of(decl: [u8]) -> Affinity {
 priv enum Tri { False, True, Unknown }
 
 /// A value that points into the current row payload, the query's literal pool, or the
-/// aggregate text buffer. `off`/`len` are byte ranges into `Buf.row` (`Text`/`Blob`),
-/// `Buf.lits` (`LitText`/`LitBlob`) or `Buf.agg` (`AggText`/`AggBlob`).
+/// aggregate text buffer. `off`/`len` are byte ranges into `Buf.row`
+/// (`Text`/`JsonText`/`Blob`), `Buf.lits` (`LitText`/`LitJsonText`/`LitBlob`), or
+/// `Buf.agg` (`AggText`/`AggJsonText`/`AggBlob`). The `*JsonText` variants are
+/// UTF-8/raw text carrying SQLite's JSON subtype.
 @derive(Copy)
 pub enum Val {
     Null,
@@ -56,10 +58,12 @@ pub enum Val {
     Real(f64),
     Text { off: u32, len: u32 },
     LitText { off: u32, len: u32 },
-    Blob { off: u32, len: u32 },
-    LitBlob { off: u32, len: u32 },
     AggText { off: u32, len: u32 },
     JsonText { off: u32, len: u32 },
+    LitJsonText { off: u32, len: u32 },
+    AggJsonText { off: u32, len: u32 },
+    Blob { off: u32, len: u32 },
+    LitBlob { off: u32, len: u32 },
     AggBlob { off: u32, len: u32 },
 }
 
@@ -86,6 +90,7 @@ pub struct SqlState {
     pub now_set: bool = false,
     pub zone_offset_s: i64 = 0,
     pub schema: bool = false,
+    priv rng: u64 = 0,
 }
 
 /// Deterministic fallback wall-clock UTC time in nanoseconds (2026-12-15T16:00:00Z)
@@ -168,43 +173,186 @@ priv fn live_sql(p: Pager) -> SqlState {
     }
 }
 
-/// Monotonic clock reading in nanoseconds.
-priv fn clock_mono_ns() -> u64 {
-    std.perf.now_ns()
+/// Per-connection ChaCha20 stream state for SQL `random()` and `randomblob()`.
+/// Each call reserves a unique 64-bit nonce (placed in the low 8 bytes of the
+/// 96-bit RFC 8439 nonce) and advances a 32-bit block counter from 0, so calls
+/// never share a `(key, nonce, counter)` triple and never wrap.
+priv linear struct ConnRng {
+    priv key: [u8; 32],
+    priv next_nonce: u64,
+}
+
+priv fn wipe_conn_rng(move st: ConnRng) {
+    let dead = move st
+    std.mem.volatile_zero(mut dead.key)
+    let ConnRng { .. } = move dead
+}
+
+priv const RNG_KEY: std.hot.BoxKey<ConnRng> = std.hot.box_key<ConnRng>()
+
+@inline
+priv fn sync_live_sql_rng(mut p: Pager, handle: u64) {
+    if p.live_sql is .Some(live) && live.rng != handle {
+        let st = live
+        st.rng = handle
+        p.live_sql = .Some(st)
+    }
+}
+
+priv fn wipe_seed_vec(mut raw: Vec<u8>) {
+    let n: u64 = raw.len()
+    if n > 0u64 { std.mem.volatile_zero(mut raw[0u64..n]) }
+}
+
+/// Install or replace the connection's 32-byte ChaCha20 seed, wiping any prior
+/// key in place and resetting the nonce counter to zero.
+priv fn set_pager_random_seed(mut p: Pager, seed: [u8; 32]) fails { Error } {
+    if p.sql.rng != 0u64 {
+        match std.hot.try_box_lease(p.sql.rng, RNG_KEY) {
+            .Claimed((lease, st)) => {
+                let next = move st
+                std.mem.volatile_zero(mut next.key)
+                next.key = seed
+                next.next_nonce = 0u64
+                std.hot.box_restore(move lease, move next)
+                sync_live_sql_rng(mut p, p.sql.rng)
+                return
+            }
+            .Busy => fail Error.Busy,
+            .Invalid => fail Error.Corrupt,
+        }
+    }
+    let init = ConnRng { key: seed, next_nonce: 0u64 }
+    let handle: u64 = match std.hot.try_box_new_shared_with_key(move init, RNG_KEY) {
+        .Ok(id) => id,
+        .Err(lost) => {
+            wipe_conn_rng(move lost)
+            fail Error.ResourceLimit
+        }
+    }
+    if handle == 0u64 { fail Error.ResourceLimit }
+    p.sql.rng = handle
+    sync_live_sql_rng(mut p, handle)
+}
+
+/// Draw a fresh 32-byte seed from `std.sys.Random` and install it on `p`.
+/// Rejects `Errno` and any response whose length is not 32 with `Error.Io`.
+priv fn seed_pager_random(mut p: Pager) needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { _ => fail Error.Io }
+    defer wipe_seed_vec(mut raw)
+    if raw.len() != 32u64 { fail Error.Io }
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let _ = std.slice.copy_bytes(mut seed, raw.view_of())
+    set_pager_random_seed(mut p, seed)?
+}
+
+/// Wipe and retire the connection's RNG slot on session close.
+priv fn close_pager_rng(mut p: Pager) {
+    let handle: u64 = p.sql.rng
+    if handle == 0u64 { return }
+    p.sql.rng = 0u64
+    sync_live_sql_rng(mut p, 0u64)
+    match std.hot.try_box_lease(handle, RNG_KEY) {
+        .Claimed((lease, st)) => {
+            wipe_conn_rng(move st)
+            std.hot.box_retire_wipe(move lease)
+        }
+        .Busy | .Invalid => (),
+    }
+}
+
+priv fn rng_reserve(handle: u64, mut key_out: [u8; 32]) -> u64 fails { Error } {
+    if handle == 0u64 { fail Error.UnseededRandom }
+    match std.hot.try_box_lease(handle, RNG_KEY) {
+        .Claimed((lease, st)) => {
+            let cur = move st
+            if cur.next_nonce == std.u64.MAX {
+                std.hot.box_restore(move lease, move cur)
+                fail Error.ResourceLimit
+            }
+            let nonce_id: u64 = cur.next_nonce
+            cur.next_nonce = nonce_id + 1u64
+            key_out = cur.key
+            std.hot.box_restore(move lease, move cur)
+            nonce_id
+        }
+        .Busy => fail Error.Busy,
+        .Invalid => fail Error.Corrupt,
+    }
+}
+
+@inline
+priv fn rng_emit_block(key: [u8; 32], nonce_id: u64, counter: u32, mut out: [u8; 64]) {
+    let nonce: [u8; 12] = [
+        (nonce_id & 0xffu64).to_u8(),
+        ((nonce_id >> 8u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 16u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 24u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 32u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 40u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 48u64) & 0xffu64).to_u8(),
+        ((nonce_id >> 56u64) & 0xffu64).to_u8(),
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    std.crypto.chacha20_block(key, counter, nonce, mut out)
+}
+
+priv fn rng_next_i64(handle: u64) -> i64 fails { Error } {
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    let nonce_id: u64 = rng_reserve(handle, mut key)?
+    let blk: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut blk)
+    rng_emit_block(key, nonce_id, 0u32, mut blk)
+    std.bytes.load_u64_le(blk, 0).to_i64()
+}
+
+priv fn rng_append_bytes(handle: u64, count: u64, mut tmp: std.bytes.Bytes) fails { Error } {
+    let blocks: u64 = (count >> 6u64) + (if (count & 63u64) != 0u64 { 1u64 } else { 0u64 })
+    if blocks > (1u64 << 32u64) { fail Error.ResourceLimit }
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    let nonce_id: u64 = rng_reserve(handle, mut key)?
+    let blk: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut blk)
+    tmp.reserve(count)
+    let done: u64 = 0u64
+    let ctr: u32 = 0u32
+    while done < count {
+        rng_emit_block(key, nonce_id, ctr, mut blk)
+        let rem: u64 = count - done
+        let take: u64 = if rem < 64u64 { rem } else { 64u64 }
+        tmp.push_bytes(blk[0u64..take])
+        done += take
+        if done < count { ctr += 1u32 }
+    }
 }
 
 /// The bytes behind a text/blob value (empty for scalars).
 priv fn val_bytes(v: Val, buf: Buf) -> [u8] {
     match v {
-        .Text { off, len } => buf.row[off.to_u64()..(off.to_u64() + len.to_u64())]
-        .LitText { off, len } => buf.lits[off.to_u64()..(off.to_u64() + len.to_u64())]
-        .Blob { off, len } => buf.row[off.to_u64()..(off.to_u64() + len.to_u64())]
-        .LitBlob { off, len } => buf.lits[off.to_u64()..(off.to_u64() + len.to_u64())]
-        .AggText { off, len } => buf.agg[off.to_u64()..(off.to_u64() + len.to_u64())]
-        .JsonText { off, len } => buf.agg[off.to_u64()..(off.to_u64() + len.to_u64())]
-        .AggBlob { off, len } => buf.agg[off.to_u64()..(off.to_u64() + len.to_u64())]
-        .Null => buf.row[0..0]
-        .Int(_) => buf.row[0..0]
-        .Real(_) => buf.row[0..0]
+        .Text { off, len } | .JsonText { off, len } | .Blob { off, len } =>
+            buf.row[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .LitText { off, len } | .LitJsonText { off, len } | .LitBlob { off, len } =>
+            buf.lits[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .AggText { off, len } | .AggJsonText { off, len } | .AggBlob { off, len } =>
+            buf.agg[off.to_u64()..(off.to_u64() + len.to_u64())]
+        .Null | .Int(_) | .Real(_) => buf.row[0..0]
     }
 }
 
 priv fn is_num(v: Val) -> bool { v is .Int | .Real }
-priv fn is_text(v: Val) -> bool { v is .Text | .LitText | .AggText | .JsonText }
+priv fn is_json_text(v: Val) -> bool { v is .JsonText | .LitJsonText | .AggJsonText }
+priv fn is_text(v: Val) -> bool { v is .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText }
 
 /// Storage-class rank used when two values are of different classes.
 priv fn class_rank(v: Val) -> u8 {
     match v {
         .Null => 0
-        .Int(_) => 1
-        .Real(_) => 1
-        .Text { .. } => 2
-        .LitText { .. } => 2
-        .AggText { .. } => 2
-        .JsonText { .. } => 2
-        .Blob { .. } => 3
-        .LitBlob { .. } => 3
-        .AggBlob { .. } => 3
+        .Int(_) | .Real(_) => 1
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText => 2
+        .Blob | .LitBlob | .AggBlob => 3
     }
 }
 
@@ -328,12 +476,34 @@ priv fn parse_f64_bytes_opt(b: [u8]) -> Option<f64> {
     try { .Some(std.num.parse_f64_bytes(b)?) } catch { std.Malformed { .. } => .None }
 }
 
-/// SQLite arithmetic interprets a numeric prefix; comparison affinity, unlike
-/// arithmetic, needs a complete decimal (up to the first NUL).
+/// Matches SQLite 3.55.0 `sqlite3AtoF` on `[+-]?Inf` (ASCII case-insensitive)
+/// after leading whitespace, ending at EOF or NUL with no trailing bytes.
+/// Numeric affinity ignores this special value (`rc & 0x10`).
+priv fn parse_inf_text(b: [u8], start: u64) -> Option<f64> {
+    let at = start
+    let neg = false
+    if at < b.len() && (b[at] == '-' || b[at] == '+') {
+        neg = b[at] == '-'
+        at += 1
+    }
+    if b.len() - at < 3 { return .None }
+    let end = at + 3
+    if end < b.len() && b[end] != 0 { return .None }
+    if !std.bytes.eq_ignore_ascii_case(b, at, end, "inf") { return .None }
+    .Some(if neg { -std.f64.INFINITY } else { std.f64.INFINITY })
+}
+
+/// SQLite arithmetic interprets a numeric prefix (plus `[+-]?Inf` up to EOF
+/// or NUL in SQLite 3.55.0); comparison and storage affinity need a complete
+/// decimal (up to the first NUL) and leave `Inf` as text.
 priv fn parse_numeric(b: [u8], whole: bool) -> Option<Val> {
     let (start, end, tail) = numeric_bounds(b)
-    let at_nul = tail < b.len && b[tail] == 0
-    if end == start || (whole && tail < b.len && !at_nul) { return .None }
+    if end == start {
+        if !whole && parse_inf_text(b, start) is .Some(f) { return .Some(Val.Real(f)) }
+        return .None
+    }
+    let at_nul = tail < b.len() && b[tail] == 0
+    if whole && tail < b.len() && !at_nul { return .None }
     let sign: u64 = if b[start] == '+' { start + 1 } else { start }
     let slice: [u8] = b[sign..end]
     // A NUL stops the decimal scan but not the exact integer scan. Only
@@ -440,13 +610,8 @@ priv fn truth(v: Val, buf: Buf) -> Tri {
         .Null => Tri.Unknown
         .Int(i) => if i != 0 { Tri.True } else { Tri.False }
         .Real(f) => if f != 0.0 { Tri.True } else { Tri.False }
-        .Text { .. } => text_truth(val_bytes(v, buf))
-        .LitText { .. } => text_truth(val_bytes(v, buf))
-        .AggText { .. } => text_truth(val_bytes(v, buf))
-        .JsonText { .. } => text_truth(val_bytes(v, buf))
-        .Blob { .. } => text_truth(val_bytes(v, buf))
-        .LitBlob { .. } => text_truth(val_bytes(v, buf))
-        .AggBlob { .. } => text_truth(val_bytes(v, buf))
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText |
+        .Blob | .LitBlob | .AggBlob => text_truth(val_bytes(v, buf))
     }
 }
 
@@ -459,31 +624,22 @@ priv fn text_truth(b: [u8]) -> Tri {
 
 // --- serial decoding -------------------------------------------------------
 
-@inline
+/// Decode a signed big-endian SQLite integer of width `n` in `{1, 2, 3, 4, 6, 8}`.
+/// Caller ensures `off + n <= b.len`.
+@inline @overflow(wrap)
 priv fn decode_int(b: [u8], off: u64, n: u64) -> i64 {
-    // one 8-byte load and a byte swap beats a per-byte shift loop; fall back at the tail
-    if off + 8 <= b.len {
-        let be: u64 = std.bytes.load_u64_le(b, off).swap_bytes()
-        if n == 8 { return be.to_i64() }
-        let shifted: u64 = be >> ((8 - n) * 8)
-        let sign_bit: u64 = 1
-        if (shifted & (sign_bit << ((n * 8) - 1))) != 0 {
-            let one: i64 = 1
-            return shifted.to_i64() - (one << (n * 8).to_i64())
-        }
-        return shifted.to_i64()
+    if b.len >= 8 && off <= b.len - 8 {
+        return std.bytes.load_i64_be(b, off) >> ((8 - n) << 3).to_i64()
     }
-    let v: i64 = 0
-    let i: u64 = 0
-    while i < n {
-        v = (v << 8) | b[off + i].to_i64()
-        i += 1
+    // Tail of a short slice (common for a row's last column): fixed-width loads avoid a byte loop.
+    match n {
+        4 => std.bytes.load_i32_be(b, off).to_i64(),
+        2 => std.bytes.load_i16_be(b, off).to_i64(),
+        1 => b[off].to_i8().to_i64(),
+        3 => std.bytes.load_i24_be(b, off).to_i64(),
+        6 => (std.bytes.load_i16_be(b, off).to_i64() << 32) | std.bytes.load_u32_be(b, off + 2).to_u64().to_i64(),
+        _ => std.bytes.load_i64_be(b, off),
     }
-    if n < 8 && (b[off] & 0x80) != 0 {
-        let one: i64 = 1
-        return v - (one << (n * 8).to_i64())
-    }
-    v
 }
 
 /// Decodes one serial type at `off` in a record payload into a `Val`.
@@ -504,7 +660,7 @@ priv fn val_from_serial_inner(payload: [u8], t: u64, off: u64) -> Val fails { Er
     if off > payload.len || width > payload.len - off { fail Error.Corrupt }
     if t == 0 { return Val.Null }
     if t == 7 {
-        let f: f64 = std.f64.from_bits(decode_int(payload, off, 8).to_u64())
+        let f: f64 = std.f64.from_bits(std.bytes.load_u64_be(payload, off))
         return if std.f64.is_nan(f) { Val.Null } else { Val.Real(f) }
     }
     if t <= 6 { return Val.Int(decode_int(payload, off, width)) }
@@ -644,8 +800,8 @@ priv fn push_val(v: Val, buf: Buf, mut out: std.bytes.Bytes) {
         .Null => ()
         .Int(i) => out.push_i64(i)
         .Real(f) => fmt_real(f, mut out)
-        .Text { .. } | .LitText { .. } | .AggText { .. } | .JsonText { .. } |
-        .Blob { .. } | .LitBlob { .. } | .AggBlob { .. } => out.push_bytes(val_bytes(v, buf))
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText |
+        .Blob | .LitBlob | .AggBlob => out.push_bytes(val_bytes(v, buf))
     }
 }
 
@@ -703,11 +859,17 @@ pub fn OwnedVal.as_bool(v: OwnedVal) -> Option<bool> {
     match v { .Int(i) => .Some(i != 0), _ => .None }
 }
 
+/// Keep byte-buffer allocation out of line across its many callers.
+@inline(never)
 priv fn own_bytes(bytes: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_bytes(bytes)
     out
 }
+
+/// Keep byte slicing and allocation out of line so `owned_of` inlines its scalar arms.
+@inline(never)
+priv fn own_val_bytes(v: Val, buf: Buf) -> Vec<u8> { own_bytes(val_bytes(v, buf)) }
 
 @inline
 priv fn owned_of(v: Val, buf: Buf) -> OwnedVal {
@@ -715,8 +877,8 @@ priv fn owned_of(v: Val, buf: Buf) -> OwnedVal {
         .Null => OwnedVal.Null,
         .Int(i) => OwnedVal.Int(i),
         .Real(f) => OwnedVal.Real(f),
-        .Text | .LitText | .AggText | .JsonText => OwnedVal.Text(own_bytes(val_bytes(v, buf))),
-        .Blob | .LitBlob | .AggBlob => OwnedVal.Blob(own_bytes(val_bytes(v, buf))),
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText => OwnedVal.Text(own_val_bytes(v, buf)),
+        .Blob | .LitBlob | .AggBlob => OwnedVal.Blob(own_val_bytes(v, buf)),
     }
 }
 
@@ -851,13 +1013,8 @@ priv fn push_key(v: Val, buf: Buf, mut out: std.bytes.Bytes) {
                 out.push_u64_le(std.f64.to_bits(f))
             }
         }
-        .Text { .. } => push_key_bytes(3, val_bytes(v, buf), mut out)
-        .LitText { .. } => push_key_bytes(3, val_bytes(v, buf), mut out)
-        .AggText { .. } => push_key_bytes(3, val_bytes(v, buf), mut out)
-        .JsonText { .. } => push_key_bytes(3, val_bytes(v, buf), mut out)
-        .Blob { .. } => push_key_bytes(4, val_bytes(v, buf), mut out)
-        .LitBlob { .. } => push_key_bytes(4, val_bytes(v, buf), mut out)
-        .AggBlob { .. } => push_key_bytes(4, val_bytes(v, buf), mut out)
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText => push_key_bytes(3, val_bytes(v, buf), mut out)
+        .Blob | .LitBlob | .AggBlob => push_key_bytes(4, val_bytes(v, buf), mut out)
     }
 }
 

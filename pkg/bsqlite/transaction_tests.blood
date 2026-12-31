@@ -264,10 +264,10 @@ test "transaction: PRAGMA journal_mode=WAL updates SQLite header counters, prese
         assert legacy.len() == 8192
         legacy[18] = 1
         legacy[19] = 1
-        put_be32(mut legacy, 24, 5)
-        put_be32(mut legacy, 28, 0)
-        put_be32(mut legacy, 92, 0)
-        put_be32(mut legacy, 96, 0)
+        legacy.put_u32_be(24, 5)
+        legacy.put_u32_be(28, 0)
+        legacy.put_u32_be(92, 0)
+        legacy.put_u32_be(96, 0)
         std.sys.Fs.write("/db", legacy)?
 
         assert write_test_script("PRAGMA journal_mode; PRAGMA wal_checkpoint(TRUNCATE)")? == "delete\n0\t-1\t-1\n"
@@ -429,7 +429,7 @@ priv fn create_race_after_open(
         if std.os.target_os() != 1u8 {
             std.sys.Fs.lock(w2_ref, std.os.FlockMode.ExclusiveNonBlocking)?;
         };
-        std.sys.Fs.lock(w2_ref, std.os.FlockMode.RangeExclusive { start: SQLITE_LOCK_START, len: SQLITE_LOCK_LEN })?;
+        std.sys.Fs.lock(w2_ref, .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?;
         CreateRaceCtrl.set_held(w2_raw);
     } else if m == 2u8 {
         // Schedule 2: Competing WAL writer commits into 0-byte /db + /db-wal and closes BEFORE W1 locks.
@@ -502,7 +502,7 @@ priv fn verify_create_race_suite() needs { std.sys.Fs, CreateRaceCtrl } fails { 
     assert !std.sys.Fs.exists("/db")?;
     std.sys.Fs.remove("/db-journal")?;
 
-    std.sys.Fs.write("/db-wal", zero_image(32))?;
+    std.sys.Fs.write("/db-wal", Vec.filled(32, 0u8))?;
     assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Corrupt };
     assert !std.sys.Fs.exists("/db")?;
     std.sys.Fs.remove("/db-wal")?;
@@ -875,7 +875,7 @@ test "mutable sidecars reject unrelated hard links at open, lazy adoption and ro
         let outside = "$dir/outside"
         let wal = "$path-wal"
         let shm = "$path-shm"
-        let before = zero_image(66_009)
+        let before = Vec.filled(66_009, 0u8)
         before[4] = 91
         std.sys.Fs.write(path, test_bytes(FIXTURE_WAL_DB))?
         std.sys.Fs.write(wal, test_bytes(FIXTURE_WAL))?
@@ -947,7 +947,7 @@ test "mutable sidecars reject unrelated hard links at open, lazy adoption and ro
         assert std.sys.Fs.read(outside)? == before
         std.sys.Fs.remove("$rollback-shm")?
         // The same refusal applies if the aliased index appears on a lock retry.
-        std.sys.Fs.write("$rollback-shm", zero_image(GUARD_SHM_REGION))?
+        std.sys.Fs.write("$rollback-shm", Vec.filled(GUARD_SHM_REGION, 0u8))?
         parked.set_busy_timeout(std.time.millis(200))
         provide { PlFs } {
             PlFsCtrl.reset_fault(0)
@@ -1044,7 +1044,7 @@ test "mutable sidecars require available link counts on named and pinned files, 
         std.sys.Fs.remove("/db-wal")?
         std.sys.Fs.remove("/db")?
         wr_seed_wal_without_sidecars("/db")?
-        let index = zero_image(66_009)
+        let index = Vec.filled(66_009, 0u8)
         index[7] = 42
         std.sys.Fs.write("/db-shm", index)?
         provide { MissingIdFs } {
@@ -1145,7 +1145,7 @@ priv fn verify_missing_identity_suite() needs { std.sys.Fs, MissingIdCtrl } fail
     assert !std.sys.Fs.exists("/db")?;
     std.sys.Fs.remove("/db-journal")?;
 
-    std.sys.Fs.write("/db-wal", zero_image(32))?;
+    std.sys.Fs.write("/db-wal", Vec.filled(32, 0u8))?;
     provide { MissingIdFs } {
         MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
         assert try { let _ = write_test_script("CREATE TABLE t(x INT)")?; false } catch { e => e is .Corrupt };
@@ -1207,7 +1207,7 @@ priv fn verify_missing_identity_suite() needs { std.sys.Fs, MissingIdCtrl } fail
 
     // Checkpoint `/db` so main file holds `500`, then test `0`-byte `-wal`, `16`-byte `-wal`, `0`-byte `-journal`, and `-shm` under `SidecarsZero`.
     assert write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")? == "0\t0\t0\n";
-    for wal_stub in [zero_image(0), zero_image(16)] {
+    for wal_stub in [Vec.filled(0, 0u8), Vec.filled(16, 0u8)] {
         std.sys.Fs.write("/db-wal", wal_stub)?;
         provide { MissingIdFs } {
             MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
@@ -1225,7 +1225,7 @@ priv fn verify_missing_identity_suite() needs { std.sys.Fs, MissingIdCtrl } fail
     };
     std.sys.Fs.remove("/db-journal")?;
 
-    std.sys.Fs.write("/db-shm", zero_image(128))?;
+    std.sys.Fs.write("/db-shm", Vec.filled(128, 0u8))?;
     provide { MissingIdFs } {
         MissingIdCtrl.configure(IdMask.SidecarsZero { dev: 77 }, IdRace.None);
         assert try { let _ = write_test_script("SELECT x FROM base_t")?; false } catch { e => e is .Io };

@@ -890,23 +890,31 @@ priv fn ss_execute(
     }
     let active = !(access is .Idle)
     let saved_clock = save_sql_clock(s.pager)
+    // Settle implicit-transaction rules on exit so a successful eager BEGIN
+    // keeps defer_foreign_keys while a failed or contended one clears it.
+    let settle_read_rules = false
     defer {
+        if settle_read_rules { end_read_rules(mut s) }
         if active { restore_sql_clock(mut s.pager, saved_clock) }
         if s.pager.phase is .Poisoned || !in_transaction(s.pager) {
             release_session_locks(mut s)
         }
     }
+    let eager_begin = !in_transaction(s.pager) && ss_is_eager_begin(sql, b, t)
     if !in_transaction(s.pager) && writer_access(s.pager.lease.access) &&
         is_rollback_dynamic(s.pager) && s.pager.files.main is .Some &&
-        ss_needs_exclusive_start(sql, b, t) {
+        (eager_begin || (!tok_is(b, t, "BEGIN") && ss_needs_exclusive_start(sql, b, t))) {
+        if eager_begin {
+            ss_page_access(mut s)
+            settle_read_rules = true
+        }
         ensure_rollback_write_in(mut s, maps)?
     } else {
         // Take the WAL write lock before refreshing so BEGIN IMMEDIATE and
         // BEGIN EXCLUSIVE never acquire a throwaway read mark.
-        if !in_transaction(s.pager) && s.pager.lease.access is .SharedWriter &&
-            ss_is_eager_begin(sql, b, t) {
+        if eager_begin && s.pager.lease.access is .SharedWriter {
             ss_page_access(mut s)
-            end_read_rules(mut s)
+            settle_read_rules = true
             acquire_wal_write_lock(mut s.pager)?
         }
         ensure_fresh_session_in(mut s, maps)?
@@ -931,7 +939,7 @@ priv fn ss_execute(
     }
     let op = parse_control(sql)?
     if op is .Schema { fail Error.Corrupt }
-    if ss_reads_pages(op, b, t) { ss_page_access(mut s); end_read_rules(mut s) }
+    if ss_reads_pages(op, b, t) { ss_page_access(mut s); settle_read_rules = true }
     control(mut s, move op, header, mut out)?
     ss_state(s.pager)
 }
@@ -983,7 +991,7 @@ priv fn ss_reads_pages(op: Control, b: [u8], t: Token) -> bool {
             .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList |
             .TableInfo(_) | .TableXInfo(_) | .IndexList(_) | .IndexInfo(_) | .IndexXInfo(_) |
             .IntegrityCheck,
-        .Begin(mode) => mode is .Immediate || mode is .Exclusive,
+        .Begin(_) => control_is_eager_begin(op),
         .Vacuum => true,
         .Explain | .Reindex(_) => true,
         _ => false,
@@ -1125,7 +1133,8 @@ priv fn run_statements_in(
 
 /// Run a script with a bounded in-memory result. Each autocommit publishes
 /// separately. An error discards the entire result and any uncommitted work.
-/// SQL dates use the same fixed clock as `execute_script_in`.
+/// SQL dates use the same fixed clock as `execute_script_in`, and the session
+/// starts unseeded (`random()` and `randomblob()` fail with `Error.UnseededRandom`).
 pub fn execute_script(path: str, sql: str, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
     execute_script_in(path, sql, header, fd, "")?
 }
@@ -1156,7 +1165,8 @@ priv fn execute_script_with(path: str, sql: str, header: bool, fd: i32, scratch:
 
 /// With a scratch directory, spill large results into an unlinked file.
 /// The descriptor belongs to the caller, even when publication fails.
-/// SQL dates use the same fixed clock as a `Database` that has not set its own.
+/// SQL dates use the same fixed clock as a `Database` that has not set its own,
+/// and the session starts unseeded (`random()` and `randomblob()` fail with `Error.UnseededRandom`).
 pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: str) -> Outcome needs { std.sys.Fs } fails { Error } {
     execute_script_with(path, sql, header, fd, scratch, .Checkpoint)?
 }
@@ -1164,17 +1174,19 @@ pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: st
 /// `execute_script_in` publishing to `std.sys.Stdio` instead of a descriptor. A result
 /// under FLUSH_AT never touches `scratch`: it goes from memory straight to stdout. A
 /// reader that hung up fails `BrokenPipe`. SQL dates use the UTC time the script starts,
-/// read once from `std.sys.Clock`.
-pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+/// read once from `std.sys.Clock`, and `random()` / `randomblob()` are seeded
+/// once from `std.sys.Random`.
+pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Error } {
     let (result, _) = execute_script_plan(path, sql, header, scratch)?
     result
 }
 
 /// Also return the selected secondary index for the final statement.
-pub fn execute_script_plan(path: str, sql: str, header: bool, scratch: str) -> (Outcome, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+pub fn execute_script_plan(path: str, sql: str, header: bool, scratch: str) -> (Outcome, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Error } {
     let .Some(s) = open_script(path, sql, scratch)? else { return (ss_none(), "") }
     defer close_session(move s)
     s.pager.clock_wall_ns = .Some(std.sys.Clock.wall().ns)
+    seed_pager_random(mut s.pager)?
     let out = Output.staged(scratch)
     defer out.release()
     let res = run_statements(mut s, sql, header, mut out)?

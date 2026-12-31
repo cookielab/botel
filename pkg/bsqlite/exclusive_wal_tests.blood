@@ -25,8 +25,7 @@ priv fn init_exclusive_wal(mut db: Database, pragmas: str) needs { std.sys.Fs } 
 }
 
 priv fn w8x_insert_rows(mut db: Database, from: i64, to: i64) needs { std.sys.Fs } fails { Error } {
-    let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
-    let ran = try {
+    with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut st, mut db =>
         let i = from
         while i <= to {
             st.bind(1, .Int(i))?
@@ -34,9 +33,7 @@ priv fn w8x_insert_rows(mut db: Database, from: i64, to: i64) needs { std.sys.Fs
             w8x_step_done(mut st, mut db)?
             i += 1
         }
-    }
-    checked_finish(move st, mut db)?
-    if ran is .Err(e) { fail e }
+    }?
 }
 
 test "EXCLUSIVE WAL: 2500 autocommit inserts keep pool bounded and recycle superseded frames" {
@@ -79,8 +76,7 @@ test "EXCLUSIVE WAL: fd_ready admits descriptor-pinned EXCLUSIVE WAL and rejects
             if !wr_text(mut db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")? { fail Error.Corrupt }
             let _ = db.exec("INSERT INTO t VALUES(1, 10)")?
             if !(exclusive_wal(db.session.pager) && db.session.pager.files.wal is .Some) { fail Error.Corrupt }
-            let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
-            let ran = try {
+            with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut st, mut db =>
                 let _ = db.exec("BEGIN")?
                 st.bind(1, .Int(2))?
                 st.bind(2, .Int(20))?
@@ -95,9 +91,7 @@ test "EXCLUSIVE WAL: fd_ready admits descriptor-pinned EXCLUSIVE WAL and rejects
                 let _ = db.exec("ROLLBACK")?
                 db.session.pager.fast_paths = true
                 let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
-            }
-            checked_finish(move st, mut db)?
-            if ran is .Err(e) { fail e }
+            }?
         }
         Database.close(move db)
         if part1 is .Err(e) { fail e }
@@ -111,8 +105,7 @@ test "EXCLUSIVE WAL: fd_ready admits descriptor-pinned EXCLUSIVE WAL and rejects
         assert wr_text(mut db2, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
         assert exclusive_wal(db2.session.pager) && db2.session.pager.files.main is .Some &&
             db2.session.pager.files.shm is .Some && db2.session.pager.files.wal is .None
-        let st2 = db2.prepare("INSERT INTO t VALUES(?1, ?2)")?
-        let ran2 = try {
+        with_prepared(mut db2, "INSERT INTO t VALUES(?1, ?2)") { mut st2, mut db2 =>
             let _ = db2.exec("BEGIN")?
             if !(exclusive_wal(db2.session.pager) && db2.session.pager.phase is .Editing &&
                 db2.session.pager.files.main is .Some && db2.session.pager.files.shm is .Some &&
@@ -130,9 +123,7 @@ test "EXCLUSIVE WAL: fd_ready admits descriptor-pinned EXCLUSIVE WAL and rejects
             st2.bind(2, .Int(50))?
             if !fd_try(mut st2, mut db2)? { fail Error.Corrupt }
             let _ = db2.exec("COMMIT")?
-        }
-        checked_finish(move st2, mut db2)?
-        if ran2 is .Err(e) { fail e }
+        }?
         assert wr_int(mut db2, "SELECT COUNT(*) FROM t")? == 4
         assert wr_text(mut db2, "PRAGMA integrity_check", "ok")?
     }? }
@@ -191,10 +182,8 @@ test "EXCLUSIVE WAL: parked concurrent reader stays intact across frame-recyclin
         let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, v INT)")?
         w8x_insert_rows(mut db, 1, 300)?
         let _ = db.exec("INSERT INTO u VALUES(1, 1)")?
-        let sel = db.prepare("SELECT id, v FROM t ORDER BY id")?
-        let outer = try {
-            let ins = db.prepare("INSERT INTO u VALUES(?1, ?2)")?
-            let ran = try {
+        with_prepared(mut db, "SELECT id, v FROM t ORDER BY id") { mut sel, mut db =>
+            with_prepared(mut db, "INSERT INTO u VALUES(?1, ?2)") { mut ins, mut db =>
                 let seen = 0i64
                 let next_u = 2i64
                 let prev_id = 0i64
@@ -215,20 +204,15 @@ test "EXCLUSIVE WAL: parked concurrent reader stays intact across frame-recyclin
                     }
                 }
                 if seen != 300 || next_u != 1202 { fail Error.Corrupt }
-            }
-            checked_finish(move ins, mut db)?
-            if ran is .Err(e) { fail e }
-        }
-        checked_finish(move sel, mut db)?
-        if outer is .Err(e) { fail e }
+            }?
+        }?
         assert db.session.pager.pool.frames.len() <= 128
         assert wr_int(mut db, "SELECT COUNT(*) FROM u")? == 1201
 
         // Same-table mutation while a reader stays parked on t (delete, update, and split-triggering inserts).
-        let same = db.prepare("SELECT id, v FROM t WHERE id <= 300 ORDER BY id")?
-        let same_outer = try {
-            let ins_t = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
-            let same_ran = try {
+        with_prepared(mut db,
+            "SELECT id, v FROM t WHERE id <= 300 ORDER BY id") { mut same, mut db =>
+            with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut ins_t, mut db =>
                 if same.step(mut db)? != .Row { fail Error.Corrupt }
                 let .Int(first_id) = same.column(0)? else { fail Error.Corrupt }
                 if first_id != 1 { fail Error.Corrupt }
@@ -258,12 +242,8 @@ test "EXCLUSIVE WAL: parked concurrent reader stays intact across frame-recyclin
                     count += 1
                 }
                 if !saw3 || count != 299 { fail Error.Corrupt }
-            }
-            checked_finish(move ins_t, mut db)?
-            if same_ran is .Err(e) { fail e }
-        }
-        checked_finish(move same, mut db)?
-        if same_outer is .Err(e) { fail e }
+            }?
+        }?
         assert db.session.pager.pool.frames.len() <= 128
         assert wr_int(mut db, "SELECT COUNT(*) FROM t")? == 699
         assert wr_text(mut db, "PRAGMA integrity_check", "ok")?
@@ -482,5 +462,190 @@ test "EXCLUSIVE WAL: try_step_fast_dml returns Done when -wal is pinned and Skip
         defer Database.close(move chk)
         assert wr_int(mut chk, "SELECT COUNT(*) FROM t")? == 4
         assert wr_text(mut chk, "PRAGMA integrity_check", "ok")?
+    }? }
+}
+
+test "WAL autocommit carries committed tip ticket, steals clean frame in place, and rolls back cleanly" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { SystemEnvFs } { std.test.with_temp_dir("bsq-w8x-tip") { dir =>
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0")?
+        assert wr_text(mut db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive")?
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT CHECK(v >= 0))")?
+
+        let slots: Vec<u32> = []
+        let frames: Vec<u32> = []
+        let first_tip: Option<Ticket> = .None
+        with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut st, mut db =>
+            for i in 1i64..=4i64 {
+                st.bind(1, .Int(i))?
+                st.bind(2, .Int(i * 10))?
+                w8x_step_done(mut st, mut db)?
+                assert db.session.draining.len() == 0
+                assert db.session.work.key_buf.bytes.len() == 0
+                assert db.session.work.val_buf.bytes.len() == 0
+                assert db.session.pager.pool.private_count == 0
+                let .Some(m) = db.session.insert.mark else { fail Error.Corrupt }
+                let .Some(tk) = m.edge.ticket else { fail Error.Corrupt }
+                assert tk.tag.page == m.edge.page
+                let .Wal(log) = db.session.pager.snap.base else { fail Error.Corrupt }
+                let .Wal(_, wf) = tk.tag.version else { fail Error.Corrupt }
+                assert wf.raw == log.committed.frames
+                assert committed_tip_version(db.session.pager, tk.tag.version, m.edge.page.raw.to_u64())
+                if i == 1 { first_tip = .Some(tk) }
+                slots.push(tk.slot.raw)
+                frames.push(wf.raw)
+            }
+            // Consecutive 1-page WAL autocommits retag the same clean slot in place.
+            assert slots[1] == slots[0]
+            assert slots[2] == slots[1]
+            assert slots[3] == slots[2]
+            assert frames[3] > frames[0]
+
+            // Duplicate PK and CHECK failures roll back cleanly and preserve counters.
+            let total_before = db.total_changes()
+            st.bind(1, .Int(4))?
+            st.bind(2, .Int(99))?
+            let dup = try st.step(mut db)
+            match (try st.reset(mut db)) { .Ok(_) | .Err(.Constraint) => (), .Err(e) => fail e }
+            assert dup is .Err(.Constraint)
+            assert db.session.draining.len() == 0
+            assert db.changes() == 0
+            assert db.total_changes() == total_before
+            assert db.last_insert_rowid() == 4
+            assert db.session.pager.pool.private_count == 0
+
+            st.bind(1, .Int(5))?
+            st.bind(2, .Int(-1))?
+            let bad = try st.step(mut db)
+            match (try st.reset(mut db)) { .Ok(_) | .Err(.Constraint) => (), .Err(e) => fail e }
+            assert bad is .Err(.Constraint)
+            assert db.session.draining.len() == 0
+            assert db.changes() == 0
+            assert db.total_changes() == total_before
+            assert db.last_insert_rowid() == 4
+            assert db.session.pager.pool.private_count == 0
+        }?
+
+        // An older WAL frame is never accepted as the committed tip.
+        let .Some(stale_tk) = first_tip else { fail Error.Corrupt }
+        assert !committed_tip_version(db.session.pager, stale_tk.tag.version, stale_tk.tag.page.raw.to_u64())
+
+        // Stealing the live tip in place and aborting faults the untouched page back from WAL.
+        let leaf = stale_tk.tag.page
+        let live_tk = fetch(mut db.session.pager, leaf, .Current, .Seek)?
+        assert committed_tip_version(db.session.pager, live_tk.tag.version, leaf.raw.to_u64())
+        begin(mut db.session.pager, .Auto)?
+        let perm = permit_page(db.session.pager, leaf, .Existing)?
+        let wt = writable_known_mode(mut db.session.pager, move perm, live_tk, .StealChanged)?
+        let wt_slot = wt.frame.slot
+        let wt_ver = wt.version
+        patch_page(mut db.session.pager, move wt, .Fill(0, 8, 0xff))?
+        assert wt_slot == live_tk.slot
+        assert stale_ticket(db.session.pager, live_tk)
+        let node = get_version(mut db.session.pager.work, wt_ver)?
+        assert node.stolen_base
+        abort(mut db.session.pager)?
+        assert db.session.pager.pool.private_count == 0
+        assert resident(db.session.pager.pool, live_tk.tag) is .None
+        assert wr_int(mut db, "SELECT COUNT(*) FROM t")? == 4
+        assert wr_int(mut db, "SELECT SUM(v) FROM t")? == 100
+        assert wr_text(mut db, "PRAGMA integrity_check", "ok")?
+
+        // A still-resident older .Wal ticket (live incarnation and content) must
+        // be rejected by committed_tip_version and fall back to the current
+        // committed page without stealing the older frame, for both .Copy and .StealChanged.
+        let cur_tk = fetch(mut db.session.pager, leaf, .Current, .Seek)?
+        let cur_bytes = page_view(db.session.pager, cur_tk)?.to_vec()
+        let old_tk = fill_single(mut db.session.pager, stale_tk.tag, .Seek)?
+        assert !stale_ticket(db.session.pager, old_tk)
+        assert !committed_tip_version(db.session.pager, old_tk.tag.version, leaf.raw.to_u64())
+        assert !mu_bytes(page_view(db.session.pager, old_tk)?, cur_bytes.view_of())
+
+        begin(mut db.session.pager, .Auto)?
+        let perm2 = permit_page(db.session.pager, leaf, .Existing)?
+        let wt2 = writable_known(mut db.session.pager, move perm2, old_tk)?
+        let WriteTicket { frame: f2, version: _ } = move wt2
+        assert f2.tag.page == leaf
+        assert f2.tag.version is .Private
+        assert f2.slot != old_tk.slot
+        assert !stale_ticket(db.session.pager, old_tk)
+        assert mu_bytes(page_view(db.session.pager, f2)?, cur_bytes.view_of())
+        abort(mut db.session.pager)?
+
+        assert !stale_ticket(db.session.pager, old_tk)
+        begin(mut db.session.pager, .Auto)?
+        let perm3 = permit_page(db.session.pager, leaf, .Existing)?
+        let wt3 = writable_known_mode(mut db.session.pager, move perm3, old_tk, .StealChanged)?
+        let WriteTicket { frame: f3, version: _ } = move wt3
+        assert f3.tag.page == leaf
+        assert f3.tag.version is .Private
+        assert f3.slot != old_tk.slot
+        assert !stale_ticket(db.session.pager, old_tk)
+        assert mu_bytes(page_view(db.session.pager, f3)?, cur_bytes.view_of())
+        abort(mut db.session.pager)?
+
+        // A 2-page commit (leaf + page 1 header) writes page 1 last, so the
+        // leaf is not the WAL tip and the carried edge ticket is dropped.
+        let _ = db.exec("BEGIN")?
+        let _ = db.exec("PRAGMA user_version = 9")?
+        with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut st, mut db =>
+            st.bind(1, .Int(5))?
+            st.bind(2, .Int(50))?
+            w8x_step_done(mut st, mut db)?
+        }?
+        let .Some(m_pre) = db.session.insert.mark else { fail Error.Corrupt }
+        assert m_pre.edge.ticket is .Some
+        let _ = db.exec("COMMIT")?
+        let .Some(m2) = db.session.insert.mark else { fail Error.Corrupt }
+        assert m2.edge.ticket is .None
+        assert wr_int(mut db, "PRAGMA user_version")? == 9
+
+        // RETURNING still drains its row instead of taking the fast_auto Done path.
+        with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2) RETURNING v") { mut st, mut db =>
+            st.bind(1, .Int(6))?
+            st.bind(2, .Int(60))?
+            assert st.step(mut db)? == .Row
+            let .Int(ret_v) = st.column(0)? else { fail Error.Corrupt }
+            assert ret_v == 60
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+        }?
+
+        // Truncating checkpoint invalidates the current WAL tip ticket; the next
+        // autocommit inserts cleanly from a .Main-backed leaf and re-arms a .Wal tip.
+        let pre_trunc_tk = fetch(mut db.session.pager, leaf, .Current, .Seek)?
+        assert committed_tip_version(db.session.pager, pre_trunc_tk.tag.version, leaf.raw.to_u64())
+        let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert !committed_tip_version(db.session.pager, pre_trunc_tk.tag.version, leaf.raw.to_u64())
+        with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut st, mut db =>
+            st.bind(1, .Int(7))?
+            st.bind(2, .Int(70))?
+            w8x_step_done(mut st, mut db)?
+        }?
+        let .Some(m3) = db.session.insert.mark else { fail Error.Corrupt }
+        let .Some(tk3) = m3.edge.ticket else { fail Error.Corrupt }
+        assert tk3.tag.version is .Wal
+        assert wr_int(mut db, "SELECT COUNT(*) FROM t")? == 7
+        assert wr_int(mut db, "SELECT SUM(v) FROM t")? == 280
+        assert wr_text(mut db, "PRAGMA integrity_check", "ok")?
+
+        // In exclusive mode, wal_autocheckpoint=1 truncates during commit, so
+        // commit_session_after must not carry a stale .Wal tip ticket.
+        let _ = db.exec("PRAGMA wal_autocheckpoint=1")?
+        with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut st, mut db =>
+            st.bind(1, .Int(8))?
+            st.bind(2, .Int(80))?
+            w8x_step_done(mut st, mut db)?
+        }?
+        assert wal_pages(db.session.pager) == 0
+        assert !committed_tip_version(db.session.pager, tk3.tag.version, leaf.raw.to_u64())
+        let .Some(m4) = db.session.insert.mark else { fail Error.Corrupt }
+        assert m4.edge.ticket is .None
+        assert wr_int(mut db, "SELECT COUNT(*) FROM t")? == 8
+        assert wr_int(mut db, "SELECT SUM(v) FROM t")? == 360
+        assert wr_text(mut db, "PRAGMA integrity_check", "ok")?
     }? }
 }

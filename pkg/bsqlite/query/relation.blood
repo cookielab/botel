@@ -83,6 +83,7 @@ priv struct Scope {
     priv trust_check: TrustCheck = .Enforce,
     priv saw_untrusted: bool = false,
     priv trust_rejected: bool = false,
+    priv sql: SqlState = SqlState {},
     priv hash_key: std.crypto.SipKey,
 }
 
@@ -410,14 +411,24 @@ priv fn bind_result(mut q: Query, target: ExprId, kind: SubqueryKind, rel: Relat
     fail Error.Unsupported
 }
 
+/// Parse a subquery while keeping random `LIMIT`/`OFFSET` bounds deferred in
+/// `q.bounds` until the caller commits to executing it.
 priv fn parse_subquery(sub: Subquery, mut env: Scope) -> Query fails { Error } {
+    let saved_desc = env.describe_only
+    env.describe_only = true
+    defer { env.describe_only = saved_desc }
     if sub.values.len() > 0 {
         let c = parse_read(sub.sql, [], .Some(SlotSource { uses: sub.uses.view_of(), base: sub.base }))?
-        resolve_operands(mut c, sub.values.view_of())?
+        resolve_scoped_operands(mut c, sub.values.view_of(), mut env)?
         propagate_deferred_values(mut c, sub.values.view_of())
         return c
     }
     child_query(mut env, sub.sql, sub.base)?
+}
+
+priv fn sub_is_single_row(sub: Subquery) -> bool {
+    !(sub.kind is .Membership) || sub.row_pair == 1 ||
+        (sub.row_op != 0 && (sub.row_pair == 2 || (sub.row_pair == 0 && sub.row_count >= 2)))
 }
 
 /// Uncorrelated SELECTs are independently bound. An unresolved outer name
@@ -794,13 +805,14 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         let saved_lits_d: u64 = q.lits.len()
         let saved_sites_d: u64 = q.sites.len()
         let saved_probe_d: ExprNode = q.exprs[probe.raw]
-        let saved_child_d: Option<Query> = if !in_empty_in && references_outer(q, child) { .Some(child.clone()) } else { .None }
+        let has_rand_bounds: bool = child.bounds.len() > 0 && limit_plan_has_random(child.bounds[0])
+        let saved_child_d: Option<Query> = if !in_empty_in && !has_rand_bounds && references_outer(q, child) { .Some(child.clone()) } else { .None }
         // Derived columns and CTEs can change affinity across rows. The
         // scalar grouping shortcut requires identical comparison classes.
         let derived_parent = for src in q.sources {
             if src.sql.len != 0 || (!src.in_main && lookup_cte(env, src.name) is .Some) { break true }
         } else { false }
-        let lifted: Option<Correlation> = if in_empty_in || (row_context && env.outer is .Some) ||
+        let lifted: Option<Correlation> = if in_empty_in || has_rand_bounds || (row_context && env.outer is .Some) ||
             (can_per_row_base && (derived_parent || child.subqueries.len() != 0) && kind is .ScalarValue) ||
             (can_per_row_base && env.outer is .None && !(kind is .Membership) && (row_context || q.agg_args.is_empty()) &&
                 seeks_beat_scan(mut p, s, q, child, env)? && (row_context || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))) { .None } else { decorrelate(mut p, mut q, probe, kind, s, mut env, depth, mut child) }
@@ -840,12 +852,13 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         let child_has_tvf: bool = for cs in child.sources { if !(cs.tvf_kind is .None) { break true } } else { false }
         let skip_tvf_lift: bool = can_per_row_shape && child.sources.len() == 1 && !(child.sources[0].tvf_kind is .None)
         let route_truth_per_row: bool = can_per_row_shape && (skip_tvf_lift || child_has_tvf)
-        let outer: bool = lifted is .None && !in_empty_in && !skip_tvf_lift && lift_projection(mut p, mut q, probe, mut child, s, mut env, depth)?
+        let skip_lift: bool = skip_tvf_lift || (can_per_row_shape && has_rand_bounds)
+        let outer: bool = lifted is .None && !in_empty_in && !skip_lift && lift_projection(mut p, mut q, probe, mut child, s, mut env, depth)?
         let outer_truth: bool = !in_empty_in && child_has_outer_truth_ref(q, probe, child, s, mut env)?
         if outer_truth && !route_truth_per_row { fail Error.Unsupported }
         let has_outer_ref: bool = lifted is .None && !outer && references_outer(q, child)
         let outer_ref_safe: bool = has_outer_ref && !child_has_bad_ref(q, child, s, env)
-        if lifted is .None && !(kind is .Membership) { clamp_single_row(mut child) }
+        if lifted is .None && !has_rand_bounds && !(kind is .Membership) { clamp_single_row(mut child) }
         let outer_charge: u64 = 0
         defer { env.retained -= outer_charge }
         let trig_covers: bool = if has_outer_ref {
@@ -898,6 +911,21 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 (is_plain_sub && (sub_in_row_test(q, target) || sub_in_tvf_arg(q, target) || q.defer_key_err)) ||
                 (!is_plain_sub && sub_in_tvf_arg(q, target))
             )
+        if has_rand_bounds && !skip_exec && allow_per_row && !has_outer_ref &&
+            !env.describe_only && !(env.pass is .Describe) {
+            if spec_work_exhausted(env) { fail Error.ResourceLimit }
+            let guard = enter_spec_describe(mut env)
+            env.used_outer = false
+            env.min_non_trig_depth = std.u32.MAX
+            let pres = try { run_subquery_with_outer(mut p, q.subqueries[i], s, mut env, depth)? }
+            let p_used_nt = env.used_outer && env.min_non_trig_depth != std.u32.MAX
+            leave_spec_describe(mut env, move guard)
+            if (pres is .Err(Error.NotFound)) ||
+                (pres is .Ok && p_used_nt && outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth)) {
+                defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
+                continue
+            }
+        }
         let after_with: bool = q.subqueries[i].after_with
         let had_ctes: bool = child.ctes.len() > 0
         let saved_desc: bool = env.describe_only
@@ -927,7 +955,17 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         env.min_outer_depth = std.u32.MAX
         let rel: Relation = relation()
         let sink = Output.memory()
-        let run_res = try { run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth, exists_only, key_proj }, mut rel, mut sink)? }
+        let run_res = try {
+            if has_rand_bounds {
+                eval_scoped_bounds(mut child, q.subqueries[i].values.view_of(), mut env)?
+                if outer && kind is .Membership &&
+                    (child.limit is .Some || child.offset != 0 || child.bad_limit_zero || child.bad_limit is .Some) {
+                    fail Error.Unsupported
+                }
+                if sub_is_single_row(q.subqueries[i]) { clamp_single_row(mut child) }
+            }
+            run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth, exists_only, key_proj }, mut rel, mut sink)?
+        }
         let run_used_outer = child.uses_outer || env.used_outer
         let run_min_nt = std.num.min(child.min_non_trig_depth, env.min_non_trig_depth)
         let run_min_d = std.num.min(child.min_outer_depth, env.min_outer_depth)
@@ -1175,7 +1213,7 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
     if src.sql.len > 0 {
         let child: Query = if src.values.len() > 0 {
             let c = parse_read(src.sql, [], .Some(SlotSource { uses: src.uses.view_of(), base: src.base }))?
-            resolve_operands(mut c, src.values.view_of())?
+            resolve_scoped_operands(mut c, src.values.view_of(), mut env)?
             propagate_deferred_values(mut c, src.values.view_of())
             c
         } else { child_query(mut env, src.sql, src.base)? }
@@ -1263,7 +1301,7 @@ priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_id
         rel.retained = 144
         return (store_table(mut env, move rel)?, false)
     }
-    if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
+    if is_schema_table(src.name) {
         let child: Query = raw_source(src.name, true)
         let rel: Relation = child_result(mut p, s, mut env, depth, move child, .Absent)?
         rel.cols[0].visibility = .Rowid

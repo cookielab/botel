@@ -2,7 +2,7 @@
 namespace bsqlite
 
 priv fn j_value_node(mut doc: JDoc, v: Val, buf: Buf, inf_spell: JInfSpell) -> u64 fails { Error } {
-    if v is .JsonText {
+    if is_json_text(v) {
         let src: Vec<u8> = j_arg_owned(v, buf)
         let sub: JDoc = j_parse(src.view_of())?
         return j_clone_node(mut doc, sub, sub.root)?
@@ -775,7 +775,7 @@ priv fn eval_json_arrow(q: Query, row: RowView, op: u8, a: Val, b: Val, mut tmp:
 priv fn append_json_value(x: Val, buf: Buf, mut out: std.bytes.Bytes) fails { Error } {
     if x is .Null { out.push_str("null") }
     else if class_rank(x) == 3 { fail Error.Sql { at: 0 } }
-    else if x is .JsonText { out.push_bytes(val_bytes(x, buf)) }
+    else if is_json_text(x) { out.push_bytes(val_bytes(x, buf)) }
     else if x is .Int(i) { out.push_i64(i) }
     else if x is .Real(r) {
         if std.f64.is_nan(r) { out.push_str("null") } else { fmt_real_literal(r, mut out) }

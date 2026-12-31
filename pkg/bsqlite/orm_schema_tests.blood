@@ -12,7 +12,7 @@ priv fn with_prepared(
     body: (mut Statement, mut Database) -> () fails E,
 ) needs { std.sys.Fs } fails { Error, E } {
     let st = db.prepare(sql)?
-    defer test_close_statement(move st, mut db)
+    defer checked_finish(move st, mut db)?
     body(mut st, mut db)?
 }
 

@@ -292,7 +292,7 @@ priv fn fb_hint16_after_remove(mut hints: [u16], usable: u64, fp: FreePlan) {
 /// Caller precondition: every nonzero entry in `hints` (when `hints.len == 16`)
 /// is the exact offset of a live freeblock in `page`'s validated chain.
 /// Writes the bracketing predecessor offset (> `low + 1`) to `out_link` (else `0`).
-@overflow(wrap)
+@inline(always) @overflow(wrap)
 priv fn slab_check_remove_known(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Node,
                            slot: u32, begin: u64, stored: u64, kf: u32, hints: [u16],
                            mut out_link: u32) -> Option<FreePlan> fails { Error } {
@@ -1025,23 +1025,32 @@ priv fn slab_append_leaf(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u6
 }
 
 /// Insert one cell into an unfragmented gap at `at`, shifting the directory tail.
-@overflow(wrap)
-priv fn slab_insert_gap(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
-                   at: u64, width: u64, count: u64, slot: u64, cell_len: u64, src: CellSrc, data: [u8]) fails { Error } {
-    if usable > MAX_PAGE_SIZE || low > usable || width > usable - low || count >= 0xffff || slot > count ||
-       data.len == 0 || data.len > usable || base > b.len() || usable > b.len() - base || cell_len != cell_src_len(src, data) {
+/// Caller guarantees `cell_len == cell_src_len(src, data)` and `nbyte == max(4, cell_len)`.
+@inline(always) @overflow(wrap)
+priv fn slab_insert_gap_sized(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
+                              at: u64, width: u64, count: u64, slot: u64, cell_len: u64, nbyte: u64,
+                              src: CellSrc, data: [u8]) fails { Error } {
+    if usable > MAX_PAGE_SIZE || low > usable || width < 8 || width > usable - low || count >= 0xffff || slot > count ||
+       data.len == 0 || data.len > usable || base > b.len() || usable > b.len() - base {
         fail Error.Corrupt
     }
-    let nbyte = std.num.max(4u64, cell_len)
     let gap = low + width + (count << 1)
-    if nbyte > usable || at > usable - nbyte || gap + 2 > at { fail Error.Corrupt }
+    if nbyte < 4 || cell_len > nbyte || nbyte > usable || at > usable - nbyte || gap + 2 > at { fail Error.Corrupt }
     let ptr = low + width + (slot << 1)
     if slot < count { b.copy_within(base + ptr + 2, base + ptr, (count - slot) << 1) }
     let dst = b.slice_mut(base, base + usable)
     slab_write_cell_slice(mut dst, at, src, data, cell_len)
     std.bytes.store_u16_be_slice(mut dst, ptr, at.to_u16())
-    std.bytes.store_u16_be_slice(mut dst, low + 3u64, (count + 1u64).to_u16())
-    std.bytes.store_u16_be_slice(mut dst, low + 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+    // `nbyte >= 4` and `at <= usable - nbyte <= MAX_PAGE_SIZE - 4`, so `at` fits in `u16` and is never 65536.
+    std.bytes.store_u32_be_slice(mut dst, low + 3u64, (((count + 1u64) << 16) | at).to_u32())
+}
+
+/// Insert one cell into an unfragmented gap at `at`, shifting the directory tail.
+@overflow(wrap)
+priv fn slab_insert_gap(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
+                   at: u64, width: u64, count: u64, slot: u64, cell_len: u64, src: CellSrc, data: [u8]) fails { Error } {
+    if data.len > usable || cell_len != cell_src_len(src, data) { fail Error.Corrupt }
+    slab_insert_gap_sized(mut b, base, low, usable, at, width, count, slot, cell_len, std.num.max(4u64, cell_len), src, data)?
 }
 
 @inline(always) @overflow(wrap)

@@ -440,14 +440,14 @@ priv fn tr_record_slot(bytes: [u8], id_raw: u32, lock_pg: u32, first: u64, conte
         if probe.terms == 1 {
             let rt0 = probe.r_types[0]
             let flags = sflag | ((probe.desc_mask & 1) << 1)
-            if probe.colls[0] == 0 && kp_is_text(rt0) {
+            if probe.colls[0] == 0 && serial_is_text(rt0) {
                 let ro0 = probe.r_offs[0].to_u64()
                 let rw0 = (rt0 - 13) >> 1
                 if kp_slot_text1(bytes, id_raw, lock_pg, first, content, count, kind, max_local,
                     right[ro0..ro0 + rw0], flags, mut lo, mut hi, mut eq_slot) {
                     return true
                 }
-            } else if kp_is_int(rt0) {
+            } else if serial_is_int(rt0) {
                 if kp_slot_int1(bytes, id_raw, lock_pg, first, content, count, kind, max_local,
                     probe.r_ints[0], flags, mut lo, mut hi, mut eq_slot) {
                     return true
@@ -457,14 +457,14 @@ priv fn tr_record_slot(bytes: [u8], id_raw: u32, lock_pg: u32, first: u64, conte
             let rt0 = probe.r_types[0]
             let rt1 = probe.r_types[1]
             let flags = sflag | ((probe.desc_mask & 3) << 1)
-            if probe.colls[0] == 0 && kp_is_text(rt0) && kp_is_int(rt1) {
+            if probe.colls[0] == 0 && serial_is_text(rt0) && serial_is_int(rt1) {
                 let ro0 = probe.r_offs[0].to_u64()
                 let rw0 = (rt0 - 13) >> 1
                 if kp_slot_text_int2(bytes, id_raw, lock_pg, first, content, count, kind, max_local,
                     right[ro0..ro0 + rw0], probe.r_ints[1], flags, mut lo, mut hi, mut eq_slot) {
                     return true
                 }
-            } else if kp_is_int(rt0) && kp_is_int(rt1) {
+            } else if serial_is_int(rt0) && serial_is_int(rt1) {
                 if kp_slot_int_int2(bytes, id_raw, lock_pg, first, content, count, kind, max_local,
                     probe.r_ints[0], probe.r_ints[1], flags, mut lo, mut hi, mut eq_slot) {
                     return true

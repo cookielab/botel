@@ -179,15 +179,18 @@ priv fn check_slot_ge_shape(keys: [i64]) fails { Error } {
         let key = keys[index]
         assert tr_leaf_slot_ge(leaf.view_of(), 8, leaf_content, count, key) == index.to_u32()
         assert tr_branch_slot_ge(branch.view_of(), 12, branch_content, count, key) == index.to_u32()
+        assert tr_rt_search(keys, key) == index.to_u32()
         if key > std.i64.MIN {
             let before = if index > 0 && keys[index - 1] == key - 1 { index - 1 } else { index }
             assert tr_leaf_slot_ge(leaf.view_of(), 8, leaf_content, count, key - 1) == before.to_u32()
             assert tr_branch_slot_ge(branch.view_of(), 12, branch_content, count, key - 1) == before.to_u32()
+            assert tr_rt_search(keys, key - 1) == before.to_u32()
         }
         if key < std.i64.MAX {
             let after = (index + 1).to_u32()
             assert tr_leaf_slot_ge(leaf.view_of(), 8, leaf_content, count, key + 1) == after
             assert tr_branch_slot_ge(branch.view_of(), 12, branch_content, count, key + 1) == after
+            assert tr_rt_search(keys, key + 1) == after
         }
     }
 }

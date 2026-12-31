@@ -272,9 +272,9 @@ priv fn ensure_fresh_session(mut s: Session) needs { std.sys.Fs } fails { Error 
 /// `ensure_fresh_session`, sampling the index through `maps` when it is a live
 /// view of it. A read under the live pin looks up no names (see check_lease);
 /// a held write lock already proved them when it was taken.
-@inline
+@inline(always)
 priv fn session_has_active(s: Session) -> bool {
-    s.active_readers != 0 || s.active_writer != 0
+    (s.active_readers.to_u64() | s.active_writer) != 0
 }
 
 @inline
@@ -496,8 +496,14 @@ priv fn finish_rules_with_key(mut state: RuleState, hash_key: std.crypto.SipKey)
     if state.foreign_keys { state.log = constraint_log_with_key(hash_key) }
 }
 
+@inline(always)
 priv fn check_session(mut s: Session, when: CheckTime) needs { std.sys.Fs } fails { Error } {
     if !s.rules.foreign_keys || s.rules.log.live.len() == 0 || (when == .Statement && s.rules.defer_all) { return }
+    check_session_slow(mut s, when)?
+}
+
+@cold
+priv fn check_session_slow(mut s: Session, when: CheckTime) needs { std.sys.Fs } fails { Error } {
     fresh_catalog(mut s)?
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
     check_debt(mut s.pager, cat, s.rules.log, when)?
@@ -506,11 +512,13 @@ priv fn check_session(mut s: Session, when: CheckTime) needs { std.sys.Fs } fail
 @derive(Copy)
 priv struct RestampMark { priv epoch: Epoch, priv cookie: u32, priv current: bool }
 
+/// Every post-open write to `p.snap.head` ticks `p.snap.id`, so storing
+/// `extent` instead of the full `Head` keeps `same_snap` exact.
 priv struct SnapMark {
     priv lease: Epoch,
     priv snap: Epoch,
     priv main: Epoch,
-    priv head: Head,
+    priv extent: Extent,
     priv wal: Option<Published>,
     priv successors: u64,
 }
@@ -521,7 +529,7 @@ priv fn mark_snap(p: Pager) -> SnapMark {
         lease: p.lease.id,
         snap: p.snap.id,
         main: p.snap.main_epoch,
-        head: p.snap.head,
+        extent: p.snap.head.extent,
         wal: p.wal_token,
         successors: p.observed.successors,
     }
@@ -533,7 +541,7 @@ priv fn same_snap(p: Pager, before: SnapMark) -> bool {
         p.lease.id == before.lease &&
         p.snap.id == before.snap &&
         p.snap.main_epoch == before.main &&
-        p.snap.head == before.head &&
+        p.snap.head.extent == before.extent &&
         p.wal_token == before.wal &&
         p.observed.successors == before.successors
 }
@@ -615,6 +623,7 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
     let mark = mark_restamp(s)
     let before_mutation = s.pager.mutation
     let before = mark_snap(s.pager)
+    let before_pages = extent_pages(s.pager.snap.head)
     let before_main_base = s.pager.snap.base is .Main
     // This includes an automatic checkpoint failing after the successor
     // was installed but before the SQL evidence was adopted.
@@ -625,12 +634,12 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
     let committed_ok = false
     match seal(mut s.pager)? {
         .Some(batch) => {
-            let same_from = batch.from == before.head
-            let expected_to = batch.to
+            let same_from = batch.from == before.extent
+            let to_pages = extent_pages(batch.to)
             let cfg = s.settings
             // Defer auto-checkpoint while a sibling reader is active so its WAL read-mark stays pinned.
             if s.active_readers != 0 { cfg.threshold = 0 }
-            try { publish_after(mut s.pager, move batch, cfg, proof)? } catch { e => {
+            let same_to = try { publish_after(mut s.pager, move batch, cfg, proof)? } catch { e => {
                 if !in_transaction(s.pager) {
                     // publish() installed the committed snapshot before a
                     // post-commit checkpoint failed. Drop the pre-commit facts
@@ -648,7 +657,7 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
                 _ => false,
             }
             let keep_private_main = s.pager.lease.scope is .PrivateVolume && before_main_base &&
-                extent_pages(expected_to) >= extent_pages(before.head)
+                to_pages >= before_pages
             let base_ok = match s.pager.snap.base {
                 .Main => (s.pager.snap.main_epoch != before.main || keep_private_main) && s.pager.wal_token == before.wal,
                 .Wal => !(s.pager.lease.access is .SharedWriter) || (s.pager.wal_token is .Some && s.pager.wal_token != before.wal),
@@ -658,7 +667,7 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
                 s.pager.phase is .Snapshot &&
                 s.pager.lease.id == before.lease &&
                 s.pager.snap.id != before.snap &&
-                s.pager.snap.head == expected_to &&
+                same_to &&
                 s.pager.observed.successors == before.successors + 1
         }
         .None => {
@@ -686,13 +695,26 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
             if m.epoch.raw == mark.epoch.raw && m.snapshot.raw == before.snap.raw &&
                 m.levels == 1 && m.edge.initial == m.edge.count &&
                 m.edge.revision.raw == before_mutation.raw {
+                let carried: Option<Ticket> = match m.edge.ticket {
+                    .Some(old_t) => {
+                        let sidx = old_t.slot.raw.to_u64()
+                        if sidx < s.pager.pool.frames.len() && s.pager.pool.frames[sidx] is .Some(f) &&
+                            f.tag.page.raw == m.edge.page.raw &&
+                            committed_tip_version(s.pager, f.tag.version, m.edge.page.raw.to_u64()) {
+                            .Some(ticket_for(old_t.slot, f))
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                }
                 let next_edge = RightEdge {
                     page: m.edge.page,
                     initial: m.edge.count,
                     count: m.edge.count,
                     last: m.edge.last,
                     revision: s.pager.mutation,
-                    ticket: .None,
+                    ticket: carried,
                 }
                 s.insert.mark = .Some(EdgeMark {
                     table: m.table,
@@ -726,16 +748,18 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
 }
 
 priv fn ss_restamp(mut s: Session, from: Epoch, to: Epoch) {
-    let held = move s.catalog
-    s.catalog = .None
-    match move held {
-        .Some(c) => {
+    if s.catalog is .Some {
+        if std.mem.replace(mut s.catalog, .None) is .Some(c) {
             c.epoch = to
             s.catalog = .Some(move c)
         }
-        .None => (),
     }
-    for entry in mut s.programs.entries {
+    if s.programs.entries.len() != 0 { ss_restamp_programs(mut s.programs, from, to) }
+}
+
+@inline(never)
+priv fn ss_restamp_programs(mut programs: Programs, from: Epoch, to: Epoch) {
+    for entry in mut programs.entries {
         if entry is .None { continue }
         let slot = std.mem.replace(mut entry, .None)
         if slot is .Some(prog) {
@@ -743,7 +767,7 @@ priv fn ss_restamp(mut s: Session, from: Epoch, to: Epoch) {
                 prog.epoch = to
                 entry = .Some(move prog)
             } else {
-                s.programs.retained -= std.num.min(s.programs.retained, ss_program_bytes(prog))
+                programs.retained -= std.num.min(programs.retained, ss_program_bytes(prog))
             }
         }
     }
@@ -757,6 +781,7 @@ priv fn close_session_with(move s: Session, mode: WalClose) needs { std.sys.Fs }
     let Session { pager, .. } = move s
     if in_transaction(pager) && !(pager.phase is .Poisoned) { let _ = try abort(mut pager) }
     if mode is .Checkpoint { wal_close(mut pager) }
+    close_pager_rng(mut pager)
     Pager.close(move pager)
 }
 

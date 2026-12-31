@@ -3,5 +3,5 @@ Package {
     name: "bsqlitecli"
     src: "."
     entry: "bsqlitecli.main"
-    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }]
 }
