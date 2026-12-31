@@ -357,7 +357,7 @@ priv fn advice(tool: Tool) -> str {
     }
 }
 
-/// Writes what `tools/list` says about one parameter.
+/// Writes the schema of one parameter.
 priv fn write_param(mut w: std.json.Writer, param: Param) {
     w.field_object(param.name) { mut w =>
         match param.kind {
@@ -376,27 +376,16 @@ priv fn write_param(mut w: std.json.Writer, param: Param) {
     }
 }
 
-/// The answer to `tools/list`.
-priv fn list_tools() -> str {
+/// What `tools/list` says about `tool`.
+priv fn describe(tool: Tool) -> mcp.Tool fails { mcp.Error } {
     let w = std.json.Writer.new()
     w.object { mut w =>
-        w.field_array("tools") { mut w =>
-            for tool in tools() {
-                w.object { mut w =>
-                    w.field_str("name", tool.name)
-                    w.field_str("description", tool.about)
-                    w.field_object("inputSchema") { mut w =>
-                        w.field_str("type", "object")
-                        w.field_object("properties") { mut w => for param in tool.params { write_param(mut w, param) } }
-                        w.field("required", [param.name.clone() for param in tool.params if param.is_required])
-                        w.field_bool("additionalProperties", false)
-                    }
-                    w.field_object("annotations") { mut w => w.field_bool("readOnlyHint", true) }
-                }
-            }
-        }
+        w.field_str("type", "object")
+        w.field_object("properties") { mut w => for param in tool.params { write_param(mut w, param) } }
+        w.field("required", [param.name.clone() for param in tool.params if param.is_required])
+        w.field_bool("additionalProperties", false)
     }
-    w.finish()
+    mcp.Tool.new(tool.name.clone(), tool.about.clone(), mcp.Schema.parse(w.finish())?).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) })
 }
 
 /// An argument that a tool cannot use.

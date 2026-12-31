@@ -1,18 +1,12 @@
-/// The Model Context Protocol on stdin and stdout: https://modelcontextprotocol.io/specification/2025-11-25
+/// The tools of Botel over stdin and stdout. The package `mcp` speaks the protocol.
 namespace botel.mcp
-
-/// The revisions that this server speaks. The newest is for clients that ask for another one.
-priv const REVISIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
 /// Longer than the server lets a query run.
 priv const PATIENCE_MS: u64 = 10_000
 
-/// The most bytes of results in one message. The official TypeScript client closes the connection at 10 MiB, and counts
-/// what surrounds them and the beginning of the next message too.
-priv const MAX_RESULTS: u64 = 9 * 1024 * 1024
-
-/// The most requests in one message. They share `MAX_RESULTS`, and an error or a list of tools must fit into each part.
-priv const MAX_BATCH: u64 = 100
+/// The most bytes in the result of a tool. The official TypeScript client closes the connection at 10 MiB, and counts what
+/// surrounds the result and the beginning of the next message too.
+priv const MAX_RESULT: u64 = 9 * 1024 * 1024
 
 @derive(std.Json)
 priv struct Failure {
@@ -30,18 +24,6 @@ priv struct Offline {
     error: str,
 }
 
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct Handshake {
-    protocol_version: str,
-}
-
-@derive(std.Json)
-priv struct Call {
-    name: str,
-    @std.Json(raw: true) arguments: str = "{}",
-}
-
 priv struct CallFailed {
     message: str,
 }
@@ -52,172 +34,121 @@ priv struct TooLarge {
     size: u64,
 }
 
-/// The result of a tool: `json`, an object, as text and as data. Only as text if both need more than `limit` bytes, or if
-/// `jsonrpc` would refuse the data, for example because a prompt in it is nested too deep.
-priv fn tool_result(json: str, is_error: bool, limit: u64) -> str fails { TooLarge } {
-    // Each message is one line. In valid JSON a line break is only space between two tokens.
-    let line = json.replace("\r", " ").replace("\n", " ")
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+/// The result of a tool: `json`, an object, as text and as data. Only as text if both need more than `MAX_RESULT` bytes, or
+/// if `mcp` refuses the data, for example because a prompt in it is nested too deep.
+priv fn tool_result(json: str, is_error: bool) -> mcp.JsonObject fails { TooLarge, mcp.Error } {
     // Quotes and backslashes take twice as many bytes in the text.
-    std.json.push_str(mut out, line)
-    out.push_str("}],\"isError\":$is_error")
-    let end = out.len()
-    if end + 1 > limit { fail TooLarge { size: end + 1 } }
-    let data = ",\"structuredContent\":"
-    if end + data.len() + line.len() + 1 <= limit {
-        out.push_str(data)
-        out.push_str(line)
-        out.push_str("}")
-        if (try jsonrpc.validate_json_value_bytes(out.view_of())).is_ok() { return std.bytes.Bytes.into_str(move out) ?? "" }
-        out.truncate(end)
-    }
-    out.push_str("}")
-    std.bytes.Bytes.into_str(move out) ?? ""
+    let text = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(json)}}],\"isError\":$is_error"
+    if text.len() + 1 > MAX_RESULT { fail TooLarge { size: text.len() + 1 } }
+    let data = ",\"structuredContent\":$json"
+    if text.len() + data.len() + 1 <= MAX_RESULT && (try mcp.JsonObject.parse("$text$data}")) is .Ok(result) { return result }
+    mcp.JsonObject.parse("$text}")?
 }
 
 priv fn megabytes(size: u64) -> str { "${size / 1_000_000}.${size / 100_000 % 10} MB" }
 
 /// What an agent can do about an answer of `size` bytes from `address`.
-priv fn too_large(tool: Tool, size: u64, limit: u64, address: str) -> CallFailed {
+priv fn too_large(tool: Tool, size: u64, address: str) -> CallFailed {
     CallFailed {
-        message: "the result has ${megabytes(size)}, and only ${megabytes(limit)} fit into the message. ${advice(tool)} To get all of it, save it to a file: curl -o answer.json '$address'",
+        message: "the result has ${megabytes(size)}, and only ${megabytes(MAX_RESULT)} fit into the message. ${advice(tool)} To get all of it, save it to a file: curl -o answer.json '$address'",
     }
 }
 
 /// The result of a tool that the server answers.
-priv fn ask(config: botel.Config, tool: Tool, arguments: str, limit: u64) -> str
+priv fn ask(config: botel.Config, tool: Tool, arguments: str) -> mcp.JsonObject
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
-    fails { CallFailed }
+    fails { CallFailed, mcp.Error }
 {
     try {
         let path = route(tool, arguments)?
         let address = "${find_server(config)?.url}$path"
         // The text of the result is never shorter than the answer.
-        let response = botel.get(address, PATIENCE_MS, limit) catch {
-            http.ClientError.Response { kind: .BodyTooLarge { seen, .. }, .. } => fail too_large(tool, seen, limit, address),
+        let response = botel.get(address, PATIENCE_MS, MAX_RESULT) catch {
+            http.ClientError.Response { kind: .BodyTooLarge { seen, .. }, .. } => fail too_large(tool, seen, address),
             error => fail CallFailed { message: "asking Botel failed: ${botel.why(error)}" },
         }
         let body = response.text() ?? ""
         if !response.is_ok() { fail CallFailed { message: "Botel returned HTTP ${response.status}: ${body.trim()}" } }
         if tool.name == GET_DOC { body = std.json.encode(Document { data: body }) }
         if !((std.json.Cursor.new(body).kind()?) is .Object) { fail CallFailed { message: "Botel's answer is not an object" } }
-        tool_result(body, false, limit) catch { TooLarge { size } => fail too_large(tool, size, limit, address) }
+        tool_result(body, false) catch {
+            TooLarge { size } => fail too_large(tool, size, address),
+            _ => ?,
+        }
     } catch {
         CallFailed { message } => fail CallFailed { message },
         BadArgument { message } => fail CallFailed { message },
         NotFound { message } => fail CallFailed { message },
         std.json.Bad { .. } => fail CallFailed { message: "Botel's answer is not JSON" },
+        _ => ?,
     }
 }
 
-/// Runs a tool, whose result has at most `limit` bytes. What goes wrong is a result too, so that the agent reads it.
-priv fn call_tool(config: botel.Config, params: str, limit: u64) -> str
+/// Runs a tool. What goes wrong is a result too, so that the agent reads it.
+priv fn call_tool(config: botel.Config, tool: Tool, arguments: str) -> mcp.JsonObject
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
-    fails { jsonrpc.RpcError, TooLarge }
+    fails { TooLarge, mcp.Error }
 {
-    let call = std.json.decode<Call>(params) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("expected the name of a tool") }
-    for tool in tools() {
-        if tool.name != call.name { continue }
-        if tool.name == STATUS {
-            return try {
-                let _ = route(tool, call.arguments)?
-                tool_result(std.json.encode(find_server(config)?), false, limit)?
-            } catch {
-                NotFound { message } => tool_result(std.json.encode(Offline { connected: false, error: message }), false, limit)?,
-                BadArgument { message } => tool_result(std.json.encode(Failure { error: message }), true, limit)?,
-                TooLarge { size } => fail TooLarge { size },
-            }
-        }
-        return ask(config, tool, call.arguments, limit) catch {
-            CallFailed { message } => tool_result(std.json.encode(Failure { error: message }), true, limit)?,
+    if tool.name == STATUS {
+        return try {
+            let _ = route(tool, arguments)?
+            tool_result(std.json.encode(find_server(config)?), false)?
+        } catch {
+            NotFound { message } => tool_result(std.json.encode(Offline { connected: false, error: message }), false)?,
+            BadArgument { message } => tool_result(std.json.encode(Failure { error: message }), true)?,
+            _ => ?,
         }
     }
-    fail jsonrpc.RpcError.invalid_params("unknown tool ${std.json.encode(call.name)}")
-}
-
-priv fn initialize(params: str) -> str {
-    let wanted = (try std.json.decode<Handshake>(params)).ok()
-    let revision = REVISIONS[0].clone()
-    for known in REVISIONS { if wanted is .Some(asked) && asked.protocol_version == known { revision = known.clone() } }
-    "{\"protocolVersion\":\"$revision\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"botel\",\"version\":\"${botel.server.VERSION}\"}}"
-}
-
-/// The response to a request, with a result of a tool of at most `limit` bytes, or `.None` for a notification. None of those changes anything here.
-priv fn respond(config: botel.Config, item: jsonrpc.IncomingItem, limit: u64) -> Option<jsonrpc.Response>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
-{
-    match item {
-        .Notification { .. } => .None,
-        .Invalid { id, error } => .Some(jsonrpc.Response { id: id.clone(), outcome: .Error { error: error.clone() } }),
-        .Request { request } => {
-            let params = request.params ?? "{}"
-            let outcome: jsonrpc.Outcome = try {
-                .Result {
-                    raw: match request.method {
-                        "initialize" => initialize(params),
-                        "ping" => "{}",
-                        "tools/list" => list_tools(),
-                        "tools/call" => call_tool(config, params, limit)?,
-                        method => fail jsonrpc.RpcError.method_not_found_name(method),
-                    },
-                }
-            } catch {
-                TooLarge { .. } => .Error { error: jsonrpc.RpcError.internal_error("the error is too large for the message") },
-                jsonrpc.RpcError { code, message, data } => .Error { error: jsonrpc.RpcError { code, message, data } },
-            }
-            .Some(jsonrpc.Response { id: request.id.clone(), outcome })
-        },
-    }
-}
-
-/// Appends the answer to one line of input to `out`, if it needs one.
-priv fn answer(config: botel.Config, line: str, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
-{
-    // `jsonrpc` refuses half of an emoji. This replaces it, and leaves what isn't JSON to `jsonrpc`.
-    let message = try { std.json.encode(std.json.decode_bytes<std.json.Value>(line)?) }.ok() ?? line
-    try {
-        match jsonrpc.parse_incoming_bytes_with(message, jsonrpc.Options { max_batch_len: MAX_BATCH })? {
-            .Single { item } => if respond(config, item, MAX_RESULTS) is .Some(response) { jsonrpc.encode_response_into(response, mut out)? },
-            // Only the revision 2025-03-26 has them.
-            .Batch { items } => {
-                let responses: Vec<jsonrpc.Response> = []
-                for item in items { if respond(config, item, MAX_RESULTS / items.len()) is .Some(response) { responses.push(response) } }
-                if !responses.is_empty() { jsonrpc.encode_response_batch_into(responses, mut out)? }
-            },
-        }
-    } catch {
-        jsonrpc.Error { code, message, .. } => jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(code, message), mut out),
+    ask(config, tool, arguments) catch {
+        CallFailed { message } => tool_result(std.json.encode(Failure { error: message }), true)?,
+        _ => ?,
     }
 }
 
 /// Answers messages until stdin ends.
 pub fn serve(config: botel.Config)
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
-    fails { std.sys.IoError }
+    fails { std.sys.IoError, mcp.Error }
 {
+    let tools = tools()
+    // The list of tools stays the same while this process runs. Not longer, because a client may keep it for the next one.
+    let cache = mcp.CachePolicy { ttl: .Some(std.time.seconds(300)) }
+    let session = mcp.Session.new(
+        mcp.Session.Config { cache, ..mcp.Session.Config.new("botel", botel.server.VERSION.clone()) },
+        mcp.Catalog.new(tools: [describe(tool)? for tool in tools])?,
+    )?
+    let framer = mcp.LineFramer.new(session.max_message_bytes())?
     let input = std.bytes.Bytes.new()
-    loop {
-        // The unfinished line has already been searched for a newline.
-        let scan = input.len()
-        if std.sys.Stdio.read_in(mut input)? == 0 { return }
+    let line = std.bytes.Bytes.new()
+    // Not `mcp.stdio.Runner`, because `mcp` answers half of an emoji with an error without an ID, for which a client waits
+    // until its timeout. JavaScript leaves it in JSON when a text is cut there. This replaces it.
+    while std.sys.Stdio.read_in_max(mut input, 65_536)? > 0 {
         let start: u64 = 0
-        while std.bytes.find_byte_opt(input.view_of()[scan..], '\n') is .Some(length) {
-            let end = scan + length
-            let line = std.text.from_utf8_slice(input.view_of()[start..end]) ?? "?"
-            start = end + 1
-            scan = start
-            if line.trim().is_empty() { continue }
-            let out = std.bytes.Bytes.new()
-            answer(config, line, mut out)
-            if out.is_empty() { continue }
-            out.push_str("\n")
-            std.sys.Stdio.write_out(out)?
+        loop {
+            match framer.feed(input.view_of()[start..], mut line) {
+                .NeedMore => break,
+                .TooLong { consumed } => {
+                    start += consumed
+                    session.reject_oversized()
+                },
+                .Line { consumed } => {
+                    start += consumed
+                    let mended = (try { std.json.encode(std.json.decode_bytes<std.json.Value>(line.view_of())?) }).ok()
+                    let event = if mended is .Some(message) { session.feed(message) } else { session.feed(line.view_of()) }
+                    if event is .Some(.CallTool { call }) && tools.find({ tool => tool.name == call.name }) is .Some(tool) {
+                        let _ = try { session.reply_raw(call.id, call_tool(config, tool, call.arguments_raw)?) } catch {
+                            TooLarge { .. } => session.reply_error(call.id, jsonrpc.RpcError.internal_error("the error is too large for the message")),
+                            _ => ?,
+                        }
+                    }
+                },
+            }
+            let messages = session.take_outbound()
+            for message in mut messages {
+                message.bytes.push_str("\n")
+                std.sys.Stdio.write_out(message.bytes)?
+            }
         }
-        if start == 0 { continue }
-        let rest = std.bytes.Bytes.new()
-        rest.push_bytes(input.view_of()[start..])
-        input = rest
+        input.clear()
     }
 }

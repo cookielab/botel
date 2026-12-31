@@ -223,6 +223,10 @@ priv fn run(args: Vec<str>) -> u8
             std.sys.Stdio.eprintln("botel: $message")
             1
         },
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("botel: $message")
+            1
+        },
         std.os.Errno { code } => {
             std.sys.Stdio.eprintln("botel: ${(std.os.Errno { code }).message()}")
             1
