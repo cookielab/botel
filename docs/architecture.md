@@ -195,7 +195,7 @@ One Mise task, `ci`, runs everything. GitHub Actions runs it in one job on amd64
 
 ## 9. Self-observation
 
-Off by default, since [2.1](specs/2.1-self-observation.md). The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `otel.http.LogSink`. Metrics use our own OTLP encoder, since [3.2b](specs/3.2b-own-metrics.md). A background task sends everything to the configured address, by default Botel itself, through bounded queues that drop when full. The address has no name to look up, because nothing can cancel that when the server stops.
+Off by default, since [2.1](specs/2.1-self-observation.md). The worker handler opens a span per API request, and a `sql.Db` wrapper adds a child span per statement. Logs go from `std.Log` through `otel.http.LogSink`. Botel counts its metrics itself, since [3.2b](specs/3.2b-own-metrics.md), and `otel.http.Exporter` encodes and sends them like the spans. A background task sends everything to the configured address, by default Botel itself, through bounded queues that drop when full. The address has no name to look up, because nothing can cancel that when the server stops.
 
 The web app reports its errors, page loads and clicks with the Sentry SDK, since [4.3b](specs/4.3b-own-errors.md), always to the server that it is from. The SDK is a file of its own, `ui/src/report.ts`, which only the page of a Botel that observes itself in its own database loads. A header of the app names the page load or click that caused a request, and the span of the request goes below it. A `traceparent` is ignored, because Botel doesn't have the spans of other clients.
 
