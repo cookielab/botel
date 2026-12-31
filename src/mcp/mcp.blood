@@ -5,8 +5,9 @@ namespace botel.mcp
 priv const PATIENCE_MS: u64 = 10_000
 
 /// The most bytes in the result of a tool. The official TypeScript client closes the connection at 10 MiB, and counts what
-/// surrounds the result and the beginning of the next message too.
-priv const MAX_RESULT: u64 = 9 * 1024 * 1024
+/// surrounds the result and the beginning of the next message too. The 128 bytes are for what `mcp` adds to the 9 MiB since
+/// the revision 2026-07-28: `resultType` and the name and version of Botel.
+priv const MAX_RESULT: u64 = 9 * 1024 * 1024 - 128
 
 @derive(std.Json)
 priv struct Failure {
