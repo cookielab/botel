@@ -43,6 +43,17 @@ test "a lone min or max reads one end of an ordered path" {
             ("SELECT max(id) FROM t HAVING max(id) > 9999", "SELECT max(+id) FROM t HAVING max(+id) > 9999"),
             ("SELECT max(id), a FROM t", "SELECT max(+id), a FROM t"),
         ] { assert ex_cell(mut db, fast)? == ex_cell(mut db, slow)? }
+        // The rowid is the one of the row with the extreme, which reading only its value cannot tell.
+        assert ex_cell(mut db, "SELECT x FROM (SELECT min(a), id AS x FROM t)")? == ex_cell(mut db, "SELECT id FROM t ORDER BY a LIMIT 1")?
+        assert ex_cell(mut db, "SELECT x FROM (SELECT max(a), rowid + 1 AS x FROM t WHERE a < 900)")? == ex_cell(mut db, "SELECT id + 1 FROM t WHERE a < 900 ORDER BY a DESC LIMIT 1")?
+        // A statement that runs again keeps its filter.
+        with_prepared(mut db, "SELECT min(a) FROM t WHERE a > ?1") { mut st, mut db =>
+            for (after, want) in [(10i64, 11i64), (2000, 2001), (10, 11)] {
+                st.bind(1, .Int(after))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == want
+                st.reset(mut db)?
+            }
+        }?
         assert ex_cell(mut db, "SELECT group_concat((SELECT min(p) FROM w WHERE p > t.id)) FROM t WHERE id IN (2, 4)")? == "3,5"
     }
 }

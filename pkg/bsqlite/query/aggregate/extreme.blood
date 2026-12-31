@@ -8,6 +8,12 @@ priv fn extreme_probe(s: Schema, q: Query, t: TableRef) -> Option<(Query, Option
     if q.agg_args.len() != 1 || q.group_by.len() != 0 || q.needs_sample || q.sources.len() != 1 || t.root < 2 ||
         q.arms.len() != 0 || q.value_rows.len() != 0 || q.has_per_row_sub || q.has_empty_in_sub || q.defer_key_err ||
         q.defer_filter is .Some || has_win_syntax(q) { return .None }
+    // `run_plan` seeks an unfiltered `max` itself. HAVING can tell tied values such as 1 and 1.0 apart, so like SQLite it
+    // sees the first one of the table.
+    if q.having is .Some || single_max_target(q, t) is .Some { return .None }
+    // Only the value is found, not its row, and `needs_sample` does not count a rowid.
+    for col in q.cols { if !expr_only_cols(q, col.expr, [0; 8], 0, 0) { return .None } }
+    for term in q.order { if !expr_only_cols(q, term.expr, [0; 8], 0, 0) { return .None } }
     let spec = q.agg_args[0]
     if spec.filter is .Some || !(spec.func is .Min | .Max) { return .None }
     let .Some(e) = spec.arg else { return .None }
@@ -20,7 +26,6 @@ priv fn extreme_probe(s: Schema, q: Query, t: TableRef) -> Option<(Query, Option
     let probe = q.clone()
     probe.has_agg = false
     probe.agg_args.clear()
-    probe.having = .None
     probe.cols = [ProjCol { expr: e, alias: .None, is_star: false }]
     probe.order = if by_rowid { [] } else { [OrderKey { expr: e, desc, is_ord: false, ord: 0, ord_at: 0 }] }
     probe.row_order = if by_rowid { .Some(desc) } else { .None }
