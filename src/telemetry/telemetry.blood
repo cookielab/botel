@@ -19,8 +19,6 @@ priv const TIMEOUT_MS: u64 = 5000
 pub struct Outbox {
     /// Botel observes itself. Nothing is recorded otherwise.
     pub is_on: bool,
-    /// Who sends it, besides the logs, for which `otel.http` takes only the name.
-    priv resource: Vec<otel.Attribute>,
     priv tracer: std.sync.Mutex<otel.Tracer>,
     priv spans: otel.SharedBatchProcessor,
     pub logs: otel.http.Queue,
@@ -30,15 +28,13 @@ pub struct Outbox {
 pub fn Outbox.new(is_on: bool, version: str) -> Outbox needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno, otel.http.Error } {
     let limits = otel.SpanLimits { max_attribute_value_len: MAX_TEXT }
     // Two servers can send to one database, so each start has an ID of its own.
-    let resource: Vec<otel.Attribute> = [otel.Attribute.str("service.name", SERVICE_NAME), otel.Attribute.str("service.version", version), otel.Attribute.str("service.instance.id", std.Uuid.v4()?.text())]
-    let sender = otel.Resource.new(resource.clone())
+    let resource = otel.Resource.standard().merge(otel.Resource.new([otel.Attribute.str("service.name", SERVICE_NAME), otel.Attribute.str("service.version", version), otel.Attribute.str("service.instance.id", std.Uuid.v4()?.text())]))
     let tracer = otel.Tracer.new(otel.TracerConfig { scope: otel.Scope.new("botel"), limits })?
     let logs = otel.http.Queue.new(MAX_LOGS)?
     Outbox {
         is_on,
-        resource,
         tracer: std.sync.Mutex.new(tracer),
-        spans: otel.SharedBatchProcessor.new(sender, otel.BatchConfig { max_queue_size: MAX_SPANS, max_export_batch_size: BATCH }),
+        spans: otel.SharedBatchProcessor.new(resource, otel.BatchConfig { max_queue_size: MAX_SPANS, max_export_batch_size: BATCH }),
         logs,
         meters: std.sync.Mutex.new(Meters.new(wall_ns())),
     }
@@ -212,7 +208,7 @@ pub fn Outbox.send(outbox: Outbox, endpoint: str, own: http.ServerHandle, is_own
             is_failing = false
         }
         // By themselves, because a server for traces may take no metrics.
-        let sent = outbox.send_metrics(endpoint, is_last)
+        let sent = outbox.send_metrics(mut exporter, is_last)
         if std.tasks.scope_cancelled() || is_own && own.is_stopping() { return }
         if sent is .Some(.Err(message)) && !are_metrics_failing { std.sys.Stdio.eprintln("botel: cannot send its own metrics to $endpoint: $message") }
         if sent is .Some(result) { are_metrics_failing = result.is_err() }
