@@ -159,6 +159,12 @@ The merge also brings fixes that we don't have, such as the checks of WAL
 headers, recovery of an interrupted `PERSIST` journal and `REINDEX` of tables
 without a rowid. They are a reason to merge later. Speed is not.
 
+On 2026-12-31 we merged [Blood 0.0.27](../specs/5.16-bsqlite-0.0.27.md) and
+kept it. Ingest and search stayed within about 1%. On a database with 160,000
+spans, logs and metric points each, all 28 reads took 2,137 ms instead of
+2,279 ms. With 16,000 of each they took the same 277 ms. The largest loss was
+`/api/ai/stats` on the small database, 3%.
+
 ## What is left
 
 - **`EXISTS` for each row of a CTE** reads all matching rows of the inner
@@ -219,3 +225,8 @@ as at the start.
   in the new path and count how many queries fail.
 - **Runs at the same time.** They slow each other down, and two runs on one
   database file fail with `database is locked`, in C too.
+- **A machine that changes its speed.** On an RK3588 the latency of the shared
+  cache rises from 16 to 44 ns for seconds at a time, and ingest takes up to
+  10% longer. Six runs in turn suggested a loss that didn't exist. A busy
+  loop on one core of each other cluster kept the latency low. Counting
+  instructions showed that both versions did the same work.
