@@ -1888,7 +1888,7 @@ priv fn sub_needed_in_expr(mut q: Query, row: RowView, e: ExprId, target: ExprId
 }
 
 priv fn query_exprs_nondet(q: Query) -> bool {
-    exprs_have_random(q.exprs.view_of())
+    exprs_have_random(q.exprs.view_of()) || (q.bounds.len() > 0 && limit_plan_has_random(q.bounds[0]))
 }
 
 priv fn pin_expr_val(mut q: Query, e: ExprId, lv: Val, mut pinned: Vec<(u32, ExprKind, JsonLit)>) {

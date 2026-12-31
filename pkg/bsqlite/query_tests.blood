@@ -3250,6 +3250,14 @@ test "a deadline stops running statements until it is cleared" {
         db.clear_deadline()
         let long = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000) SELECT count(*) FROM n"
         assert db.query(long)?.rows[0].vals[0] is .Int(300000)
+        // All rows of t are on one leaf, and adding up their pairs takes more steps than a join may.
+        let _ = db.exec("""
+            PRAGMA page_size = 65536; CREATE TABLE t(a INTEGER); CREATE TABLE u(a INTEGER, v INTEGER);
+            INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6500) SELECT 1 FROM n;
+            INSERT INTO u SELECT 1, 1 FROM t LIMIT 4000;
+            """)?
+        db.set_deadline(std.time.millis(100))
+        assert (try db.query("SELECT sum(u.v) FROM t JOIN u ON u.a = t.a")) is .Err(.Interrupted)
     }
 }
 

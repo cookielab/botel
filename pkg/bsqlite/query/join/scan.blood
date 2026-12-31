@@ -738,6 +738,8 @@ priv fn scan_rowid_probe_int(
                 let pos: u64 = cur.to_u64()
                 cur = lookup.next[pos]
                 join_step(mut tuple)?
+                // Rows that are only added up never reach `emit`, which checks each one.
+                if (tuple.steps & 1023) == 0 { check_progress(p.progress)? }
                 if lookup.keys[pos] != target { continue }
                 match agg_mode {
                     .Ready(agg) => {
