@@ -202,11 +202,11 @@ test("a server that lets nobody connect does not delay the stop", async () => {
 }, 30_000)
 
 test("spans, logs and points that another server rejects are reported", async () => {
-	// Field 1 is the partial success, whose field 1 is the number of rejected items.
+	// Field 1 is the partial success, whose field 1 is the number of rejected items and field 2 says why.
 	const reject = (path: string) => listen(createHttpServer((request, response) => {
-		request.resume().on("end", () => response.setHeader("content-type", "application/x-protobuf").end(request.url === path ? Uint8Array.of(0x0a, 2, 0x08, 1) : undefined))
+		request.resume().on("end", () => response.setHeader("content-type", "application/x-protobuf").end(request.url === path ? Uint8Array.of(0x0a, 7, 0x08, 1, 0x12, 3, 0x1b, 0x0a, 0x61) : undefined))
 	}))
-	for (const [path, message] of [["/v1/traces", "it rejected 1 spans"], ["/v1/logs", "OTLP partial rejection (1 rejected)"], ["/v1/metrics", "it rejected 1 points"]] as const) {
+	for (const [path, message] of [["/v1/traces", "it rejected 1 spans"], ["/v1/logs", "OTLP partial rejection (1 rejected)"], ["/v1/metrics", "it rejected 1 points: \\x1b\\na\n"]] as const) {
 		const botel = await startBotel(temporaryDatabase(), { ...ON, BOTEL_OTEL_EXPORTER_ENDPOINT: await reject(path) })
 		await fetch(`${botel.url}/api/services`)
 		expect(await botel.stop()).toBe(0)

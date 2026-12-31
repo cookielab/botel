@@ -1,9 +1,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
+import { type AddressInfo } from "node:net"
 import { dirname } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { expect, test } from "vitest"
+import { expect, onTestFinished, test } from "vitest"
 import { runBotel, startBotel, temporaryDatabase } from "./botel.ts"
 import { envelope, newId, sendEnvelope } from "./sentry.ts"
+
+/** What can control a terminal or mislead its reader, and isn't escaped by JSON itself. */
+const HAZARDS = [[0x7f, 0x9f], [0x61c, 0x61c], [0x200e, 0x200f], [0x2028, 0x202e], [0x2066, 0x2069]]
+	.flatMap(([first, last]) => Array.from({ length: last! - first! + 1 }, (_, i) => String.fromCodePoint(first! + i))).join("")
+/** Any of them, or a control character other than a line break. */
+const HAZARD = /[\0-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/
 
 const attributes = (values: Record<string, string>) => Object.entries(values).map(([key, stringValue]) => ({ key, value: { stringValue } }))
 
@@ -96,7 +104,8 @@ test("the commands for errors answer from the file, and hostile text can't contr
 		expect((await sendEnvelope(server.url, envelope({ event_id }, [{ type: "event" }, event]), {}, key))[0]).toBe(200)
 		return event_id
 	}
-	const hostile = "\u009b31m\u007f\u001b]0;x\u0007 München"
+	const readable = "München 🦀 مرحبا שלום \u202f"
+	const hostile = `${HAZARDS}\u001b]0;x\u0007 ${readable}\u202e`
 	const old = await report("no user 1", 3 * 86_400, "shop")
 	const latest = await report(hostile, 5, "shop")
 	const other = await report("no user 2", 9, "mail")
@@ -104,7 +113,8 @@ test("the commands for errors answer from the file, and hostile text can't contr
 	const query = async (...args: ReadonlyArray<string>) => {
 		const { code, stdout, stderr } = await runBotel(args, database)
 		expect({ args, code, stderr }).toEqual({ args, code: 0, stderr: "" })
-		expect(stdout).not.toMatch(/[\0-\x09\x0b-\x1f\x7f-\x9f]/)
+		expect(stdout).not.toMatch(HAZARD)
+		if (stdout.includes("München")) expect(stdout).toContain(`\\u0007 ${readable}\\u202e"`)
 		return JSON.parse(stdout)
 	}
 	const [group] = await query("errors", "shop")
@@ -122,6 +132,24 @@ test("the commands for errors answer from the file, and hostile text can't contr
 	expect(await query("services")).toEqual(["mail", "shop"])
 	for (const [args, reason] of [[["errors", "attr.a=b"], "errors have no attributes"], [["errors", "service=shop"], "is not a filter here"], [["errors", "limit=1", "shop"], "The name of a service comes first"], [["error", ""], "a required argument is empty"]] as const) {
 		expect(await runBotel(args, database)).toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining(reason) })
+	}
+})
+
+test("messages quote hostile text without letting it control the terminal", async () => {
+	const server = createServer((_request, response) => void response.end("a\u202e\nbotel: b\x1b[2J")).listen(0, "127.0.0.1")
+	onTestFinished(() => void server.close())
+	await new Promise((listening) => server.once("listening", listening))
+	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+	const database = temporaryDatabase()
+	for (const [args, path, message] of [
+		// The help below the message keeps its lines.
+		[["\u202ex\x1b[2J\u2028"], database, "error: unrecognized subcommand '\\u{202e}x\\x1b[2J\\u{2028}'\n\nUsage: botel <COMMAND>\n"],
+		[["services"], `${database}\u009b`, `there is no database at ${database}\\u{009b}. Run`],
+		[["span", "s1"], database, `botel: the server at ${url} answers 200: a\\u{202e}\\nbotel: b\\x1b[2J\n`],
+	] as const) {
+		const { code, stdout, stderr } = await runBotel(args, path, { BOTEL_OTEL_BASE_URL: url })
+		expect({ code, stdout, stderr }).toEqual({ code: 1, stdout: "", stderr: expect.stringContaining(message) })
+		expect(stderr).not.toMatch(HAZARD)
 	}
 })
 

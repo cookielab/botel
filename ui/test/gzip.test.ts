@@ -66,6 +66,9 @@ test("a gzip body is stored if it is whole and its content is not too large", as
 	expect(await send(url, lying)).toEqual([413, "the gzip body unpacks to over 1 MB, but its last four bytes say less", null])
 	expect(await send(url, whole, "br")).toEqual([415, "the body is compressed with br, and only gzip is supported", "gzip"])
 	expect(output.stderr).toContain("refused telemetry: the body is compressed with br")
+	// The terminal of the server must not obey it. These are the two bytes of U+009B.
+	expect(await send(url, whole, "\u00c2\u009b2j")).toContain(415)
+	expect(output.stderr).toContain("the body is compressed with \\u{009b}2j")
 	expect(count(database, "logs")).toBe(6)
 }, 20_000)
 

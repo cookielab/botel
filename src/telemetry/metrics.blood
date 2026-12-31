@@ -182,7 +182,7 @@ pub fn Outbox.send_metrics(outbox: Outbox, mut exporter: otel.http.Exporter, is_
         _ => return .Some(.Err("invalid telemetry configuration")),
     }
     if answer.partial_success is .Some(partial) && partial.rejected_data_points > 0 {
-        return .Some(.Err("it rejected ${partial.rejected_data_points} points: ${partial.error_message}"))
+        return .Some(.Err("it rejected ${partial.rejected_data_points} points: ${std.text.escape_term_hazards(partial.error_message)}"))
     }
     .Some(.Ok(()))
 }

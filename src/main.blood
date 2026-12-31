@@ -150,6 +150,12 @@ priv fn print_json(text: str) needs { std.sys.Stdio } fails { std.sys.IoError, Q
     std.sys.Stdio.write_out(safe)?
 }
 
+/// Escapes the same in messages, which can quote an argument, a path or a request. Some have several lines.
+priv layer SafeMessages: std.sys.Stdio needs { std.sys.Stdio } {
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(std.text.join([std.text.escape_term_hazards(line) for line in s.split("\n")], "\n")) }
+    ..
+}
+
 priv fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, InvalidConfig } { Config.load(std.sys.Fs.resolve(".")?)? }
 
 priv fn run(args: Vec<str>) -> u8
@@ -229,7 +235,7 @@ priv fn run(args: Vec<str>) -> u8
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.Log.Null, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, daemon.Report.Stderr,
+        std.sys.Host, SafeMessages, std.Log.Null, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, daemon.Report.Stderr,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         run(std.os.args())
