@@ -210,7 +210,8 @@ test "checking a large trace leaves the writer free and repairs the whole trace"
                 assert progress.trace_id == ""
             }
             reconcile_summaries(mut progress, stop)?
-            assert number(sql"SELECT span_count FROM trace_summaries")? == CHECK_ROWS + 1
+            // A `Reader` has the deadline too, which on a busy machine even this read can miss.
+            provide { sqlite.Connection(.UpkeepReader) } { assert sql"SELECT span_count FROM trace_summaries".scalar<i64>()? == CHECK_ROWS + 1 }
         }
     }? }
 }
