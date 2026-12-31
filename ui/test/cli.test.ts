@@ -154,6 +154,7 @@ test("messages quote hostile text without letting it control the terminal", asyn
 		expect(stderr).not.toMatch(HAZARD)
 	}
 	expect((await runBotel(["server"], "/dev/null/a\nbotel: b/x.sqlite")).stderr).toContain("botel: /dev/null/a\\nbotel: b")
+	expect(await runBotel(["services"], database, { BOTEL_OTEL_HOST: "a\nbotel: b" })).toMatchObject({ code: 2, stderr: expect.stringContaining("cannot listen on 'a\\nbotel: b'") })
 })
 
 test("a command refuses a database that it cannot read, says why and leaves it alone", async () => {

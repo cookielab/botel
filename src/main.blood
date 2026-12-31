@@ -200,7 +200,7 @@ priv fn run(args: Vec<str>) -> u8
             0
         },
         InvalidConfig { message } => {
-            std.sys.Stdio.eprintln("botel: $message")
+            std.sys.Stdio.eprintln("botel: ${std.text.escape_term_hazards(message)}")
             2
         },
         std.sys.IoError { kind, path } => {
