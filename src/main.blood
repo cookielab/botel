@@ -150,7 +150,8 @@ priv fn print_json(text: str) needs { std.sys.Stdio } fails { std.sys.IoError, Q
     std.sys.Stdio.write_out(safe)?
 }
 
-/// Escapes the same in messages, which can quote an argument, a path or a request. Some have several lines.
+/// Escapes the same in messages, which can quote an argument, a path or a request. Those that have several lines keep them,
+/// so whoever prints a single line with foreign text escapes its line breaks first.
 priv layer SafeMessages: std.sys.Stdio needs { std.sys.Stdio } {
     fn eprintln(s: str) { std.sys.Stdio.eprintln(std.text.join([std.text.escape_term_hazards(line) for line in s.split("\n")], "\n")) }
     ..
@@ -203,7 +204,7 @@ priv fn run(args: Vec<str>) -> u8
             2
         },
         std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("botel: $path: ${kind.message()}")
+            std.sys.Stdio.eprintln("botel: ${std.text.escape_term_hazards(path)}: ${kind.message()}")
             1
         },
         daemon.DaemonFailed { message } => {
@@ -211,11 +212,11 @@ priv fn run(args: Vec<str>) -> u8
             1
         },
         server.ServerFailed { message } => {
-            std.sys.Stdio.eprintln("botel: $message")
+            std.sys.Stdio.eprintln("botel: ${std.text.escape_term_hazards(message)}")
             1
         },
         QueryFailed { message } => {
-            std.sys.Stdio.eprintln("botel: $message")
+            std.sys.Stdio.eprintln("botel: ${std.text.escape_term_hazards(message)}")
             1
         },
         BadFilter { message } => {

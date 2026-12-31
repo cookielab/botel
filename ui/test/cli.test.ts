@@ -145,12 +145,15 @@ test("messages quote hostile text without letting it control the terminal", asyn
 		// The help below the message keeps its lines.
 		[["\u202ex\x1b[2J\u2028"], database, "error: unrecognized subcommand '\\u{202e}x\\x1b[2J\\u{2028}'\n\nUsage: botel <COMMAND>\n"],
 		[["services"], `${database}\u009b`, `there is no database at ${database}\\u{009b}. Run`],
+		// Neither a path nor an answer can add a line that looks like another message.
+		[["services"], `${database}\nbotel: b`, `there is no database at ${database}\\nbotel: b. Run`],
 		[["span", "s1"], database, `botel: the server at ${url} answers 200: a\\u{202e}\\nbotel: b\\x1b[2J\n`],
 	] as const) {
 		const { code, stdout, stderr } = await runBotel(args, path, { BOTEL_OTEL_BASE_URL: url })
 		expect({ code, stdout, stderr }).toEqual({ code: 1, stdout: "", stderr: expect.stringContaining(message) })
 		expect(stderr).not.toMatch(HAZARD)
 	}
+	expect((await runBotel(["server"], "/dev/null/a\nbotel: b/x.sqlite")).stderr).toContain("botel: /dev/null/a\\nbotel: b")
 })
 
 test("a command refuses a database that it cannot read, says why and leaves it alone", async () => {

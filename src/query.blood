@@ -77,7 +77,7 @@ priv fn span(span_id: str, config: Config) -> str
     let response = get(url, 10_000, server.MAX_RESPONSE_BYTES) catch { error => fail QueryFailed { message: "cannot ask the server at $origin: ${why(error)}" } }
     let text = response.text() ?? ""
     if !(response.header("content-type") ?? "").starts_with("application/json") {
-        fail QueryFailed { message: "the server at $origin answers ${response.status}: ${std.text.escape_term_hazards(text.trim())}" }
+        fail QueryFailed { message: "the server at $origin answers ${response.status}: ${text.trim()}" }
     }
     text
 }
