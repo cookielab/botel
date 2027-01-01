@@ -179,6 +179,7 @@ priv fn writer_session_in(move p: Pager, trusted: bool, hash_key: std.crypto.Sip
     if trusted {
         s.trusted = true
         s.facts.trusted = true
+        s.pager.trusted_wal = true
     }
     s
 }

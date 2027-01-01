@@ -729,3 +729,56 @@ test "PRAGMA trusted_schema = OFF rejects FTS5 MATCH in views and triggers" {
         assert (try db2.exec("ALTER TABLE other RENAME COLUMN w TO z")) is .Err(.Sql)
     }
 }
+
+test "FTS5 FtsTombCache caps tombstone page size and retained allocation" {
+    let exact = Vec.filled(MAX_PAGE_SIZE, 0u8)
+    exact[0] = 4u8
+    let (ek, en) = fts_tomb_page_shape(exact.view_of())?
+    assert ek == 4 && en == (MAX_PAGE_SIZE - 8) / 4
+
+    let over_small = Vec.filled(MAX_PAGE_SIZE + 4, 0u8)
+    over_small[0] = 4u8
+    assert (try fts_tomb_page_shape(over_small.view_of())) is .Err(.Corrupt)
+
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fts_tomb_cap.db", "/")?
+        defer Database.close(move db)
+        bm25_exec_all(mut db, [
+            "CREATE VIRTUAL TABLE cd USING fts5(body, content='', contentless_delete=1);",
+            "INSERT INTO cd(rowid, body) VALUES (1, 'seed');",
+            "BEGIN IMMEDIATE;",
+        ])?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(fi) = cat.schema.fts_index("cd") else { fail Error.Corrupt }
+        let sh = fts_open_shadows_cat(cat, cat.schema.fts[fi])?
+        let dec = decode_new()
+
+        // Exact MAX_PAGE_SIZE (65,536) loads cleanly; oversized blobs fail Corrupt (and > header slack skips load_payload).
+        let over_big = Vec.filled(MAX_PAGE_SIZE + 64, 0u8)
+        over_big[0] = 4u8
+        assert fts_tomb_add_to_page(mut exact, false, 4, 4u64)? == 0u8
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(80, 0), exact.view_of(), mut db.session.tree)?
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(80, 1), over_small.view_of(), mut db.session.tree)?
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(80, 2), over_big.view_of(), mut db.session.tree)?
+
+        let tc_sz = fts_tomb_cache_new(FtsSeg { segid: 80, pgno_first: 1, pgno_last: 1, n_pg_tombstone: 4 })
+        let r_sz: u64 = 0
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_sz, 4, mut r_sz, mut dec)?
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_sz, 1, mut r_sz, mut dec)) is .Err(.Corrupt)
+        dec.bytes.clear()
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_sz, 2, mut r_sz, mut dec)) is .Err(.Corrupt)
+        assert dec.bytes.len() == 0
+
+        // An exhausted budget fails before the page is loaded.
+        let small = Vec.filled(8 + 32 * 4, 0u8)
+        small[0] = 4u8
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(80, 3), small.view_of(), mut db.session.tree)?
+        let full: u64 = MAX_RETAINED
+        dec.bytes.clear()
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_sz, 3, mut full, mut dec)) is .Err(.ResourceLimit)
+        assert dec.bytes.len() == 0
+        fts_tomb_cache_release(mut tc_sz, mut r_sz)
+        assert r_sz == 0
+        let _ = db.exec("ROLLBACK;")?
+    }
+}

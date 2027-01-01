@@ -974,7 +974,7 @@ priv fn order_gather_slow(mut t: FlatTable, count: u64) fails { Error } {
         if slot.key is .Some(k) { t.ordered.push(k) }
     }
     if t.ordered.len() != count { fail Error.Corrupt }
-    t.ordered.sort()
+    t.ordered.sort_unstable()
 }
 
 @derive(Copy, Eq)

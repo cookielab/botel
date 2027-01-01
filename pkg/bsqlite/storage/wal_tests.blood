@@ -505,3 +505,345 @@ test "count_cells memo keeps WAL snapshot isolation, warms hits, and bypasses un
         assert connection_int(mut a, "SELECT count(*) FROM t")? == 161
     }
 }
+
+priv layer WalReadCountFs(total: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Fs.read_at(fd, at, len, mut into)?
+        std.sync.Shared.with_mutex<u64, ()>(total, |mut n: u64| { n += got })
+        got
+    }
+    ..
+}
+
+priv fn flip_wal_byte(wal_path: str, off: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(wal_path, .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    let one = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, off, 1, mut one)?
+    let flipped: [u8; 1] = [one.view_of()[0] ^ 0xffu8]
+    let _ = std.sys.Fs.write_at(fd, off, flipped[0..1])?
+}
+
+priv fn wal_gen_id(p: Pager) -> Epoch fails { Error } {
+    let .Wal(log) = p.snap.base else { fail Error.Corrupt }
+    let .Some(gen) = log.generation else { fail Error.Corrupt }
+    gen.id
+}
+
+priv fn assert_wal_matches_fresh(mut p: Pager, path: str) needs { std.sys.Fs } fails { Error } {
+    let fresh = Database.open_writer_trusted(path, "/")?
+    defer Database.close(move fresh)
+    let .Wal(got) = p.snap.base else { fail Error.Corrupt }
+    let .Wal(want) = fresh.session.pager.snap.base else { fail Error.Corrupt }
+    assert got.committed.frames == want.committed.frames
+    assert got.committed.pages == want.committed.pages
+    assert got.committed.sum == want.committed.sum
+    assert p.snap.head == fresh.session.pager.snap.head
+    for pg in 1..(page_count(p) + 1) {
+        let id = PageId { raw: pg.to_u32() }
+        assert committed_frame(mut p, id)? == committed_frame(mut fresh.session.pager, id)?
+    }
+}
+
+test "incremental WAL refresh extends same generation and keeps cache and catalog warm" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let path = "/inc-wal"
+        let w2 = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w2)
+        let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE items(k INTEGER PRIMARY KEY, b BLOB); CREATE TABLE other(k INTEGER PRIMARY KEY, v TEXT); BEGIN;"
+        for i in 0..80u64 { seed.push(" INSERT INTO items VALUES(${i}, zeroblob(200));") }
+        seed.push(" COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+        let _ = w2.exec(seed)?
+        for i in 0..40u64 { let _ = w2.exec("INSERT INTO other VALUES(${i}, 'v')")? }
+
+        let w1 = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w1)
+        let _ = w1.exec("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?
+        let _ = w1.exec("INSERT INTO other VALUES(1000, 'own')")?
+        let .Wal(before_log) = w1.session.pager.snap.base else { fail Error.Corrupt }
+        assert before_log.stable is .Through(_, _)
+        assert connection_int(mut w1, "SELECT count(*) FROM items")? == 80
+        assert connection_int(mut w1, "SELECT count(*) FROM other")? == 41
+
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert connection_int(mut r, "SELECT count(*) FROM items")? == 80
+        assert connection_int(mut r, "SELECT count(*) FROM other")? == 41
+
+        let w_gen = wal_gen_id(w1.session.pager)?
+        let w_main = w1.session.pager.snap.main_epoch
+        let w_cats = w1.session.pager.observed.catalogs
+        let w_layout = w1.session.layout
+        let w_sem = w1.session.semantics
+        let w_bytes = w1.session.pager.bytes_read
+        let r_gen = wal_gen_id(r.session.pager)?
+        let r_main = r.session.pager.snap.main_epoch
+        let r_layout = r.session.layout
+        let r_sem = r.session.semantics
+        let r_bytes = r.session.pager.bytes_read
+
+        // One peer commit appends 1-2 frames (~536 B each) after 40+ existing frames (>21 KiB).
+        let _ = w2.exec("INSERT INTO other VALUES(1001, 'peer')")?
+        let read_total = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex(move read_total)
+        provide { WalReadCountFs(read_total) } {
+            assert connection_int(mut w1, "SELECT count(*) FROM items")? == 80
+        }
+        let fs_read = std.sync.Shared.with_mutex<u64, u64>(read_total, |mut n: u64| -> u64 { n })
+        assert fs_read < 4096
+        assert wal_gen_id(w1.session.pager)? == w_gen
+        assert w1.session.pager.snap.main_epoch == w_main
+        assert w1.session.pager.observed.catalogs == w_cats
+        assert w1.session.layout == w_layout
+        assert w1.session.semantics == w_sem
+        assert w1.session.pager.bytes_read == w_bytes
+        let .Wal(after_log) = w1.session.pager.snap.base else { fail Error.Corrupt }
+        assert after_log.stable is .Unknown
+        assert after_log.installed is .Unknown
+        assert after_log.restart is .Continuing
+        assert connection_int(mut w1, "SELECT count(*) FROM other")? == 42
+
+        assert connection_int(mut r, "SELECT count(*) FROM items")? == 80
+        assert wal_gen_id(r.session.pager)? == r_gen
+        assert r.session.pager.snap.main_epoch == r_main
+        assert r.session.layout == r_layout
+        assert r.session.semantics == r_sem
+        assert r.session.pager.bytes_read == r_bytes
+        assert connection_int(mut r, "SELECT count(*) FROM other")? == 42
+
+        // Page-1 non-schema update plus multi-commit DB growth keep catalog and gen.id.
+        let pages_before = page_count(w1.session.pager)
+        let _ = w2.exec("PRAGMA user_version = 42")?
+        for i in 0..20u64 { let _ = w2.exec("INSERT INTO other VALUES(${2000 + i}, hex(zeroblob(150)))")? }
+        assert connection_int(mut w1, "PRAGMA user_version")? == 42
+        assert connection_int(mut r, "PRAGMA user_version")? == 42
+        assert page_count(w1.session.pager) > pages_before
+        assert wal_gen_id(w1.session.pager)? == w_gen
+        assert w1.session.pager.observed.catalogs == w_cats
+        assert r.session.layout == r_layout
+        assert r.session.semantics == r_sem
+        assert connection_int(mut w1, "SELECT count(*) FROM other")? == 62
+        assert_wal_matches_fresh(mut w1.session.pager, path)?
+
+        // Writer-locked refresh followed by a commit chains cleanly from the peer's checksum.
+        let _ = w2.exec("INSERT INTO other VALUES(3000, 'before-write')")?
+        let _ = w1.exec("INSERT INTO other VALUES(3001, 'after-refresh')")?
+        assert wal_gen_id(w1.session.pager)? == w_gen
+        assert w1.session.pager.observed.catalogs == w_cats
+        assert_wal_matches_fresh(mut w1.session.pager, path)?
+        assert connection_int(mut r, "SELECT count(*) FROM other")? == 64
+    }
+}
+
+test "incremental WAL refresh reloads catalog on DDL and preserves full writer admission" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let path = "/inc-wal-ddl"
+        let w2 = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w2)
+        let _ = w2.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);")?
+
+        let w_def = Database.open_writer(path, "/")?
+        defer Database.close(move w_def)
+        let w_tru = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w_tru)
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert connection_int(mut w_def, "SELECT v FROM t WHERE k=1")? == 10
+        assert connection_int(mut w_tru, "SELECT v FROM t WHERE k=1")? == 10
+        assert connection_int(mut r, "SELECT v FROM t WHERE k=1")? == 10
+
+        let def_gen = wal_gen_id(w_def.session.pager)?
+        let def_adm = w_def.session.pager.observed.admissions
+        let def_cats = w_def.session.pager.observed.catalogs
+        let tru_gen = wal_gen_id(w_tru.session.pager)?
+        let tru_cats = w_tru.session.pager.observed.catalogs
+        let tru_layout = w_tru.session.layout
+        let tru_sem = w_tru.session.semantics
+        let r_layout = r.session.layout
+        let r_sem = r.session.semantics
+
+        let _ = w2.exec("INSERT INTO t VALUES(2, 20)")?
+        assert connection_int(mut w_def, "SELECT v FROM t WHERE k=2")? == 20
+        assert wal_gen_id(w_def.session.pager)? != def_gen
+        assert w_def.session.pager.observed.admissions == def_adm + 1
+        assert w_def.session.pager.observed.catalogs == def_cats + 1
+
+        let _ = w2.exec("CREATE TABLE extra(x INT); INSERT INTO extra VALUES(7)")?
+        assert connection_int(mut w_tru, "SELECT x FROM extra")? == 7
+        assert wal_gen_id(w_tru.session.pager)? == tru_gen
+        assert w_tru.session.pager.observed.catalogs == tru_cats + 1
+        assert w_tru.session.layout != tru_layout
+        assert w_tru.session.semantics != tru_sem
+        assert connection_int(mut r, "SELECT x FROM extra")? == 7
+        assert r.session.layout != r_layout
+        assert r.session.semantics != r_sem
+    }
+}
+
+test "incremental WAL refresh handles backfill, restart, shrink, and invalid suffix" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let path = "/inc-wal-edge"
+        let w2 = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w2)
+        let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, b BLOB); BEGIN;"
+        for i in 0..40u64 { seed.push(" INSERT INTO t VALUES(${i}, zeroblob(200));") }
+        seed.push(" COMMIT;")
+        let _ = w2.exec(seed)?
+
+        let w1 = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w1)
+        let _ = w1.exec("PRAGMA wal_autocheckpoint=0")?
+        let r = Database.open(path)?
+        defer Database.close(move r)
+        assert connection_int(mut w1, "SELECT count(*) FROM t")? == 40
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 40
+        let gen0 = wal_gen_id(w1.session.pager)?
+        let main0 = w1.session.pager.snap.main_epoch
+        let r_gen0 = wal_gen_id(r.session.pager)?
+        let r_main0 = r.session.pager.snap.main_epoch
+
+        // Hold a positive read mark on `r` so PASSIVE advances nBackfill while
+        // the following INSERT stays in the same WAL generation.
+        let _ = r.exec("BEGIN")?
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 40
+        let _ = w2.exec("PRAGMA wal_checkpoint(PASSIVE); INSERT INTO t VALUES(100, zeroblob(200));")?
+        let _ = r.exec("COMMIT")?
+        assert connection_int(mut w1, "SELECT count(*) FROM t")? == 41
+        assert wal_gen_id(w1.session.pager)? == gen0
+        assert w1.session.pager.snap.main_epoch != main0
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 41
+        assert wal_gen_id(r.session.pager)? == r_gen0
+        assert r.session.pager.snap.main_epoch != r_main0
+        assert_wal_matches_fresh(mut w1.session.pager, path)?
+
+        // TRUNCATE checkpoint resets the WAL generation and falls back to full reload.
+        let _ = w2.exec("PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES(101, zeroblob(200));")?
+        assert connection_int(mut w1, "SELECT count(*) FROM t")? == 42
+        assert wal_gen_id(w1.session.pager)? != gen0
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 42
+        assert wal_gen_id(r.session.pager)? != r_gen0
+        assert_wal_matches_fresh(mut w1.session.pager, path)?
+
+        // VACUUM shrinks the database and bumps schema_cookie; fallback matches fresh open.
+        let grown_pages = page_count(w1.session.pager)
+        let _ = w2.exec("DELETE FROM t WHERE k < 39; VACUUM;")?
+        assert connection_int(mut w1, "SELECT count(*) FROM t")? == 3
+        assert page_count(w1.session.pager) < grown_pages
+        assert_wal_matches_fresh(mut w1.session.pager, path)?
+
+        // Corrupt appended frame fails closed with Busy and poisons the refreshing writer.
+        let _ = w2.exec("INSERT INTO t VALUES(200, zeroblob(100))")?
+        let .Wal(w2_log) = w2.session.pager.snap.base else { fail Error.Corrupt }
+        let last_off = WAL_HEADER_LEN + (w2_log.committed.frames.to_u64() - 1) * (WAL_FRAME_HEADER_LEN + 512) + WAL_FRAME_HEADER_LEN + 8
+        flip_wal_byte("/inc-wal-edge-wal", last_off)?
+        acquire_wal_write_lock(mut w1.session.pager)?
+        let none = no_shm_maps()
+        defer drop_shm_maps(move none)
+        let bad = try refresh_writer_locked_in(mut w1.session.pager, none.view_linear())
+        assert bad is .Err(.Busy)
+        assert w1.session.pager.phase is .Poisoned
+    }
+}
+
+test "incremental WAL refresh rejects a non-commit backfill bound inside the prior prefix" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let path = "/inc-wal-mid-bound"
+        let w2 = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w2)
+        let _ = w2.exec("PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, b BLOB); PRAGMA wal_checkpoint(TRUNCATE);")?
+        // One multi-frame transaction so frame 1 is a non-commit frame (pages == 0).
+        let _ = w2.exec("BEGIN; INSERT INTO t VALUES(1, zeroblob(300)); INSERT INTO t VALUES(2, zeroblob(300)); INSERT INTO t VALUES(3, zeroblob(300)); COMMIT;")?
+        let .Wal(log1) = w2.session.pager.snap.base else { fail Error.Corrupt }
+        assert log1.committed.frames >= 2
+        let w1 = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w1)
+        assert connection_int(mut w1, "SELECT count(*) FROM t")? == 3
+        let _ = w2.exec("INSERT INTO t VALUES(4, zeroblob(100))")?
+        write_shm_u32(w2.session.pager, GUARD_SHM_BACKFILL, 1)?
+        write_shm_u32(w2.session.pager, GUARD_SHM_ATTEMPTED, 1)?
+        acquire_wal_write_lock(mut w1.session.pager)?
+        let none = no_shm_maps()
+        defer drop_shm_maps(move none)
+        let bad = try refresh_writer_locked_in(mut w1.session.pager, none.view_linear())
+        assert bad is .Err(.Busy)
+        assert w1.session.pager.phase is .Poisoned
+    }
+}
+
+test "incremental WAL refresh invalidates cached main page after unchanged-token backfill" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let path = "/inc-wal-stale-main"
+        let w = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w)
+        let _ = w.exec("PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); CREATE TABLE u(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10); INSERT INTO u VALUES(1, 1); PRAGMA wal_checkpoint(TRUNCATE);")?
+        // Start the WAL generation with a frame for `u` only so `t` resolves to main.
+        let _ = w.exec("UPDATE u SET v = 2 WHERE k = 1")?
+
+        let r1 = Database.open(path)?
+        defer Database.close(move r1)
+        let r2 = Database.open(path)?
+        defer Database.close(move r2)
+        // 1. Cache `t`'s leaf from main (v = 10) under Main(E).
+        assert connection_int(mut r1, "SELECT v FROM t WHERE k = 1")? == 10
+        let main0 = r1.session.pager.snap.main_epoch
+        let gen0 = wal_gen_id(r1.session.pager)?
+
+        // 2. Update `t` in WAL (v = 20); r1 advances in place, keeping Main(E) resident.
+        let _ = w.exec("UPDATE t SET v = 20 WHERE k = 1")?
+        assert connection_int(mut r1, "SELECT v FROM t WHERE k = 1")? == 20
+        assert r1.session.pager.snap.main_epoch == main0
+
+        // 3. Pin the end frame on r2 and backfill `t`'s frame into main without growing main.
+        let _ = r2.exec("BEGIN")?
+        assert connection_int(mut r2, "SELECT v FROM u WHERE k = 1")? == 2
+        let _ = w.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+
+        // 4. Unchanged-token statement on r1 refreshes p.lease.guard.backfill without reloading.
+        assert connection_int(mut r1, "SELECT v FROM u WHERE k = 1")? == 2
+        assert r1.session.pager.snap.main_epoch == main0
+
+        // 5. Non-growing commit to `u` stays in the same generation; r1 must read v = 20, not stale 10.
+        let _ = w.exec("UPDATE u SET v = 3 WHERE k = 1")?
+        assert connection_int(mut r1, "SELECT v FROM t WHERE k = 1")? == 20
+        assert wal_gen_id(r1.session.pager)? == gen0
+        assert r1.session.pager.snap.main_epoch != main0
+        let _ = r2.exec("COMMIT")?
+    }
+}
+
+test "full-admission writer re-verifies prior WAL prefix on append and checkpoint refresh" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let path = "/inc-wal-full-prefix"
+        let w2 = Database.open_writer_trusted(path, "/")?
+        defer Database.close(move w2)
+        let _ = w2.exec("PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u(k INTEGER PRIMARY KEY, v INT); PRAGMA wal_checkpoint(TRUNCATE);")?
+        let _ = w2.exec("INSERT INTO t VALUES(1, 'hello-world')")?
+        let .Wal(log1) = w2.session.pager.snap.base else { fail Error.Corrupt }
+        let prior_frame = log1.committed.frames
+        let w_ref = Database.open_writer(path, "/")?
+        defer Database.close(move w_ref)
+        let w_ckpt = Database.open_writer(path, "/")?
+        defer Database.close(move w_ckpt)
+        assert connection_int(mut w_ref, "SELECT count(*) FROM t")? == 1
+        assert connection_int(mut w_ckpt, "SELECT count(*) FROM t")? == 1
+
+        // Peer appends an unrelated commit; then corrupt a byte inside the earlier frame's payload.
+        let _ = w2.exec("INSERT INTO u VALUES(1, 9)")?
+        let prior_off = WAL_HEADER_LEN + (prior_frame.to_u64() - 1) * (WAL_FRAME_HEADER_LEN + 512) + WAL_FRAME_HEADER_LEN + 508
+        flip_wal_byte("/inc-wal-full-prefix-wal", prior_off)?
+
+        acquire_wal_write_lock(mut w_ref.session.pager)?
+        let none = no_shm_maps()
+        defer drop_shm_maps(move none)
+        assert (try refresh_writer_locked_in(mut w_ref.session.pager, none.view_linear())) is .Err(.Busy)
+        assert w_ref.session.pager.phase is .Poisoned
+        assert (try w_ckpt.exec("PRAGMA wal_checkpoint(PASSIVE)")) is .Err(.Busy)
+        assert w_ckpt.session.pager.phase is .Poisoned
+    }
+}

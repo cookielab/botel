@@ -13,9 +13,8 @@ priv fn mutation_event(cat: Catalog, m: Mutation, move change: RowChange) -> Eve
 /// exact, so clearing it at the page level preserves `remove_certified` checks
 /// on uncertified secondary entries.
 priv fn mu_secondaries_certified(cat: Catalog, p: Pager, facts: Evidence, table: TableId) -> bool {
-    if facts.trusted { return true }
     for tree in cat.tables[table.raw].secondaries {
-        if !mu_coverage_exact(cat, p, facts, cat.trees[tree.raw]) { return false }
+        if !secondary_coverage_usable(cat, p, facts, cat.trees[tree.raw]) { return false }
     }
     true
 }

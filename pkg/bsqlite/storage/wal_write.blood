@@ -670,10 +670,10 @@ priv fn append_log(mut p: Pager, batch: Sealed, config: Settings) -> Frontier ne
     }
     // One commit drain after the last frame. Under FULL/EXTRA, a fresh
     // generation's header rides on this drain too.
-    // synchronous=OFF skips the drain like NORMAL; a later checkpoint still
+    // AppleWal and OFF skip the drain like NORMAL; a later checkpoint still
     // drains the log before main changes.
     let drained = false
-    if !(sync is .Normal | .Off) {
+    if !(sync is .Normal | .AppleWal | .Off) {
         drained = ww_commit_drain(p, config.fullfsync)?
     }
     let committed = Frontier { frames: frames.to_u32(), pages: total.to_u32(), sum: last }

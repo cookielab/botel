@@ -2,7 +2,7 @@
 
 Imported from [Blood at 4f1f5c7](https://github.com/anomalyco/blood/tree/4f1f5c7422eca9eb875983041877acf238437243)
 under the [MIT license](LICENSE). Synced through
-[Blood v0.0.27](https://github.com/anomalyco/blood/tree/635fdfc3b31d20361847ba01d5da6d3fd8193937/pkg/bsqlite),
+[Blood v0.0.29](https://github.com/anomalyco/blood/tree/e81cbcb1b714fe58b5f7105029795fb684385674/pkg/bsqlite),
 including the CLI and C shim. The fork keeps Botel's expression indexes,
 incremental vacuum, FTS5 maintenance, statement deadlines and query plans.
 
@@ -14,11 +14,10 @@ searches that Botel answers today fail with `ResourceLimit`. Leave the rest out
 when merging: direct counting for `bm25()`, the bounded `FtsTombCache` and
 charges for the capacity of vectors.
 
-Of Blood 0.0.29 the fork has only what it needs to compile and pass its tests
-there: the owned descriptors of
-[5c6d56e9](https://github.com/anomalyco/blood/commit/5c6d56e9) and the sizes in
-the trigger tests of
-[00426170](https://github.com/anomalyco/blood/commit/00426170).
+The fork also keeps its own way to hold on to the schema and plans when another
+connection commits. It goes by the schema cookie alone, as SQLite does. Leave
+out `SchemaMark` and `refresh_session_after` of Blood 0.0.29, which give them
+up when the database shrinks.
 
 The [engine](README.md), [command-line
 client](cli/) and [C shim](compat/) share a separate

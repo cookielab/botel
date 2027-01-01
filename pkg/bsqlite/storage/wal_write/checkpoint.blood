@@ -241,6 +241,17 @@ priv fn ww_stable_wal_or_poison(mut p: Pager) needs { std.sys.Fs } fails { Error
     }
 }
 
+/// Drain `-wal` through `(gen_id, frames)` once and persist the record on
+/// `p.snap.base` so later checkpoints at the same frontier (including after
+/// early PASSIVE returns) skip redundant syncs.
+priv fn ensure_wal_stable(mut p: Pager, mut log: WalState, gen_id: Epoch, frames: u32) needs { std.sys.Fs } fails { Error } {
+    if log.stable != .Through(gen_id, frames) {
+        ww_stable_wal_or_poison(mut p)?
+        log.stable = .Through(gen_id, frames)
+        p.snap.base = .Wal(log)
+    }
+}
+
 priv fn ww_write_shm_mark(p: Pager, slot: u64, mark: u32) needs { std.sys.Fs } fails { Error } {
     if (try { write_shm_u32(p, GUARD_SHM_MARKS + slot * 4, mark)?; true }) is .Err(e) {
         let _ = (try { write_shm_u32(p, GUARD_SHM_MARKS + slot * 4, GUARD_MARK_UNUSED)?; true }).ok()
@@ -328,11 +339,6 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
     check_extent(mut p)?
     let .Some(main) = p.files.main else { fail Error.Io }
     if p.files.wal is .None { fail Error.Io }
-    // The log must be durable through this frontier before main changes:
-    // NORMAL commits may have left their frames volatile.
-    if log.stable != .Through(gen.id, frames) {
-        ww_stable_wal_or_poison(mut p)?
-    }
     if !passive {
         ww_acquire_reader_locks(mut p, mut lock0_held, mut span_held, deadline)?
         verify_writer_names(p)?
@@ -382,6 +388,9 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
                 return CheckpointResult { log: frames.to_u64().to_i64(), installed: nBackfill.to_u64().to_i64() }
             }
         }
+        // The log must be durable through this frontier before main changes:
+        // NORMAL commits may have left their frames volatile.
+        ensure_wal_stable(mut p, mut log, gen.id, frames)?
         // ww_backfill_safe publishes GUARD_SHM_ATTEMPTED after validating the
         // target frame range and before copying the first frame; publish
         // nBackfill only after main is durable.
@@ -405,6 +414,11 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
             return CheckpointResult { log: frames.to_u64().to_i64(), installed: nBackfill.to_u64().to_i64() }
         }
         if mxSafe < frames { fail Error.Busy }
+        // A foreign synchronous=OFF peer can publish nBackfill == frames while
+        // both files are volatile; drain an unknown WAL frontier so FULL stays
+        // durable and RESTART/TRUNCATE cannot sync main ahead of a volatile
+        // WAL suffix (which would let an older durable prefix tear a commit).
+        ensure_wal_stable(mut p, mut log, gen.id, frames)?
     }
     let next = log
     next.installed = .Through(gen.id, frames)
@@ -485,6 +499,7 @@ priv fn try_reset_backfilled(mut p: Pager, reset: WalReset) -> bool needs { std.
     if cur.salt1 != gen.header.salt1 || cur.salt2 != gen.header.salt2 { return false }
     let backfill = read_shm_u32(mut p, GUARD_SHM_BACKFILL)?
     if backfill != cur.end { return false }
+    ensure_wal_stable(mut p, mut log, gen.id, cur.end)?
     stabilize_backfill(mut p)?
     let next = log
     ww_reset_wal_after_ckpt(mut p, mut next, reset)?

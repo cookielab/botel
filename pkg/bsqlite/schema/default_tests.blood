@@ -316,3 +316,48 @@ test "parse_stored_call, parse_call, and parse_aggregate enforce call arg and OR
     assert (try write_table("CREATE TABLE t(x INT DEFAULT (count(1 ORDER BY ${o2000})))")) is .Err(.Unsupported)
     assert (try write_table("CREATE TABLE t(x INT DEFAULT (count(1 ORDER BY ${o2001})))")) is .Err(.Sql { .. })
 }
+
+@budget(max_steps: 10_000_000)
+priv fn resolve_wide_defaults(t: Table) -> Vec<OwnedVal> fails { Error } {
+    ss_defaults_at(t, 0)?
+}
+
+@timeout(secs: 10)
+test "ss_defaults_at resolves 32767 columns in one linear pass" {
+    let n: u64 = 32_767
+    let cols: Vec<ColSpec> = Vec.with_capacity<ColSpec>(n)
+    for i in 0..n {
+        let dflt: Dflt = if i == 0 || i == n - 2 {
+            .None
+        } else if i == 1 {
+            .Null
+        } else if i == 2 {
+            .Real(1.5)
+        } else if i == 3 {
+            .Text("7")
+        } else {
+            .Real(0.0)
+        }
+        cols.push(ColSpec {
+            name: "c",
+            decl: "INT",
+            affinity: .Integer,
+            coll: .Binary,
+            pk: false,
+            integer_pk: false,
+            slot: i.to_i64(),
+            dflt,
+            generated_virtual: false,
+        })
+    }
+    let t = Table { name: "s", root: 2, sql: "", cols, rowid_alias: .None, without_rowid: false }
+    let vals = resolve_wide_defaults(t)?
+    assert vals.len() == n
+    assert vals[0] is .Null
+    assert vals[1] is .Null
+    if vals[2] is .Real(r2) { assert r2 == 1.5 } else { assert false }
+    assert vals[3] is .Int(7)
+    assert vals[4] is .Int(0)
+    assert vals[n - 2] is .Null
+    assert vals[n - 1] is .Int(0)
+}

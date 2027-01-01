@@ -470,6 +470,24 @@ priv fn limit_plan_has_random(plan: LimitPlan) -> bool {
         (plan.second is .Some(sec) && exprs_have_random(sec.exprs.view_of()))
 }
 
+/// True when `exprs` calls a function that reads connection `SqlState`
+/// (RNG, change counters, `last_insert_rowid()`, or date/time state).
+priv fn exprs_read_sql_state(exprs: [ExprNode]) -> bool {
+    for node in exprs {
+        if node.kind is .Call(c) &&
+            (c.func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid) ||
+             c.func is .Date) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn limit_plan_reads_sql_state(plan: LimitPlan) -> bool {
+    exprs_read_sql_state(plan.first.exprs.view_of()) ||
+        (plan.second is .Some(sec) && exprs_read_sql_state(sec.exprs.view_of()))
+}
+
 priv fn apply_limit_plan(mut q: Query, plan: LimitPlan, values: [OwnedVal], sql: SqlState) fails { Error } {
     if !plan.swap {
         match limit_eval_val(plan.first, values, sql)? {
@@ -548,7 +566,7 @@ priv fn parse_limit(mut p: Parser, mut q: Query) fails { Error } {
         q.has_untrusted = true
     }
     let plan = LimitPlan { first, second, swap }
-    if p.slots is .Some || limit_plan_has_random(plan) {
+    if p.slots is .Some || limit_plan_reads_sql_state(plan) {
         q.bounds.push(move plan)
     } else {
         apply_limit_plan(mut q, plan, [], SqlState {})?

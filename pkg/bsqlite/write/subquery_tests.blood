@@ -182,3 +182,140 @@ test "UPDATE SET column-name-list subqueries, correlation, params, upsert, and t
         assert (try db.exec(tr_sub)) is .Err(.Unsupported)
     }
 }
+
+priv fn step_prepared_done(mut db: Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let run = try { assert st.step(mut db)? == .Done }
+    checked_finish(move st, mut db)?
+    if run is .Err(e) { fail e }
+}
+
+test "UPDATE/DELETE subquery and direct LIMIT/OFFSET read live SqlState" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sub_limit_state.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE s(y INT); INSERT INTO s VALUES (10), (20), (30), (40)")?
+        let _ = db.exec("CREATE TABLE t(id INT, x INT, z INT); INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0)")?
+        let _ = db.exec("CREATE TABLE log(v INT)")?
+
+        // Prepared 0-param UPDATE scalar subquery: re-step across non-zero and zero changes().
+        let upd = db.prepare("UPDATE t SET x = (SELECT y FROM s ORDER BY y LIMIT changes()) WHERE id = 1")?
+        let run_upd = try {
+            let _ = db.exec("INSERT INTO log VALUES (1), (2)")?
+            assert upd.step(mut db)? == .Done
+            assert connection_int(mut db, "SELECT x FROM t WHERE id = 1")? == 10
+            upd.reset(mut db)?
+            let _ = db.exec("DELETE FROM log WHERE v = 999")?
+            assert upd.step(mut db)? == .Done
+            let r0 = db.query("SELECT x FROM t WHERE id = 1")?
+            assert r0.rows[0].vals[0] is .Null
+            upd.reset(mut db)?
+            let _ = db.exec("INSERT INTO log VALUES (3)")?
+            assert upd.step(mut db)? == .Done
+            assert connection_int(mut db, "SELECT x FROM t WHERE id = 1")? == 10
+        }
+        checked_finish(move upd, mut db)?
+        if run_upd is .Err(e) { fail e }
+
+        // Prepared OFFSET combining last_insert_rowid() (now 3) and a bind parameter across reset.
+        let lir = db.prepare("UPDATE t SET x = (SELECT y FROM s ORDER BY y LIMIT 1 OFFSET (last_insert_rowid() - ?1)) WHERE id = 1")?
+        let run_lir = try {
+            lir.bind(1, .Int(1))?
+            assert lir.step(mut db)? == .Done
+            assert connection_int(mut db, "SELECT x FROM t WHERE id = 1")? == 30
+            lir.reset(mut db)?
+            let _ = db.exec("INSERT INTO log VALUES (4)")?
+            lir.bind(1, .Int(1))?
+            assert lir.step(mut db)? == .Done
+            assert connection_int(mut db, "SELECT x FROM t WHERE id = 1")? == 40
+        }
+        checked_finish(move lir, mut db)?
+        if run_lir is .Err(e) { fail e }
+
+        // Prepared row-value subquery and EXISTS subquery.
+        let _ = db.exec("INSERT INTO log VALUES (5), (6)")?
+        step_prepared_done(mut db, "UPDATE t SET (x, z) = (SELECT y, y + 1 FROM s ORDER BY y LIMIT 1 OFFSET (changes() - 1)) WHERE id = 1")?
+        assert connection_int(mut db, "SELECT x FROM t WHERE id = 1")? == 20
+        assert connection_int(mut db, "SELECT z FROM t WHERE id = 1")? == 21
+
+        let _ = db.exec("DELETE FROM log WHERE v = 999")?
+        step_prepared_done(mut db, "UPDATE t SET x = 77 WHERE id = 2 AND EXISTS (SELECT 1 FROM s LIMIT changes())")?
+        assert connection_int(mut db, "SELECT x FROM t WHERE id = 2")? == 0
+        let _ = db.exec("INSERT INTO log VALUES (7)")?
+        step_prepared_done(mut db, "UPDATE t SET x = 77 WHERE id = 2 AND EXISTS (SELECT 1 FROM s LIMIT changes())")?
+        assert connection_int(mut db, "SELECT x FROM t WHERE id = 2")? == 77
+
+        // Prepared 0-param nested subquery and direct exec/query/INSERT...SELECT (unslotted parse_limit).
+        let _ = db.exec("INSERT INTO log VALUES (8), (9), (10)")?
+        step_prepared_done(mut db, "UPDATE t SET x = (SELECT (SELECT y FROM s ORDER BY y LIMIT 1 OFFSET (changes() - 1))) WHERE id = 3")?
+        assert connection_int(mut db, "SELECT x FROM t WHERE id = 3")? == 30
+
+        let _ = db.exec("INSERT INTO log VALUES (11), (12)")?
+        assert connection_int(mut db, "SELECT y FROM s ORDER BY y LIMIT 1 OFFSET (changes() - 1)")? == 20
+        let qp = db.query_params("SELECT y FROM s ORDER BY y LIMIT changes() + ?1", [.Int(1)])?
+        assert qp.rows.len() == 3
+        let _ = db.exec("UPDATE t SET x = (SELECT y FROM s ORDER BY y LIMIT 1 OFFSET (changes() - 1)) WHERE id = 3")?
+        assert connection_int(mut db, "SELECT x FROM t WHERE id = 3")? == 20
+        let _ = db.exec("CREATE TABLE dst(y INT); INSERT INTO log VALUES (13), (14), (15)")?
+        let _ = db.exec("INSERT INTO dst SELECT y FROM s ORDER BY y LIMIT changes()")?
+        assert connection_int(mut db, "SELECT COUNT(*) FROM dst")? == 3
+
+        // Connection clock and timezone offset in prepared UPDATE subquery bounds.
+        db.set_clock_wall_ns(1_700_000_002i64 * 1_000_000_000i64)
+        db.set_zone_offset_s(7200)
+        step_prepared_done(mut db, "UPDATE t SET x = (SELECT y FROM s ORDER BY y LIMIT 1 OFFSET (unixepoch('now') - 1700000000)) WHERE id = 1")?
+        assert connection_int(mut db, "SELECT x FROM t WHERE id = 1")? == 30
+        step_prepared_done(mut db, "UPDATE t SET x = (SELECT y FROM s ORDER BY y LIMIT 1 OFFSET (unixepoch('1970-01-01 00:00:00', 'localtime') / 3600)) WHERE id = 2")?
+        assert connection_int(mut db, "SELECT x FROM t WHERE id = 2")? == 30
+        db.set_clock_wall_ns(1_700_000_000i64 * 1_000_000_000i64)
+        step_prepared_done(mut db, "UPDATE t SET x = (SELECT y FROM s ORDER BY y LIMIT (unixepoch('now') - 1700000000)) WHERE id = 1")?
+        let rc = db.query("SELECT x FROM t WHERE id = 1")?
+        assert rc.rows[0].vals[0] is .Null
+
+        // Prepared 0-param DELETE subquery LIMIT changes().
+        let _ = db.exec("INSERT INTO log VALUES (16), (17)")?
+        step_prepared_done(mut db, "DELETE FROM t WHERE id IN (SELECT y / 10 FROM s ORDER BY y LIMIT changes())")?
+        let rem = db.query("SELECT id FROM t ORDER BY id")?
+        assert rem.rows.len() == 1
+        assert rem.rows[0].vals[0] is .Int(3)
+    }
+}
+
+test "correlated UPDATE subquery LIMIT/OFFSET sees trigger-updated total_changes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sub_limit_trig.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE s(y INT); INSERT INTO s VALUES (10), (20), (30), (40), (50)")?
+        let _ = db.exec("CREATE TABLE t(id INT, x INT); INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)")?
+        let _ = db.exec("CREATE TABLE log(v INT)")?
+        let _ = db.exec("CREATE TRIGGER tr_a AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (NEW.id); END")?
+        assert connection_int(mut db, "SELECT total_changes()")? == 8
+
+        // Matches SQLite 3.55.0: AFTER UPDATE trigger bumps total_changes() by 1 after each row.
+        step_prepared_done(mut db, "UPDATE t SET x = (SELECT y FROM s WHERE y >= t.id * 10 ORDER BY y LIMIT 1 OFFSET (total_changes() - 8))")?
+        let ra = db.query("SELECT x FROM t ORDER BY id")?
+        assert ra.rows[0].vals[0] is .Int(10)
+        assert ra.rows[1].vals[0] is .Int(30)
+        assert ra.rows[2].vals[0] is .Int(50)
+        assert connection_int(mut db, "SELECT total_changes()")? == 14
+        assert connection_int(mut db, "SELECT changes()")? == 3
+
+        let _ = db.exec("DROP TRIGGER tr_a")?
+        let _ = db.exec("CREATE TRIGGER tr_b BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES (NEW.id); END")?
+        let _ = db.exec("INSERT INTO log VALUES (100)")?
+        assert connection_int(mut db, "SELECT total_changes()")? == 15
+
+        // Uncorrelated subquery evaluates once; correlated subquery re-reads total_changes() per row.
+        step_prepared_done(mut db, "UPDATE t SET x = (SELECT y FROM s WHERE y >= 10 ORDER BY y LIMIT 1 OFFSET (total_changes() - 15))")?
+        let ru = db.query("SELECT x FROM t ORDER BY id")?
+        assert ru.rows[0].vals[0] is .Int(10)
+        assert ru.rows[1].vals[0] is .Int(10)
+        assert ru.rows[2].vals[0] is .Int(10)
+
+        step_prepared_done(mut db, "UPDATE t SET x = (SELECT y FROM s WHERE y >= t.id ORDER BY y LIMIT 1 OFFSET (total_changes() - 21))")?
+        let rb = db.query("SELECT x FROM t ORDER BY id")?
+        assert rb.rows[0].vals[0] is .Int(10)
+        assert rb.rows[1].vals[0] is .Int(20)
+        assert rb.rows[2].vals[0] is .Int(30)
+    }
+}

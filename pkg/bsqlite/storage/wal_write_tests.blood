@@ -155,7 +155,7 @@ test "wal_write first adoption drains main, the WAL prefix and the parent once b
     }
 }
 
-test "wal_write warm commits drain the WAL once under FULL, EXTRA and Default and never under explicit NORMAL" {
+test "wal_write warm commits drain the WAL once under FULL, EXTRA, Default and WalPending and never under NORMAL or AppleWal" {
     provide { TraceDisk } {
         provide { std.sys.SimFs } {
             lp_seed("/db", FIXTURE_WAL_DB)?
@@ -164,7 +164,7 @@ test "wal_write warm commits drain the WAL once under FULL, EXTRA and Default an
             defer Pager.close(move p)
             lp_commit(mut p, 2, 4000, b"AAAA", Settings { sync: .Full })?
             let round = 0u64
-            for policy in [SyncPolicy.Full, SyncPolicy.Extra, SyncPolicy.Default, SyncPolicy.AppleWal, SyncPolicy.Normal, SyncPolicy.Full] {
+            for policy in [SyncPolicy.Full, SyncPolicy.Extra, SyncPolicy.Default, SyncPolicy.WalPending, SyncPolicy.AppleWal, SyncPolicy.Normal, SyncPolicy.Full] {
                 round += 1
                 let start = trace_lines()?.len()
                 // A distinct marker per commit keeps page 2 genuinely dirty: seal
@@ -174,13 +174,14 @@ test "wal_write warm commits drain the WAL once under FULL, EXTRA and Default an
                 mark.set(0, round.to_u8())
                 lp_commit(mut p, 2, 4000, mark.view_of(), Settings { sync: policy })?
                 let ev = lp_events(start, ["/db", "/db-wal", "/"])?
-                let drains = if policy is .Normal { 0u64 } else { 1u64 }
+                let drains = if policy is .Normal | .AppleWal { 0u64 } else { 1u64 }
                 assert lp_count(ev.view_of(), "sync /db-wal") == drains
                 assert lp_count(ev.view_of(), "sync /db") == 0 && lp_count(ev.view_of(), "sync /") == 0
                 assert lp_first(ev.view_of(), "write /db ") == ev.len() && lp_first(ev.view_of(), "write /db-wal ") < ev.len()
                 if drains == 1 { assert ev[ev.len() - 1] == "sync /db-wal" }
+                if drains == 0 { assert ww_log(p)?.stable is .Unknown }
             }
-            assert wal_pages(p) == 3 + 7
+            assert wal_pages(p) == 3 + 8
         }
     }
 }
@@ -626,6 +627,48 @@ test "wal_write fresh generation under NORMAL still drains the header, and fullf
             let log2 = ww_log(q)?
             assert log2.stable is .Through
             Pager.close(move q)
+        }
+    }
+}
+
+test "wal_write AppleWal drains a fresh generation header, skips warm drain even with fullfsync, and drains at checkpoint" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_BASIC)?
+            let p = lp_open("/db", "/", 8)?
+            let cfg = Settings {}
+            change_mode(mut p, .Wal, mut cfg)?
+            Pager.close(move p)
+            let q = lp_open("/db", "/", 8)?
+            defer Pager.close(move q)
+            let start = trace_lines()?.len()
+            lp_commit(mut q, 3, 300, b"ap1!", Settings { sync: .AppleWal, fullfsync: true })?
+            let ev = lp_events(start, ["/db", "/db-wal", "/"])?
+            let head = lp_first(ev.view_of(), "write /db-wal 0 ")
+            let wal_sync = lp_first(ev.view_of(), "sync /db-wal")
+            let dir_sync = lp_first(ev.view_of(), "sync /")
+            let frame = lp_first(ev.view_of(), "write /db-wal 32 ")
+            assert lp_count(ev.view_of(), "sync /db-wal") == 1
+            assert lp_count(ev.view_of(), "sync /") == 1
+            assert head < wal_sync
+            assert wal_sync < dir_sync
+            assert dir_sync < frame
+            assert frame < ev.len()
+            assert ww_log(q)?.stable is .Unknown
+            // A prior stable FULL+fullfsync commit drops back to Unknown on a warm AppleWal commit.
+            lp_commit(mut q, 3, 300, b"ful!", Settings { sync: .Full, fullfsync: true })?
+            assert ww_log(q)?.stable is .Through
+            let warm_start = trace_lines()?.len()
+            lp_commit(mut q, 3, 300, b"ap2!", Settings { sync: .AppleWal, fullfsync: true })?
+            let warm_ev = lp_events(warm_start, ["/db", "/db-wal", "/"])?
+            assert lp_count(warm_ev.view_of(), "sync /db-wal") == 0
+            assert ww_log(q)?.stable is .Unknown
+            let ck_start = trace_lines()?.len()
+            let _ = checkpoint(mut q, .Passive)?
+            let ck_ev = lp_events(ck_start, ["/db", "/db-wal"])?
+            let ck_main = lp_first(ck_ev.view_of(), "write /db ")
+            assert ck_main < ck_ev.len()
+            assert lp_first(ck_ev.view_of(), "sync /db-wal") < ck_main
         }
     }
 }

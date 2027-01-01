@@ -85,9 +85,9 @@ priv struct ChildRun { priv describe_only: bool = false, priv no_values_merge: b
 priv fn prepare_child_template(sql: str, base: Option<u64>, uses: [SlotUse], values: [OwnedVal],
                                kind: SubqueryKind) -> Query fails { Error } {
     let parsed = parse_deferred_parts(sql, base, uses)?
-    let defer_rand = parsed.bounds.len() > 0 && limit_plan_has_random(parsed.bounds[0])
+    let defer_bounds = parsed.bounds.len() > 0 && limit_plan_reads_sql_state(parsed.bounds[0])
     if base is .Some {
-        if defer_rand {
+        if defer_bounds {
             resolve_operands_keep_bounds(mut parsed, values)?
         } else {
             resolve_operands(mut parsed, values)?
@@ -96,7 +96,7 @@ priv fn prepare_child_template(sql: str, base: Option<u64>, uses: [SlotUse], val
     if values.len > 0 {
         propagate_deferred_values(mut parsed, values)
     }
-    if !defer_rand && (kind is .Exists || kind is .ScalarValue) { clamp_single_row(mut parsed) }
+    if !defer_bounds && (kind is .Exists || kind is .ScalarValue) { clamp_single_row(mut parsed) }
     parsed
 }
 
@@ -721,7 +721,7 @@ priv fn collect_deferred_targets(mut p: Pager, cat: Catalog, table: TableId, ali
                 let (tree, vals) = move found
                 let ix = cat.trees[tree.raw]
                 if !mu_tree_prefix_has_mixed_affinity(mut p, ix, vals.view_of(), mut e.decode)? {
-                    if !facts.trusted && !mu_coverage_exact(cat, p, facts, ix) {
+                    if !secondary_coverage_usable(cat, p, facts, ix) {
                         mu_certify_index(mut p, cat, table, ix, mut facts, mut tmp)?
                     }
                     let nterms = vals.len().to_u32()
