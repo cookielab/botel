@@ -1425,8 +1425,9 @@ test "empty database writer defers stale journal unlink while a reader holds a s
         lp_seed(wpath, b"")?
         lp_seed("$wpath-wal", b"stale-wal")?
         let holder = std.sys.Fs.open(wpath, .ReadWrite)?
-        defer std.sys.close_quiet(move holder)
-        assert guard_try_main_lock(holder.borrow().raw_fd(), false)? is .Acquired
+        let holder_slot = adopt_fd(move holder)?
+        defer close_fd(mut holder_slot)
+        assert guard_try_main_lock(holder_slot, false)? is .Acquired
         assert (try open_table_count(wpath, .Reader)) is .Err(.Busy)
         assert lp_exists("$wpath-wal")?
     }

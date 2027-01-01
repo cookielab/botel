@@ -405,11 +405,9 @@ priv fn trig_seq_text(mut db: Database, sql: str) -> str needs { std.sys.Fs } fa
 priv fn trig_integrity_ok(path: str) -> str needs { std.sys.Fs } fails { Error } {
     let out = "${path}.ic-out"
     let fd: std.os.Fd = try { std.sys.Fs.open(out, .Truncate)? } catch { _ => fail Error.Io }
-    let raw: i32 = std.os.into_raw(move fd)
-    try { let _ = execute_script(path, "PRAGMA integrity_check", false, raw)? } catch {
-        e => { std.sys.close_quiet(std.os.from_raw(raw)); fail e }
-    }
-    std.sys.close_quiet(std.os.from_raw(raw))
+    let ran = try execute_script(path, "PRAGMA integrity_check", false, fd)
+    std.sys.close_quiet(move fd)
+    let _ = ran?
     let bytes: Vec<u8> = try { std.sys.Fs.read(out)? } catch { _ => fail Error.Io }
     (std.text.from_utf8_slice(bytes.view_of()) ?? "").clone()
 }
@@ -1081,19 +1079,19 @@ test "trigger direct insert accounts for 64-to-240 spool slab doubling width-2 c
     }
 }
 
-test "trigger direct insert enforces guard-mode 128-byte spool boundary" {
+test "trigger direct insert enforces guard-mode 65-byte spool boundary" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        // pad=67107828 -> headroom=120 < 128 (unconditional ResourceLimit in plain, scrub, and guard).
+        // pad=67107856 -> headroom=64 < need=65 <= cap (unconditional ResourceLimit across allocators).
         assert_spool_boundary(
-            "trig-guard", "guard-mm", 67107828, "id", "id INTEGER PRIMARY KEY", .LimitOnly,
+            "trig-guard", "guard-mm", 67107856, "id", "id INTEGER PRIMARY KEY", .LimitOnly,
         )?
     }
 }
 
-test "trigger direct insert enforces guard-mode 128-byte spool frame boundary" {
+test "trigger direct insert enforces guard-mode 65-byte spool frame boundary" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        // pad=67106997 -> headroom=1782 < 1655+128=1783 (unconditional ResourceLimit in plain, scrub, and guard).
-        assert_spool_boundary("trig-guard-fr", "guard-ok", 67106997, "x", "x TEXT", .LimitOnly)?
+        // pad=67107029 -> headroom=1718 < 1655+65=1720 (unconditional ResourceLimit across allocators).
+        assert_spool_boundary("trig-guard-fr", "guard-ok", 67107029, "x", "x TEXT", .LimitOnly)?
     }
 }
 
@@ -1102,18 +1100,18 @@ test "trigger direct insert falls back for nested triggers to preserve cursor.re
         let ttmp = std.r#test.TempDir.with_prefix("trig-nest")?
         defer std.r#test.TempDir.close_quiet(move ttmp)
         let tdir = std.r#test.TempDir.path(ttmp)
-        // Case 0: Mismatch vs ResourceLimit (P=67041559, x=16384, headroom=100001).
-        // Outer trigger u passes headroom (65672 + 17984 = 83656 <= 100001), isolating
-        // trigger_target_has_trigger: after #5871, u2's 70000-byte row spills immediately
-        // to BK_STREAM_BUF (65536), so skipping cursor1 (32768) leaves 82017 >= 65536 and
-        // returns Mismatch; charging cursor1 leaves 49249 < 65536 and fails with ResourceLimit.
+        // Case 0: Mismatch vs ResourceLimit (P=67046559, x=16384, headroom=90001).
+        // Outer trigger u passes headroom (65672 + 17984 = 83656 <= 90001), isolating
+        // trigger_target_has_trigger: u2's 70000-byte row spills immediately to
+        // BK_STREAM_BUF (65536), so skipping cursor1 (>= 16396) leaves 72017 >= 65536 and
+        // returns Mismatch; charging cursor1 leaves <= 55621 < 65536 and fails with ResourceLimit.
         for run in 0..2 {
             let path = "${tdir}/db-trig-nest-mm-${run}"
             {
                 let db = Database.open_writer(path, "")?
                 defer Database.close(move db)
                 db.session.pager.fast_paths = run == 0
-                let _ = db.exec("CREATE TABLE s(x BLOB, pad BLOB GENERATED ALWAYS AS (zeroblob(67041559)) VIRTUAL);
+                let _ = db.exec("CREATE TABLE s(x BLOB, pad BLOB GENERATED ALWAYS AS (zeroblob(67046559)) VIRTUAL);
                     INSERT INTO s(x) VALUES(zeroblob(16384));
                     CREATE TABLE d(a BLOB);
                     CREATE TABLE d2(id INTEGER PRIMARY KEY, b BLOB);
@@ -1144,7 +1142,7 @@ test "trigger direct insert falls back for nested triggers to preserve cursor.re
                         INSERT INTO d VALUES(NEW.x);
                     END;
                     CREATE TRIGGER u2 BEFORE INSERT ON d BEGIN
-                        INSERT INTO d2(b) VALUES(NEW.a);
+                        INSERT INTO d2(b) VALUES(zeroblob(55000));
                     END;")?
                 assert (try db.exec("UPDATE s SET x = x")) is .Err(.ResourceLimit)
                 assert connection_int(mut db, "SELECT count(*) FROM d")? == 0
@@ -1172,7 +1170,7 @@ test "trigger direct insert falls back for REPLACE default expansion and generat
                     let db = Database.open_writer(path, "")?
                     defer Database.close(move db)
                     db.session.pager.fast_paths = run == 0
-                    let _ = db.exec("CREATE TABLE s(x INT, pad BLOB GENERATED ALWAYS AS (zeroblob(67106968)) VIRTUAL);
+                    let _ = db.exec("CREATE TABLE s(x INT, pad BLOB GENERATED ALWAYS AS (zeroblob(67106980)) VIRTUAL);
                         INSERT INTO s(x) VALUES(1);
                         CREATE TABLE d(id INTEGER PRIMARY KEY, v TEXT NOT NULL DEFAULT '${d260}');
                         CREATE TRIGGER u BEFORE UPDATE ON s BEGIN

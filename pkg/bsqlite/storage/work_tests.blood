@@ -93,7 +93,7 @@ test "workspace private bodies verify physical and page IDs, reuse the spare and
         assert id.raw == 1 && w.body_high == 1
         let .Some(viewer) = w.bodies else { fail Error.Io }
         let f = viewer
-        let r = fd_io(f.read, |fd: std.os.Fd| -> Result<(), Error> { try read_exact(fd, 0, 544, mut b) })
+        let r = try ws_read(f, 0, 544, mut b)
         assert r is .Ok && le32(b.view_of(), 0)? == 6 && le32(b.view_of(), 4)? == 512
         assert le32(b.view_of(), 8)? == 1 && le32(b.view_of(), 16)? == 7
         assert b.view_range(32, 544).eq(FIXTURE_BASIC[0..512])
@@ -105,7 +105,7 @@ test "workspace private bodies verify physical and page IDs, reuse the spare and
         assert try { read_body(mut w, id, pg(7), 512, mut b)?; false } catch { e => e is .Io }
         read_body(mut w, id, pg(9), 512, mut b)?
         assert b.view_of().eq(FIXTURE_BASIC[512..1024])
-        let put = fd_io(f.write, |fd: std.os.Fd| -> Result<(), Error> { try write_exact(fd, 32, b"\xff") })
+        let put = try ws_write(f, 32, b"\xff")
         assert put is .Ok
         assert try { read_body(mut w, id, pg(9), 512, mut b)?; false } catch { e => e is .Io }
     }
@@ -126,8 +126,10 @@ test "workspace spool is unlinked, independent and reused until teardown" {
         ensure_private(mut w, .Spool)?
         let .Some(current) = w.spool_file else { fail Error.Io }
         let .Some(body) = w.bodies else { fail Error.Io }
-        assert current.id == f.id && current.read == f.read && current.write == f.write
-        assert current.id != body.id && current.read >= 0 && current.write >= 0
+        assert current.id == f.id
+        assert current.slot == f.slot
+        assert current.id != body.id
+        assert current.slot != 0
         assert std.sys.Fs.list(dir)?.len() == 0
     }
 }
@@ -239,7 +241,7 @@ test "workspace a damaged metadata victim fails closed without installing a tag"
         let id = alloc_block(mut w, .Bits)?
         let other = alloc_block(mut w, .Radix)?
         let .Some(f) = w.meta_file else { fail Error.Io }
-        let result = fd_io(f.write, |fd: std.os.Fd| -> Result<(), Error> { try write_exact(fd, 4097, b"\x7f") })
+        let result = try ws_write(f, 4097, b"\x7f")
         assert result is .Ok
         assert try { let _ = load_block(mut w, id, .Bits)?; false } catch { e => e is .Io }
         assert w.meta.tags[0] is .None

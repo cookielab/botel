@@ -290,7 +290,7 @@ test "POSIX sidecars inherit 0o600 and preserve owner rw for 0o400/0o444 main mo
                 .Err(e) => { std.sys.close_quiet(move ro_fd); fail e }
             }
             let .Some(ro_id) = ro_st.file_id() else { std.sys.close_quiet(move ro_fd); fail Error.Io }
-            let ro_slot: Option<FileRef> = .Some(FileRef { id: ro_id, raw: adopt_fd(move ro_fd), reader: -1 })
+            let ro_slot: Option<FileRef> = .Some(FileRef { id: ro_id, slot: adopt_fd(move ro_fd)? })
             defer close_slot(mut ro_slot)
             let req = sidecar_mode(ro_slot)?
             assert req == want_req

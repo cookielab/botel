@@ -21,7 +21,7 @@ priv fn ww_backfill_safe(mut p: Pager, log: WalState, gen: Generation, nBackfill
                     let .Some((page, entry)) = next_entry(mut p.work, d, mut it)? else { break }
                     let .Frame(f) = entry else { fail Error.Corrupt }
                     if page.raw == 1 || page.raw.to_u64() > n || f.raw <= nBackfill { continue }
-                    ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
+                    ww_copy_frame(wal, main.slot, g, page, f, mut buf)?
                 }
             }
             .Replay(_) => {
@@ -30,14 +30,18 @@ priv fn ww_backfill_safe(mut p: Pager, log: WalState, gen: Generation, nBackfill
                     if addr == gap || addr == 1 { continue }
                     let page = PageId { raw: addr.to_u32() }
                     match committed_frame(mut p, page)? {
-                        .Some(f) => if f.raw > nBackfill { ww_copy_frame(wal, main.raw, g, page, f, mut buf)? },
+                        .Some(f) => if f.raw > nBackfill {
+                            ww_copy_frame(wal, main.slot, g, page, f, mut buf)?
+                        },
                         .None => ()
                     }
                 }
             }
         }
         match committed_frame(mut p, PageId { raw: 1 })? {
-            .Some(f) => if f.raw > nBackfill { ww_copy_frame(wal, main.raw, g, PageId { raw: 1 }, f, mut buf)? },
+            .Some(f) => if f.raw > nBackfill {
+                ww_copy_frame(wal, main.slot, g, PageId { raw: 1 }, f, mut buf)?
+            },
             .None => ()
         }
         return
@@ -64,10 +68,12 @@ priv fn ww_backfill_safe(mut p: Pager, log: WalState, gen: Generation, nBackfill
         let fr = vals[i]
         if page == 1 { one = .Some(fr); continue }
         if page.to_u64() > hi_pages { continue }
-        ww_copy_frame(wal, main.raw, g, PageId { raw: page }, WalFrame { raw: fr }, mut buf)?
+        ww_copy_frame(wal, main.slot, g, PageId { raw: page }, WalFrame { raw: fr }, mut buf)?
     }
     match one {
-        .Some(fr) => ww_copy_frame(wal, main.raw, g, PageId { raw: 1 }, WalFrame { raw: fr }, mut buf)?,
+        .Some(fr) => ww_copy_frame(
+            wal, main.slot, g, PageId { raw: 1 }, WalFrame { raw: fr }, mut buf,
+        )?,
         .None => ()
     }
 }
@@ -156,7 +162,7 @@ priv fn checkpoint_run(mut p: Pager, mode: Checkpoint) -> CheckpointResult needs
                     let .Frame(f) = entry else { fail Error.Corrupt }
                     // Page 1 installs last, and a shrunk extent excludes high frames.
                     if page.raw == 1 || page.raw.to_u64() > n { continue }
-                    ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
+                    ww_copy_frame(wal, main.slot, g, page, f, mut buf)?
                 }
             }
             .Replay(_) => {
@@ -166,14 +172,14 @@ priv fn checkpoint_run(mut p: Pager, mode: Checkpoint) -> CheckpointResult needs
                     let page = PageId { raw: addr.to_u32() }
                     // A page with no committed frame is already current in main.
                     match committed_frame(mut p, page)? {
-                        .Some(f) => ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
+                        .Some(f) => ww_copy_frame(wal, main.slot, g, page, f, mut buf)?
                         .None => ()
                     }
                 }
             }
         }
         match committed_frame(mut p, PageId { raw: 1 })? {
-            .Some(f) => ww_copy_frame(wal, main.raw, g, PageId { raw: 1 }, f, mut buf)?
+            .Some(f) => ww_copy_frame(wal, main.slot, g, PageId { raw: 1 }, f, mut buf)?
             .None => ()
         }
         if slot_len(p.files.main)? != want { ww_resize_main(p, want)? }

@@ -4,11 +4,9 @@ namespace bsqlite
 
 priv fn drop_script(sql: str) -> str needs { std.sys.Fs } fails { Error } {
     let fd: std.os.Fd = try { std.sys.Fs.open("/out", .Truncate)? } catch { e => fail Error.Io }
-    let raw: i32 = std.os.into_raw(move fd)
-    try { let _ = execute_script("/db", sql, false, raw)? } catch {
-        e => { std.sys.close_quiet(std.os.from_raw(raw)); fail e }
-    }
-    std.sys.close_quiet(std.os.from_raw(raw))
+    let ran = try execute_script("/db", sql, false, fd)
+    std.sys.close_quiet(move fd)
+    let _ = ran?
     let bytes: Vec<u8> = try { std.sys.Fs.read("/out")? } catch { e => fail Error.Io }
     std.text.from_utf8_slice(bytes.view_of()) ?? ""
 }

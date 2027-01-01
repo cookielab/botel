@@ -11,10 +11,13 @@ priv fn test_bytes(data: [u8]) -> Vec<u8> {
 
 priv fn test_slot(name: str) -> FileRef needs { std.sys.Fs } fails { Error } {
     let fd = try { std.sys.Fs.open(name, .ReadWrite)? } catch { e => fail Error.Io }
-    errdefer std.sys.close_quiet(move fd)
-    let st = verify_locked_path(name, fd, .AllowAliases)?
-    let .Some(id) = st.file_id() else { fail Error.Io }
-    FileRef { id, raw: adopt_fd(move fd), reader: -1 }
+    let id = {
+        errdefer std.sys.close_quiet(move fd)
+        let st = verify_locked_path(name, fd, .AllowAliases)?
+        let .Some(id) = st.file_id() else { fail Error.Io }
+        id
+    }
+    FileRef { id, slot: adopt_fd(move fd)? }
 }
 
 priv fn test_pager(name: str, frames: u64) -> Pager needs { std.sys.Fs } fails { Error } {
@@ -1698,12 +1701,14 @@ test "delete mode orphan wal does not downgrade exclusive range and exclusive op
         assert w.main_lock is .Exclusive
         let probe_fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.close_quiet(move probe_fd)
-        let probe_raw = probe_fd.borrow().raw_fd()
-        assert !guard_try_slot(probe_raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+        let shared = std.os.FlockMode.RangeShared {
+            start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+        }
+        assert !guard_try_lock(probe_fd, shared)?
         w.lease.guard = .Watch
         settle_guard(mut w, header(w), 64)?
         assert w.main_lock is .Exclusive
-        assert !guard_try_slot(probe_raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+        assert !guard_try_lock(probe_fd, shared)?
         std.sys.Fs.remove(wal_path)?
     }
 }
@@ -2045,7 +2050,7 @@ test "idle watch writer follows peer journal retirement and empty-main wal switc
         let _ = s_two.exec("PRAGMA journal_mode=WAL; INSERT INTO q VALUES(4);")?
         let sink = std.sys.Fs.open("$dir/out.tsv", .CreateNew)?
         defer std.sys.close_quiet(move sink)
-        let out = s_one.write_tsv("SELECT sum(v) FROM q", false, sink.borrow().raw_fd())?
+        let out = s_one.write_tsv("SELECT sum(v) FROM q", false, sink)?
         assert out.rows == 1
         assert !s_one.shm.is_empty_linear()
     }
@@ -2202,10 +2207,10 @@ test "main lock partial acquisition unlock failure reports lost and poisons page
 
             PlFsCtrl.reset_fault(0)
             PlFsCtrl.set_lock_faults(false, true, true, 0)
-            let tried = guard_try_main_lock(main.raw, false)?
+            let tried = guard_try_main_lock(main.slot, false)?
             assert tried == .Lost
             PlFsCtrl.reset_fault(0)
-            assert guard_unlock_try(main.raw, GUARD_LOCK_START, GUARD_LOCK_LEN)
+            assert guard_unlock_try(main.slot, GUARD_LOCK_START, GUARD_LOCK_LEN)
 
             PlFsCtrl.set_lock_faults(false, true, true, 0)
             let acq = try acquire_rollback_from_idle(mut a.session.pager, main, false, 0)
@@ -2219,7 +2224,10 @@ test "main lock partial acquisition unlock failure reports lost and poisons page
             {
                 let probe = std.sys.Fs.open(db_one, .ReadWrite)?
                 defer std.sys.close_quiet(move probe)
-                assert guard_try_slot(probe.borrow().raw_fd(), .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                let excl = std.os.FlockMode.RangeExclusive {
+                    start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                }
+                assert guard_try_lock(probe, excl)?
             }
             PlFsCtrl.reset_fault(0)
             let b = Database.open_writer(db_one, dir)?
@@ -2255,7 +2263,10 @@ test "main lock partial acquisition unlock failure reports lost and poisons page
             {
                 let peer = std.sys.Fs.open(db_three, .Read)?
                 defer std.sys.close_quiet(move peer)
-                assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                let shared = std.os.FlockMode.RangeShared {
+                    start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                }
+                assert guard_try_lock(peer, shared)?
                 a3.session.pager.lock_exclusive_mode = true
                 PlFsCtrl.set_lock_faults(false, true, true, 0)
                 let acq3 = try acquire_rollback_from_idle(mut a3.session.pager, main3, true, 0)
@@ -2278,7 +2289,10 @@ test "main lock partial acquisition unlock failure reports lost and poisons page
             {
                 let peer = std.sys.Fs.open(db_four, .Read)?
                 defer std.sys.close_quiet(move peer)
-                assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                let shared = std.os.FlockMode.RangeShared {
+                    start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                }
+                assert guard_try_lock(peer, shared)?
                 a4.session.pager.lock_exclusive_mode = true
                 PlFsCtrl.set_lock_faults(false, false, true, 0)
                 let acq4 = try acquire_rollback_from_idle(mut a4.session.pager, main4, true, 0)
@@ -2399,7 +2413,10 @@ test "first-owner sole-main check stays enforced across retries after empty shm 
         {
             let peer = std.sys.Fs.open(db_path, .Read)?
             defer std.sys.close_quiet(move peer)
-            assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+            let shared = std.os.FlockMode.RangeShared {
+                start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+            }
+            assert guard_try_lock(peer, shared)?
 
             a.set_busy_timeout(std.time.millis(20))
             let first = try refresh_rollback_pager(mut a.session.pager, false)
@@ -2508,7 +2525,10 @@ test "reader unable to create shm keeps racing attachment and alone check inside
             {
                 let peer = std.sys.Fs.open(db_path, .Read)?
                 defer std.sys.close_quiet(move peer)
-                assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                let shared = std.os.FlockMode.RangeShared {
+                    start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                }
+                assert guard_try_lock(peer, shared)?
                 PlFsCtrl.reset_fault(0)
                 PlFsCtrl.set_lock_faults(true, false, false, 0)
                 let contended = try refresh_rollback_pager(mut r.session.pager, false)
@@ -2527,7 +2547,10 @@ test "reader unable to create shm keeps racing attachment and alone check inside
             assert r.session.pager.main_lock is .None
             let probe = std.sys.Fs.open(db_path, .Read)?
             defer std.sys.close_quiet(move probe)
-            assert guard_try_slot(probe.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+            let shared = std.os.FlockMode.RangeShared {
+                start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+            }
+            assert guard_try_lock(probe, shared)?
         }
     }
 }

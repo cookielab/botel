@@ -736,10 +736,10 @@ priv fn set_main_map(mut p: Pager, size: i64) needs { std.sys.Fs } {
     p.map_limit = 0
     if size <= 0 { return }
     let .Some(file) = p.files.main else { return }
-    if file.raw < 0 { return }
-    let fd = std.os.from_raw(file.raw)
-    defer { let _ = std.os.into_raw(move fd) }
-    match move (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
+    let .Ok(claimed) = move (try claim_pager_fd(file.slot)) else { return }
+    let (lease, held) = move claimed
+    defer std.hot.box_restore(move lease, move held)
+    match move (try std.sys.Fs.mmap_shm_ro_fd(held.fd)) {
         .Err(_) => return,
         .Ok(map) => {
             if !map.is_live() {

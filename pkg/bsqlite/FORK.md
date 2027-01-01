@@ -14,6 +14,12 @@ searches that Botel answers today fail with `ResourceLimit`. Leave the rest out
 when merging: direct counting for `bm25()`, the bounded `FtsTombCache` and
 charges for the capacity of vectors.
 
+Of Blood 0.0.29 the fork has only what it needs to compile and pass its tests
+there: the owned descriptors of
+[5c6d56e9](https://github.com/anomalyco/blood/commit/5c6d56e9) and the sizes in
+the trigger tests of
+[00426170](https://github.com/anomalyco/blood/commit/00426170).
+
 The [engine](README.md), [command-line
 client](cli/) and [C shim](compat/) share a separate
 workspace, so that Botel's checks don't run their tests. Botel's own workspace

@@ -1128,12 +1128,14 @@ test "concurrent: per-statement SQL clock survives interleaved reads, writes, an
 
             // Interleave Database.query, direct_read (query_params), write_tsv_params, and Database.exec INSERT.
             let fd: std.os.Fd = try { std.sys.Fs.open("/cs_clk_stream", .Truncate)? } catch { _ => fail Error.Io }
-            let raw = std.os.into_raw(move fd)
+            defer std.sys.close_quiet(move fd)
             let h2 = match claim_db(db) { .Ok(x) => move x, .Err(_) => fail Error.Io }
             let base_total = h2.data[0].db.total_changes()
             let rq = try h2.data[0].db.query("SELECT count(*) FROM t")
             let rqp = try h2.data[0].db.query_params("SELECT v FROM t WHERE k = ?1", [.Int(2)])
-            let rs = try h2.data[0].db.write_tsv_params("SELECT k FROM t WHERE k = ?1", [.Int(1)], false, raw)
+            let rs = try h2.data[0].db.write_tsv_params(
+                "SELECT k FROM t WHERE k = ?1", [.Int(1)], false, fd,
+            )
             let re = try h2.data[0].db.exec("INSERT INTO log VALUES(42, 0)")
             let ch = h2.data[0].db.changes()
             let tot = h2.data[0].db.total_changes()
@@ -1141,7 +1143,6 @@ test "concurrent: per-statement SQL clock survives interleaved reads, writes, an
             let rc_flag = h2.data[0].db.session.pager.real_clock
             let rn_none = h2.data[0].db.session.pager.real_now_ns is .None
             put_db(move h2)
-            std.sys.close_quiet(std.os.from_raw(raw))
             assert rq is .Ok && rqp is .Ok && rs is .Ok && re is .Ok
             assert ch == 1 && tot == base_total + 1 && rid == 42
             assert rc_flag && rn_none

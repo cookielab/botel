@@ -49,14 +49,12 @@ priv fn rt_expected_block(seed: [u8; 32], nonce_id: u64, counter: u32) -> [u8; 6
 
 priv fn rt_run_script(path: str, sql: str, with_in: bool) -> Result<Outcome, Error> needs { std.sys.Fs } fails { Error } {
     let fd: std.os.Fd = try { std.sys.Fs.open("/rt_out", .Truncate)? } catch { _ => fail Error.Io }
-    let raw: i32 = std.os.into_raw(move fd)
-    let res = if with_in {
-        try execute_script_in(path, sql, false, raw, "")
+    defer std.sys.close_quiet(move fd)
+    if with_in {
+        try execute_script_in(path, sql, false, fd, "")
     } else {
-        try execute_script(path, sql, false, raw)
+        try execute_script(path, sql, false, fd)
     }
-    std.sys.close_quiet(std.os.from_raw(raw))
-    res
 }
 
 test "unseeded connections and fd script helpers refuse random and randomblob" {

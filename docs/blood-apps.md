@@ -32,7 +32,7 @@ To update, install the new archive the same way and run `botel restart`. Then yo
 
 ## Send traces and logs
 
-This is a whole app. It needs Blood 0.0.28, and Clang to build it. Put these three files into an empty directory.
+This is a whole app. It needs Blood 0.0.29, and Clang to build it. Put these three files into an empty directory.
 
 For an app of your own:
 
@@ -75,7 +75,8 @@ pub struct Telemetry {
 }
 
 pub fn Telemetry.new(service: str) -> Telemetry needs { std.sys.Env, std.sys.Random } fails { std.os.Errno, otel.Error, otel.http.Error } {
-    let config = otel.http.LogSink.Config.from_env(service)?
+    let config = otel.http.LogSink.Config.from_env()?
+    if (std.sys.Env.var("OTEL_SERVICE_NAME") ?? "").trim().is_empty() { config.resource = config.resource.merge(otel.Resource.with_service_name(service)) }
     if std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") is .None {
         if config.logs.endpoint is .Base { config.logs.endpoint = .Base("http://127.0.0.1:27686") }
         if config.traces.endpoint is .Base { config.traces.endpoint = .Base("http://127.0.0.1:27686") }
@@ -85,7 +86,7 @@ pub fn Telemetry.new(service: str) -> Telemetry needs { std.sys.Env, std.sys.Ran
     config.traces.max_retries = 0
     config.logs.timeout = std.time.millis(2000)
     config.traces.timeout = std.time.millis(5000)
-    let resource = otel.Resource.with_service_name(config.service_name)
+    let resource = config.resource.clone()
     let tracer = otel.Tracer.new(otel.TracerConfig { scope: otel.Scope.new(service) })?
     Telemetry {
         config,

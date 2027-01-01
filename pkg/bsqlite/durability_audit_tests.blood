@@ -13,11 +13,11 @@ priv fn da_symlink(target: str, link: str) needs { std.sys.Process } fails { std
     if out.status != ok { fail std.sys.io(std.sys.IoKind.Invalid, "ln -s failed") }
 }
 
-/// The length of the file open as `raw`; a failed fstat is an error, never 0.
-priv fn da_fd_len(raw: i32) -> u64 needs { std.sys.Fs } fails { Error } {
-    match fd_io(raw, |fd: std.os.Fd| -> Result<std.sys.Stat, std.sys.IoError> {
-        try std.sys.Fs.stat_fd(fd)
-    }) {
+/// The length of the scratch file's write descriptor; a failed fstat is an error, never 0.
+priv fn da_fd_len(file: PrivateFile) -> u64 needs { std.sys.Fs } fails { Error } {
+    let (lease, fds) = claim_private_fds(file.slot)?
+    defer std.hot.box_restore(move lease, move fds)
+    match (try std.sys.Fs.stat_fd(fds.write)) {
         .Ok(st) => st.len,
         .Err(_) => fail Error.Io,
     }
@@ -388,11 +388,11 @@ test "durability audit P2-4 clear_private truncates the spilled body file" {
         }
         assert p.work.body_high > 0
         let .Some(body) = p.work.bodies else { fail Error.Io }
-        assert da_fd_len(body.write)? > 0
+        assert da_fd_len(body)? > 0
         abort(mut p)?
         assert p.work.body_high == 0
         let .Some(after_body) = p.work.bodies else { fail Error.Io }
-        assert da_fd_len(after_body.write)? == 0
+        assert da_fd_len(after_body)? == 0
     }
 }
 
