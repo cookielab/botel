@@ -1135,7 +1135,9 @@ priv fn run_statements_in(
 /// separately. An error discards the entire result and any uncommitted work.
 /// SQL dates use the same fixed clock as `execute_script_in`, and the session
 /// starts unseeded (`random()` and `randomblob()` fail with `Error.UnseededRandom`).
-pub fn execute_script(path: str, sql: str, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+pub fn execute_script(
+    path: str, sql: str, header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     execute_script_in(path, sql, header, fd, "")?
 }
 
@@ -1150,8 +1152,9 @@ priv fn open_script(path: str, sql: str, scratch: str) -> Option<Session> needs 
     .Some(move s)
 }
 
-priv fn execute_script_with(path: str, sql: str, header: bool, fd: i32, scratch: str, mode: WalClose) -> Outcome needs { std.sys.Fs } fails { Error } {
-    if fd < 0 { fail Error.Usage }
+priv fn execute_script_with(
+    path: str, sql: str, header: bool, fd: std.os.Fd, scratch: str, mode: WalClose,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     let .Some(s) = open_script(path, sql, scratch)? else { return ss_none() }
     defer close_session_with(move s, mode)
     let out = Output.staged(scratch)
@@ -1167,7 +1170,9 @@ priv fn execute_script_with(path: str, sql: str, header: bool, fd: i32, scratch:
 /// The descriptor belongs to the caller, even when publication fails.
 /// SQL dates use the same fixed clock as a `Database` that has not set its own,
 /// and the session starts unseeded (`random()` and `randomblob()` fail with `Error.UnseededRandom`).
-pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: str) -> Outcome needs { std.sys.Fs } fails { Error } {
+pub fn execute_script_in(
+    path: str, sql: str, header: bool, fd: std.os.Fd, scratch: str,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     execute_script_with(path, sql, header, fd, scratch, .Checkpoint)?
 }
 

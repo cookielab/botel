@@ -417,21 +417,31 @@ test "dst regress 3c: guard_take_slot restores prev_mark when upgrading a kept s
             let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); PRAGMA journal_mode=WAL; INSERT INTO t VALUES(1, 10); INSERT INTO t VALUES(2, 20)")?
             release_read_lock(mut db.session.pager)
             let .Some(shm) = db.session.pager.files.shm else { fail Error.Io }
-            let fd = std.os.from_raw(shm.raw)
-            defer { let _ = std.os.into_raw(move fd) }
+            let (lease, boxed) = claim_pager_fd(shm.slot)?
+            defer std.hot.box_restore(move lease, move boxed)
             // Set aReadMark[1] = 1 and hold a shared lock on slot 1 while mxFrame >= 2.
             let prev = 1u32
-            assert guard_try_lock(fd, .RangeExclusive { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
-            guard_write_u32(fd, GUARD_SHM_MARKS + 4, prev)?
-            assert guard_try_lock(fd, .RangeShared { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
-            defer { let _ = try std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 }) }
+            let excl = std.os.FlockMode.RangeExclusive { start: GUARD_WAL_READ_LOCK + 1, len: 1 }
+            assert guard_try_lock(boxed.fd, excl)?
+            guard_write_u32(boxed.fd, GUARD_SHM_MARKS + 4, prev)?
+            let shared = std.os.FlockMode.RangeShared { start: GUARD_WAL_READ_LOCK + 1, len: 1 }
+            assert guard_try_lock(boxed.fd, shared)?
+            defer {
+                let unlock = std.os.FlockMode.RangeUnlock {
+                    start: GUARD_WAL_READ_LOCK + 1, len: 1,
+                }
+                let _ = try std.sys.Fs.lock(boxed.fd, unlock)
+            }
             let none = no_shm_maps()
             defer drop_shm_maps(move none)
             let before = std.bytes.Bytes.new()
-            let idx = guard_read_index(fd, none.view_linear(), mut before)?
+            let idx = guard_read_index(boxed.fd, none.view_linear(), mut before)?
             assert idx.published.end >= 2
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 1 })
-            let got = try guard_take_slot(fd, none.view_linear(), before.view_of(), idx.published.end, true, .Some(1u32), .None)
+            let got = try guard_take_slot(
+                boxed.fd, none.view_linear(), before.view_of(),
+                idx.published.end, true, .Some(1u32), .None,
+            )
             std.sim.Disk.faults(dr_clear())
             assert got is .Err(.Io)
             let after_shm = std.sys.Fs.read("/db-shm")?

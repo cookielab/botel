@@ -54,7 +54,7 @@ priv fn adopt_live_wal_sidecar(mut p: Pager) needs { std.sys.Fs } fails { Error 
     if id == main.id { fail .Io }
     if p.files.shm is .Some(shm) && id == shm.id { fail .Io }
     if p.files.journal is .Some(j) && id == j.id { fail .Io }
-    let how: std.sys.OpenHow = if p.lease.access is .Reader { .Read } else { .ReadWrite }
+    let how: std.sys.OpenHow = if p.lease.access is .Reader { .ReadNonBlockNoFollow } else { .ReadWriteNoFollow }
     let opened = guard_open_existing(p.files.wal_name, how, w, input_links(p.lease.access))?
     let staged: Option<FileRef> = .Some(opened)
     errdefer close_slot(mut staged)
@@ -216,7 +216,7 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
         }
     }
     let next_access: Access = if info.is_now_wal && writer_access(p.lease.access) { .SharedWriter } else { p.lease.access }
-    let how: std.sys.OpenHow = if next_access is .Reader { .Read } else { .ReadWrite }
+    let how: std.sys.OpenHow = if next_access is .Reader { .ReadNonBlockNoFollow } else { .ReadWriteNoFollow }
     let new_journal: Option<FileRef> = .None
     let new_wal: Option<FileRef> = .None
     let opened = try {
@@ -240,7 +240,7 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
     let wal_watch_excl = false
     if info.is_now_wal {
         if p.main_lock is .Exclusive {
-            let down = try guard_try_downgrade_main_shared(main.raw)
+            let down = try guard_try_downgrade_main_shared(main.slot)
             let down_err: Option<Error> = match down {
                 .Ok(true) => .None,
                 .Ok(false) => .Some(Error.Busy),
@@ -291,20 +291,33 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
                         // retry loop until reload_snapshot finishes.
                         if regular_stat(p.files.shm_name)? is .Some { fail Error.Busy }
                         if !(std.os.target() is .Windows) && !(p.main_lock is .Exclusive) {
-                            if !guard_try_slot(main.raw, .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? {
+                            let excl = std.os.FlockMode.RangeExclusive {
+                                start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                            }
+                            if !guard_try_slot(main.slot, excl)? {
                                 fail Error.Busy
                             }
                             watch_excl = true
                             match (try regular_stat(p.files.shm_name)) {
                                 .Ok(.None) => (),
                                 .Ok(.Some(_)) => {
-                                    let down_ok = try { guard_try_slot(main.raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? } catch { e => { let _ = e; false } }
+                                    let shared = std.os.FlockMode.RangeShared {
+                                        start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                                    }
+                                    let down_ok = try {
+                                        guard_try_slot(main.slot, shared)?
+                                    } catch { e => { let _ = e; false } }
                                     if !down_ok { fail Error.Io }
                                     watch_excl = false
                                     fail Error.Busy
                                 }
                                 .Err(e) => {
-                                    let down_ok = try { guard_try_slot(main.raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? } catch { e2 => { let _ = e2; false } }
+                                    let shared = std.os.FlockMode.RangeShared {
+                                        start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                                    }
+                                    let down_ok = try {
+                                        guard_try_slot(main.slot, shared)?
+                                    } catch { e2 => { let _ = e2; false } }
                                     if down_ok { watch_excl = false }
                                     fail e
                                 }
@@ -374,7 +387,10 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
             reload_snapshot(mut p, next_access)?
             check_lease_names(p)?
             if wal_watch_excl {
-                if !guard_try_slot(main.raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? {
+                let shared = std.os.FlockMode.RangeShared {
+                    start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                }
+                if !guard_try_slot(main.slot, shared)? {
                     fail Error.Io
                 }
                 p.main_lock = .None
@@ -398,7 +414,7 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
             p.files.made_shm = false
             p.files.shm_rw = false
         }
-        if p.files.main is .Some(m) { let _ = guard_unlock_main(m.raw) }
+        if p.files.main is .Some(m) { let _ = guard_unlock_main(m.slot) }
         p.main_lock = .None
         p.read_lock_held = false
         fail e

@@ -113,9 +113,8 @@ test "Database.query on file and read-only connections enforces writer rules, TS
             } catch {
                 std.sys.IoError { .. } => fail Error.Io,
             }
-            let raw_fd = std.os.into_raw(move tsv_fd)
-            let out_res = try { rw.write_tsv("PRAGMA table_info(items)", true, raw_fd)? }
-            std.sys.close_quiet(std.os.from_raw(raw_fd))
+            let out_res = try { rw.write_tsv("PRAGMA table_info(items)", true, tsv_fd)? }
+            std.sys.close_quiet(move tsv_fd)
             let tsv_out = match out_res {
                 .Ok(o) => o,
                 .Err(e) => fail e,

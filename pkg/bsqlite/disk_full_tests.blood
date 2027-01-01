@@ -59,7 +59,7 @@ priv layer Fs.Fault: std.sys.Fs needs { std.sys.Fs, FaultCtrl } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         if how is .CreateNew {
             if FaultCtrl.take(.OpenCreate) is .Some(kind) { fail std.sys.io(kind, path) }
-        } else if how is .ReadWrite {
+        } else if how is .ReadWriteNoFollow {
             if path.ends_with("-shm") {
                 if FaultCtrl.take(.OpenReadWriteShm) is .Some(kind) { fail std.sys.io(kind, path) }
             }
@@ -450,9 +450,8 @@ test "workspace scratch preserves Full on ENOSPC and maps scratch EOF to Io" {
             provide { Fs.Fault } {
                 let file = ws_unlinked("/", "df-ws")?
                 defer {
-                    let f = file
-                    close_fd(mut f.read)
-                    close_fd(mut f.write)
+                    let held: Option<PrivateFile> = .Some(file)
+                    ws_close_slot(mut held)
                 }
                 ws_write(file, 0, b"0123456789abcdef")?
 

@@ -60,27 +60,27 @@ priv fn uj_head_size(s: Segment) -> u64 { s.sector }
 /// A descriptor write through the locked fd seam: a short write is an I/O
 /// failure, never a silent truncation.
 priv fn uj_write_ref(f: FileRef, at: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
-    match fd_io(f.raw, |fd: std.os.Fd| -> Result<(), Error> {
+    match fd_io(f.slot, |fd: std.os.Fd| -> Result<(), Error> {
         try write_exact(fd, at, src)
-    }) {
+    })? {
         .Ok(_) => ()
         .Err(e) => fail e
     }
 }
 
 priv fn uj_truncate_ref(f: FileRef, len: u64) needs { std.sys.Fs } fails { Error } {
-    match fd_io(f.raw, |fd: std.os.Fd| -> Result<(), Error> {
+    match fd_io(f.slot, |fd: std.os.Fd| -> Result<(), Error> {
         try ww_truncate_fd(fd, len)
-    }) {
+    })? {
         .Ok(_) => ()
         .Err(e) => fail e
     }
 }
 
 priv fn uj_sync_ref(f: FileRef) needs { std.sys.Fs } fails { Error } {
-    match fd_io(f.raw, |fd: std.os.Fd| -> Result<(), Error> {
+    match fd_io(f.slot, |fd: std.os.Fd| -> Result<(), Error> {
         try stable(fd)
-    }) {
+    })? {
         .Ok(_) => ()
         .Err(e) => fail e
     }
@@ -761,7 +761,7 @@ priv fn uj_ensure_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     let path = p.files.path
     let main = create_exclusive_file(path, .AllowAliases, DEFAULT_FILE_MODE)?
     let id = main.id
-    let raw = main.raw
+    let raw = main.slot
     p.files.main = .Some(main)
     let held = try {
         if std.os.target_os() != 1u8 && !guard_try_slot(raw, .ExclusiveNonBlocking)? { fail Error.Busy }

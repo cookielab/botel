@@ -1673,8 +1673,10 @@ test "wal concurrency: non-passive checkpoint fails Busy immediately under tx_wr
         let probe_shm = std.sys.Fs.open("/db-shm", .ReadWrite)?
         defer std.sys.close_quiet(move probe_shm)
         assert guard_try_lock(probe_shm, .RangeExclusive { start: GUARD_WAL_CKPT_LOCK, len: 1 })?
-        let probe_raw = probe_shm.borrow().raw_fd()
-        defer guard_unlock_raw(probe_raw, GUARD_WAL_CKPT_LOCK, 1)
+        defer {
+            let unlock = std.os.FlockMode.RangeUnlock { start: GUARD_WAL_CKPT_LOCK, len: 1 }
+            let _ = (try std.sys.Fs.lock(probe_shm, unlock)).ok()
+        }
         acquire_wal_write_lock(mut db.session.pager)?
         defer release_wal_write_lock(mut db.session.pager)
         assert db.session.pager.tx_write_lock

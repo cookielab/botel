@@ -297,7 +297,8 @@ test "mutation statement spool resets on success and error and retains only the 
         let attempted = try execute_one(mut s, "INSERT INTO t SELECT id,v FROM t", false, mut out)
         assert attempted is .Err(.Constraint)
         let .Some(reused) = s.pager.work.spool_file else { fail Error.Corrupt }
-        assert reused.id == file.id && reused.read == file.read && reused.write == file.write
+        assert reused.id == file.id
+        assert reused.slot == file.slot
         assert s.pager.work.spool_top == 0 && s.work.targets.span is .None && s.work.targets.pos == 0
         assert s.work.affected == 0 && s.work.conflicts.len() == 0
         assert s.work.key_buf.bytes.len() == 0 && s.work.val_buf.bytes.len() == 0

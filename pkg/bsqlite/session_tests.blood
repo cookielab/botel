@@ -7,9 +7,8 @@ namespace bsqlite;
 priv fn ss_t_run_with(dir: str, sql: str, mode: WalClose) -> str needs { std.sys.Fs } fails { Error } {
     let path = "$dir/out"
     let fd: std.os.Fd = try { std.sys.Fs.open(path, .Truncate)? } catch { e => fail Error.Io }
-    let raw: i32 = std.os.into_raw(move fd)
-    let ran = try execute_script_with("$dir/db", sql, false, raw, dir, mode)
-    std.sys.close_quiet(std.os.from_raw(raw))
+    let ran = try execute_script_with("$dir/db", sql, false, fd, dir, mode)
+    std.sys.close_quiet(move fd)
     let _ = ran?
     let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => fail Error.Io }
     std.text.from_utf8_slice(bytes.view_of()) ?? "<bad>"
@@ -105,7 +104,8 @@ test "Windows WAL writers keep the main lock, pin an idle index, and refuse inva
             assert try { let ro = Database.open("$dir/db")?; Database.close(move ro); false } catch { e => e is .Busy }
             let peer = std.sys.Fs.open("$dir/db-shm", .ReadWrite)?
             defer std.sys.close_quiet(move peer)
-            assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_SQLITE_SHM_DMS, len: 1 })?
+            let dms_mode = std.os.FlockMode.RangeShared { start: GUARD_SQLITE_SHM_DMS, len: 1 }
+            assert guard_try_lock(peer, dms_mode)?
             assert ss_t_fails(dir, "INSERT INTO t VALUES(40)")? is .Busy
         }
         {
@@ -439,17 +439,16 @@ test "session UPDATE compiles the slot-skipping index set" {
 
 priv fn ss_t_stream(dir: str, sql: str) -> str needs { std.sys.Fs } fails { Error } {
     let fd: std.os.Fd = try { std.sys.Fs.open("$dir/stream", .Truncate)? } catch { e => fail Error.Io }
-    let raw: i32 = std.os.into_raw(move fd)
     let db = try Database.open("$dir/db")
     let ran: Result<Outcome, Error> = match move db {
         .Ok(d) => {
-            let r = try d.write_tsv(sql, false, raw)
+            let r = try d.write_tsv(sql, false, fd)
             Database.close(move d)
             r
         }
         .Err(e) => .Err(e),
     }
-    std.sys.close_quiet(std.os.from_raw(raw))
+    std.sys.close_quiet(move fd)
     if ran is .Err(e) { fail e }
     let bytes: Vec<u8> = try { std.sys.Fs.read("$dir/stream")? } catch { e => fail Error.Io }
     std.text.from_utf8_slice(bytes.view_of()) ?? "<bad>"
@@ -478,9 +477,8 @@ test "session execute_script and execute_script_in agree and refuse bad descript
         let big = ss_t_run(dir, "SELECT name, v FROM t ORDER BY v DESC")?
         assert big.len > 30000 && big.starts_with("n3000\t30000\n")
         let fd: std.os.Fd = try { std.sys.Fs.open("$dir/plain", .Truncate)? } catch { e => fail Error.Io }
-        let raw: i32 = std.os.into_raw(move fd)
-        let ran = try execute_script("$dir/db", "SELECT name, v FROM t ORDER BY v DESC", false, raw)
-        std.sys.close_quiet(std.os.from_raw(raw))
+        let ran = try execute_script("$dir/db", "SELECT name, v FROM t ORDER BY v DESC", false, fd)
+        std.sys.close_quiet(move fd)
         let done = match ran {
             .Ok(v) => v,
             .Err(e) => fail e,
@@ -488,7 +486,12 @@ test "session execute_script and execute_script_in agree and refuse bad descript
         assert done.rows == 3000
         let plain: Vec<u8> = std.sys.Fs.read("$dir/plain")?
         assert plain.view_of().eq(big)
-        assert (try execute_script("$dir/db", "SELECT 1", false, -1)) is .Err(.Usage)
+        let bad = match std.os.Fd.virtual(0u32) {
+            .Some(v) => move v,
+            .None => fail Error.Io,
+        }
+        defer std.sys.close_quiet(move bad)
+        assert (try execute_script("$dir/db", "SELECT 1", false, bad)) is .Err(.Io)
         assert ss_t_run(dir, "SELECT 1 AS one")? == "1\n"
     }
 }
@@ -669,9 +672,8 @@ priv fn ss_t_same_rows(a: RowSet, b: RowSet) -> bool {
 
 priv fn ss_t_stream_db(mut db: Database, out_path: str, sql: str) -> str needs { std.sys.Fs } fails { Error } {
     let fd: std.os.Fd = try { std.sys.Fs.open(out_path, .Truncate)? } catch { _ => fail Error.Io }
-    let raw: i32 = std.os.into_raw(move fd)
-    let ran = try db.write_tsv(sql, false, raw)
-    std.sys.close_quiet(std.os.from_raw(raw))
+    let ran = try db.write_tsv(sql, false, fd)
+    std.sys.close_quiet(move fd)
     if ran is .Err(e) { fail e }
     let bytes: Vec<u8> = try { std.sys.Fs.read(out_path)? } catch { _ => fail Error.Io }
     std.text.from_utf8_slice(bytes.view_of()) ?? "<bad>"
@@ -931,11 +933,9 @@ test "Outcome.ran reports whether a statement executed on Database.exec and scri
             assert !std.sys.Fs.exists("/empty.db")?
             assert std.sys.Stdio.Capture.stdout_text()? == ""
             let out_fd: std.os.Fd = try { std.sys.Fs.open("/out", .Truncate)? } catch { e => fail Error.Io }
-            let raw: i32 = std.os.into_raw(move out_fd)
-            let res_in = try { execute_script_in("/empty2.db", s, false, raw, "")? } catch {
-                e => { std.sys.close_quiet(std.os.from_raw(raw)); fail e }
-            }
-            std.sys.close_quiet(std.os.from_raw(raw))
+            let ran_empty = try execute_script_in("/empty2.db", s, false, out_fd, "")
+            std.sys.close_quiet(move out_fd)
+            let res_in = ran_empty?
             assert !res_in.ran
             assert !std.sys.Fs.exists("/empty2.db")?
         }
@@ -960,11 +960,9 @@ test "Outcome.ran reports whether a statement executed on Database.exec and scri
         assert lead.ran
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let out_fd2: std.os.Fd = try { std.sys.Fs.open("/out", .Truncate)? } catch { e => fail Error.Io }
-        let raw2: i32 = std.os.into_raw(move out_fd2)
-        let ran_in = try { execute_script_in("/ran.db", "SELECT 1", false, raw2, "")? } catch {
-            e => { std.sys.close_quiet(std.os.from_raw(raw2)); fail e }
-        }
-        std.sys.close_quiet(std.os.from_raw(raw2))
+        let ran_one = try execute_script_in("/ran.db", "SELECT 1", false, out_fd2, "")
+        std.sys.close_quiet(move out_fd2)
+        let ran_in = ran_one?
         assert ran_in.ran
     }
 }

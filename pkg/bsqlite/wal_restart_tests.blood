@@ -241,9 +241,8 @@ test "WAL restart: stock SQLite can checkpoint before a restart and read the new
 
 priv fn wal_close_run_script(path: str, out_path: str, sql: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let fd = std.sys.Fs.open(out_path, .Truncate)?
-    let raw = std.os.into_raw(move fd)
-    let ran = try execute_script(path, sql, false, raw)
-    std.sys.close_quiet(std.os.from_raw(raw))
+    let ran = try execute_script(path, sql, false, fd)
+    std.sys.close_quiet(move fd)
     let _ = ran?
     let bytes = std.sys.Fs.read(out_path)?
     std.text.from_utf8_slice(bytes.view_of()) ?? ""

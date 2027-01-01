@@ -725,7 +725,9 @@ priv fn pragma_query_params(mut db: Database, sql: str, params: [OwnedVal]) -> R
     returning_params_with_cap(mut db, sql, params, MAX_RETAINED)?
 }
 
-priv fn write_rowset_tsv(rs: RowSet, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+priv fn write_rowset_tsv(
+    rs: RowSet, header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     let out = Output.memory()
     if header && rs.rows.len() > 0 && rs.columns.len() > 0 {
         for k in 0..rs.columns.len() {
@@ -774,17 +776,17 @@ pub fn Database.query(mut db: Database, sql: str) -> RowSet needs { std.sys.Fs }
 
 /// Publishes raw TSV only after the bound query (`SELECT`/`VALUES`/`WITH`/`PRAGMA`) and final
 /// snapshot check succeed. The descriptor belongs to the caller and remains open, even on failure.
-pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal], header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+pub fn Database.write_tsv_params(
+    mut db: Database, sql: str, params: [OwnedVal], header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     if sql_starts_with_pragma(sql) {
         clear_pager_err(mut db.session.pager)
-        if fd < 0 { fail Error.Usage }
         let rs = pragma_query_params(mut db, sql, params)?
         return write_rowset_tsv(rs, header, fd)?
     }
     errdefer signal_poison(mut db)
     clear_pager_err(mut db.session.pager)
     db_check_active_entry(mut db)?
-    if fd < 0 { fail Error.Usage }
     let active = session_has_active(db.session)
     let saved_clock = save_sql_clock(db.session.pager)
     defer {
@@ -808,6 +810,8 @@ pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal],
     result
 }
 
-pub fn Database.write_tsv(mut db: Database, sql: str, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+pub fn Database.write_tsv(
+    mut db: Database, sql: str, header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     db.write_tsv_params(sql, [], header, fd)?
 }

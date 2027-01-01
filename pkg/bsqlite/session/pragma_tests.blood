@@ -465,9 +465,8 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
                 let fd = try { std.sys.Fs.open(out_path, .Truncate)? } catch {
                     _ => fail Error.Io
                 }
-                let raw = std.os.into_raw(move fd)
-                let res = try execute_script(path, "PRAGMA integrity_check", false, raw)
-                std.sys.close_quiet(std.os.from_raw(raw))
+                let res = try execute_script(path, "PRAGMA integrity_check", false, fd)
+                std.sys.close_quiet(move fd)
                 let _ = res?
                 let out_bytes = try { std.sys.Fs.read(out_path)? } catch { _ => fail Error.Io }
                 assert std.text.from_utf8_slice(out_bytes.view_of())? == "ok\n"
