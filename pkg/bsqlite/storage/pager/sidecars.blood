@@ -457,7 +457,7 @@ priv fn refresh_pager_in(mut p: Pager, maps: [ShmMap]) -> bool needs { std.sys.F
     if in_transaction(p) || p.edits.live is .Some || p.edits.heads.count != 0 { fail Error.Transaction }
     let access = p.lease.access
     if !(access is .Reader || access is .SharedWriter) { return false }
-    if !(p.lease.guard is .Live) { return false }
+    let .Live(old_pin) = p.lease.guard else { return false }
     let old_token = p.wal_token
     // Pin a live read mark at the current header. A missing/torn header makes
     // this retry and then fail closed Busy; it is never mistaken for unchanged.
@@ -472,7 +472,7 @@ priv fn refresh_pager_in(mut p: Pager, maps: [ShmMap]) -> bool needs { std.sys.F
     }
     adopt_live_wal_for_refresh(mut p)?
     let loaded = try {
-        reload_snapshot(mut p, access)?
+        refresh_wal_snapshot(mut p, access, old_pin, old_token)?
         true
     }
     if loaded is .Err(e) {
@@ -506,7 +506,7 @@ priv fn refresh_writer_locked_in(mut p: Pager, maps: [ShmMap]) -> bool needs { s
         if p.files.wal is .None { adopt_live_wal_sidecar(mut p)? }
         return false
     }
-    if !(p.lease.guard is .Live) { fail Error.Busy }
+    let .Live(old_pin) = p.lease.guard else { fail Error.Busy }
     adopt_live_wal_for_refresh(mut p)?
     let loaded = try {
         let backfill = read_shm_u32_in(mut p, GUARD_SHM_BACKFILL, maps)?
@@ -514,7 +514,7 @@ priv fn refresh_writer_locked_in(mut p: Pager, maps: [ShmMap]) -> bool needs { s
         let slot: ReadSlot = if cur.end == 0 { .Zero } else { .Positive(1, cur.end) }
         p.lease.guard = .Live(LivePin { published: cur, slot, backfill, attempted })
         p.read_lock_held = false
-        reload_snapshot(mut p, .SharedWriter)?
+        refresh_wal_snapshot(mut p, .SharedWriter, old_pin, old_token)?
         true
     }
     if loaded is .Err(e) {
@@ -999,13 +999,17 @@ priv fn page_into(mut p: Pager, pgno: u32, mut out: std.bytes.Bytes) -> u64 need
 /// Admission certifies these two cardinalities before releasing the claim
 /// vectors. The certificate is valid only for this exact, unedited snapshot.
 /// A terminal lock page may occupy a group by itself, but owns no bit.
-priv fn proof_totals(p: Pager) -> (u64, u64) {
-    if p.snap.head.extent is .Virtual { return (0, 0) }
-    let n = extent_pages(p.snap.head)
+priv fn proof_totals_for(p: Pager, head: Head) -> (u64, u64) {
+    if head.extent is .Virtual { return (0, 0) }
+    let n = extent_pages(head)
     let gap = lock_page(p.pool.geometry)
     let claims = if n >= gap { n - 1 } else { n }
     let last = if n == gap { n - 1 } else { n }
     (claims, std.num.min((last + 32767) / 32768, p.work.limits.claim_blocks.to_u64()))
+}
+
+priv fn proof_totals(p: Pager) -> (u64, u64) {
+    proof_totals_for(p, p.snap.head)
 }
 
 /// Sole proof completion seam. Check the observed edge count and actual

@@ -366,6 +366,7 @@ priv fn proof_record(spec: TreeSpec, rowid: Option<i64>, bytes: [u8], total: u64
     if sink.alias is .Some(slot) && (slot >= fields || r.rec.types[slot] != 0) { fail Error.Corrupt }
     proof_values(sink, bytes, r.rec)?
     for i in fields..sink.defaults.len() {
+        if sink.defaults[i] is .Invalid { fail Error.Corrupt }
         if sink.defaults[i] is .Unknown { fail Error.Unsupported }
     }
     admit_observe(mut sink, bytes, r.rec, bytes.len < total)?
@@ -720,12 +721,8 @@ priv fn proof_walk(mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: Adm
 }
 
 priv fn proof_walk_live(
-    mut p: Pager, mut a: Admission, spec: TreeSpec,
+    mut p: Pager, mut a: Admission, spec: TreeSpec, mut sink: AdmitSink,
 ) -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    let sink = admit_sink()
-    for i in 0..spec.slots.len() {
-        if spec.slots[i] is .NullAlias { sink.alias = .Some(i) }
-    }
     try {
         .Some(proof_walk_in(mut p, mut a, spec, mut sink, true)?)
     } catch {
@@ -846,7 +843,7 @@ priv const CLASS_BUCKETS: u64 = 16_384
 priv const CLASS_LIMIT: u64 = 2
 
 @derive(Copy)
-priv enum MissingValue { Null, Integer(i64), Bytes(u64), Unknown }
+priv enum MissingValue { Null, Integer(i64), Bytes(u64), Unknown, Invalid }
 
 priv struct AdmitPlan {
     priv column: ColumnId, priv slot: u64, priv missing: MissingValue,

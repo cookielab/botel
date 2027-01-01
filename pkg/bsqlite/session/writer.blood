@@ -984,9 +984,16 @@ priv fn ss_row_values(spec: TreeSpec, t: Table, defaults: [OwnedVal], payload: [
 priv fn ss_defaults_at(t: Table, now_ns: i64) -> Vec<OwnedVal> fails { Error } {
     let q: Query = empty_query()
     bind_defaults_at(mut q, writable_ref(t), now_ns)?
-    let out: Vec<OwnedVal> = []
+    let n = t.cols.len()
+    let out: Vec<OwnedVal> = Vec.with_capacity<OwnedVal>(n)
+    for _ in 0..n { out.push(OwnedVal.Null) }
     let buf: Buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
-    for i in 0..t.cols.len() { out.push(owned_of(col_default(q, i.to_u32()), buf)) }
+    // bind_defaults_at emits at most one entry per column in 0..n.
+    for i in 0..q.defaults.len() {
+        let d = q.defaults[i]
+        let ci = d.col.to_u64()
+        if ci < n { out[ci] = owned_of(d.val, buf) }
+    }
     out
 }
 

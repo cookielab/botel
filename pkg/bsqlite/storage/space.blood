@@ -125,7 +125,7 @@ priv fn allocate_unmapped(mut p: Pager, use_as: PageUse) -> Detached needs { std
             sp_write(mut p, leaf, .Reuse, .Fill(0, 0, 0))?
             return Detached { page: leaf, use_as }
         }
-        if h.freelist_pages < 1 { fail Error.Corrupt }
+        if h.freelist_pages < 1 || (next == 0) != (h.freelist_pages == 1) { fail Error.Corrupt }
         if next != 0 { let _ = sp_ref(p, next)? }
         if next == trunk.raw { fail Error.Corrupt }
         sp_counts(mut p, next, h.freelist_pages - 1)?

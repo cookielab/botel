@@ -326,6 +326,8 @@ pub struct Pager {
     priv rollback_dynamic: bool = false,
     /// Mirrors PRAGMA locking_mode=EXCLUSIVE so idle rollback locks stay held.
     priv lock_exclusive_mode: bool = false,
+    /// Allows incremental same-generation WAL suffix scans for caller-vouched trusted writers.
+    priv trusted_wal: bool = false,
     /// Index file identity created or probed before sole main ownership was proved.
     priv shm_needs_sole_owner: Option<std.sys.FileId> = .None,
     /// Committed page and last-leaf landings, valid for one origin key.
@@ -975,7 +977,6 @@ priv fn read_head(mut p: Pager, file: FileRef, offset: u64) -> Head needs { std.
 }
 
 priv fn install_log(mut p: Pager, bytes: u64, pin: Option<LivePin>) needs { std.sys.Fs } fails { Error } {
-    let g = p.pool.geometry
     let log = scan_wal(mut p, bytes, pin)?
     let n = log.committed.pages
     // A rollback main never adopts a log as its base: with no commit a
@@ -989,19 +990,8 @@ priv fn install_log(mut p: Pager, bytes: u64, pin: Option<LivePin>) needs { std.
     }
     if n == 0 || n == 0xffff_ffff || log.generation is .None { fail Error.Corrupt }
     if rollback { fail Error.Truncated }
-    p.snap.base = .Wal(log)
-    p.snap.head.extent = .Stored(n)
-    let first = PageId { raw: 1 }
-    if committed_frame(mut p, first)? is .Some(f) {
-        let .Some(wal) = p.files.wal else { fail Error.Io }
-        let head = read_head(mut p, wal, frame_offset(g, f)? + WAL_FRAME_HEADER_LEN)?
-        if head.header.page_size != g.size || usable_size(head.header) != g.usable { fail Error.Corrupt }
-        p.snap.head = head
-        p.snap.head.extent = .Stored(n)
-    }
-    let h = p.snap.head.header
-    if !(journal_mode(h) is .Wal) || (h.page_count != 0 && h.page_count != n.to_u64()) { fail Error.Truncated }
-    check_extent(mut p)?
+    let fallback = p.snap.head
+    install_wal_head(mut p, log, fallback, 0)?
 }
 
 @derive(Copy, Eq)

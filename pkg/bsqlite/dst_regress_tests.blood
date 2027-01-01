@@ -139,7 +139,7 @@ priv fn dr_check_dirsync_after_eio(run_checkpoint: bool, explicit_full: bool) ->
         {
             let db2 = Database.open_writer(path, "/")?
             defer Database.close(move db2)
-            if explicit_full {
+            if explicit_full || std.os.macos() {
                 let _ = db2.exec("PRAGMA synchronous=FULL")?
             }
             if run_checkpoint {

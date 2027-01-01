@@ -373,8 +373,7 @@ priv fn mu_batch(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, 
 // the exact epoch nor a zero integer bound proves a miss, inspect the table.
 priv fn mu_verify_miss(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, terms: u32, facts: Evidence, row: WriteRow, prefix: [u8], mut d: Decode) needs { std.sys.Fs } fails { Error } {
     let .Secondary(_) = ix.kind else { fail Error.Corrupt }
-    if facts.trusted { return }
-    if mu_coverage_exact(cat, p, facts, ix) { return }
+    if secondary_coverage_usable(cat, p, facts, ix) { return }
     if ix.slots[0] is .Column(col) && row.vals[col.raw] is .Int(n) && class_bound(facts, table, col, n) == .Some(0) { return }
     verify_prefix_miss(mut p, cat, table, ix, terms, prefix, mut d)?
 }

@@ -116,6 +116,13 @@ priv fn bk_pull(mut p: Pager, spec: TreeSpec, mut s: BkSource, mut d: Decode, mu
     }
     let data = payload_at(mut p, spec, s.cursor, pos)?
     load_payload(mut p, .Committed, data, mut out)?
+    if out.len() == 0 { fail Error.Corrupt }
+    if s.key.len() != 0 {
+        let terms = spec.order.len().to_u32()
+        if terms == 0 || !(compare_split(spec, s.key.view_of(), out.view_of(), terms, mut d.left, mut d.right)? is .Less) {
+            fail Error.Corrupt
+        }
+    }
     s.key.clear()
     s.key.push_bytes(out.view_of())
     .Some(.Owned(s.rowid))

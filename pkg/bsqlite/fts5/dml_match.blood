@@ -579,7 +579,6 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
 }
 
 priv fn fts_cmp_hit(a: FtsTokenHit, b: FtsTokenHit) -> std.Ordering { a.rowid.cmp(b.rowid) }
-priv fn fts_cmp_u64(a: u64, b: u64) -> std.Ordering { a.cmp(b) }
 
 /// Stream-merge all live hits for one exact or prefix token across `segs` (ordered newest first)
 /// into sorted hits with distinct rowids. Every token has a budget of its own.

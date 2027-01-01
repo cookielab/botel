@@ -182,7 +182,7 @@ priv fn fts_read_struct(mut p: Pager, sh: FtsShadows, mut d: Decode) -> FtsStruc
         }
         mi += 1
     }
-    seen_ids.sort_by(fts_cmp_u64)
+    seen_ids.sort_u64()
     let dup_i: u64 = 1
     while dup_i < seen_ids.len() {
         if seen_ids[dup_i] == seen_ids[dup_i - 1] { fail Error.Corrupt }

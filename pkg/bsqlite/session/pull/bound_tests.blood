@@ -283,3 +283,83 @@ test "prepared WITHOUT ROWID COUNT(*) uses CountStar and rebinds when fast_paths
         r_ni?
     }
 }
+
+priv fn stmt_uses_clock(st: u64) -> bool fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let flag = child.data[0].stmt.plan.uses_clock
+    put_child(move child)
+    flag
+}
+
+priv fn drain_live_ints(st: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let out = ""
+    loop {
+        let rc = step_child_live(st)
+        if rc == ABI_DONE { break }
+        if rc != ABI_ROW { fail Error.Io }
+        let n = api_int(st, 0)?
+        out.push("$n;")
+    }
+    if call_child(st, .Reset) != ABI_OK { fail Error.Io }
+    out
+}
+
+test "prepared LIMIT and OFFSET date calls keep real_clock active" {
+    let fallback_s = clock_wall_ns() / 1_000_000_000i64
+    assert CS_CLOCK_T1_S != fallback_s
+    assert CS_CLOCK_T2_S != fallback_s
+    let lim = "(CASE unixepoch('now') WHEN ${CS_CLOCK_T1_S} THEN 1 WHEN ${CS_CLOCK_T2_S} THEN 3 ELSE 0 END)"
+    let off = "(CASE unixepoch('now') WHEN ${CS_CLOCK_T1_S} THEN 1 WHEN ${CS_CLOCK_T2_S} THEN 2 ELSE 0 END)"
+    let ts_lim = "(CASE CURRENT_TIMESTAMP WHEN '2027-01-15 08:01:40' THEN 1 WHEN '2027-01-15 08:03:20' THEN 2 ELSE 0 END)"
+    let selects: [(str, str, str); 8] = [
+        ("SELECT k FROM t ORDER BY k LIMIT ${lim}", "1;", "1;2;3;"),
+        ("SELECT k FROM t ORDER BY k LIMIT 2 OFFSET ${off}", "2;3;", "3;4;"),
+        ("SELECT k FROM t ORDER BY k LIMIT 1, ${lim}", "2;", "2;3;4;"),
+        ("SELECT k FROM t ORDER BY k LIMIT ${ts_lim}", "1;", "1;2;"),
+        ("SELECT a.k FROM t a JOIN t b ON a.k = b.k ORDER BY a.k LIMIT ${lim}", "1;", "1;2;3;"),
+        ("SELECT k FROM (SELECT k FROM t ORDER BY k LIMIT ${lim}) ORDER BY k", "1;", "1;2;3;"),
+        ("WITH sub AS (SELECT k FROM t ORDER BY k LIMIT 2 OFFSET ${off}) SELECT k FROM sub ORDER BY k", "2;3;", "3;4;"),
+        ("SELECT k FROM v ORDER BY k", "1;", "1;2;3;"),
+    ]
+    let inserts: [(str, str, str); 3] = [
+        ("INSERT INTO dst(k) SELECT k FROM t ORDER BY k LIMIT ${lim}", "1;", "1;2;3;"),
+        ("INSERT INTO dst(k) SELECT k FROM t ORDER BY k LIMIT 2 OFFSET ${off}", "2;3;", "3;4;"),
+        ("INSERT INTO dst(k) SELECT k FROM (SELECT k FROM t ORDER BY k LIMIT ${lim})", "1;", "1;2;3;"),
+    ]
+    let setup = "CREATE TABLE t(k INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(2),(3),(4); CREATE TABLE dst(k INTEGER); CREATE VIEW v AS SELECT k FROM t ORDER BY k LIMIT ${lim};"
+    for flag in ["PRAGMA bsqlite_fast_paths=1;", "PRAGMA bsqlite_fast_paths=0;"] {
+        provide { std.sys.MemFs } {
+            let db = cs_abi_open_real()?
+            assert api_exec(db, flag) == ABI_OK
+            assert api_exec(db, setup) == ABI_OK
+            for (sql, want_t1, want_t2) in selects {
+                let st = api_prepare(db, sql)?
+                assert provide { CsClockT1 } { drain_live_ints(st)? } == want_t1
+                assert provide { CsClockT2 } { drain_live_ints(st)? } == want_t2
+                assert stmt_uses_clock(st)?
+                assert call_child(st, .Finish) == ABI_OK
+            }
+            let read_dst = api_prepare(db, "SELECT k FROM dst ORDER BY k")?
+            for (sql, want_t1, want_t2) in inserts {
+                let st = api_prepare(db, sql)?
+                assert api_exec(db, "DELETE FROM dst;") == ABI_OK
+                assert provide { CsClockT1 } { step_child_live(st) } == ABI_DONE
+                assert call_child(st, .Reset) == ABI_OK
+                assert provide { CsClockT1 } { drain_live_ints(read_dst)? } == want_t1
+                assert api_exec(db, "DELETE FROM dst;") == ABI_OK
+                assert provide { CsClockT2 } { step_child_live(st) } == ABI_DONE
+                assert call_child(st, .Reset) == ABI_OK
+                assert provide { CsClockT2 } { drain_live_ints(read_dst)? } == want_t2
+                assert stmt_uses_clock(st)?
+                assert call_child(st, .Finish) == ABI_OK
+            }
+            assert call_child(read_dst, .Finish) == ABI_OK
+            for plain_sql in ["SELECT k FROM t ORDER BY k LIMIT 2 OFFSET 1", "SELECT k FROM t ORDER BY k LIMIT ?1"] {
+                let plain = api_prepare(db, plain_sql)?
+                assert !stmt_uses_clock(plain)?
+                assert call_child(plain, .Finish) == ABI_OK
+            }
+            assert close_handle(db) == ABI_OK
+        }
+    }
+}

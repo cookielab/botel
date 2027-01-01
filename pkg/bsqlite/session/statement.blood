@@ -483,9 +483,18 @@ priv fn bind_point_syntax(pages: u64, cat: Catalog, b: [u8], syn: PointSyntax) -
     .Some(.Point { point: move point, cols: move columns, arity })
 }
 
-priv fn query_uses_clock(q: Query) -> bool {
-    for node in q.exprs {
+priv fn exprs_use_clock(exprs: [ExprNode]) -> bool {
+    for node in exprs {
         if node.kind is .Call(call) && call.func is .Date { return true }
+    }
+    false
+}
+
+priv fn query_uses_clock(q: Query) -> bool {
+    if exprs_use_clock(q.exprs.view_of()) { return true }
+    for plan in q.bounds {
+        if exprs_use_clock(plan.first.exprs.view_of()) { return true }
+        if plan.second is .Some(sec) && exprs_use_clock(sec.exprs.view_of()) { return true }
     }
     false
 }
