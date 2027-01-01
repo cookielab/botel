@@ -183,6 +183,12 @@ With prompts of 5,000 words, `session_id` takes 10 MiB more, 96 instead of 86.
 Upstream's version was no faster for Botel, and its shared budget made
 `user_id` fail in 600,000 short logs that all have it.
 
+On 2027-01-01 we merged [Blood 0.0.29](../specs/5.19-bsqlite-0.0.29.md). Ingest,
+search and retention stayed the same. After a commit of another program, a
+connection now reads only the new frames of the WAL. With such a commit before
+each request, storing 20 logs in a database of 20,000 takes 1.9 ms instead of
+4.1 ms, and the server needs 2.4 ms of CPU per round instead of 4.4 ms.
+
 ## What is left
 
 - **`EXISTS` for each row of a CTE** reads all matching rows of the inner
