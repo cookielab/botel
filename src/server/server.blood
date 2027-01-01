@@ -1,6 +1,6 @@
 namespace botel.server
 
-pub const VERSION: str = "0.0.3"
+pub const VERSION: str = "0.0.4"
 pub const SERVICE_ID: str = "botel-local-server"
 
 /// What `/api/health` answers. Clients use it to recognise the server they expect.
