@@ -12,7 +12,7 @@ mise run bench:stacks
 This builds Botel, installs [Motel's locked packages](../bench/motel/package-lock.json)
 and runs eight rounds of all five workloads. [Compose](../bench/compose.yaml)
 pins the images by multi-platform digest and downloads them on first use.
-All eight rounds took about 34 minutes on the machine below, excluding the build.
+All eight rounds took about 33 minutes on the machine below, excluding the build.
 
 Each invocation prints a new directory under `build/bench-stacks/`. It contains
 `trials.csv` with one row per verified trial, including all 16 write timings
@@ -42,8 +42,8 @@ signals it supports.
 
 All 168 trials passed in one run on a [64-core x86 virtual machine](#versions-and-apis).
 The runner rotated the server order each round. We included all eight rounds
-of every workload. The shared host averaged 91% idle CPU during the run.
-Only 4 of 2,033 one-second samples fell below 10% idle.
+of every workload. The shared host averaged 97% idle CPU during the run.
+The lowest of 1,949 one-second samples was 20% idle.
 
 Throughput, single-signal reads and resource figures are medians across
 eight trials. Write and concurrent read percentiles pool individual requests
@@ -60,13 +60,13 @@ query described below. Each stack stays up for the entire trial.
 
 | Stack | CPU (ms) | CPU (%) | Ready (MiB) | Sampled peak (MiB) |
 |---|---:|---:|---:|---:|
-| Botel | 1,105.8 | 86.6 | 6.9 | 74.2 |
-| Grafana LGTM | 5,558.5 | 51.3 | 518.6 | 906.3 |
-| Victoria stack | 1,496.5 | 7.6 | 54.7 | 197.2 |
+| Botel | 1,703.4 | 91.1 | 9.7 | 89.5 |
+| Grafana LGTM | 5,503.8 | 51.8 | 518.9 | 889.8 |
+| Victoria stack | 1,336.1 | 6.7 | 61.1 | 189.8 |
 
 The Victoria row sums CPU time across three containers over one shared
-interval. Botel used 62% less sampled peak memory and 26% less CPU time than
-the Victoria stack. The low average CPU percentage of the Victoria stack
+interval. Botel used 52.8% less sampled peak memory and 27.5% more CPU time
+than the Victoria stack. The low average CPU percentage of the Victoria stack
 reflects time spent waiting for the trace index during polling.
 
 The runner samples total memory across each stack every 10 ms
@@ -82,40 +82,40 @@ pool 128 writes per signal and 256 reads per query from eight trials.
 
 | Operation | Stack | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---|---:|---:|---:|
-| Write spans | Botel | 25.56 | 90.48 | 169.48 |
-| Write spans | Grafana LGTM | 2.64 | 5.05 | 7.82 |
-| Write spans | Victoria stack | 6.07 | 10.01 | 12.44 |
-| Write logs | Botel | 38.32 | 106.07 | 199.61 |
-| Write logs | Grafana LGTM | 2.42 | 5.07 | 7.68 |
-| Write logs | Victoria stack | 4.35 | 9.18 | 10.51 |
-| Write metrics | Botel | 41.18 | 108.84 | 204.19 |
-| Write metrics | Grafana LGTM | 2.09 | 4.56 | 7.25 |
-| Write metrics | Victoria stack | 3.30 | 6.83 | 8.19 |
-| Trace lookup | Botel | 2.18 | 4.01 | 5.43 |
-| Trace lookup | Grafana LGTM | 10.82 | 16.34 | 22.07 |
-| Trace lookup | Victoria stack | 4.40 | 8.10 | 10.19 |
-| Span search | Botel | 5.53 | 8.24 | 10.99 |
-| Span search | Grafana LGTM | 9.17 | 14.90 | 19.73 |
-| Span search | Victoria stack | 3.54 | 6.77 | 9.30 |
-| Log search | Botel | 6.85 | 9.90 | 11.40 |
-| Log search | Grafana LGTM | 14.74 | 21.42 | 26.85 |
-| Log search | Victoria stack | 4.72 | 8.37 | 10.07 |
-| Metric query | Botel | 8.89 | 13.51 | 17.73 |
-| Metric query | Grafana LGTM | 2.41 | 5.39 | 8.68 |
-| Metric query | Victoria stack | 1.98 | 5.44 | 8.25 |
+| Write spans | Botel | 27.07 | 61.08 | 87.73 |
+| Write spans | Grafana LGTM | 2.23 | 3.78 | 4.65 |
+| Write spans | Victoria stack | 5.07 | 8.21 | 8.68 |
+| Write logs | Botel | 48.50 | 84.74 | 91.03 |
+| Write logs | Grafana LGTM | 2.16 | 3.62 | 4.56 |
+| Write logs | Victoria stack | 3.79 | 6.54 | 7.60 |
+| Write metrics | Botel | 49.93 | 87.48 | 90.75 |
+| Write metrics | Grafana LGTM | 1.80 | 3.03 | 4.11 |
+| Write metrics | Victoria stack | 2.70 | 5.14 | 7.10 |
+| Trace lookup | Botel | 1.48 | 2.36 | 4.36 |
+| Trace lookup | Grafana LGTM | 9.08 | 15.06 | 16.25 |
+| Trace lookup | Victoria stack | 3.73 | 6.89 | 7.74 |
+| Span search | Botel | 11.34 | 18.74 | 21.54 |
+| Span search | Grafana LGTM | 7.68 | 13.07 | 14.38 |
+| Span search | Victoria stack | 3.06 | 5.45 | 6.83 |
+| Log search | Botel | 11.97 | 16.52 | 19.08 |
+| Log search | Grafana LGTM | 12.68 | 17.73 | 22.23 |
+| Log search | Victoria stack | 4.18 | 6.96 | 7.84 |
+| Metric query | Botel | 10.30 | 14.91 | 17.67 |
+| Metric query | Grafana LGTM | 2.08 | 4.91 | 5.50 |
+| Metric query | Victoria stack | 1.72 | 3.77 | 5.04 |
 
-Botel had the highest write latency. All three batches start together and
-[share one writer](architecture.md). In rounds 4 and 7, the 14th timed batch
-of each signal took at least 169 ms. Those six requests account for the two
-slowest writes per signal. Queries use separate connections. Botel had the
-lowest median for trace lookups and the Victoria stack for the other three
-queries.
+Botel had the highest write latency for all three signals. The batches
+start together and [share one writer](architecture.md). All 384 timed
+writes finished within the 100 ms interval between batches. The slowest
+took 91.96 ms. Queries use separate connections. Botel had the lowest
+median latency for trace lookups and the Victoria stack for the other
+three queries.
 
 | Stack | CPU (ms) | CPU (%) | Ready (MiB) | Sampled peak (MiB) |
 |---|---:|---:|---:|---:|
-| Botel | 1,757.7 | 83.1 | 7.5 | 76.3 |
-| Grafana LGTM | 9,278.9 | 58.4 | 516.8 | 1,021.2 |
-| Victoria stack | 2,136.2 | 10.8 | 54.0 | 236.6 |
+| Botel | 2,732.7 | 110.1 | 9.2 | 109.6 |
+| Grafana LGTM | 9,235.5 | 58.8 | 518.1 | 1,047.0 |
+| Victoria stack | 1,981.2 | 10.1 | 56.5 | 246.1 |
 
 CPU and memory are measured like in the mixed workload. CPU time includes the
 warm-up and the exact reads after the last write.
@@ -129,21 +129,21 @@ An acknowledgement can arrive while a collector still has data buffered.
 
 | Signal | Server | Records/s | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---|---:|---:|---:|---:|
-| Spans | Botel | 20,192 | 22.67 | 61.42 | 65.04 |
-| Spans | Motel | 1,503 | 357.96 | 523.72 | 562.10 |
-| Spans | Grafana LGTM | 358,782 | 1.36 | 1.99 | 2.46 |
-| Spans | Jaeger | 293,882 | 1.45 | 4.41 | 6.17 |
-| Spans | OpenObserve | 43,863 | 11.61 | 16.16 | 22.61 |
-| Spans | VictoriaTraces | 129,039 | 3.83 | 6.74 | 7.98 |
-| Logs | Botel | 30,766 | 16.44 | 20.58 | 23.61 |
-| Logs | Motel | 18,127 | 25.80 | 61.03 | 66.24 |
-| Logs | Grafana LGTM | 384,202 | 1.28 | 2.27 | 2.64 |
-| Logs | OpenObserve | 94,051 | 5.06 | 7.75 | 21.24 |
-| Logs | VictoriaLogs | 193,371 | 2.46 | 4.78 | 5.85 |
-| Metrics | Botel | 133,795 | 3.83 | 4.25 | 4.56 |
-| Metrics | VictoriaMetrics | 270,875 | 1.76 | 3.40 | 4.79 |
-| Metrics | Grafana LGTM | 480,811 | 0.94 | 1.48 | 3.48 |
-| Metrics | OpenObserve | 187,390 | 3.03 | 5.36 | 6.94 |
+| Spans | Botel | 18,503 | 25.07 | 60.91 | 64.97 |
+| Spans | Motel | 1,670 | 322.10 | 470.28 | 486.41 |
+| Spans | Grafana LGTM | 438,135 | 1.13 | 1.45 | 1.76 |
+| Spans | Jaeger | 337,933 | 1.27 | 3.54 | 5.49 |
+| Spans | OpenObserve | 52,423 | 9.56 | 11.63 | 18.61 |
+| Spans | VictoriaTraces | 149,224 | 3.28 | 5.33 | 6.82 |
+| Logs | Botel | 21,474 | 23.16 | 31.93 | 32.69 |
+| Logs | Motel | 20,791 | 21.79 | 52.34 | 59.01 |
+| Logs | Grafana LGTM | 454,832 | 1.10 | 1.34 | 1.39 |
+| Logs | OpenObserve | 125,679 | 4.27 | 5.22 | 5.72 |
+| Logs | VictoriaLogs | 214,080 | 2.15 | 3.97 | 4.96 |
+| Metrics | Botel | 134,267 | 3.71 | 5.28 | 5.61 |
+| Metrics | VictoriaMetrics | 290,497 | 1.59 | 3.36 | 3.67 |
+| Metrics | Grafana LGTM | 543,864 | 0.86 | 1.23 | 3.67 |
+| Metrics | OpenObserve | 187,677 | 2.82 | 3.78 | 4.11 |
 
 ### Read latency
 
@@ -156,21 +156,21 @@ lookup and has its own warm-up.
 
 | Signal | Server | First read (ms) | Warm read (ms) | Span search (ms) |
 |---|---|---:|---:|---:|
-| Spans | Botel | 2.07 | 0.89 | 3.15 |
-| Spans | Motel | 199.35 | 2.54 | 6.35 |
-| Spans | Grafana LGTM | 215.13 | 4.46 | 16.20 |
-| Spans | Jaeger | 221.61 | 1.37 | 8.57 |
-| Spans | OpenObserve | 242.71 | 12.11 | 12.21 |
-| Spans | VictoriaTraces | 19,726.53 | 3.63 | 1.88 |
-| Logs | Botel | 6.78 | 4.67 | — |
-| Logs | Motel | 212.83 | 5.29 | — |
-| Logs | Grafana LGTM | 245.54 | 14.41 | — |
-| Logs | OpenObserve | 232.82 | 12.77 | — |
-| Logs | VictoriaLogs | 1,030.26 | 5.04 | — |
-| Metrics | Botel | 10.43 | 8.25 | — |
-| Metrics | VictoriaMetrics | 9,832.30 | 0.83 | — |
-| Metrics | Grafana LGTM | 222.81 | 1.29 | — |
-| Metrics | OpenObserve | 198.68 | 11.40 | — |
+| Spans | Botel | 2.94 | 1.14 | 15.26 |
+| Spans | Motel | 190.50 | 2.27 | 4.75 |
+| Spans | Grafana LGTM | 227.44 | 3.98 | 14.04 |
+| Spans | Jaeger | 216.37 | 1.19 | 8.07 |
+| Spans | OpenObserve | 36.19 | 9.90 | 9.57 |
+| Spans | VictoriaTraces | 19,949.50 | 3.70 | 1.69 |
+| Logs | Botel | 17.27 | 13.99 | — |
+| Logs | Motel | 194.55 | 3.88 | — |
+| Logs | Grafana LGTM | 287.54 | 12.88 | — |
+| Logs | OpenObserve | 26.74 | 9.10 | — |
+| Logs | VictoriaLogs | 2,031.29 | 4.15 | — |
+| Metrics | Botel | 17.57 | 14.68 | — |
+| Metrics | VictoriaMetrics | 9,954.11 | 0.84 | — |
+| Metrics | Grafana LGTM | 221.03 | 1.21 | — |
+| Metrics | OpenObserve | 29.44 | 8.68 | — |
 
 VictoriaTraces uses a [20-second trace index flush interval](https://docs.victoriametrics.com/victoriatraces/#list-of-command-line-flags)
 by default. The first read polls by trace ID. Its delay includes waiting
@@ -203,21 +203,21 @@ itself and the Node client.
 
 | Signal | Server | CPU (ms) | CPU (%) | Ready (MiB) | Peak (MiB) |
 |---|---|---:|---:|---:|---:|
-| Spans | Botel | 499.7 | 87.3 | 8.0 | 55.8 |
-| Spans | Motel | 6,881.5 | 111.0 | 135.9 | 271.2 |
-| Spans | Grafana LGTM | 4,595.7 | 44.0 | 1,147.1 | 1,300.2 |
-| Spans | Jaeger | 249.0 | 55.6 | 74.2 | 103.6 |
-| Spans | OpenObserve | 1,224.7 | 147.3 | 441.2 | 979.8 |
-| Spans | VictoriaTraces | 637.3 | 3.2 | 10.1 | 83.5 |
-| Logs | Botel | 375.7 | 91.1 | 7.8 | 39.4 |
-| Logs | Motel | 1,455.0 | 160.1 | 136.1 | 288.5 |
-| Logs | Grafana LGTM | 874.6 | 176.7 | 1,196.7 | 1,291.3 |
-| Logs | OpenObserve | 953.0 | 167.1 | 440.3 | 847.8 |
-| Logs | VictoriaLogs | 499.9 | 40.6 | 18.5 | 75.3 |
-| Metrics | Botel | 190.7 | 88.8 | 7.8 | 20.2 |
-| Metrics | VictoriaMetrics | 336.1 | 3.4 | 59.3 | 78.7 |
-| Metrics | Grafana LGTM | 138.1 | 51.9 | 1,151.1 | 1,166.8 |
-| Metrics | OpenObserve | 1,502.1 | 447.9 | 421.7 | 817.7 |
+| Spans | Botel | 753.2 | 91.2 | 9.5 | 69.3 |
+| Spans | Motel | 6,208.9 | 111.7 | 97.9 | 231.0 |
+| Spans | Grafana LGTM | 4,622.0 | 44.5 | 533.0 | 800.4 |
+| Spans | Jaeger | 233.9 | 55.4 | 21.0 | 48.6 |
+| Spans | OpenObserve | 1,207.6 | 222.6 | 313.1 | 819.9 |
+| Spans | VictoriaTraces | 617.0 | 3.1 | 7.7 | 74.0 |
+| Logs | Botel | 649.6 | 94.0 | 9.6 | 42.3 |
+| Logs | Motel | 1,260.1 | 163.3 | 97.7 | 257.1 |
+| Logs | Grafana LGTM | 843.0 | 167.4 | 500.7 | 601.2 |
+| Logs | OpenObserve | 629.9 | 242.2 | 306.2 | 645.2 |
+| Logs | VictoriaLogs | 464.1 | 22.1 | 7.1 | 61.5 |
+| Metrics | Botel | 282.4 | 90.5 | 9.5 | 20.9 |
+| Metrics | VictoriaMetrics | 339.8 | 3.4 | 44.4 | 62.3 |
+| Metrics | Grafana LGTM | 145.6 | 54.7 | 513.0 | 541.1 |
+| Metrics | OpenObserve | 1,025.1 | 460.1 | 317.9 | 675.8 |
 
 ## Workload and checks
 
@@ -264,7 +264,7 @@ or persistence across restarts.
 
 | Server | Configuration and query paths |
 |---|---|
-| Botel 0.0.1 | Local Blood build in Ubuntu 26.04, SQLite, HTTP searches, trace detail and metric series grouped into ten-second steps |
+| Botel 0.0.4 | Local Blood build in Ubuntu 26.04, [bsqlite](architecture.md#1-sqlite-engine), HTTP searches, trace detail and metric series grouped into ten-second steps |
 | Motel 0.2.8 | Bun 1.5.0, SQLite, same log and trace APIs as Botel |
 | [grafana/otel-lgtm:0.44.0](https://github.com/grafana/docker-otel-lgtm/tree/v0.44.0) | [Collector with batching](https://github.com/grafana/docker-otel-lgtm/blob/v0.44.0/docker/otelcol-config.yaml), Loki, Tempo and Prometheus |
 | [Jaeger 2.23.0](https://www.jaegertracing.io/) | Default in-memory storage. Its v3 search returns complete matching traces, so the client extracts matching spans after reading the response |
@@ -273,8 +273,8 @@ or persistence across restarts.
 | [VictoriaTraces 0.13.0](https://docs.victoriametrics.com/victoriatraces/data-ingestion/opentelemetry/) | Single-node defaults, `/insert/opentelemetry/v1/traces`, LogsQL queries by trace ID or span name and tenant |
 | [VictoriaMetrics 1.159.0](https://docs.victoriametrics.com/victoriametrics/integrations/opentelemetry/) | Single-node defaults, `/opentelemetry/v1/metrics` and Prometheus range vector queries |
 
-On 2026-12-26 the host ran Linux 7.0.0 x86-64 in a KVM virtual machine with
+On 2027-01-02 the host ran Linux 7.0.0 x86-64 in a KVM virtual machine with
 64 cores of an AMD EPYC 7742, 188 GiB of RAM and ext4. It used Docker 29.10.2,
-Compose 5.8.1 and Node.js 26.15.1. We built Botel from `bea88a2` with
-Blood 0.0.23 for all five workloads. The client and containers were free to
+Compose 5.8.1 and Node.js 26.15.1. We built Botel from `97f4817` with
+Blood 0.0.29 for all five workloads. The client and containers were free to
 run on all 64 cores.
